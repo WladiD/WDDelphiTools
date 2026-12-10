@@ -89,6 +89,9 @@ type
   TStackFrameInfo = record
     LocalSize    : Integer;
     ProcedureName: String;
+    /// Win64 only: number of register pushes the prologue starts with
+    /// (<c>push rbp</c> and any further callee-saved register).
+    PushCount    : Integer;
     StartAddress : Pointer;
   end;
 
@@ -250,6 +253,10 @@ type
     function  HasFreeBreakpointSlot: Boolean;
     function  IsCallInstructionAt(AAddress: UIntPtr): Boolean;
     function  Win64LocalsAnchorOffset(ALocalSize: Integer): Integer;
+    function  TryGetStackParamBase(AThreadHandle: THandle; const ARegs: TRegisters;
+      AProcStart: Pointer; out ABase: NativeInt): Boolean;
+    function  TryReadDeclaredParamRegister(const ARegs: TRegisters; ACpuRegIndex: Byte;
+      out ABytes: TBytes): Boolean;
     function  TryFindRegParamSpillInX64Prologue(const ACode: TBytes;
       ARegParamIdx: Byte; out ADispFromFramePtr: Integer;
       out AStoreWidth: Integer): Boolean;
@@ -1383,6 +1390,7 @@ begin
         Inc(P, 2)
       else
         Break;
+      Inc(Result.PushCount);
     end;
     // sub rsp, imm8 (48 83 EC XX)
     if (P + 3 < Length(Buf)) and (Buf[P] = $48) and (Buf[P+1] = $83) and (Buf[P+2] = $EC) then
@@ -1439,6 +1447,72 @@ end;
 function TDebugger.Win64LocalsAnchorOffset(ALocalSize: Integer): Integer;
 begin
   Result := ALocalSize and not 15;
+end;
+
+/// <summary>
+///   Address the offsets of stack-passed parameters (lkStackParam) count
+///   from: the slot the caller's frame pointer is saved in.
+///   <para>Win32: that is where EBP points in a routine with a stack frame
+///   (<c>push ebp; mov ebp,esp</c>). A routine without one is declined --
+///   the slot would have to be reconstructed from the prologue's pushes and
+///   allocation, and no compiled Pascal routine with stack parameters has
+///   been seen without a frame.</para>
+///   <para>Win64: RBP is loaded after the allocation and points to the
+///   BOTTOM of the frame (<c>push rbp; [push reg]...; sub rsp,N; mov
+///   rbp,rsp</c>), so the slot of the first push lies N bytes plus one
+///   pointer per further push above it. Seen in the fixture: the fifth
+///   parameter (offset +48) of TI21Derived.SetBounds is read from
+///   [rbp+N+48] with one push, that of I21FramelessSum (three pushes,
+///   N = $40) from [rbp+$80]. This is NOT the anchor of the routine's
+///   locals (Win64LocalsAnchorOffset) once a second register is saved.</para>
+/// </summary>
+function TDebugger.TryGetStackParamBase(AThreadHandle: THandle; const ARegs: TRegisters;
+  AProcStart: Pointer; out ABase: NativeInt): Boolean;
+var
+  FrameInfo: TStackFrameInfo;
+begin
+  ABase := 0;
+  if FTargetIs32Bit then
+  begin
+    if not ProcUsesEbpFrame(AProcStart) then
+      Exit(False);
+    ABase := NativeInt(ARegs.Ebp);
+    Exit(True);
+  end;
+  FrameInfo := GetStackFrameInfo(AThreadHandle);
+  if FrameInfo.PushCount < 1 then
+    Exit(False);
+  ABase := NativeInt(ARegs.Ebp) + FrameInfo.LocalSize + (FrameInfo.PushCount - 1) * 8;
+  Result := True;
+end;
+
+/// <summary>
+///   Reads a parameter from the register its record declares (register
+///   form, TRsmLocal.CpuRegIndex) -- for the callee-saved registers of a
+///   32-bit target only: EBX, ESI and EDI hold the parameter for the whole
+///   body once the optimiser moved it there, and their numbers (3, 4, 5)
+///   are the ones verified against generated code. The scratch registers
+///   are left to the caller's inbound-register logic, and so is Win64.
+/// </summary>
+function TDebugger.TryReadDeclaredParamRegister(const ARegs: TRegisters;
+  ACpuRegIndex: Byte; out ABytes: TBytes): Boolean;
+var
+  Val: UIntPtr;
+begin
+  ABytes := nil;
+  if not FTargetIs32Bit then
+    Exit(False);
+  case ACpuRegIndex of
+    3: Val := ARegs.Ebx;
+    4: Val := ARegs.Esi;
+    5: Val := ARegs.Edi;
+  else
+    Exit(False);
+  end;
+  SetLength(ABytes, 8);
+  FillChar(ABytes[0], 8, 0);
+  PCardinal(@ABytes[0])^ := Cardinal(Val);
+  Result := True;
 end;
 
 /// <summary>
@@ -2299,6 +2373,14 @@ begin
       // §6.35 lkRegisterResident locals likewise have no stack address.
       if Proc.Locals[I].Kind in [lkRegister, lkRegisterResident] then
         Exit(False);
+      // A stack-passed parameter counts from the saved-frame-pointer
+      // slot, not from the anchor of the routine's own locals.
+      if Proc.Locals[I].Kind = lkStackParam then
+      begin
+        if not TryGetStackParamBase(AThreadHandle, Regs,
+             Pointer(NativeUInt(FBaseAddress) + CodeSectionRVA + ProcStartOff), BaseAddr) then
+          Exit(False);
+      end;
       AAddress := Pointer(BaseAddr + Proc.Locals[I].BpOffset);
       Exit(True);
     end;
@@ -2327,6 +2409,7 @@ var
   SlotAddr  : UIntPtr;
   SpillDisp : Integer;
   SpillWidth: Integer;
+  StackParamBase: NativeInt;
   I         : Integer;
 begin
   Result := nil;
@@ -2383,6 +2466,10 @@ begin
     Loc.Name     := Proc.Locals[I].Name;
     Loc.Kind     := Proc.Locals[I].Kind;
     Loc.TypeIdx  := Proc.Locals[I].TypeIdx;
+    // The type index is local to the routine's unit; resolve it here,
+    // where the routine is known, so the evaluator can type a whole-name
+    // local by the imported type's name.
+    Loc.TypeOrigin := FLocalsReader.ResolveProcTypeIndex(ProcIdx, Loc.TypeIdx, Loc.TypeName);
     if Proc.Locals[I].Kind = lkRegister then
     begin
       // Register-passed (Self / leading params): prefer the prologue's
@@ -2422,8 +2509,28 @@ begin
         // register (mov esi,eax / mov ebx,edx), not a frame slot -- read it
         // from that register; the live inbound register is stale at the BP.
         Loc.RawBytes := RegBytes
+      else if TryReadDeclaredParamRegister(Regs, Proc.Locals[I].CpuRegIndex, RegBytes) then
+        // The record names a callee-saved register the optimiser keeps the
+        // parameter in; the inbound register is stale (or, for a parameter
+        // that arrived on the stack, does not exist).
+        Loc.RawBytes := RegBytes
       else
         Loc.RawBytes := RegisterParamBytes(Regs, Proc.Locals[I].RegParamIdx);
+    end
+    else if Proc.Locals[I].Kind = lkStackParam then
+    begin
+      // Passed on the stack by the caller: the record's offset counts from
+      // the saved-frame-pointer slot. No value when that slot is unknown.
+      if TryGetStackParamBase(AThreadHandle, Regs, ProcStart, StackParamBase) then
+      begin
+        SlotAddr := UIntPtr(StackParamBase + Loc.BpOffset);
+        Loc.RawBytes := ReadProcessMemory(Pointer(SlotAddr), ReadSize);
+        // Report the displacement from the frame pointer itself, as for a
+        // spilled register parameter (the same number on Win32).
+        Loc.BpOffset := Int32(NativeInt(SlotAddr) - NativeInt(Regs.Ebp));
+      end
+      else
+        Loc.RawBytes := nil;
     end
     else if Proc.Locals[I].Kind = lkRegisterResident then
     begin

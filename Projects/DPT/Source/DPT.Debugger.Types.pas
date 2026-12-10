@@ -44,6 +44,13 @@ type
     RawBytes: TBytes;
     TypeIdx : UInt32;
     Kind    : TRsmLocalKind;
+    /// What <c>TypeIdx</c> means in the routine's unit: for
+    /// <c>tioImported</c> the name of the imported type is in
+    /// <c>TypeName</c> (e.g. 'Integer', 'TPoint'), for <c>tioUnitOwn</c>
+    /// it is a type the unit declares itself (no name), and
+    /// <c>tioUnknown</c> when the index could not be resolved.
+    TypeOrigin: TRsmTypeIndexOrigin;
+    TypeName  : String;
   end;
 
   /// <summary>

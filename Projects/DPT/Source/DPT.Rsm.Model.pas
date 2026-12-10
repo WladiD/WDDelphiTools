@@ -38,8 +38,18 @@ type
   ///   &lt;2*offset&gt;</c>); the register is carried in <c>CpuRegIndex</c>
   ///   (not <c>RegParamIdx</c>, whose index space is the param-only
   ///   EAX/EDX/ECX order).
+  ///
+  ///   <c>lkStackParam</c> is a parameter the CALLER put on the stack (the
+  ///   fourth scalar onwards on Win32, the fifth onwards on Win64, and on
+  ///   Win32 everything that never travels in a register, such as a
+  ///   Double). <c>BpOffset</c> is positive and counts from the slot the
+  ///   caller's frame pointer is saved in -- the address EBP holds in a
+  ///   Win32 routine with a stack frame, 4 bytes below the stack pointer at
+  ///   entry in one without, and the <c>push rbp</c> slot on Win64. That is
+  ///   not always the anchor of the routine's own locals (lkBpRel), which
+  ///   is why the kind is kept apart (DPT.Rsm.Format.md §4.3).
   /// </summary>
-  TRsmLocalKind = (lkBpRel, lkRegister, lkRegisterResident);
+  TRsmLocalKind = (lkBpRel, lkRegister, lkRegisterResident, lkStackParam);
 
   /// <summary>
   ///   A single local variable extracted from an RSM symbol stream:
@@ -66,7 +76,14 @@ type
     ///   <c>Kind = lkRegisterResident</c>. Zero-based index into the
     ///   allocatable x86 GP set <c>[EAX, ECX, EDX, EBX, ESI, EDI]</c>
     ///   (so 3 = EBX, 4 = ESI, 5 = EDI), decoded as the `$16` form's
-    ///   byte+4 div 2. Meaningless for other kinds.
+    ///   byte+4 div 2.
+    ///   For <c>Kind = lkRegister</c> it is the register the parameter's
+    ///   record itself declares (register form <c>$16</c> / <c>$12</c>, the
+    ///   same numbering), or <c>$FF</c> when the record declares a memory
+    ///   location. The reader still locates such a parameter by its
+    ///   position (<c>RegParamIdx</c>) first; the declared register is the
+    ///   fallback for a parameter the optimiser moved into a callee-saved
+    ///   register. Meaningless for the other kinds.
     /// </summary>
     CpuRegIndex: Byte;
   end;
@@ -356,7 +373,28 @@ type
     /// of the same family as the <c>$66</c>/<c>$67</c> ref payloads
     /// (see <see cref="TRsmUnitUseRef.LinkToken"/>), NOT an image RVA.
     LinkToken  : UInt32;
+    /// Stream offsets of the unit's TYPE-import entries (<c>$66</c> and
+    /// <c>$6E</c>) in the order the import block lists them. Entry
+    /// <c>N - 1</c> is the type a sub-record of this unit means by the
+    /// type index <c>N</c>: the indices are per unit and start at 1 with
+    /// the imported types; the unit's own types follow. See
+    /// DPT.Rsm.Format.md §4.17 "Type index".
+    TypeImportOffsets  : TArray<NativeUInt>;
+    /// True when the import block was read to its end, so that an index
+    /// above <c>Length(TypeImportOffsets)</c> is known to be one of the
+    /// unit's own types. False when the walk met an item it does not
+    /// know; the entries collected up to there are still valid.
+    TypeImportsComplete: Boolean;
   end;
+
+  /// <summary>
+  ///   What a type index of a routine's parameter / local record was
+  ///   resolved to (<c>TRsmReader.ResolveProcTypeIndex</c>): an imported
+  ///   type whose name is known, a type the routine's unit declares
+  ///   itself, or nothing (no unit for the routine, an import block that
+  ///   could not be read that far, or an index the scanner mis-read).
+  /// </summary>
+  TRsmTypeIndexOrigin = (tioUnknown, tioImported, tioUnitOwn);
 
   /// <summary>
   ///   Tag-byte constants used by the RSM symbol-stream scanner. Kept
