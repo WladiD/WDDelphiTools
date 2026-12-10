@@ -292,12 +292,12 @@ type
     ///   low-nibble = $03 (TStringList.Add, TObject.Create,
     ///   System.SysUtils.IntToStr) historically decoded to
     ///   SegmentOffset = 0 -- the only $A0 path was the
-    ///   high-RVA (V shl 4)|$07 variant that rejects $03. With
-    ///   TryWin64A0 Variant B (21-bit packed form at bytes 0..2 of
-    ///   the address slot, same encoding the $20 sub-tag's
-    ///   TryWin64 uses), the same procs decode byte-exact against
-    ///   the .map. This pin asserts the decoded SegmentOffset
-    ///   matches the map for three low-RVA Win64 probes.
+    ///   high-RVA (V shl 4)|$07 variant that rejects $03. The
+    ///   address slot is a prefix varint (Format.md §4.1); for an
+    ///   RVA below 2 MB it is three bytes long, and the same procs
+    ///   decode byte-exact against the .map. This pin asserts the
+    ///   decoded SegmentOffset matches the map for three low-RVA
+    ///   Win64 probes.
     /// </summary>
     [Test]
     procedure TestTfwWin64ProcAddressDecodesViaA0Narrow;
@@ -305,17 +305,17 @@ type
     ///   Pin test for §6.2 (Win64 proc-address VAs above 2 MB).
     ///   Verifies that TFW.Win64 procs with .map-reported RVAs well
     ///   beyond the historical 21-bit / 2 MB cap decode to exactly
-    ///   the right <c>SegmentOffset</c> via the new <c>TryWin64A0</c>
-    ///   path (subtracts $1000 from the $A0 form's bytes 7..10
-    ///   instead of the Win32-specific $401000 the old dispatcher
-    ///   applied unconditionally). Asserts are byte-exact against
+    ///   the right <c>SegmentOffset</c>: on Win64 the 4-byte address
+    ///   slot of the $A0 form is an RVA (minus $1000), not a Win32
+    ///   VA (minus $401000) -- <c>DecodeProcAddrPayload</c>,
+    ///   Format.md §4.1. Asserts are byte-exact against
     ///   the .map ground truth for four named procs spanning the
     ///   [~94 MB, ~129 MB] RVA window.
     /// </summary>
     /// <remarks>
     ///   Probes deliberately stay above 2 MB: that's the window the
-    ///   old decoder mishandled, so a regression that re-routes $A0
-    ///   to TryWin32 (or drops the arch-detection step in
+    ///   old decoder mishandled, so a regression that subtracts the
+    ///   Win32 base again (or drops the arch-detection step in
     ///   TRsmScanner.LoadFromFile) trips here immediately. Procs
     ///   with the $A0 byte-7 low nibble != $07 (TStringList.Add,
     ///   TObject.Create, IntToStr) are a SEPARATE Win64 sub-form
@@ -1548,9 +1548,9 @@ end;
 {$IFDEF CPUX64}
 procedure TRsmTfwTests.TestTfwWin64ProcAddressDecodesViaA0Narrow;
 // §6.7 PIN: probes whose $28 record uses the $A0 byte-7=$03
-// (narrow / 21-bit) sub-form must decode to the right SegmentOffset
-// after TryWin64A0's Variant B path. The three probes here all have
-// .map RVA < 2 MB and previously decoded to 0.
+// (narrow / 21-bit) sub-form -- a 3-byte prefix varint, Format.md
+// §4.1 -- must decode to the right SegmentOffset. The three probes
+// here all have .map RVA < 2 MB and previously decoded to 0.
 const
   Probes: array[0..2] of String = (
     'TStringList.Add',
@@ -1590,16 +1590,16 @@ begin
     DecodedSO := FReaderWin64.Procs[ProcIdx].SegmentOffset;
     Assert.AreEqual(MapSegOff, UInt64(DecodedSO),
       Format('Proc %s SegmentOffset mismatch: decoded=$%x, .map=$%x. ' +
-             'A zero decoded means TryWin64A0 Variant B regressed; a ' +
-             'non-matching non-zero means the 21-bit packing changed.',
+             'A zero decoded means the 3-byte address slot is no longer ' +
+             'read; a non-matching non-zero means its packing changed.',
         [Probes[I], Integer(DecodedSO), MapSegOff]));
   end;
 end;
 
 procedure TRsmTfwTests.TestTfwWin64ProcAddressDecodesAboveCap;
 // §6.2 PIN: probes with .map RVA well above 2 MB must decode to
-// exactly the right SegmentOffset after the TryWin64A0 path replaces
-// the unconditional TryWin32 routing for the $A0 sub-tag.
+// exactly the right SegmentOffset: the Win64 address slot is an RVA,
+// not a Win32 VA (DecodeProcAddrPayload, Format.md §4.1).
 const
   Probes: array[0..3] of String = (
     'TFormMain.Create',
@@ -1619,9 +1619,9 @@ var
 begin
   if ShouldSkipWin64 then Exit;
 
-  // Sanity: the arch flag must be set or the dispatcher will still
-  // route $A0 to TryWin32 and every probe below will be off by
-  // exactly $400000.
+  // Sanity: the arch flag must be set or the decoder subtracts the
+  // Win32 code base and every probe below will be off by exactly
+  // $400000.
   Assert.IsTrue(FReaderWin64.Scanner.Is64Bit,
     'FReaderWin64.Scanner.Is64Bit must be True after loading a Win64 ' +
     '.exe; arch detection failed (PE-header read in ' +
@@ -1648,7 +1648,7 @@ begin
     Assert.AreEqual(MapSegOff, UInt64(DecodedSO),
       Format('Proc %s SegmentOffset mismatch: decoded=$%x, .map=$%x, ' +
              'delta=$%x. A non-zero delta of exactly $400000 means the ' +
-             '$A0 dispatcher fell back to TryWin32 -- check ' +
+             'decoder subtracted the Win32 code base -- check ' +
              'TRsmScanner.FIs64Bit propagation.',
         [Probes[I], Integer(DecodedSO), MapSegOff,
          Int64(MapSegOff) - Int64(DecodedSO)]));

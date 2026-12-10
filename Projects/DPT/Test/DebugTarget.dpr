@@ -3,7 +3,7 @@ program DebugTarget;
 {$O-}
 {$D+}
 {$STACKFRAMES ON}
-uses System.SysUtils, System.Classes, Winapi.Windows, DebugTarget.EnumAlpha, DebugTarget.EnumBeta, DebugTarget.EnumGamma, DebugTarget.RecTypes, DebugTarget.IfaceProbe, DebugTarget.ComplexRec, DebugTarget.SharedHdr;
+uses System.SysUtils, System.Classes, Winapi.Windows, DebugTarget.EnumAlpha, DebugTarget.EnumBeta, DebugTarget.EnumGamma, DebugTarget.RecTypes, DebugTarget.IfaceProbe, DebugTarget.ComplexRec, DebugTarget.SharedHdr, DebugTarget.Issue21;
 var
   GGlobalInt: Integer = Integer($87654321);
   GGlobalString: string = 'Hello Global';
@@ -1332,6 +1332,10 @@ begin
     if GGlobalInt = -1 then EdgeCaseLocalsProcedure;
     if GGlobalInt = -1 then OpenArrayStringProcedure(['A', 'B', 'C']);
     if GGlobalInt = -1 then OpenArrayIntProcedure([1, 2, 3, 4]);
+    // GitHub issue #21: local-const + inferred inline vars, step-over of a
+    // virtual call, same-named nested routines (separate unit, marker-based
+    // breakpoint lines -- see DebugTarget.Issue21.pas).
+    Issue21Probe;
   finally
     GGlobalOuter.FOuterInner.Free;
     GGlobalOuter.Free;

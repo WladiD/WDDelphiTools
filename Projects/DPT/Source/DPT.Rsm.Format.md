@@ -45,7 +45,7 @@ known to be missing.
   prune over-collected members.
 * **Endianness**: little-endian throughout for multi-byte integers.
 * **String encoding**: ANSI (`TEncoding.ANSI.GetString`), see
-  [DPT.Rsm.BufferIO.pas:116](DPT.Rsm.BufferIO.pas#L116).
+  [DPT.Rsm.BufferIO.pas `RsmReadIdentifier`](DPT.Rsm.BufferIO.pas).
 
 The scanner walks the stream byte-by-byte from offset 0, dispatching on
 the tag byte:
@@ -87,15 +87,66 @@ Most record names use the same shape:
 <NameLen: u8>  <name-bytes>
 ```
 
-`NameLen` is rejected outside `[1, 64]`. Each name byte must be one of
-`A-Z`, `a-z`, `0-9`, `_`, `.`, `$`, `<`, `>`, `,`, `@`. The dotted /
-generic / `@`-prefixed punctuation accepts identifiers such as
+`NameLen` is rejected outside `[1, 64]` by default. Each name byte must
+be one of `A-Z`, `a-z`, `0-9`, `_`, `.`, `$`, `<`, `>`, `,`, `@`. The
+dotted / generic / `@`-prefixed punctuation accepts identifiers such as
 `TFormMain.Create`, `TList<TFoo>.Add`, `@MyName`,
-`TFormMain.Create$ActRec`. See
-[DPT.Rsm.BufferIO.pas:74-118](DPT.Rsm.BufferIO.pas#L74-L118).
+`TFormMain.Create$ActRec`. See `RsmIsPrintableAscii` and
+`RsmReadIdentifier` in [DPT.Rsm.BufferIO.pas](DPT.Rsm.BufferIO.pas).
 
-Some record variants impose narrower limits (e.g. `$27` global-prim caps
-`NameLen` at 40); the per-record sections below give exact bounds.
+The cap of 64 is **not a property of the format** — the length prefix is
+one byte and the linker writes longer names. It is a false-positive
+filter for records that have no other structural anchor.
+`RsmReadIdentifier` has an overload with a caller-chosen cap; the `$28`
+proc record, which validates the bytes behind the name itself, passes
+255 (§4.1). Some record variants impose narrower limits (e.g. `$27`
+global-prim caps `NameLen` at 40); the per-record sections below give
+exact bounds.
+
+### Prefix varint
+
+The emitter's general-purpose integer. The number of trailing 1-bits in
+the first byte is the number of extra bytes; the value is the
+little-endian integer over all bytes, shifted right by that count plus
+one:
+
+| First byte          | Bytes | Value bits | Value                     |
+|---------------------|-------|------------|---------------------------|
+| `xxxxxxx0`          | 1     | 7          | `b0 >> 1`                 |
+| `xxxxxx01`          | 2     | 14         | `LE16 >> 2`               |
+| `xxxxx011`          | 3     | 21         | `LE24 >> 3`               |
+| `xxxx0111`          | 4     | 28         | `LE32 >> 4`               |
+| `00001111` (`$0F`)  | 5     | 32         | the next four bytes, raw  |
+
+Two flavours share the length prefix
+([DPT.Rsm.BufferIO.pas](DPT.Rsm.BufferIO.pas)):
+
+* `RsmReadVarInt` — **signed**: the shift is arithmetic, the sign comes
+  from the top bit of the last byte. Constant values, sizes, frame
+  offsets. Samples from the value bytes of proc-local integer constants
+  (dcc32 37.0): `1E` = 15, `7E` = 63, `01 01` = 64, `FD 7F` = 8191,
+  `03 00 01` = 8192, `07 00 00 01` = 1048576, `0F FF FF FF 7F` = MaxInt,
+  `FE` = −1, `80` = −64, `FD FE` = −65, `03 CB F3` = −100000.
+* `RsmReadVarUInt` — **unsigned**: no sign extension. Code addresses,
+  which are written with the fewest bytes that hold the magnitude:
+  `83 B8 A5` = `$14B710` (the signed reading would be negative),
+  `07 D5 DB 04` = `$4DBD50`.
+
+Pinned by `Test.DPT.Issue21.TestVarIntDecodesCapturedSamples` and
+`…TestVarUIntDecodesCapturedAddressSlots`.
+
+Several encodings that this document describes separately are this one
+primitive seen at a single width:
+
+* the proc address forms of §4.1 — Win32 "`(VA shl 4) or $07`" is the
+  4-byte form, the Win64 "21-bit packed" form the 3-byte one;
+* "LSB-as-continuation" (below) — the 1-byte / 2-byte forms;
+  `(W - 1) div 4` is `W >> 2` for an odd `W`;
+* the "2-byte RSM type id" (next section) — see the note there.
+
+Only the proc address slot, the `$25` constant record (§4.6.1) and the
+proc-name cap were moved to the varint readers; the other handlers keep
+their width-specific rules (§6.48).
 
 ### 2-byte RSM type id
 
@@ -113,16 +164,33 @@ acts as a kind discriminator:
 
 Several scanner branches use the hi byte to decide between a 1-byte
 primitive id and a 2-byte structured id; in
-[DPT.Rsm.Scanner.pas:733-738](DPT.Rsm.Scanner.pas#L733-L738) for
-example, `Hi == $2E` or `Hi == $2F` selects the 2-byte read, anything
+[`TRsmScanner.HandleRegVarRecord` / `HandleParamRecord`](DPT.Rsm.Scanner.pas)
+for example, `Hi == $2E` or `Hi == $2F` selects the 2-byte read, anything
 else falls back to the 1-byte read.
+
+> **The width is very likely the varint's, not a kind marker
+> (`UNCERTAIN`, §6.48).** A 2-byte id `Lo Hi` with an odd `Lo` is the
+> 2-byte prefix varint of the number `(Hi shl 8 or Lo) >> 2`; `$2E` /
+> `$2F` as the hi byte just means that number lies in `$B80..$BFF`. In
+> the small unit `DebugTarget.Issue21` the very same fields are **one
+> byte** wide: `Self` of `TI21Derived.SetBounds` has type `$1C` (Win64) /
+> `$18` (Win32), of `TI21LayoutA.Arrange` `$20`, while `Self` of
+> `TDerived.TouchSelf` in DebugTarget.dpr has `21 2E`. `Integer` is `02`
+> in DebugTarget.dpr and `04` in DebugTarget.Issue21. So the ids look
+> like small per-unit indices whose byte width follows their magnitude,
+> and the hi-byte table above describes where DebugTarget.dpr's and
+> TFW's own types happen to land. The hi-byte gates work on those
+> corpora; a 1-byte class id is read as a "primitive" by them.
 
 The well-known compiler-built-in primitive ids — `Integer = $03FD`,
 `Word = $0415`, `Double = $041D`, etc. — are documented as a comment on
 `TRsmClassMember.PrimitiveTypeId` in
-[DPT.Rsm.Model.pas:94-103](DPT.Rsm.Model.pas#L94-L103).
+[DPT.Rsm.Model.pas](DPT.Rsm.Model.pas).
 
 ### LSB-as-continuation encoding
+
+(The 1- and 2-byte forms of the prefix varint above, described here as
+the handlers that predate it implement them.)
 
 Several fields use the LSB of the first byte as a "wide encoding" flag:
 when the LSB is 0 the field is a single signed byte; when it is 1 a
@@ -146,9 +214,9 @@ Tag constants live in [`TRsmTag`](DPT.Rsm.Model.pas).
 | `$20`  | `LOCAL_TAG`         | Stack-local (inside proc) **or** module-level global (outside proc) — dispatcher disambiguates via state |
 | `$21`  | `REGVAR_TAG`        | Register-passed variable (e.g. `Self`, `AOwner` for class methods)                                      |
 | `$22`  | `PARAM_TAG`         | Stack / open-array parameter                                                                            |
-| `$25`  | `ENUM_CONST_TAG`    | One enum element (`(typeId, ordinal, name)`); 4 body variants                                            |
+| `$25`  | `ENUM_CONST_TAG`    | One enum element (`(typeId, ordinal, name)`) or any other true constant (§4.6.1); 4 body variants         |
 | `$27`  | `GLOBAL_PRIM_TAG`   | Top-level primitive global (Integer, string, Int64, ShortString, object-typed nil)                      |
-| `$28`  | `PROC_TAG`          | Procedure / method declaration with address payload                                                     |
+| `$28`  | `PROC_TAG`          | Procedure / method: definition (address, code size, signature) or reference; validated by its payload header |
 | `$2A`  | `TYPE_REGISTRY_TAG` | Type-registry entry — joins a type name to its 2-byte primary id                                        |
 | `$2C`  | (Format-A field)    | Named field record carrying the field's type and parent record id                                       |
 | `$31`  | `PROPERTY_TAG`      | Property declaration (read-source target); sits in the same Format-A block as the class's $2C records  |
@@ -181,76 +249,178 @@ address payloads.
 ### 4.1 `$28` PROC_TAG — procedure / method record
 
 ```
-$28  <NameLen: u8>  <Name: NameLen bytes>  <addr payload (variable)>
+$28  <NameLen: u8>  <Name>  <header: 3 or 4 bytes>  [<token: 4 bytes>]
+     [<address: varuint>  <code size: varint>]  <tail>  <sub-records ...>
 ```
 
-`NameLen` ∈ `[1, 64]`. `Name` may be dotted
-(`TFormMain.Create`), generic (`TList<TFoo>.Add`), `@`-aliased, or carry
-the `$ActRec` closure suffix.
+`NameLen` ∈ `[1, 255]` — the full range of the length byte
+(`MaxProcNameLen` in
+[`TRsmScanner.HandleProcRecord`](DPT.Rsm.Scanner.pas)). `Name` may be
+dotted (`TFormMain.Create`), generic (`TList<TFoo>.Add`), `@`-aliased, or
+carry the `$ActRec` closure suffix. A method is stored as `Class.Method`
+**without** the unit; a nested routine under its **bare** name; overloads
+under one shared name. The name therefore does not identify a routine
+(see "Duplicate-name handling" below).
 
-The address payload after the name is **variable-length** and is
-decoded by `DecodeProcAddrPayload`
-([DPT.Rsm.Scanner.pas:429-629](DPT.Rsm.Scanner.pas#L429-L629)). Dispatch
-happens on the byte at `name+0`:
+The length used to be capped at 64 like every other identifier (§2).
+That silently dropped each routine whose qualified name is longer — the
+record was walked byte by byte and never registered, and a PC inside the
+routine was attributed to the *preceding* registered routine (issue #21).
+Pinned by `Test.DPT.Issue21.TestLongQualifiedProcNameIsRegistered32/64`
+on a 103-character `Class.Method` name. Names beyond 255 characters
+cannot be written with a one-byte length; how the linker stores those is
+unknown (§6.50).
 
-| Sub-tag | Decoder (Win32 / Win64)                                | Notes                                                                       |
-|---------|--------------------------------------------------------|-----------------------------------------------------------------------------|
-| `$20`   | `TryWin32(name+3)` then `TryWin64(name+3)`             | Simple inline form (DebugTarget Win64 uses this)                            |
-| `$A0`   | `TryWin32(name+7)` (Win32) / `TryWin64A0(name+7)` (Win64) | Extended form with type-ref / timestamp metadata; TFW.Win64 standard form |
-| `$41`   | `TryWin32(name+4)` only                                | Method-record extended form found in large binaries (`41 02 10 00` header) |
-| `$80`         | None                                                   | **External proc reference** (§6.7 closure). The most common non-`$A0` form: 43,330 occurrences in TFW vs `$A0`'s 155,649. Comes in two header variants `$80 $00 $00 <4-byte linker-token>` and `$80 $80 $00 <4-byte linker-token>`; bytes after the header are the proc's normal sub-records (`$21` REGVAR for parameters, `$22` PARAM, `$63` SCOPE_END). The 4-byte token at body+3..+6 is an opaque DCU symbol id of the same family as §4.6.2's `$25 $8A`-form token. No inline address — the linker resolves the actual VA via the matching `$A0` definition in the proc's owning unit. |
-| `$00`         | None                                                   | **Cross-reference** (§6.7 closure). 2,802 occurrences in TFW. Same shape as `$80` minus the leading marker. No inline address. |
-| other (`$01`..`$1F`, `$84`, ...) | None                              | Mostly false-positive matches in the global `$28` byte scan (incidental `$28 <NL> <name>` triples inside other record bodies). Each tag value seen ≤ 100 times across all of TFW; not a real proc-record form. |
+#### Payload header — the record's structural anchor
 
-The `$A0` Win32-vs-Win64 dispatch is gated on
-`TRsmScanner.Is64Bit`, set in `LoadFromFile` by reading the .exe's
-PE-header Machine field (`$014C` = i386, `$8664` = AMD64). When the
-scanner is loaded via `LoadFromBytes` / `LoadFromBuffer` (no .exe to
-inspect) the flag stays at its caller-supplied value (default
-`False`).
+[`TRsmScanner.IsProcPayloadHeaderAt`](DPT.Rsm.Scanner.pas) validates the
+bytes behind the name *before* the name itself. The payload opens with a
+flags byte whose bits 1..4 are clear:
 
-**Win32 address encoding** (`TryWin32`, [Scanner.pas:478-500](DPT.Rsm.Scanner.pas#L478-L500)):
+| Flag bit | Meaning                                                                      |
+|----------|------------------------------------------------------------------------------|
+| `$80`    | a 4-byte opaque token follows the header (same family as §4.6.2's token)     |
+| `$40`, `$20` | the record has an address slot                                           |
+| `$01`    | nested routine; the header is 4 bytes `<flags> $02 $10 $00` instead of 3     |
 
-```
-4 bytes: DWORD = (VA shl 4) or $07
-```
+followed by `$00`, `$10` or `$80` when bit 0 is clear, or by `$02 $10`
+when bit 0 is set. Header forms seen in the corpora:
 
-The low nibble of byte 0 must be `$07`. The recovered RVA is
-`(DWORD >> 4) - $401000` (`$400000` image base + `$1000` `.text` RVA).
-Sanity range: `(0, $10000000)` — i.e. up to 256 MB of code.
+| Header                         | Record                                                        | Address slot at |
+|--------------------------------|---------------------------------------------------------------|-----------------|
+| `$20 <b1> <b2>`                | definition                                                    | payload+3       |
+| `$A0 <b1> $00 <token>`         | definition with token (the usual form in large binaries)      | payload+7       |
+| `$41 $02 $10 $00`              | nested routine                                                | payload+4       |
+| `$60 …`, `$E0 … <token>`       | Win64 only; like `$20` / `$A0`                                | +3 / +7         |
+| `$40 …`, `$C0 … <token>`       | Win64 only; the slot is present but holds 0 (§6.51)           | +3 / +7 (empty) |
+| `$01 $02 $10 $00 $00`          | nested routine without an address                             | —               |
+| `$80 $00 $00 <token>`, `$80 $80 $00 <token>` | **external reference** (§6.7 closure): the routine is defined in another unit; the record re-emits its parameters (`$21` / `$22` sub-records, `$63`) but no address. 43,330 occurrences in TFW vs 155,649 `$A0` | — |
+| `$00 …`                        | **cross reference** (§6.7 closure): like `$80` without the token. 2,802 occurrences in TFW | — |
 
-**Win64 `$20` address encoding** (`TryWin64` in `DPT.Rsm.Scanner.pas`):
-
-```
-byte 0: (byte0 and $7F) must be $03         // encoding-kind tag
-        byte0 bit 7 = VA bit 4
-byte 1: VA bits 5..12  (full 8 bits)
-byte 2: VA bits 13..20 (full 8 bits)
-byte 3,4: encoded proc-size / local-layout info (not used for address)
-```
-
-A variable-length marker `$04 <middle: N bytes> <platform-anchor>
-$2E <owner-ref>` follows the address payload (§6.22 closure). The
-marker is emitted for every `$28` PROC record on both platforms; only
-its final `<platform-anchor> $2E ??` tail is structurally rigid, the
-middle bytes carry per-proc parameter-signature data whose decoding
-is not currently consumed by any reader path.
+Everything else is not a proc record. Before the anchor existed, any
+`$28 <len> <printable run>` was accepted, which registered phantom procs
+from text, parameter-name tables and x64 code bytes — and, worse, could
+**swallow a real record**. The reported case of issue #21, captured from a
+dcc32 37.0 compile with the reporter's identifiers:
 
 ```
-$04  <middle: 2..5 bytes>  <platform-anchor>  $2E  <owner-ref>
-                                                    \____ next record begins immediately after
+... 9C 11 5D 28 65 28 FF 6B 9E 65 28 | 28 31 'TfrmEdycjiObiektuDomyslne.UporzadkujKontrolkiWewn' 20 00 00 ...
+                                  ^^   ^^ ^^
+       last byte of the preceding     |  NameLen 49 = '1', printable
+       routine's scope trailer        real PROC tag = "NameLen 40"
 ```
 
-| Position                            | Win32 | Win64 | Meaning                                                                                     |
-|-------------------------------------|-------|-------|---------------------------------------------------------------------------------------------|
-| +0                                  | `$04` | `$04` | marker start                                                                                |
-| middle (length varies per-proc)     | 2..5 bytes | 0..3 bytes | parameter signature shape — `$9C 02` primitive-count prefix observed, plus type-id-shaped sub-references. Not decoded. |
-| platform anchor (just before `$2E`) | `$11` | `$3D` | platform fingerprint byte                                                                   |
-| platform-anchor + 1                 | `$2E` | `$2E` | end-of-middle marker — see "structural-stability caveat" below                              |
-| `<owner-ref>`                       | 1 byte or 2 bytes | 1 byte or 2 bytes | **plain proc**: `$00`; **instance method**: 2 bytes LE = owning class's `$2A` raw type-id (matches `Reader.FindTypeIdByName(<ClassName>)`). |
+The stray `$28` (the last byte of a symbol-index varint in the nested
+routine's scope trailer, §4.10) followed by the real record's tag `$28`
+(read as a length of 40) and its length byte `$31` (read as the first
+name character `'1'`) formed a well-shaped 40-character "proc". The
+scanner registered it and advanced past the real record's tag, so the
+method `TfrmEdycjiObiektuDomyslne.UporzadkujKontrolkiWewn` was never
+registered and a PC inside it resolved to the nested routine in front of
+it. With the anchor the phantom is rejected (its "payload" starts with
+name characters), the walk advances one byte, and the real record is
+found. Pinned by
+`Test.DPT.Issue21.TestProcRecordBehindStray28ByteIsRegistered` on the 167
+captured bytes, with leakage guards (exactly the two real procs, each
+with exactly its own locals).
 
-Concrete Win32 evidence (`Projects/DPT/Test/Win32/DebugTarget.rsm`,
-pinned by `Test.DPT.Rsm.Scanner.TestProcMarkerOwnerRefDecodes32`):
+#### Address slot
+
+[`TRsmScanner.DecodeProcAddrPayload`](DPT.Rsm.Scanner.pas) reads the slot
+as **one unsigned prefix varint** (§2, "Prefix varint";
+`RsmReadVarUInt`):
+
+| Platform | Slot value                              | `SegmentOffset` =  | Width                                   |
+|----------|-----------------------------------------|--------------------|-----------------------------------------|
+| Win32    | virtual address, image base included    | value − `$401000`  | always 4 bytes (`$401000` needs 23 bits) |
+| Win64    | RVA                                     | value − `$1000`    | 3 bytes below 2 MB, 4 bytes above       |
+
+Samples: `07 D5 DB 04` → `$4DBD50` (Win32 `TI21Derived.SetBounds`, .map
+`0001:000DAD50`); `83 B8 A5` → `$14B710` (Win64 first `I21Scale` overload,
+.map `0001:0014A710`). The result must lie in `(0, $10000000)`. The
+bitness comes from `TRsmScanner.Is64Bit`, set in `LoadFromFile` from the
+.exe's PE header; when the scanner is fed through `LoadFromBytes` /
+`LoadFromBuffer` the flag keeps its previous value, and a slot shorter
+than 4 bytes is then taken for an RVA (a Win32 address never fits one).
+
+Earlier revisions of this document described the same bytes as three
+unrelated encodings — the Win32 "DWORD `(VA shl 4) or $07`" (the 4-byte
+varint), the Win64 "21-bit packed form, `(byte0 and $7F) = $03`" (the
+3-byte varint) and the Win64 "`$A0` variant A / B" (4- and 3-byte
+varints again; §6.2 / §6.7 closures) — and decoded them with three
+hand-written routines. The one for the Win64 `$20` form additionally
+demanded the byte run `04 ?? ?? 2E` behind the slot (§6.17 / §6.22),
+which only part of the records carry: `I21Scale`'s
+`20 00 00 83 B8 A5 44 04 09 20 04 00 …` has no `$2E` there. Such
+routines came out with `SegmentOffset = 0` and were given an address
+only by the consumer's .map **name** patch
+(`TDebugger.PatchRsmProcAddressesFromMap`), which cannot tell two
+routines of one name apart. The `$60` / `$E0` forms and the Win64 `$41`
+form were not decoded at all.
+
+Verification against the sibling `.map` (every record with an address
+slot; "match" = a .map public of that name starts at the decoded
+offset):
+
+| Corpus                       | Match   | Other | The others                                              |
+|------------------------------|---------|-------|---------------------------------------------------------|
+| DebugTarget Win32            | 3,660   | 28    | records named after a unit (`System`, `SysInit`, the program) — the .map lists that code under another name |
+| DebugTarget Win64            | 3,779   | 38    | the `$40` / `$C0` forms with an empty slot (§6.51)       |
+| Test.Lib (Win32, 261 MB .rsm) | 121,982 | 767   | unit-named records, as above                            |
+
+Pinned by `Test.DPT.Issue21.TestProcAddressesMatchMap32/64` (expected
+addresses taken from the .map line table: plain routine, method, both
+same-named nested routines, both overloads, the long-named method) and
+`…TestVarUIntDecodesCapturedAddressSlots`.
+
+Verified on TFW.Win64 by
+[Test.DPT.Rsm.Taifun.TRsmTfwTests.TestTfwWin64ProcAddressDecodesAboveCap](../Test/Test.DPT.Rsm.Taifun.pas):
+`TFormMain.Create` payload `A0 00 00 F4 A2 28 8C 07 05 E1 7B` -- header
+`A0 00 00`, token `F4 A2 28 8C`, slot `07 05 E1 7B` = `$07BE1050`,
+`-$1000 = $07BE0050`, which matches the .map entry
+`0001:07BE0050 Tfw.Main.Form.TFormMain.Create` byte-exactly. The
+three other pinned probes (`TFormMain.AfterMenuRebuild`,
+`TFormVBh.Create`, `TFormVBh.CreateGsVBhBridge`) cover the same
+window; together they pin the [~94 MB, ~129 MB] RVA range that the
+historical 21-bit decoder mishandled.
+
+A 4-byte slot holds 28 bits (256 MB); beyond that the varint has the
+5-byte `$0F` form. No corpus reaches that size, so the 5-byte address
+slot is unobserved.
+
+#### Code size and tail
+
+Right behind the address slot follows the routine's **code size** as a
+prefix varint: `AC` → 86 for Win64 `I21Depth` (`0001:0014A780`, whose
+`ret` is the 86th byte), `9E` → 79 for Win32 `TI21Derived.SetBounds` (the
+80-byte slot to the next routine minus one alignment `nop`). The scanner
+does not consume it; proc extents are still estimated from the distance
+to the next recorded routine (§6.49).
+
+The bytes between the code size and the first sub-record are a short
+signature block. Read as varints they are, in every sample looked at,
+
+```
+<$02 on Win32 | $04 on Win64>  <attributes: varint>  <result type: varint>  <owner class: varint | $00>  [<$9E | $B6> <varint>]
+```
+
+* *attributes* — `$10` plain procedure, `$98` / `$88` instance method,
+  bit `$04` set for functions (`$04`, `$14`, `$9C`), wider values for
+  constructors (`31 03`) and overloads (`09 20`, `13 40 02`);
+* *result type* — the type index of the result (`02` / `04` = Integer,
+  `06` = Boolean in the units sampled); procedures carry one fixed index
+  per unit and platform there (`11 2E` in DebugTarget.dpr Win32, `3D 2E`
+  Win64, `26` / `2A` in DebugTarget.Issue21);
+* *owner class* — for a method the type index of its class, the same
+  value its `Self` sub-record carries; `$00` otherwise.
+
+No reader path consumes any of it; the layout is recorded as an
+observation, not a decoded contract (§6.50).
+
+**The "`$04` marker" of §6.22, re-read.** §6.22 described the same bytes
+as a variable-length marker `$04 <middle> <platform-anchor> $2E
+<owner-ref>`. The table it was built on, pinned by
+`Test.DPT.Rsm.Scanner.TestProcMarkerOwnerRefDecodes32`:
 
 | Proc | bytes from `$04` onward | owner-ref |
 |---|---|---|
@@ -261,89 +431,92 @@ pinned by `Test.DPT.Rsm.Scanner.TestProcMarkerOwnerRefDecodes32`):
 | `TPropHost.Create` | `04 01 02 02 31 03 11 2E D5 2E` | `$2ED5` LE = `TPropHost` ✓ |
 | `TPropHost.GetCalcInt` | `04 34 02 9C 02 D5 2E` *(short form)* | `$2ED5` LE = `TPropHost` ✓ (same class, no `$11 2E` middle anchor) |
 
-Win64 differs only in the platform-anchor byte (`$3D` instead of
-`$11`); owner-ref shape identical (pinned by sibling 64 test).
+In the terms above: on Win32 the leading `$04` is the **top byte of the
+address slot** (every DebugTarget address is `$004x_xxxx`), the next one
+or two bytes are the code size (`81 03` = 224, `F0` = 120), `$02` is the
+fixed lead byte, then attributes, result type and owner. The "platform
+anchor + `$2E`" pair `11 2E` (`3D 2E` on Win64) is one 2-byte varint —
+the result-type slot of a procedure — and it is absent from the "short
+form" simply because `TPropHost.GetCalcInt` is a function: its
+attributes are `$9C` and its result type is the 1-byte `02` (Integer).
+On Win64 the same block reads `<3-byte address> <size> 04 <attributes>
+3D 2E <owner>`, where `04` is the lead byte. The owner values (`21 2E` =
+`TDerived`, …) are unchanged; they are the class's type index as the
+`$2A` registry gives it (`Reader.FindTypeIdByName`).
 
-**Structural-stability caveat (§6.22 finding).** The `$2E` immediately
-after the platform anchor IS NOT a constant — it is the HI byte of a
-2-byte LE owner-id pair (`$2Exx` / `$2Fxx`), which happens to fall in
-the `$2E00..$2FFF` range for every class observed in the current
-DebugTarget + TFW corpora. The `TryWin64` sanity check (`Buf[MOff] =
-$04 AND Buf[MOff+3] = $2E`) works in practice but is coincidence-
-based. A linker build that scattered class type-ids across a wider
-range (`$3Exx`, `$4Fxx`, …) would break the sanity check. Watch for
-this if the trailer-check ever starts rejecting valid procs.
+Two cautions follow. The byte patterns `… 11 2E <owner>` / `… 3D 2E
+<owner>` are properties of **DebugTarget.dpr's own index range**, not of
+the platform: in the unit DebugTarget.Issue21 the
+same fields are the 1-byte values `26` / `2A` and `18` / `1C`. And the
+"§6.23 `$9C` primitive prefix" is the attribute byte of a method that
+returns a value, not a type tag. (§6.23 itself stays closed as
+"decoded-but-not-useful": the information is repeated in full by the
+`Result` sub-record, and accessor-name-anchored type binding is void on
+TFW — `TAd` is a plain record without methods; see §4.15 Pass 3.)
 
-**Middle-byte `$9C` primitive prefix (§6.23 partial finding).** The
-short-form marker `TPropHost.GetCalcInt = 04 34 02 9C 02 D5 2E`
-includes `$9C` which is the §4.7 primitive-prefix tag — it correlates
-with the proc returning a primitive type (Integer here). However,
-the SAME information is then re-emitted in plain form by the
-subsequent `$20 LOCAL Result $66 $00 $00 $02 $F0` record (Integer's
-primitive id `$F002`). The marker middle bytes therefore SUMMARISE
-what the following `$21 REGVAR` / `$20 LOCAL` records say in full,
-adding no new information beyond what the §4.3 / §4.4 channels
-already carry. Decoding the middle bytes is workable but redundant;
-no current reader path consumes them.
+#### Duplicate-name handling
 
-> This is a §6.23 Round-1 partial finding folded here so the
-> middle-byte observation isn't lost. §6.23 itself closed as
-> "decoded-but-not-useful": accessor-name-anchored type binding via
-> this signature is structurally void on TFW — `TAd` is a plain record
-> with no methods, so no accessor proc exists whose signature could
-> carry the type. That refutation is summarised in §4.15 Pass 3.
+One name can belong to several routines: overloads, same-named nested
+routines of different methods, same-named routines of different units —
+and one routine is usually mentioned several times (reference records
+in every unit that uses it, one definition). `HandleProcRecord` therefore
+keys on the name **and** the decoded address:
 
-§6.17 closure: the earlier marker check required `byte 1 = $10 AND
-byte 4 = $00`, which matched only no-Self procs like
-`LocalsProcedure`. Every instance method (`TDerived.TouchSelf`,
-`TStaleSelfHost.Probe`) fell through, got `SegmentOffset = 0`, became
-`Size = 0` after `RecomputeProcSizes`, and `FindProcContaining` for a
-PC inside such a method returned the **preceding** proc whose `Size`
-extended across the gap (capped at `$4000`). Live-MCP-only symptom
-because the Win64 MCP `Self`/locals tests had been routed through the
-Win32 fixture as a workaround; the Win64 reader's identical PC
-resolved to the wrong proc. Pinned by
-`Test.DPT.Rsm.LocalsReader.TRsmReaderLegacyTests.TestWin64ProcBoundaryNoOffByOne64`
-(control + two victim probes).
+| Record                                                            | Action                                                                 |
+|-------------------------------------------------------------------|------------------------------------------------------------------------|
+| name not seen yet                                                 | new entry, indexed by name; `ReferenceOnly` set for a `$80` / `$00` header |
+| reference, or address-less form, of a known name                  | no entry; its sub-records are parsed and **discarded**                 |
+| definition of a name known only from references (`ReferenceOnly`) | **promotes** the entry: address, fresh `Locals`, declaring-unit cursor |
+| definition at the address the entry already has                   | no entry; sub-records discarded                                        |
+| definition at a **different** address                             | a separate **twin** entry, indexed by `(name, address)`                |
 
-The recovered VA is masked to 21 bits (`$1FFFFF`), capping at ~2 MB of
-code per binary. Small Win64 binaries (e.g. DebugTarget at ~1.3 MB)
-fit; larger binaries route through `$A0` instead and don't hit this
-ceiling.
+`FProcByName` keeps pointing at the first routine of a name (so
+`FindProcByName` is unchanged for unique names); twins are reached
+through [`TRsmReader.FindProcByNameAt(Name, SegmentOffset)`](DPT.Rsm.Reader.pas)
+or by address (`FindProcContaining`). When the first entry of a name has
+no address (an address-less form), the name index is moved to the twin
+that has one.
 
-**Win64 `$A0` address encoding** (`TryWin64A0`, [Scanner.pas:502-549](DPT.Rsm.Scanner.pas#L502-L549), §6.2 + §6.7 closures):
+Before, the first record of a name created the entry and a later one
+could only patch a missing address into it. The second overload and the
+second same-named nested routine were dropped — and their sub-records
+were appended to **whatever proc had been registered last**, because the
+scope target was "the last entry of `FProcs`". In DebugTarget Win32 507
+routines are twins by this rule; each one's address is a .map public of
+that name. Pinned by
+`Test.DPT.Issue21.TestSameNamedNestedRoutinesAreBothRegistered32/64`
+(two `FitToScroll`, each with its own locals and none of the other's)
+and `…TestOverloadsKeepTheirOwnLocals32/64`.
 
-Same 4-byte LE wire format as Win32 (`(VA shl 4) or $07`) but the
-encoder stores only the **lower 32 bits** of VA -- the Win64 image
-base `$140000000` sits in VA bits 32-39 which the 4-byte slot
-doesn't carry. The recovered SegmentOffset is therefore
-`(DWORD >> 4) - $1000` (subtracting only the .text-section RVA,
-**not** the Win32 image-base + .text constant `$401000`).
+#### Scope side-effect
 
-Verified on TFW.Win64 by
-[Test.DPT.Rsm.Taifun.TRsmTfwTests.TestTfwWin64ProcAddressDecodesAboveCap](../Test/Test.DPT.Rsm.Taifun.pas):
-`TFormMain.Create` payload bytes 3..10 = `A0 00 00 F4 A2 28 8C 07
-05 E1 7B` -- `DWORD(7..10) = $7BE10507`, `>> 4 = $07BE1050`,
-`-$1000 = $07BE0050`, which matches the .map entry
-`0001:07BE0050 Tfw.Main.Form.TFormMain.Create` byte-exactly. The
-three other pinned probes (`TFormMain.AfterMenuRebuild`,
-`TFormVBh.Create`, `TFormVBh.CreateGsVBhBridge`) cover the same
-window; together they pin the [~94 MB, ~129 MB] RVA range that the
-historical 21-bit decoder mishandled.
+A successful `$28` opens the scope its `$20` / `$21` / `$22` sub-records
+are collected into (`BeginProcScope`): `FScanInProc := True`,
+`FScanLocalIdx` and `FScanRegParam` reset, `FScanSeenLocalSinceProc`
+cleared, and `FScanProcIdx` set to the record's **own** entry — or to
+`-1` for the discard cases of the table above. `AddLocalToScope` appends
+to `FProcs[FScanProcIdx]` and drops the record when the index is `-1`.
 
-The 28-bit encoding capacity caps recoverable RVAs at 256 MB; TFW's
-Win64 .text is ~129 MB so the cap doesn't bite there. Whether the
-linker emits a wider slot for binaries beyond 256 MB is unknown
-(no corpus to test against).
+#### Consumer notes (`DPT.Debugger`)
 
-**Duplicate-name handling**: the first `$28` for a name creates the proc
-with whatever `Decoded` address (possibly 0). A later `$28` with the
-same name and `Decoded > 0` patches the existing entry. This handles
-the forward-declaration-then-definition pattern.
-
-**Scope side-effect**: a successful `$28` flips `FScanInProc := True`,
-resets `FScanLocalIdx` and `FScanRegParam` to 0, and clears
-`FScanSeenLocalSinceProc`.
+* [`TDebugger.PatchRsmProcAddressesFromMap`](DPT.Debugger.pas) still
+  copies a .map address into entries without one, by name — but only
+  into the entry the name index points at, so an address-less twin
+  cannot be given the address of the routine that owns the name.
+* [`TDebugger.MapCorrectedProcIdx`](DPT.Debugger.pas) (the §6.39 .map
+  cross-check behind `get_locals`, `evaluate` and the current-procedure
+  name) now also compares **start addresses**. When the proc found by
+  address has the .map's name but starts elsewhere, the twin starting at
+  the .map start is preferred. When the .rsm has no proc under the
+  .map's name at all and the proc found by address starts elsewhere, the
+  answer is "no proc": that entry is a different routine whose estimated
+  extent merely reaches across the unrecorded one, and handing out its
+  locals is the symptom issue #21 reported (`get_locals` showed the
+  nested routine's variables, `Self` was unknown). A proc that starts
+  exactly at the .map start is kept even under a name the bridge cannot
+  match (generic instantiations). Pinned by
+  `Test.DPT.Issue21.TestProcMissingFromRsmYieldsNoForeignLocals32/64` on
+  a copy of the fixture whose `.rsm` has one proc tag blanked.
 
 ### 4.2 `$22` PARAM_TAG — stack / open-array parameter
 
@@ -388,7 +561,7 @@ After consuming the param body the scanner peeks the next 2 bytes; if
 they start with `$20 $21` (a hidden high-index sub-record), it
 increments `FScanRegParam` once more so subsequent parameters retain
 correct register indices. See
-[DPT.Rsm.Scanner.pas:752-756](DPT.Rsm.Scanner.pas#L752-L756).
+[`TRsmScanner.HandleParamRecord`](DPT.Rsm.Scanner.pas).
 
 Stored as `TRsmLocal` with `Kind = lkRegister`, `RegParamIdx =
 FScanRegParam`.
@@ -487,6 +660,47 @@ FScanRegParam`.
 > 0x000000C7`) instead of leaking the inbound register's stale high bytes
 > (`0x00B9FDC7`). Pinned by
 > `Test.DPT.MCP.Server.TestMcpEvaluateByteParamFromMemorySpill`.
+>
+> **Win64: a parameter of 4 bytes or less is spilled WITHOUT the REX.W
+> prefix** — `mov [rbp+40h],ecx` = `89 4D 40`, where a pointer-sized one
+> is `48 89 4D 40`. The byte scan only knew the REX.W forms, so every
+> `Integer` / `Boolean` / enum register parameter of a Win64 routine fell
+> back to the live register, which is stale as soon as the body reuses
+> it. [DPT.Debugger.pas `TryFindRegParamSpillInX64Prologue`](DPT.Debugger.pas)
+> now decodes the prologue **instruction by instruction** (`push rbp`,
+> further pushes, `sub rsp,N`, `mov rbp,rsp`, then the run of
+> `mov [rbp+disp],reg` stores, skipping `movss` / `movsd` spills) and
+> returns the store's operand size; it ends at the first instruction
+> that is not such a store, so no body code and no tail of another
+> instruction can match. The byte scan remains the fallback. A 4-byte
+> store is read as 4 bytes, zero-extended (the upper half of the 8-byte
+> home slot is not written). Pinned by
+> `Test.DPT.Issue21.TestStepOverRecursiveCallStaysInActivation64`, which
+> reads `ALevel` / `ATopLevel` of `I21Depth` (`89 4D 40 89 55 48`).
+>
+> **Win64 frame anchor: RBP + (N and not 15), not RBP + N.** The frame
+> offsets of a Win64 routine are relative to the highest 16-byte
+> boundary inside the `sub rsp,N` allocation. With only `push rbp` in
+> front, N is a multiple of 16 and that is its top. With a second pushed
+> register the compiler allocates 8 bytes more to keep the stack
+> aligned, and the padding lies above the locals: `I21PlaceNextTo`
+> (`push rbp; push rbx; sub rsp,$48`) keeps `LI21Top` (offset −4) at
+> `[rbp+$3C]`, `EdgeCaseLocalsProcedure` (`push rbp; push rdi; sub
+> rsp,$88`) keeps `LocalBoolean` (offset −57) at `[rbp+$47]`. `GetLocals`
+> / `GetLocalAddress` added N itself and read every local of such a
+> routine 8 bytes too high — in the Win64 fixture 1,007 of 2,157 framed
+> routines have an even push count, and N mod 16 = 8 for exactly those.
+> [DPT.Debugger.pas `Win64LocalsAnchorOffset`](DPT.Debugger.pas); pinned
+> by `Test.DPT.Issue21.TestInlineVarsAfterProcLocalConstLive64`.
+>
+> **Win64 stack walk through such a routine.** For the same prologue the
+> saved RBP is at `[RBP + N + 8*(K-1)]` (K = number of pushes) and the
+> return address right above it. `GetStackTrace` skipped only `push rbp`,
+> found no `sub rsp` behind it, and continued from `[RBP]` — inside the
+> locals — so the trace ended, or went on with garbage, one frame in.
+> The step-over stop test compares frame depths, so stepping in those
+> routines was affected too. Pinned by
+> `Test.DPT.Issue21.TestStackTraceThroughRoutineSavingSecondRegister64`.
 >
 > **A LOCAL the optimiser keeps wholly in a register** (no stack home at
 > all) is emitted with a distinct `LOCAL_TAG` (`$20`) form: the payload
@@ -883,22 +1097,66 @@ low nibble differs are skipped silently.
 
 ### 4.6 `$25` ENUM_CONST_TAG — single enum element
 
-Four body shapes, discriminated by content:
+Four body shapes, discriminated by content. The first is not specific
+to enums at all:
 
-#### 4.6.1 Program-local form (8-byte body)
+#### 4.6.1 `$0A` form — a true constant declared in this unit
 
 ```
-$25  <NL>  <Name>
-$0A $00 $00  <typeId-lo>  $2E $00 $00  <2*ordinal: u8>
+$25  <NL>  <Name>  $0A $00 $00  <type: varint>  <kind: u8>  <value>
+
+kind $00            :  $00  <value: varint>                 ordinal
+kind $06, $08, $0A  :  <size: varint>  <size bytes>          blob
 ```
 
-Anchor: byte 0 of body must be `$0A`, byte 4 must be `$2E`.
+Every true constant of the unit — at unit level or **local to a
+routine** — is written this way, an enum element being just the case
+"ordinal constant whose type is an enum":
 
-Ordinal is stored doubled (the LSB acts as the form discriminator, same
-trick as BPRel offsets). Recover `ordinal = body[7] >> 1`. The type id
-is built as `body[3] | ($2E << 8)`.
+| Kind  | Constant                                   | Value bytes                                                                 |
+|-------|--------------------------------------------|-----------------------------------------------------------------------------|
+| `$00` | integer, Boolean, Char, enum element, `nil` | one signed prefix varint (§2): `1E` = 15, `0F FF FF FF 7F` = MaxInt, `FE` = −1 |
+| `$06` | floating point                              | size `14` (10) + the 10-byte Extended                                       |
+| `$08` | Int64, set                                  | size + raw bytes (`10` + 8 bytes for an Int64, `02 05` for a one-byte set)  |
+| `$0A` | string                                      | size + the 12-byte StrRec header (code page, element size, refcount −1, length) + UTF-16 text + terminator |
 
-Reaches `RecordProgramLocalConstant(typeId, ordinal, name)`.
+`<type>` is the constant's type index, 1 or 2 bytes in the samples
+(`69 1C`, `6D 1C`, … for the integer subranges, the single byte `06`
+for a string).
+
+[`TRsmScanner.HandleEnumConstantRecord`](DPT.Rsm.Scanner.pas) consumes
+the record **as a whole** and, for kind `$00`, records an enum element
+through `RecordProgramLocalConstant(typeId, ordinal, name)` when the
+type is a 2-byte id with hi byte `$2E` (the pre-existing gate, kept so
+that plain integer constants are not offered as enum element names;
+§6.48). The earlier description of this form — fixed 8-byte body
+`$0A $00 $00 <typeId-lo> $2E $00 $00 <2*ordinal>` — is that special
+case: a 2-byte type, kind `$00`, and a value small enough for one byte.
+
+Anything the old rule did not match was left to the single-byte
+fallback, and its bytes were tag-dispatched one by one. That is the
+cause of issue #21's "locals after a constant are missing": in
+
+```pascal
+procedure PlaceNextTo (const p_Obj : TDerived; const p_Ref : TDerived);
+const
+  cGap = 15;
+begin
+  var pomTop := ...;
+  var pomWidth := p_Obj.FWidth + 127;
+```
+
+(the issue's own sample) the name of `cGap` starts with `c` = `$63`, which is `SCOPE_END`
+(§4.10) — the proc scope was closed and every local declared after the
+constant was dropped. A value or text byte `$28` could likewise pose as
+a PROC tag. Pinned by
+`Test.DPT.Issue21.TestProcLocalConstantKindsAreConsumed` (477 captured
+bytes: a routine with constants of every kind above between its
+parameter and its only variable — the string constant contains `(`, `c`,
+`d` and `p`, i.e. the tag bytes `$28`, `$63`, `$64`, `$70`; exactly one
+proc with exactly those two locals must result) and, on the fixture, by
+`…TestLocalsAfterProcLocalConstAreKept32/64` and
+`…TestInlineVarsAfterProcLocalConstLive32/64`.
 
 #### 4.6.2 Cross-unit RTL form (12-byte body)
 
@@ -1026,8 +1284,8 @@ Element count is capped at 512 to defend against coincidental `$03`
 byte hits. Each element name is a `[1, 64]` length-prefixed identifier.
 The unit name follows immediately after the last element.
 
-**The dispatcher does NOT advance `P` past the body** (see comment at
-[Scanner.pas:1548-1550](DPT.Rsm.Scanner.pas#L1548-L1550)). The single-byte
+**The dispatcher does NOT advance `P` past the body** (see the comment in
+[`TRsmScanner.HandleEnumDefRecord`](DPT.Rsm.Scanner.pas)). The single-byte
 fallback advance re-walks the body but, since none of the inner bytes
 form a valid record start under the strict shape checks of other
 handlers, this is harmless.
@@ -1544,7 +1802,22 @@ contains `$63`) from prematurely closing the scope before
 Note: `$63` is a regular byte that happens to be the chosen tag, so it
 collides with the literal letter `c` (ASCII `$63`) in identifier
 characters too. The `SeenLocalSinceProc` guard plus the
-single-byte-advance fallback are what keep this tolerable in practice.
+single-byte-advance fallback keep this tolerable only as long as every
+record inside a proc scope is consumed as a whole: an unconsumed record
+whose name contains a `c` closes the scope. That happened with
+proc-local constants until their `$25` form was decoded (§4.6.1).
+
+`$63` is followed by a short **scope trailer** that no handler consumes
+(§6.50). Shapes seen behind the `$63` of the fixture routines:
+
+```
+9C 01 <varint> 07 00 00 08 <varint> FF      method
+9C 11 <varint> <varint> FF 6B 9E <varint>   nested routine
+9E <varint>                                 plain routine
+```
+
+The varints are symbol indices, so the trailer's last byte is arbitrary
+— `$28` in the capture that produced issue #21's phantom proc (§4.1).
 
 ### 4.11 Class trailer pattern (no tag byte — discovered by shape)
 
@@ -1668,7 +1941,7 @@ $02 $00  <last-flag>  $00 $00 $00          (6-byte typeinfo prefix)
 The 6-byte structural anchor `$02 $00 <last-flag> $00 $00 $00` (where
 `last-flag ∈ {$00, $02}`) replaces an older "field-name must start
 with F" heuristic. See `RsmIsValidFieldTypeinfoPrefix` in
-[DPT.Rsm.BufferIO.pas:120-141](DPT.Rsm.BufferIO.pas#L120-L141).
+[DPT.Rsm.BufferIO.pas](DPT.Rsm.BufferIO.pas).
 
 * `last-flag == $00`: non-terminal field.
 * `last-flag == $02`: terminal field (record ends here).
@@ -3218,8 +3491,9 @@ leakage/non-vacuity: a cross-unit homonym still survives).
 > that is now a *confident negative* (four rounds: the Athens `-VR` linker
 > appears not to emit the table at all; lines live only in the `.map`), with
 > its residual closure items explicitly parked as cost/payoff-unfavourable.
-> The highest §6 number ever used is **§6.39**; the next gap discovered MUST
-> be numbered **§6.40**. Numbers are never reused or recycled — commit
+> (That status line predates the later entries: §6.25 and §6.48 – §6.53
+> are open as well.) The highest §6 number ever used is **§6.53**; the next
+> gap discovered MUST be numbered **§6.54**. Numbers are never reused or recycled — commit
 > messages, code comments, and pin docstrings reference closed §6.N entries
 > by their original number long after the §6 entry itself is gone, and
 > renumbering would silently invalidate those references.
@@ -3304,7 +3578,15 @@ found at `$7560ED`). For the `.dpr` offsets line 18 @ `$DA004` (entry),
 | proc-addr token `(O+$401000) shl 4 or 7` | **present** (its `$28` slot) | absent |
 | plain absolute VA `O+$401000` | absent | absent |
 | raw u32 segment offset `O` | absent | absent |
-| raw 3-byte offset `O` | absent | absent |
+| raw 3-byte offset `O` | no neighbouring pair † | no neighbouring pair † |
+
+† A single 3-byte needle occurs in a 7.7 MB file by chance with
+p = 1 − e^(−Sz/2²⁴) ≈ 37 %, so "absent" was never a sound claim for this
+form: after a fixture rebuild moved `TargetProcedure` to `$DB420`, the
+bytes `20 B4 0D` turned up once, inside an unrelated proc record. What a
+raw 3-byte line *table* would show — the offsets of two neighbouring
+source lines within a few bytes of each other — does not occur, and that
+is what the pin asserts now (64-byte window).
 
 Plus: NOT a plain `lines[]` array in source order — neither `0D 00 0E 00
 0F 00 10 00` (lines 13–16 u16) nor `E2 02 E3 02 E4 02` (`.itext` lines
@@ -3646,6 +3928,24 @@ default `{$RTTI}` omits) on a huge binary, a narrow design limit documented in
 
 ### 6.39 `.rsm` proc `SegmentOffset` drifts below the true code RVA — CLOSED (consumer-side)
 
+> **Re-measured 2026-12-10 — the "address is not in the `.rsm`"
+> conclusion below does not hold for a consistent build.** On a Test.Lib
+> build whose `.rsm` and `.map` were written by the same link (identical
+> timestamps), the `$A0` address slot at payload+7 — read as the prefix
+> varint of §4.1 — equals the .map address for **101,181 of 101,947**
+> `$A0 $00` records; the remaining 766 are records named after a unit,
+> which the .map lists under another name. The 73-of-69,262 figure of
+> the log below is therefore best explained by a `.rsm` that did **not
+> belong to** the `.exe` / `.map` it was compared with (a stale sidecar;
+> the log itself notes that Test.Lib was rebuilt mid-investigation): a
+> delta that is constant over long runs of units and steps up from
+> region to region is exactly what two different builds of one program
+> produce, and a full-buffer search for the new build's address in the
+> old build's `.rsm` must come back empty. The old files are gone, so
+> this cannot be replayed; the consumer-side fix stays as it is — it is
+> what makes a stale or foreign `.rsm` harmless — but nothing here
+> should be read as a limit of the format.
+
 **Closed (live-verified).** The consumer `.map` PC→proc fallback
 ([DPT.Debugger.pas `MapCorrectedProcIdx`](DPT.Debugger.pas), wired into
 `GetLocals`/`GetCurrentProcedureName`/`GetLocalAddress`) resolves the defect.
@@ -3718,7 +4018,8 @@ real AsEnumerable. At the `.rsm`-decoded RVA `$2183648` the bytes are RTTI/data,
 not code. So **the `.map` is correct and the `.rsm` decode is wrong**.
 
 `DecodeProcAddrPayload`'s `$A0` branch reads the address DWORD at a **fixed
-payload+7** (`TryWin32(AStartOff+7)` on Win32). Comparing two records (bytes
+payload+7** (the decoder of that time, `TryWin32(AStartOff+7)`; today
+the prefix-varint slot of §4.1). Comparing two records (bytes
 from the `$28` tag, payload begins after `$28 NL <name>`):
 
 ```
@@ -4258,6 +4559,112 @@ auto-detect. Pinned by `TestMcpEvaluateGuidLocalAutoDetectedViaTd32`
 (`Test.DPT.MCP.Server.pas`, gated on the DebugTarget `.tds`). When no TD32 is
 present the value-corroboration guard above still removes the bogus enum and the
 hint fallback fires.
+
+### 6.48 Type ids are prefix varints; the `$2E` / `$2F` / `$1E` hi-byte gates are index-range coincidences (`UNCERTAIN`)
+
+[DPT.Rsm.Scanner.pas `HandleRegVarRecord`, `HandleParamRecord`, `HandleLocalRecord`, `DecodeTypeIdByStructuralLookahead`, `HandleEnumConstantRecord`](DPT.Rsm.Scanner.pas)
+— every type reference in a sub-record looks like a prefix varint (§2):
+one byte for a small index, two with an odd low byte for a larger one.
+The handlers instead decide "1-byte primitive or 2-byte structured id"
+by the **hi byte** (`$2E` / `$2F` / `$1E`, §2 table) or by where the next
+tag byte sits. That works where a unit's own types fall into
+`$B80..$BFF` (DebugTarget.dpr, the TFW probes) and reads a class with a
+**small** index as a primitive: `Self` of `TI21Derived.SetBounds`
+(`21 04 'Self' 66 00 00 1C`, Win64) gets `TypeIdx = $1C`. The frame
+offset behind the type is a signed varint as well (`F8` = −4,
+`A1 F7` = −536, `E8` = −12 — the §4.4 "Shape A / B" and §6.40 rules are
+its 1- and 2-byte cases), and the same reading explains the §6.40
+"non-marker hi byte" (`E5 02` is a 2-byte index). Not known: whether the
+numbers are per-unit indices (the evidence: `Integer` is `02` in
+DebugTarget.dpr and `04` in DebugTarget.Issue21; the `$2A` registry
+would then have to be matched per unit) and how the dotted walk fares
+for a class whose index is small — `evaluate Self.<field>` inside
+DebugTarget.Issue21 is the probe to run. The `$25` true-constant record
+(§4.6.1) keeps the `TypeLen = 2 and hi = $2E` gate for recording enum
+elements: an enum declared in a small unit, or locally in a routine
+(type `5D 1C` in the constant capture), is consumed but **not**
+recorded. Next step: a varint walk of one whole sub-record
+(`66 00 <n> <type> <offset>`) checked against the fixture, then the
+`$2A` join.
+
+### 6.49 Proc code size is in the record but extents are still estimated (`unused`)
+
+[DPT.Rsm.Scanner.pas `DecodeProcAddrPayload` / `RecomputeProcSizes`](DPT.Rsm.Scanner.pas)
+— the varint behind the address slot is the routine's code size (§4.1:
+86 for Win64 `I21Depth`, 79 for Win32 `TI21Derived.SetBounds`; two
+samples checked against the code bytes, not a corpus run).
+`RecomputeProcSizes` ignores it and sets each proc's `Size` to the
+distance to the next recorded start, capped at `$4000`. So an extent
+reaches across any routine the scanner has no record of, and
+`FindProcContaining` answers with the neighbour. The consumer catches
+that by comparing start addresses with the .map
+(`TDebugger.MapCorrectedProcIdx`, §4.1 consumer notes) — without a .map
+it is not caught. Using the real size would make the lookup exact; it
+needs a corpus check of the size varint first (TFW, Test.Lib) and a look
+at the `$4000` cap's other users.
+
+### 6.50 Undecoded proc-record surroundings: signature tail, scope trailer, names over 255 characters (`GAP`)
+
+[DPT.Rsm.Scanner.pas `HandleProcRecord`](DPT.Rsm.Scanner.pas) advances
+`P` only past the payload **header position** (`P := PayloadOff`); the
+rest of the payload is walked byte by byte. Three pieces around a proc
+record are not consumed:
+
+* the **signature tail** behind the code size (§4.1 — lead byte,
+  attributes, result type, owner class, optional `$9E` / `$B6` items;
+  read off about a dozen records, not decoded as a contract);
+* the **scope trailer** behind `$63` (§4.10);
+* whatever the linker writes for a routine whose qualified name exceeds
+  **255 characters** (long generic instantiations) — no sample.
+
+All three are arbitrary bytes to the dispatcher. The payload-header
+anchor (§4.1) makes a `$28` among them harmless as a *phantom*, and
+`FScanSeenLocalSinceProc` guards `$63`; what remains possible is a byte
+run that passes another handler's shape check. Decoding the tail and the
+trailer so that `P` can skip them would close that for good.
+
+### 6.51 Win64 proc header flags `$40` / `$60` / `$C0` / `$E0` (`UNCERTAIN`)
+
+[DPT.Rsm.Scanner.pas `DecodeProcAddrPayload`](DPT.Rsm.Scanner.pas) — the
+Win64 fixture has proc headers that never occur on Win32: `$60` (66
+records) and `$E0` (29) carry a normal address slot — all 95 match the
+.map (e.g. `StringListCompareStrings`, `ThreadProc`, `ModuleUnload`,
+`TStrings.ReadData`) — while `$40` (10) and `$C0` (28) have a slot that
+holds 0 (`DefaultAllocMem`, `@CloseFile`, `DoExitProc`, `VclInit`,
+`SameStr`, `SameText`). The decoder treats bit `$40` as "has a slot"
+like `$20`, which fits both groups, but what the bit says about the
+routine (assembler / unwind-info related? linked out?) is not known, and
+neither is why the nested form `$41` has `$40` without `$20` on both
+platforms.
+
+### 6.52 Step-over single-steps the callee when all four debug registers are taken (`UNCERTAIN`)
+
+[DPT.Debugger.pas `HandleException`, `HasFreeBreakpointSlot`](DPT.Debugger.pas)
+— a stepped-over call is run to its return through a temporary hardware
+breakpoint on the return address. With four user breakpoints set there
+is no register left, and the callee is single-stepped until control is
+back at the return address with the call's stack slot popped. Correct
+(pinned by
+`Test.DPT.Issue21.TestStepOverWithAllBreakpointSlotsTaken32/64`), but a
+callee that runs millions of instructions makes that step take
+correspondingly long. A software breakpoint (`$CC`) at the return
+address — the mechanism the §6.37 call injection already has a
+trampoline for — would remove the limit.
+
+### 6.53 Stack walk and parameter homes inside a prologue (`GAP`)
+
+[DPT.Debugger.pas `GetStackTrace`, `GetLocals`](DPT.Debugger.pas) —
+both assume the frame is set up. At a routine's first instruction (where
+`step_into` stops) the frame pointer is still the caller's: the EBP /
+RBP chain then skips the calling frame, so the trace is one frame short
+and exactly as deep as in the caller, and the parameter home slots have
+not been written yet, so register parameters read garbage until the
+prologue has run. The step-over fix does not depend on the depth at
+that point any more (it recognises the CALL instruction), but
+`get_stack_trace` and `get_locals` directly after a `step_into` are
+affected on both platforms. Fix sketch: when the PC is inside the
+decoded prologue, take the return address from `[SP + 8 * pushes done
+(+ N)]` and the parameters from the live registers.
 
 ---
 

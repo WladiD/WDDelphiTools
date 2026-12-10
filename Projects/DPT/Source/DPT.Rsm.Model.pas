@@ -96,6 +96,15 @@ type
     /// <c>CloseHandle</c>, …), which genuinely have no Delphi
     /// declaring unit in the <c>.rsm</c>. See §4.18.
     SourceFileIdx: Integer;
+    /// True while the entry is known only from address-less
+    /// <c>$28</c> reference records (the <c>$80</c> / <c>$00</c>
+    /// payload forms: an external or cross-unit reference that carries
+    /// the callee's parameter records but no code address). The
+    /// routine's definition record, when the stream has one, promotes
+    /// the entry: it sets the address, replaces the reference's
+    /// parameter list with its own and clears this flag. See §4.1
+    /// "Duplicate-name handling".
+    ReferenceOnly: Boolean;
   end;
 
   /// <summary>

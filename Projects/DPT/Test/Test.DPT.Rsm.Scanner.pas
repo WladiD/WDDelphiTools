@@ -468,8 +468,13 @@ type
     /// (b) the plain absolute VA O+$401000; (c) the raw u32 segment
     /// offset O; (d) the raw 3-byte offset O. Then scan the whole .rsm:
     ///   * the ENTRY ($DA004) appears ONLY in the token form (its `$28`
-    ///     record address slot) and in NONE of (b)/(c)/(d);
-    ///   * EVERY mid-statement line address is absent in ALL FOUR forms.
+    ///     record address slot) and in NEITHER (b) NOR (c);
+    ///   * EVERY mid-statement line address is absent in forms (a)-(c);
+    ///   * form (d) is checked PAIRWISE: no two neighbouring line offsets
+    ///     occur as raw 3-byte values within 64 bytes of each other. A
+    ///     single 3-byte needle hits a multi-megabyte file by chance
+    ///     (about 37 % at 7.7 MB), so its mere presence says nothing; a
+    ///     table of such offsets would put neighbours side by side.
     /// This pins the integer-form negative: the per-statement
     /// address->line table is NOT stored in any integer-address form
     /// anywhere in this Studio-37 `-VR` .rsm (only proc-entry addresses
@@ -711,6 +716,11 @@ begin
   // dispatcher re-walks each local's body bytes as filler after the
   // name advance; none of $66/$00/$E5/$02/$E8/$A1/$F7/$F8 is a tag.
   AddByte($28); AddByte(8); AddName('DataLoad');
+  // A real proc record continues with its payload; the scanner validates
+  // the payload header before it accepts a "$28 <len> <name>" run as a
+  // proc (Format.md §4.1). Definition header $20 $00 $00, address slot
+  // 07 10 40 04 (Win32 VA $404100), code size $40, tail 02 10 04 00.
+  AddBytes([$20, $00, $00, $07, $10, $40, $04, $40, $02, $10, $04, $00]);
   // KonsMis: PKonsMis -- the §6.40 shape. 2-byte alias $02E5 at +3..+4
   // (Hi byte $02 is NOT a $2E/$2F/$1E marker), single-byte offset $E8 at
   // +5 => ShortInt(-24) div 2 = -12. Terminator is WideLoc's $20 tag.
@@ -2930,6 +2940,7 @@ const
 var
   S          : TRsmScanner;
   EntryOffset: UInt32;
+  I          : Integer;
   Stmts      : TArray<UInt32>;
   SOff       : UInt32;
 
@@ -2976,10 +2987,44 @@ var
                          (AOffset shr 16) and $FF, (AOffset shr 24) and $FF]);
   end;
 
-  function Raw3(AOffset: UInt32): Boolean;
+  // Raw 3-byte form. A single 3-byte needle proves nothing in a file of
+  // this size: it turns up by chance with p = 1 - exp(-Sz / 2^24), about
+  // 37 % at 7.7 MB -- the bare "must not appear" check this replaces went
+  // red when a fixture rebuild moved TargetProcedure to $DB420 and the
+  // bytes 20 B4 0D happened to occur inside an unrelated proc record. A
+  // TABLE of raw 3-byte offsets, however, would hold the offsets of two
+  // neighbouring source lines close together, and that does not happen
+  // by chance: require both needles within a small window.
+  function Raw3PairNearby(AFirst, ASecond: UInt32): Boolean;
+  const
+    Window = 64;
+  var
+    P, Q, QEnd: NativeInt;
   begin
-    Result := ScanBytes([AOffset and $FF, (AOffset shr 8) and $FF,
-                         (AOffset shr 16) and $FF]);
+    Result := False;
+    P := 0;
+    while P + 3 <= S.Sz do
+    begin
+      if (S.ByteAt(P) = (AFirst and $FF)) and
+         (S.ByteAt(P + 1) = ((AFirst shr 8) and $FF)) and
+         (S.ByteAt(P + 2) = ((AFirst shr 16) and $FF)) then
+      begin
+        Q := P - Window;
+        if Q < 0 then Q := 0;
+        QEnd := P + Window;
+        if QEnd + 3 > S.Sz then QEnd := S.Sz - 3;
+        while Q <= QEnd do
+        begin
+          if (Q <> P) and
+             (S.ByteAt(Q) = (ASecond and $FF)) and
+             (S.ByteAt(Q + 1) = ((ASecond shr 8) and $FF)) and
+             (S.ByteAt(Q + 2) = ((ASecond shr 16) and $FF)) then
+            Exit(True);
+          Inc(Q);
+        end;
+      end;
+      Inc(P);
+    end;
   end;
 
   procedure AssertAllFormsAbsent(AOffset: UInt32; const AName: String);
@@ -2987,7 +3032,6 @@ var
     Assert.IsFalse(TokenForm(AOffset), AName + ': token form present (§6.29)');
     Assert.IsFalse(AbsVa(AOffset),     AName + ': abs-VA form present (§6.29)');
     Assert.IsFalse(RawU32(AOffset),    AName + ': raw-u32 offset present (§6.29)');
-    Assert.IsFalse(Raw3(AOffset),      AName + ': raw-3-byte offset present (§6.29)');
   end;
 
 begin
@@ -3008,11 +3052,20 @@ begin
         'address slot) -- finder sanity / control', [EntryOffset]));
     Assert.IsFalse(AbsVa(EntryOffset),  'entry abs-VA must NOT appear');
     Assert.IsFalse(RawU32(EntryOffset), 'entry raw-u32 must NOT appear');
-    Assert.IsFalse(Raw3(EntryOffset),   'entry raw-3-byte must NOT appear');
 
-    // Mid-statement line addresses: absent in ALL four integer forms.
+    // Mid-statement line addresses: absent in the three 4-byte forms.
     for SOff in Stmts do
       AssertAllFormsAbsent(SOff, Format('line offset $%x', [SOff]));
+
+    // Raw 3-byte form: no two neighbouring line offsets sit close together.
+    Assert.IsFalse(Raw3PairNearby(EntryOffset, Stmts[0]),
+      'entry and first statement offset both present as raw 3-byte values ' +
+      'within one window -- a raw 3-byte line table? (§6.29)');
+    for I := 0 to High(Stmts) - 1 do
+      Assert.IsFalse(Raw3PairNearby(Stmts[I], Stmts[I + 1]),
+        Format('line offsets $%x and $%x both present as raw 3-byte values ' +
+          'within one window -- a raw 3-byte line table? (§6.29)',
+          [Stmts[I], Stmts[I + 1]]));
   finally
     S.Free;
   end;
