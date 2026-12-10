@@ -254,6 +254,8 @@ type
     ///   imported unit.
     /// </summary>
     function  DeclaringUnitOfProc(AProcIdx: Integer): String;
+    function  ResolveProcTypeIndex(AProcIdx: Integer; ATypeIdx: UInt32;
+      out ATypeName: String): TRsmTypeIndexOrigin;
     /// <summary>
     ///   Convenience overload of <see cref="DeclaringUnitOfProc"/> that
     ///   resolves a proc by (case-insensitive) name first. Returns the
@@ -275,7 +277,9 @@ implementation
 
 uses
 
-  System.StrUtils;
+  System.StrUtils,
+
+  DPT.Rsm.BufferIO;
 
 { TRsmReader }
 
@@ -476,6 +480,66 @@ begin
   SrcFiles := FScanner.SourceFiles;
   if (SrcFiles = nil) or (Idx < 0) or (Idx >= SrcFiles.Count) then Exit;
   Result := SrcFiles[Idx].UnitName;
+end;
+
+/// <summary>
+///   Resolves the type index a parameter / local record of the routine
+///   <paramref name="AProcIdx"/> carries (<c>TRsmLocal.TypeIdx</c>, the raw
+///   little-endian bytes of the index varint). The index is local to the
+///   routine's unit: 1..N are the unit's type imports in the order of its
+///   import block, everything above is a type the unit declares itself
+///   (DPT.Rsm.Format.md §4.17 "Type index"). For an import the function
+///   returns <c>tioImported</c> and the imported name -- for an alias
+///   import (<c>$6E</c>) that is the name of the type the alias is based
+///   on. <c>tioUnitOwn</c> is only reported when the import block was read
+///   to its end. <c>tioUnknown</c>: the routine has no unit (import thunks,
+///   the System unit), the block could not be read that far, or the bytes
+///   are not a well-formed index (a width the scanner mis-judged).
+/// </summary>
+function TRsmReader.ResolveProcTypeIndex(AProcIdx: Integer; ATypeIdx: UInt32;
+  out ATypeName: String): TRsmTypeIndexOrigin;
+var
+  ByteLen : Integer;
+  Idx     : Integer;
+  Procs   : IList<TRsmProc>;
+  Raw     : array[0..4] of Byte;
+  SrcFile : TRsmSourceFile;
+  SrcFiles: IList<TRsmSourceFile>;
+  Value   : UInt64;
+begin
+  Result := tioUnknown;
+  ATypeName := '';
+  if ATypeIdx = 0 then Exit;
+  Procs := FScanner.Procs;
+  if (Procs = nil) or (AProcIdx < 0) or (AProcIdx >= Procs.Count) then Exit;
+  Idx := Procs[AProcIdx].SourceFileIdx;
+  SrcFiles := FScanner.SourceFiles;
+  if (SrcFiles = nil) or (Idx < 0) or (Idx >= SrcFiles.Count) then Exit;
+
+  Raw[0] := Byte(ATypeIdx);
+  Raw[1] := Byte(ATypeIdx shr 8);
+  Raw[2] := Byte(ATypeIdx shr 16);
+  Raw[3] := Byte(ATypeIdx shr 24);
+  Raw[4] := 0;
+  if not RsmReadVarUInt(@Raw[0], SizeOf(Raw), 0, Value, ByteLen) then Exit;
+  // Every stored byte must belong to the varint, and the varint must be
+  // the shortest one for its value (a 1-byte form holds 0..127, each
+  // further byte adds 7 bits). Otherwise the scanner read the type with
+  // the wrong width and the number means nothing.
+  if (ByteLen < 1) or (ByteLen > 4) then Exit;
+  if (ByteLen < 4) and ((ATypeIdx shr (8 * ByteLen)) <> 0) then Exit;
+  if (ByteLen > 1) and (Value < (UInt64(1) shl (7 * (ByteLen - 1)))) then Exit;
+  if Value = 0 then Exit;
+
+  SrcFile := SrcFiles[Idx];
+  if Value <= UInt64(Length(SrcFile.TypeImportOffsets)) then
+  begin
+    ATypeName := FScanner.TypeImportName(SrcFile.TypeImportOffsets[Integer(Value) - 1]);
+    if ATypeName <> '' then
+      Result := tioImported;
+  end
+  else if SrcFile.TypeImportsComplete then
+    Result := tioUnitOwn;
 end;
 
 function TRsmReader.DeclaringUnitOfProcNamed(const AProcName: String): String;

@@ -166,6 +166,11 @@ type
     procedure BeginProcScope(AProcIdx: Integer);
     procedure AddLocalToScope(const ALocal: TRsmLocal);
     function  HandleProcRecord(var P: NativeInt): Boolean;
+    function  ReadSubRecordBody(ABodyPos: NativeInt; out ATypeIdx: UInt32;
+      out ALocation: Int64; out AEndPos: NativeInt): Boolean;
+    function  IsStackPassedParam(APayloadStart: NativeInt; out AOffset: Int32;
+      out ATypeIdx: UInt32; out AEndPos: NativeInt): Boolean;
+    function  DeclaredParamRegister(APayloadStart: NativeInt): Byte;
     function  HandleParamRecord(var P: NativeInt): Boolean;
     function  HandleRegVarRecord(var P: NativeInt): Boolean;
     function  HandleLocalRecord(var P: NativeInt): Boolean;
@@ -178,6 +183,8 @@ type
     procedure HandleTypeRegistryRecord(P: NativeInt);
     function  HandleUnitUseIntroRecord(var P: NativeInt): Boolean;
     function  HandleSourceFileIntroRecord(var P: NativeInt): Boolean;
+    procedure CollectTypeImports(ABlockPos: NativeInt;
+      out AOffsets: TArray<NativeUInt>; out AComplete: Boolean);
     procedure ScanSymbolStream;
   public
     constructor Create;
@@ -282,6 +289,13 @@ type
     /// §4.17 source-file (`$70`) records, one per distinct importing
     /// unit. A `$64` segment's `SourceFileIdx` indexes into this list.
     property SourceFiles        : IList<TRsmSourceFile> read FSourceFiles;
+    /// <summary>
+    ///   Name carried by the type-import entry (<c>$66</c> / <c>$6E</c>)
+    ///   at the given stream offset, as listed in
+    ///   <c>TRsmSourceFile.TypeImportOffsets</c>. Empty when the offset
+    ///   does not hold a readable name.
+    /// </summary>
+    function TypeImportName(AEntryPos: NativeUInt): String;
     property EnumConstNames     : IKeyValue<String, String> read GetEnumConstNames;
     property EnumTypeIds        : IKeyValue<UInt32, Boolean> read GetEnumTypeIds;
     property CrossUnitEnumIds   : IKeyValue<UInt32, Boolean> read GetCrossUnitEnumIds;
@@ -871,6 +885,97 @@ begin
             ((TB = $9C) and (APos + 1 < FSz) and (ByteAt(APos + 1) = $17));
 end;
 
+/// <summary>
+///   Reads the two fields every $20..$23 sub-record ends with, starting at
+///   ABodyPos (behind the 3-byte form header, or behind the extra $04 of
+///   the inline-variable header): the type index and the location, both
+///   prefix varints (DPT.Rsm.Format.md §2 "Prefix varint", §4.3). The type
+///   index is returned as its raw little-endian bytes -- the representation
+///   every TypeIdx consumer already works with -- and the location as a
+///   signed value: a frame offset, or a register number for the register
+///   forms. AEndPos is the first byte behind the record.
+/// </summary>
+function TRsmScanner.ReadSubRecordBody(ABodyPos: NativeInt; out ATypeIdx: UInt32;
+  out ALocation: Int64; out AEndPos: NativeInt): Boolean;
+var
+  I       : Integer;
+  LocLen  : Integer;
+  TypeLen : Integer;
+  TypeVal : Int64;
+begin
+  Result := False;
+  ATypeIdx := 0;
+  ALocation := 0;
+  AEndPos := ABodyPos;
+  if not RsmReadVarInt(FBuf, FSz, ABodyPos, TypeVal, TypeLen) then Exit;
+  // The 5-byte form ($0F + four raw bytes) is not a type index.
+  if TypeLen > 4 then Exit;
+  for I := 0 to TypeLen - 1 do
+    ATypeIdx := ATypeIdx or (UInt32(ByteAt(ABodyPos + I)) shl (8 * I));
+  if not RsmReadVarInt(FBuf, FSz, ABodyPos + TypeLen, ALocation, LocLen) then Exit;
+  AEndPos := ABodyPos + TypeLen + LocLen;
+  Result := True;
+end;
+
+/// <summary>
+///   True when the $21 / $22 parameter record whose payload starts at
+///   APayloadStart describes a parameter the CALLER put on the stack, and
+///   then returns its offset from the saved-frame-pointer slot (see
+///   lkStackParam). Win32 writes such a parameter with the form byte $26
+///   (or $22 for a const parameter) and a positive offset, where a register
+///   parameter the prologue spilled has $66 / $62 and a negative one. Win64
+///   has no form of its own for it: the four register parameters own the
+///   home slots at +16..+40, so every memory form at +48 or above is a
+///   stack parameter. See DPT.Rsm.Format.md §4.3.
+/// </summary>
+function TRsmScanner.IsStackPassedParam(APayloadStart: NativeInt; out AOffset: Int32;
+  out ATypeIdx: UInt32; out AEndPos: NativeInt): Boolean;
+const
+  // Return address and saved RBP (2 * 8) plus the four home slots.
+  Win64FirstStackParamOffset = 16 + 4 * 8;
+var
+  Form    : Byte;
+  Location: Int64;
+begin
+  Result := False;
+  AOffset := 0;
+  ATypeIdx := 0;
+  AEndPos := APayloadStart;
+  if APayloadStart + 4 >= FSz then Exit;
+  Form := ByteAt(APayloadStart);
+  if not (Form in [$22, $26, $62, $66]) then Exit;
+  if (ByteAt(APayloadStart + 1) <> $00) or (ByteAt(APayloadStart + 2) <> $00) then Exit;
+  if not ReadSubRecordBody(APayloadStart + 3, ATypeIdx, Location, AEndPos) then Exit;
+  if Location > High(Int32) then Exit;
+  if FIs64Bit then
+    Result := Location >= Win64FirstStackParamOffset
+  else
+    Result := (Form in [$22, $26]) and (Location > 0);
+  if Result then
+    AOffset := Int32(Location);
+end;
+
+/// <summary>
+///   The CPU register a $21 / $22 parameter record names with the register
+///   form ($16, or $12 for a const parameter): the optimiser keeps the
+///   parameter there for the whole body. Returns the register number the
+///   record carries, or $FF when the record has another form.
+/// </summary>
+function TRsmScanner.DeclaredParamRegister(APayloadStart: NativeInt): Byte;
+var
+  EndPos  : NativeInt;
+  Location: Int64;
+  TypeIdx : UInt32;
+begin
+  Result := $FF;
+  if APayloadStart + 4 >= FSz then Exit;
+  if not (ByteAt(APayloadStart) in [$12, $16]) then Exit;
+  if (ByteAt(APayloadStart + 1) <> $00) or (ByteAt(APayloadStart + 2) <> $00) then Exit;
+  if not ReadSubRecordBody(APayloadStart + 3, TypeIdx, Location, EndPos) then Exit;
+  if (Location >= 0) and (Location <= 15) then
+    Result := Byte(Location);
+end;
+
 function TRsmScanner.HandleParamRecord(var P: NativeInt): Boolean;
 // Parameter record: $22 NameLen Name $62 $00 $00 <type-id 2 bytes>.
 // Unlike LOCAL_TAG, this record does NOT carry a frame offset:
@@ -894,10 +999,31 @@ begin
   Loc.Name        := Name;
   Loc.BpOffset    := 0;
   Loc.TypeIdx     := 0;
+  var PayloadStart: NativeInt := P + 2 + Length(Name);
+  // A parameter the caller passed on the stack: its record says where it
+  // is. It takes no register on Win32; Win64 assigns registers by
+  // position, so the position still counts there.
+  var StackOffset: Int32;
+  var StackType  : UInt32;
+  var StackEnd   : NativeInt;
+  if IsStackPassedParam(PayloadStart, StackOffset, StackType, StackEnd) then
+  begin
+    Loc.Kind        := lkStackParam;
+    Loc.BpOffset    := StackOffset;
+    Loc.TypeIdx     := StackType;
+    Loc.CpuRegIndex := $FF;
+    if FIs64Bit then
+      Inc(FScanRegParam);
+    AddLocalToScope(Loc);
+    Inc(FScanLocalIdx);
+    FScanSeenLocalSinceProc := True;
+    P := StackEnd;
+    Exit(True);
+  end;
   Loc.Kind        := lkRegister;
   Loc.RegParamIdx := Byte(FScanRegParam);
+  Loc.CpuRegIndex := DeclaredParamRegister(PayloadStart);
   Inc(FScanRegParam);
-  var PayloadStart: NativeInt := P + 2 + Length(Name);
   if (PayloadStart + 4 < FSz) and
      (ByteAt(PayloadStart)     = $62) and
      (ByteAt(PayloadStart + 1) = $00) and
@@ -955,10 +1081,29 @@ begin
   Loc.Name        := Name;
   Loc.BpOffset    := 0;
   Loc.TypeIdx     := 0;
+  var PayloadStart: NativeInt := P + 2 + Length(Name);
+  // Stack-passed parameter: see HandleParamRecord.
+  var StackOffset: Int32;
+  var StackType  : UInt32;
+  var StackEnd   : NativeInt;
+  if IsStackPassedParam(PayloadStart, StackOffset, StackType, StackEnd) then
+  begin
+    Loc.Kind        := lkStackParam;
+    Loc.BpOffset    := StackOffset;
+    Loc.TypeIdx     := StackType;
+    Loc.CpuRegIndex := $FF;
+    if FIs64Bit then
+      Inc(FScanRegParam);
+    AddLocalToScope(Loc);
+    Inc(FScanLocalIdx);
+    FScanSeenLocalSinceProc := True;
+    P := StackEnd;
+    Exit(True);
+  end;
   Loc.Kind        := lkRegister;
   Loc.RegParamIdx := Byte(FScanRegParam);
+  Loc.CpuRegIndex := DeclaredParamRegister(PayloadStart);
   Inc(FScanRegParam);
-  var PayloadStart: NativeInt := P + 2 + Length(Name);
   if (PayloadStart + 4 < FSz) and
      (ByteAt(PayloadStart)     = $66) and
      (ByteAt(PayloadStart + 1) = $00) and
@@ -1003,6 +1148,9 @@ begin
   Loc.TypeIdx  := 0;
   Loc.Kind     := lkBpRel;
   var PayloadStart: NativeInt := P + 2 + Length(Name);
+  // First byte behind the record when its extent is known (inline-var
+  // form); otherwise 0 and only the name is skipped, as before.
+  var RecordEnd: NativeInt := 0;
   // §6.35 register-resident local: the $16 00 00 <type> <2*regindex> form.
   // The optimiser ({$O+}) kept this local wholly in a CPU register with no
   // stack home. The payload mirrors the stack form $66 00 00 <type>
@@ -1023,17 +1171,21 @@ begin
     Loc.TypeIdx     := ByteAt(PayloadStart + 3);
     Loc.BpOffset    := 0;
   end
-  // Inline-declared var form (Delphi "var X := expr;" in a proc body):
-  // the body opens with the 4-byte anchor $66 $00 $01 $04 instead of
-  // the classic stack-local $66 $00 $00. After the anchor comes a 1- or
-  // 2-byte per-proc type ref, then the BPRel offset (single byte
-  // ShortInt div 2, or wide LSB-continuation (W-1) div 4), then a
-  // terminator: the next record tag OR the $9C $17 trailing-init
-  // signature. The type-width is not flagged, so we probe TypeW in
-  // {1,2}: accept the first whose offset is a plausible non-positive
-  // BPRel value followed by a valid terminator. This rejects the
-  // type-hi byte (positive / non-terminated) being read as the offset.
-  // See DPT.Rsm.Format.md §4.4 (inline-var form). The classic forms
+  // Inline-declared var form (Delphi "var X := expr;" / "for var I := ..."
+  // in a proc body, and the compiler's own unnamed temporaries): the body
+  // opens with the 4-byte anchor $66 $00 $01 $04 instead of the classic
+  // stack-local $66 $00 $00. Behind the anchor follow the type index and
+  // the frame offset, both prefix varints, so the record's extent is known
+  // without looking at what comes next. That matters: such a local need
+  // not be followed by a record tag. In a routine with default-valued
+  // parameters the last local is followed by $9A items, and the earlier
+  // rule -- accept an offset only in front of a known tag, trying "type is
+  // one byte" first -- left its placeholder there (issue #21: the
+  // for-loop variable at "-10020") or, for a 2-byte type index whose second
+  // byte is odd, took that byte for the start of a wide offset (issue #21:
+  // "-2047" for a local at -16). A positive offset is legitimate: the
+  // locals of a frameless x86 routine count from ESP. See
+  // DPT.Rsm.Format.md §4.4 (inline-var form). The classic forms
   // (LocalA/B/C, EdgeCase locals) keep $66 $00 $00 and fall through to
   // the Shape-A/B decoder below.
   else if (PayloadStart + 6 < FSz) and
@@ -1041,37 +1193,18 @@ begin
      // the byte values are spelled out so the call doubles as the doc.
      DwordAtEquals(PayloadStart, $66, $00, $01, $04) then
   begin
-    for var TypeW := 1 to 2 do
+    var InlType: UInt32;
+    var InlOfs : Int64;
+    var InlEnd : NativeInt;
+    if ReadSubRecordBody(PayloadStart + 4, InlType, InlOfs, InlEnd) and
+       (InlOfs >= Low(Int32)) and (InlOfs <= High(Int32)) then
     begin
-      var OfsPos: NativeInt := PayloadStart + 4 + TypeW;
-      if OfsPos + 1 >= FSz then Continue;
-      var OB: Byte := ByteAt(OfsPos);
-      var Ofs: Int32;
-      var TermPos: NativeInt;
-      if (OB and 1) = 0 then
-      begin
-        Ofs := Int32(ShortInt(OB)) div 2;
-        TermPos := OfsPos + 1;
-      end
-      else
-      begin
-        var W: Word := Word(OB) or (Word(ByteAt(OfsPos + 1)) shl 8);
-        Ofs := (Int32(SmallInt(W)) - 1) div 4;
-        TermPos := OfsPos + 2;
-      end;
-      // A real local sits below EBP -> non-positive offset.
-      if Ofs > 0 then Continue;
-      if not IsLocalOffsetTerminatorAt(TermPos) then Continue;
-      Loc.BpOffset := Ofs;
-      if TypeW = 1 then
-        Loc.TypeIdx := ByteAt(PayloadStart + 4)
-      else
-        Loc.TypeIdx := UInt32(ByteAt(PayloadStart + 4)) or
-                       (UInt32(ByteAt(PayloadStart + 5)) shl 8);
-      Break;
+      Loc.BpOffset := Int32(InlOfs);
+      Loc.TypeIdx  := InlType;
+      RecordEnd    := InlEnd;
     end;
-    // If neither combo validated, Loc.BpOffset keeps the synthesized
-    // fallback so the canary tests still surface the miss.
+    // An unreadable body leaves the synthesized placeholder in BpOffset
+    // so the canary tests still surface the miss.
   end
   else if PayloadStart + 5 < FSz then
   begin
@@ -1225,7 +1358,10 @@ begin
       end;
     end;
   end;
-  P := P + 2 + Length(Name);
+  if RecordEnd > 0 then
+    P := RecordEnd
+  else
+    P := P + 2 + Length(Name);
   Result := True;
 end;
 
@@ -2010,6 +2146,9 @@ begin
     SF.UnitName    := UnitName;
     SF.StartOffset := NativeUInt(P);
     SF.LinkToken   := LinkToken;
+    // The import block opens right behind the introducer; its type
+    // entries are what this unit's type indices count through.
+    CollectTypeImports(PayloadOff + 5, SF.TypeImportOffsets, SF.TypeImportsComplete);
     FSourceFiles.Add(SF);
     Idx := FSourceFiles.Count - 1;
     FSourceFileByName[LowerKey] := Idx;
@@ -2019,6 +2158,196 @@ begin
   // (Continue, no Inc) and stamps the segment's SourceFileIdx.
   P := PayloadOff + 5;
   Result := True;
+end;
+
+/// <summary>
+///   Walks a unit's import block (DPT.Rsm.Format.md §4.17) and returns the
+///   stream offsets of its type-import entries in order. The block is a run
+///   of segments, one per unit the importer takes symbols from:
+///   <code>
+///   ($64 | $65) NL UnitName &lt;varint&gt; 00 00
+///     $66 NL TypeName   &lt;token:4&gt;            imported type        (counts)
+///     $6E NL BaseName   &lt;varint&gt; &lt;token:4&gt;   imported alias type  (counts)
+///     $67 NL SymbolName &lt;token:4&gt;            imported symbol
+///     $9F &lt;token:4&gt;                          unnamed reference
+///     $9C ($08 &lt;varint&gt; &lt;varint len&gt; &lt;text&gt;)* $FF   directive text
+///   $63
+///   </code>
+///   A name longer than 254 bytes is written as $FF and a 32-bit length.
+///   Only the $66 and $6E entries take a type index; the first of them is
+///   index 1. The block ends where the unit's own records ($35) or its
+///   DLL-import segments ($68 / $6F, which list no types) begin; then
+///   AComplete is True. Any other byte ends the walk with AComplete False
+///   and the entries collected so far, which stay valid because nothing
+///   behind them can change their numbers. This walk only reads: the
+///   dispatcher still hands the segments to HandleUnitUseIntroRecord.
+/// </summary>
+procedure TRsmScanner.CollectTypeImports(ABlockPos: NativeInt;
+  out AOffsets: TArray<NativeUInt>; out AComplete: Boolean);
+const
+  SEG_UNIT      = TRsmTag.UNIT_USE_INTRO;   // $64
+  SEG_USED_UNIT = TRsmTag.USED_UNIT_LIST;   // $65
+  ENT_TYPE      = TRsmTag.UNIT_USE_TYPE;    // $66
+  ENT_SYMBOL    = TRsmTag.UNIT_USE_SYMBOL;  // $67
+  ENT_ALIAS     = $6E;
+  ENT_UNNAMED   = $9F;
+  ENT_DIRECTIVE = $9C;
+  SEG_DLL_A     = $68;
+  SEG_DLL_B     = $6F;
+  OWN_RECORDS   = $35;
+  MaxNameLen    = 4096;
+var
+  Count: Integer;
+  Q    : NativeInt;
+  Tag  : Byte;
+
+  // Skips a length-prefixed name; APos is left behind it.
+  function SkipName(var APos: NativeInt): Boolean;
+  var
+    I  : NativeInt;
+    Len: NativeInt;
+  begin
+    Result := False;
+    if APos >= FSz then Exit;
+    Len := ByteAt(APos);
+    Inc(APos);
+    if Len = $FF then
+    begin
+      if APos + 4 > FSz then Exit;
+      Len := NativeInt(DwordAt(APos));
+      Inc(APos, 4);
+    end;
+    if (Len < 1) or (Len > MaxNameLen) or (APos + Len > FSz) then Exit;
+    for I := 0 to Len - 1 do
+      if ByteAt(APos + I) < $20 then Exit;
+    Inc(APos, Len);
+    Result := True;
+  end;
+
+  // Skips one prefix varint.
+  function SkipVarInt(var APos: NativeInt): Boolean;
+  var
+    Len  : Integer;
+    Value: UInt64;
+  begin
+    Result := RsmReadVarUInt(FBuf, FSz, APos, Value, Len);
+    if Result then
+      Inc(APos, Len);
+  end;
+
+  // Skips the directive item whose $9C tag is at APos.
+  function SkipDirective(var APos: NativeInt): Boolean;
+  var
+    Len    : Integer;
+    TextLen: UInt64;
+  begin
+    Result := False;
+    Inc(APos);
+    while APos < FSz do
+    begin
+      if ByteAt(APos) = $FF then
+      begin
+        Inc(APos);
+        Exit(True);
+      end;
+      if ByteAt(APos) <> $08 then Exit;
+      Inc(APos);
+      if not SkipVarInt(APos) then Exit;
+      if not RsmReadVarUInt(FBuf, FSz, APos, TextLen, Len) then Exit;
+      Inc(APos, Len);
+      if (TextLen > MaxNameLen) or (APos + NativeInt(TextLen) > FSz) then Exit;
+      Inc(APos, NativeInt(TextLen));
+    end;
+  end;
+
+  procedure AddEntry(APos: NativeInt);
+  begin
+    if Count = Length(AOffsets) then
+      SetLength(AOffsets, Count * 2 + 16);
+    AOffsets[Count] := NativeUInt(APos);
+    Inc(Count);
+  end;
+
+begin
+  AOffsets := nil;
+  AComplete := False;
+  Count := 0;
+  Q := ABlockPos;
+  try
+    while Q + 1 < FSz do
+    begin
+      Tag := ByteAt(Q);
+      if (Tag = OWN_RECORDS) or (Tag = SEG_DLL_A) or (Tag = SEG_DLL_B) then
+      begin
+        AComplete := True;
+        Exit;
+      end;
+      if (Tag <> SEG_UNIT) and (Tag <> SEG_USED_UNIT) then Exit;
+      // Segment header: unit name, a varint, two zero bytes.
+      Inc(Q);
+      if not SkipName(Q) then Exit;
+      if not SkipVarInt(Q) then Exit;
+      if (Q + 2 > FSz) or (ByteAt(Q) <> 0) or (ByteAt(Q + 1) <> 0) then Exit;
+      Inc(Q, 2);
+      // Entries up to the segment's $63.
+      while True do
+      begin
+        if Q >= FSz then Exit;
+        Tag := ByteAt(Q);
+        if Tag = TRsmTag.SCOPE_END then
+        begin
+          Inc(Q);
+          Break;
+        end;
+        case Tag of
+          ENT_TYPE, ENT_SYMBOL, ENT_ALIAS:
+          begin
+            var EntryPos: NativeInt := Q;
+            Inc(Q);
+            if not SkipName(Q) then Exit;
+            if (Tag = ENT_ALIAS) and not SkipVarInt(Q) then Exit;
+            if Q + 4 > FSz then Exit;
+            Inc(Q, 4);
+            if Tag <> ENT_SYMBOL then
+              AddEntry(EntryPos);
+          end;
+          ENT_UNNAMED:
+          begin
+            if Q + 5 > FSz then Exit;
+            Inc(Q, 5);
+          end;
+          ENT_DIRECTIVE:
+            if not SkipDirective(Q) then Exit;
+        else
+          Exit;
+        end;
+      end;
+    end;
+  finally
+    SetLength(AOffsets, Count);
+  end;
+end;
+
+function TRsmScanner.TypeImportName(AEntryPos: NativeUInt): String;
+var
+  Len: NativeInt;
+  P  : NativeInt;
+  Raw: RawByteString;
+begin
+  Result := '';
+  P := NativeInt(AEntryPos) + 1;
+  if (FBuf = nil) or (P < 1) or (P >= FSz) then Exit;
+  Len := ByteAt(P);
+  Inc(P);
+  if Len = $FF then
+  begin
+    if P + 4 > FSz then Exit;
+    Len := NativeInt(DwordAt(P));
+    Inc(P, 4);
+  end;
+  if (Len < 1) or (Len > 4096) or (P + Len > FSz) then Exit;
+  SetString(Raw, PAnsiChar(FBuf + P), Len);
+  Result := UTF8ToString(Raw);
 end;
 
 procedure TRsmScanner.ScanSymbolStream;

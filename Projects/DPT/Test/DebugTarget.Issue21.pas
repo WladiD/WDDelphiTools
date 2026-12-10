@@ -37,6 +37,24 @@ unit DebugTarget.Issue21;
 //   * I21Depth -- a recursive function. Stepping over the recursive call
 //     must end in the activation the step started in, although the deeper
 //     activations return through the very same return address first.
+//   * TI21Window.Arrange -- the follow-up sample of the issue (DptRepro2),
+//     kept statement for statement: a method with three parameters (Self and
+//     the two Booleans use up the Win32 registers, so the Integer travels on
+//     the STACK), two nested routines, an inline record variable inside an
+//     if/try block and an inline FOR-LOOP variable.
+//   * I21MixedParams -- a Double in front of an Integer. On Win32 the Double
+//     is passed on the stack and does not take a register, so the Integer is
+//     the FIRST register parameter (EAX) although it is declared second.
+//   * I21OptimizedSum -- five Integer parameters in a routine compiled with
+//     {$OPTIMIZATION ON}{$STACKFRAMES OFF}. dcc32 still builds an EBP frame
+//     for it, but its prologue loads the stack-passed parameters into
+//     callee-saved registers and their records name those registers; dcc64
+//     saves three registers instead of one in front of the frame.
+//   * I21InlineTypes -- block-scoped inline variables of the built-in types
+//     (Boolean, ShortInt, Word, Cardinal, Int64, Double, string). A
+//     variable's record carries its type only as an index into THIS unit's
+//     import list, so `evaluate` has to resolve the index per unit to pick
+//     the right formatter and width.
 
 {$O-}            // keep params/locals addressable (spill home, no reg-only elision)
 {$D+}
@@ -47,6 +65,9 @@ interface
 procedure Issue21Probe;
 
 implementation
+
+uses
+  System.Types;
 
 type
   TI21Base = class
@@ -81,6 +102,15 @@ type
     procedure ArrangeControlsInsideTheScrollableAreaOfTheForm(AFlag: Boolean);
   end;
 
+  TI21Window = class
+  public
+    FI21WinWidth : Integer;
+    FI21WinHeight: Integer;
+    FI21Resized  : Boolean;
+    procedure Arrange(AChangeWidth: Boolean = False; AChangeHeight: Boolean = False;
+      AExtraRuns: Integer = 0);
+  end;
+
 var
   GI21Touched: Integer;
 
@@ -91,7 +121,7 @@ end;
 procedure TI21Derived.SetBounds(ALeft, ATop, AWidth, AHeight: Integer);
 begin
   inherited;
-  FI21Left := ALeft;
+  FI21Left := ALeft; // I21-BP: setbounds-body
   FI21Top := ATop;
   FI21Width := AWidth;
   FI21Height := AHeight;
@@ -186,6 +216,85 @@ begin
   GI21Touched := GI21Touched + Result; // I21-BP: recursion-after
 end;
 
+procedure TI21Window.Arrange(AChangeWidth: Boolean = False; AChangeHeight: Boolean = False;
+  AExtraRuns: Integer = 0);
+
+  function I21Measure(ABase: Integer): TPoint;
+  begin
+    Result := Point(ABase + FI21WinWidth, ABase + FI21WinHeight);
+  end;
+
+  function I21FitToScreen: Boolean;
+  begin
+    if FI21WinHeight > 0 then
+    begin
+      var LI21WinHeight := FI21WinHeight + 100;
+      var LI21Screen := 768;
+      if LI21WinHeight > LI21Screen then
+        LI21WinHeight := LI21Screen;
+      FI21WinHeight := LI21WinHeight;
+      Result := True;
+    end
+    else
+      Result := False;
+  end;
+
+begin
+  if AChangeWidth or AChangeHeight then
+  begin
+    var LI21Size: TPoint;
+    FI21Resized := False;
+    try
+      LI21Size := I21Measure(10);
+      FI21WinWidth := LI21Size.X; // I21-BP: window-size
+      FI21WinHeight := LI21Size.Y;
+      if I21FitToScreen then
+        FI21Resized := True;
+    finally
+      Writeln('I21Window ', FI21WinWidth, ' ', FI21WinHeight); Flush(Output);
+    end;
+  end;
+  if AExtraRuns > 0 then
+    for var LI21Run := 0 to AExtraRuns - 1 do
+      Inc(FI21WinWidth, LI21Run); // I21-BP: window-loop
+  Writeln('I21WindowDone ', FI21WinWidth); Flush(Output);
+end;
+
+function I21MixedParams(ARatio: Double; ACount: Integer): Integer;
+begin
+  Result := ACount + Trunc(ARatio);
+  Writeln('I21Mixed ', Result); Flush(Output); // I21-BP: mixed-params
+end;
+
+{$IFOPT W+}{$DEFINE I21_OPTIMIZED_W_ON}{$ENDIF}
+{$IFOPT O-}{$DEFINE I21_OPTIMIZED_O_OFF}{$ENDIF}
+{$STACKFRAMES OFF}{$OPTIMIZATION ON}
+function I21OptimizedSum(AOne, ATwo, AThree, AFour, AFive: Integer): Integer;
+var
+  LI21Pad: array[0..7] of Integer;
+begin
+  LI21Pad[AOne and 7] := ATwo;
+  Result := LI21Pad[AOne and 7] + AThree + AFour + AFive;
+  Writeln('I21Optimized ', Result, ' ', AFour, ' ', AFive); Flush(Output); // I21-BP: optimized-sum
+end;
+{$IFDEF I21_OPTIMIZED_O_OFF}{$OPTIMIZATION OFF}{$UNDEF I21_OPTIMIZED_O_OFF}{$ENDIF}
+{$IFDEF I21_OPTIMIZED_W_ON}{$STACKFRAMES ON}{$UNDEF I21_OPTIMIZED_W_ON}{$ENDIF}
+
+procedure I21InlineTypes(ASeed: Integer);
+begin
+  if ASeed > 0 then
+  begin
+    var LI21Flag : Boolean  := ASeed > 1;
+    var LI21Small: ShortInt := ShortInt(-ASeed);
+    var LI21Word : Word     := Word(500 + ASeed);
+    var LI21Count: Cardinal := Cardinal(ASeed) * 1000;
+    var LI21Big  : Int64    := Int64(ASeed) * 10000000000;
+    var LI21Ratio: Double   := ASeed / 2;
+    var LI21Text : string   := StringOfChar('x', ASeed);
+    Writeln('I21InlineTypes ', LI21Flag, ' ', LI21Small, ' ', LI21Word, ' ', LI21Count, ' ', LI21Big, ' ', LI21Ratio:0:2, ' ', LI21Text); Flush(Output); // I21-BP: inline-types
+  end;
+end;
+
 procedure Issue21Probe;
 var
   LayoutA: TI21LayoutA;
@@ -193,11 +302,13 @@ var
   LongOne: TI21ClassWithAnExceptionallyLongNameForTheProcRecordCap;
   Obj    : TI21Derived;
   Ref    : TI21Derived;
+  Window : TI21Window;
 begin
   LayoutA := nil;
   LayoutB := nil;
   LongOne := nil;
   Obj := nil;
+  Window := nil;
   Ref := TI21Derived.Create;
   try
     Obj := TI21Derived.Create;
@@ -211,8 +322,16 @@ begin
     LongOne.ArrangeControlsInsideTheScrollableAreaOfTheForm(True);
     GI21Touched := I21Scale(21) + I21Scale('abc');
     GI21Touched := I21Depth(3, 3);
+    Window := TI21Window.Create;
+    Window.FI21WinWidth := 300;
+    Window.FI21WinHeight := 200;
+    Window.Arrange(True, True, 3);
+    GI21Touched := I21MixedParams(2.5, 7);
+    GI21Touched := I21OptimizedSum(11, 22, 33, 44, 55);
+    I21InlineTypes(5);
     Writeln('I21Done ', GI21Touched); Flush(Output);
   finally
+    Window.Free;
     LongOne.Free;
     LayoutB.Free;
     LayoutA.Free;

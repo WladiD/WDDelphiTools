@@ -78,6 +78,14 @@ type
     procedure DoTestProcAddressesMatchMap(AUse64Bit: Boolean);
     procedure DoTestStackTraceThroughRoutineSavingSecondRegister(AUse64Bit: Boolean);
     procedure DoTestStepIntoEntersCalledRoutine(AUse64Bit: Boolean);
+    procedure DoTestStackParamBehindRegisterParamsLive(AUse64Bit: Boolean);
+    procedure DoTestInlineForLoopVarLive(AUse64Bit: Boolean);
+    procedure DoTestStackParamRecordsDecoded(AUse64Bit: Boolean);
+    procedure DoTestStackParamsOfMethodLive(AUse64Bit: Boolean);
+    procedure DoTestRegisterParamBehindStackParamLive(AUse64Bit: Boolean);
+    procedure DoTestStackParamsOfOptimizedRoutineLive(AUse64Bit: Boolean);
+    procedure DoTestLocalTypeIndexIsPerUnit(AUse64Bit: Boolean);
+    procedure DoTestInlineVarsTypedByImportNameLive(AUse64Bit: Boolean);
   public
     [Test]
     procedure TestStartSessionForcesCmdsFileBuild;
@@ -91,6 +99,10 @@ type
     procedure TestProcRecordBehindStray28ByteIsRegistered;
     [Test]
     procedure TestProcLocalConstantKindsAreConsumed;
+    [Test]
+    procedure TestStackParamAndBlockScopedInlineVarsDecode;
+    [Test]
+    procedure TestInlineVarWithTwoByteTypeIndexDecodes;
     [Test]
     procedure TestLocalsAfterProcLocalConstAreKept32;
     [Test]
@@ -119,6 +131,22 @@ type
     procedure TestStackTraceThroughRoutineSavingSecondRegister32;
     [Test]
     procedure TestStepIntoEntersCalledRoutine32;
+    [Test]
+    procedure TestStackParamBehindRegisterParamsLive32;
+    [Test]
+    procedure TestInlineForLoopVarLive32;
+    [Test]
+    procedure TestStackParamRecordsDecoded32;
+    [Test]
+    procedure TestStackParamsOfMethodLive32;
+    [Test]
+    procedure TestRegisterParamBehindStackParamLive32;
+    [Test]
+    procedure TestStackParamsOfOptimizedRoutineLive32;
+    [Test]
+    procedure TestLocalTypeIndexIsPerUnit32;
+    [Test]
+    procedure TestInlineVarsTypedByImportNameLive32;
     {$IFDEF CPUX64}
     [Test]
     procedure TestLocalsAfterProcLocalConstAreKept64;
@@ -148,6 +176,22 @@ type
     procedure TestStackTraceThroughRoutineSavingSecondRegister64;
     [Test]
     procedure TestStepIntoEntersCalledRoutine64;
+    [Test]
+    procedure TestStackParamBehindRegisterParamsLive64;
+    [Test]
+    procedure TestInlineForLoopVarLive64;
+    [Test]
+    procedure TestStackParamRecordsDecoded64;
+    [Test]
+    procedure TestStackParamsOfMethodLive64;
+    [Test]
+    procedure TestRegisterParamBehindStackParamLive64;
+    [Test]
+    procedure TestStackParamsOfOptimizedRoutineLive64;
+    [Test]
+    procedure TestLocalTypeIndexIsPerUnit64;
+    [Test]
+    procedure TestInlineVarsTypedByImportNameLive64;
     {$ENDIF}
   end;
 
@@ -517,6 +561,21 @@ begin
 end;
 
 /// <summary>
+///   The number an evaluate result starts with: an integer is reported as
+///   "3 (0x00000003)". Empty for an empty result.
+/// </summary>
+function EvalNumber(const AEvalValue: String): String;
+var
+  SpacePos: Integer;
+begin
+  SpacePos := Pos(' ', AEvalValue);
+  if SpacePos > 0 then
+    Result := Copy(AEvalValue, 1, SpacePos - 1)
+  else
+    Result := AEvalValue;
+end;
+
+/// <summary>
 ///   Pins the prefix-coded variable-length integer (Format.md §2) against
 ///   the value bytes dcc32 emitted for a list of proc-local integer
 ///   constants: 15, 63, 64, 100, 1000, 8191, 8192, 100000, 1048576, MaxInt,
@@ -695,6 +754,97 @@ begin
     Assert.AreEqual(1, Integer(Reader.Procs.Count), 'A constant''s bytes were taken for a proc record');
     Assert.AreEqual('p_Arg;pomPo;', ProcLocalNames(Reader.Procs[ProcIdx]),
       'Probe must list its parameter and the variable declared after the constants');
+  finally
+    Reader.Free;
+  end;
+end;
+
+const
+  // TI21Window.Arrange as the Win32 linker wrote it (DebugTarget.Issue21,
+  // 188 bytes from the $28 tag through the scope trailer), split in front of
+  // the type index of the inline variable LI21Size so that a test can
+  // exchange it. In order: the three register parameters ($21, form $66),
+  // the stack parameter AExtraRuns ($21, form $26), the three default
+  // values ($25 constants named '.'), the inline variables LI21Size and
+  // LI21Run (form $66 00 01 04), three $9A items, SCOPE_END.
+  CapturedWindowArrangeHead =
+    '28125449323157696E646F772E417272616E67652000004740DC04010602882C2A9EFE210453656C' +
+    '666600002AF8210C414368616E6765576964746866000006F6210D414368616E6765486569676874' +
+    '66000006F4210A41457874726152756E73260000041025012E0A00003000000025012E0A00003000' +
+    '000025012E0A00000400000020084C49323153697A6566000104';
+  CapturedWindowArrangeTail =
+    'E020074C49323152756E6600010404D89A0D0201029A110205029A15020902639C01F4070000082A' +
+    'FF';
+
+/// <summary>
+///   Issue #21 follow-up, points 1 and 2 (scanner), on the captured record
+///   of TI21Window.Arrange. AExtraRuns is written with the form byte $26 and
+///   the offset +8: a parameter the caller pushed, not a register parameter.
+///   The inline loop variable LI21Run is the last local of the routine and
+///   is followed by $9A items instead of a record tag; the old decoder
+///   accepted an offset only in front of a known tag and left its
+///   placeholder (-10020) there. Leakage guard: exactly the six entries of
+///   the routine, the three leading parameters still register-passed in
+///   EAX / EDX / ECX order.
+/// </summary>
+procedure TIssue21Tests.TestStackParamAndBlockScopedInlineVarsDecode;
+var
+  Proc   : TRsmProc;
+  ProcIdx: Integer;
+  Reader : TRsmReader;
+begin
+  Reader := LoadCapturedRecords(CapturedWindowArrangeHead + '10' + CapturedWindowArrangeTail);
+  try
+    Assert.AreEqual(1, Integer(Reader.Procs.Count), 'Exactly one proc must be registered');
+    ProcIdx := Reader.FindProcByName('TI21Window.Arrange');
+    Assert.IsTrue(ProcIdx >= 0, 'TI21Window.Arrange not found');
+    Proc := Reader.Procs[ProcIdx];
+    Assert.AreEqual('Self;AChangeWidth;AChangeHeight;AExtraRuns;LI21Size;LI21Run;',
+      ProcLocalNames(Proc));
+
+    Assert.AreEqual(Ord(lkRegister), Ord(Proc.Locals[0].Kind), 'Self');
+    Assert.AreEqual(0, Integer(Proc.Locals[0].RegParamIdx), 'Self register index');
+    Assert.AreEqual(Ord(lkRegister), Ord(Proc.Locals[1].Kind), 'AChangeWidth');
+    Assert.AreEqual(1, Integer(Proc.Locals[1].RegParamIdx), 'AChangeWidth register index');
+    Assert.AreEqual(Ord(lkRegister), Ord(Proc.Locals[2].Kind), 'AChangeHeight');
+    Assert.AreEqual(2, Integer(Proc.Locals[2].RegParamIdx), 'AChangeHeight register index');
+
+    Assert.AreEqual(Ord(lkStackParam), Ord(Proc.Locals[3].Kind), 'AExtraRuns must be a stack parameter');
+    Assert.AreEqual(8, Proc.Locals[3].BpOffset, 'AExtraRuns offset');
+
+    Assert.AreEqual(Ord(lkBpRel), Ord(Proc.Locals[4].Kind), 'LI21Size');
+    Assert.AreEqual(-16, Proc.Locals[4].BpOffset, 'LI21Size offset');
+    Assert.AreEqual(Ord(lkBpRel), Ord(Proc.Locals[5].Kind), 'LI21Run');
+    Assert.AreEqual(-20, Proc.Locals[5].BpOffset, 'LI21Run offset');
+  finally
+    Reader.Free;
+  end;
+end;
+
+/// <summary>
+///   Issue #21 follow-up, the "-2047" observation from the reporter's real
+///   project. The captured record with ONE change: the 1-byte type index of
+///   LI21Size ($10) is replaced by the 2-byte index C1 05, the form a type
+///   takes in a unit with more types (the Win64 fixture has inline locals
+///   with exactly these bytes, C1 05 E0). Type index and offset are prefix
+///   varints; the old decoder tried "type is one byte" first, took 05 E0
+///   for a wide offset and reported (SmallInt($E005) - 1) div 4 = -2047. The
+///   offset must stay -16, and the neighbour LI21Run must be unaffected.
+/// </summary>
+procedure TIssue21Tests.TestInlineVarWithTwoByteTypeIndexDecodes;
+var
+  Proc  : TRsmProc;
+  Reader: TRsmReader;
+begin
+  Reader := LoadCapturedRecords(CapturedWindowArrangeHead + 'C105' + CapturedWindowArrangeTail);
+  try
+    Assert.AreEqual(1, Integer(Reader.Procs.Count), 'Exactly one proc must be registered');
+    Proc := Reader.Procs[0];
+    Assert.AreEqual('Self;AChangeWidth;AChangeHeight;AExtraRuns;LI21Size;LI21Run;',
+      ProcLocalNames(Proc));
+    Assert.AreEqual(-16, Proc.Locals[4].BpOffset, 'LI21Size offset');
+    Assert.IsTrue(Proc.Locals[4].TypeIdx = $05C1, 'LI21Size type index');
+    Assert.AreEqual(-20, Proc.Locals[5].BpOffset, 'LI21Run offset');
   finally
     Reader.Free;
   end;
@@ -1314,6 +1464,460 @@ begin
   end;
 end;
 
+/// <summary>
+///   Issue #21 follow-up, point 1 (live): TI21Window.Arrange takes Self and
+///   two Booleans in registers; on Win32 that uses up EAX / EDX / ECX and
+///   the Integer AExtraRuns is passed on the stack. At the statement behind
+///   the nested call every parameter must be readable through get_locals,
+///   and evaluate must know AExtraRuns by name. The inline record variable
+///   of the if/try block is checked alongside (10 + 300, 10 + 200).
+/// </summary>
+procedure TIssue21Tests.DoTestStackParamBehindRegisterParamsLive(AUse64Bit: Boolean);
+var
+  Debugger : TDebugger;
+  EvalHint : String;
+  EvalType : String;
+  EvalValue: String;
+  Frame    : TStackFrame;
+  Local    : TLocalVar;
+  Locals   : TArray<TLocalVar>;
+begin
+  Debugger := StartSession(ResolveExePath(AUse64Bit), AUse64Bit, ['window-size']);
+  try
+    Frame := WaitForPause(Debugger, 'window-size');
+    Assert.AreEqual(MarkerLine(AUse64Bit, 'window-size'), Frame.LineNumber);
+    Assert.AreEqual('TI21Window.Arrange', Debugger.GetCurrentProcedureName(Debugger.LastThreadHit));
+    Locals := Debugger.GetLocals(Debugger.LastThreadHit);
+
+    Assert.IsTrue(FindLocal(Locals, 'AChangeWidth', Local), 'AChangeWidth missing: ' + LocalNames(Locals));
+    Assert.IsTrue(Length(Local.RawBytes) >= 1, 'AChangeWidth has no value bytes');
+    Assert.AreEqual(1, Integer(Local.RawBytes[0]), 'AChangeWidth');
+    Assert.IsTrue(FindLocal(Locals, 'AChangeHeight', Local), 'AChangeHeight missing: ' + LocalNames(Locals));
+    Assert.IsTrue(Length(Local.RawBytes) >= 1, 'AChangeHeight has no value bytes');
+    Assert.AreEqual(1, Integer(Local.RawBytes[0]), 'AChangeHeight');
+
+    Assert.IsTrue(FindLocal(Locals, 'AExtraRuns', Local), 'AExtraRuns missing: ' + LocalNames(Locals));
+    Assert.IsTrue(Length(Local.RawBytes) >= 4,
+      Format('AExtraRuns has no value bytes (bp_offset %d)', [Local.BpOffset]));
+    Assert.AreEqual(3, PInteger(@Local.RawBytes[0])^,
+      Format('AExtraRuns (bp_offset %d)', [Local.BpOffset]));
+
+    Assert.IsTrue(FindLocal(Locals, 'LI21Size', Local), 'LI21Size missing: ' + LocalNames(Locals));
+    Assert.IsTrue(Length(Local.RawBytes) >= 8, 'LI21Size has no value bytes');
+    Assert.AreEqual(10 + 300, PInteger(@Local.RawBytes[0])^, 'LI21Size.X');
+    Assert.AreEqual(10 + 200, PInteger(@Local.RawBytes[4])^, 'LI21Size.Y');
+
+    EvalType := '';
+    Assert.IsTrue(Debugger.EvaluateVariable('AExtraRuns', EvalType, EvalValue, EvalHint),
+      'evaluate AExtraRuns failed: ' + EvalHint);
+    Assert.AreEqual('3', EvalNumber(EvalValue), 'evaluate AExtraRuns: ' + EvalValue);
+  finally
+    Debugger.Free;
+  end;
+end;
+
+/// <summary>
+///   Issue #21 follow-up, point 2 (live): the inline FOR-LOOP variable of
+///   TI21Window.Arrange. The breakpoint sits on the loop body and is hit
+///   once per iteration; get_locals and evaluate must report 0, 1 and 2 in
+///   turn (three values, so that a slot that merely happens to hold 0 does
+///   not pass).
+/// </summary>
+procedure TIssue21Tests.DoTestInlineForLoopVarLive(AUse64Bit: Boolean);
+var
+  Debugger : TDebugger;
+  EvalHint : String;
+  EvalType : String;
+  EvalValue: String;
+  Frame    : TStackFrame;
+  Local    : TLocalVar;
+  Locals   : TArray<TLocalVar>;
+  Run      : Integer;
+begin
+  Debugger := StartSession(ResolveExePath(AUse64Bit), AUse64Bit, ['window-loop']);
+  try
+    for Run := 0 to 2 do
+    begin
+      if Run > 0 then
+        Debugger.ResumeExecution;
+      Frame := WaitForPause(Debugger, Format('window-loop, iteration %d', [Run]));
+      Assert.AreEqual(MarkerLine(AUse64Bit, 'window-loop'), Frame.LineNumber);
+      Locals := Debugger.GetLocals(Debugger.LastThreadHit);
+
+      Assert.IsTrue(FindLocal(Locals, 'LI21Run', Local), 'LI21Run missing: ' + LocalNames(Locals));
+      Assert.IsTrue(Length(Local.RawBytes) >= 4,
+        Format('LI21Run has no value bytes (bp_offset %d, kind %d)', [Local.BpOffset, Ord(Local.Kind)]));
+      Assert.AreEqual(Run, PInteger(@Local.RawBytes[0])^,
+        Format('LI21Run in iteration %d (bp_offset %d, kind %d)', [Run, Local.BpOffset, Ord(Local.Kind)]));
+
+      EvalType := '';
+      Assert.IsTrue(Debugger.EvaluateVariable('LI21Run', EvalType, EvalValue, EvalHint),
+        Format('evaluate LI21Run failed in iteration %d (type "%s"): %s', [Run, EvalType, EvalHint]));
+      Assert.AreEqual(IntToStr(Run), EvalNumber(EvalValue),
+        Format('evaluate LI21Run in iteration %d: "%s" as "%s"', [Run, EvalValue, EvalType]));
+      Assert.AreEqual('int', LowerCase(EvalType), 'formatter chosen for LI21Run');
+    end;
+  finally
+    Debugger.Free;
+  end;
+end;
+
+/// <summary>
+///   Issue #21 follow-up, point 1 (scanner, on the fixture): parameters the
+///   caller passes on the stack are stack parameters with a positive offset;
+///   the ones in front of them keep their register. Expected offsets follow
+///   from the calling convention, not from the build: Win32 pushes left to
+///   right, so the last parameter sits right above the return address
+///   (2 * 4 bytes above EBP) and the one before it 4 bytes higher; Win64
+///   reserves four 8-byte home slots above the return address, so the fifth
+///   parameter sits at 16 + 4 * 8.
+/// </summary>
+procedure TIssue21Tests.DoTestStackParamRecordsDecoded(AUse64Bit: Boolean);
+
+  function LocalOf(const AProc: TRsmProc; const AName: String): TRsmLocal;
+  var
+    J: Integer;
+  begin
+    for J := 0 to AProc.Locals.Count - 1 do
+      if SameText(AProc.Locals[J].Name, AName) then
+        Exit(AProc.Locals[J]);
+    Assert.Fail(AName + ' missing in ' + AProc.Name + ': ' + ProcLocalNames(AProc));
+  end;
+
+var
+  Local  : TRsmLocal;
+  Proc   : TRsmProc;
+  ProcIdx: Integer;
+  Reader : TRsmReader;
+begin
+  Reader := TRsmReader.Create;
+  try
+    Reader.LoadFromFile(ResolveExePath(AUse64Bit));
+
+    ProcIdx := Reader.FindProcByName('TI21Derived.SetBounds');
+    Assert.IsTrue(ProcIdx >= 0, 'TI21Derived.SetBounds not found in the .rsm');
+    Proc := Reader.Procs[ProcIdx];
+    Assert.AreEqual('Self;ALeft;ATop;AWidth;AHeight;', ProcLocalNames(Proc));
+    Assert.AreEqual(Ord(lkRegister), Ord(LocalOf(Proc, 'Self').Kind), 'Self');
+    Assert.AreEqual(0, Integer(LocalOf(Proc, 'Self').RegParamIdx), 'Self register index');
+    Assert.AreEqual(Ord(lkRegister), Ord(LocalOf(Proc, 'ATop').Kind), 'ATop');
+    Assert.AreEqual(2, Integer(LocalOf(Proc, 'ATop').RegParamIdx), 'ATop register index');
+    Local := LocalOf(Proc, 'AHeight');
+    Assert.AreEqual(Ord(lkStackParam), Ord(Local.Kind), 'AHeight must be a stack parameter');
+    if AUse64Bit then
+      Assert.AreEqual(16 + 4 * 8, Local.BpOffset, 'AHeight offset')
+    else
+    begin
+      Assert.AreEqual(2 * 4, Local.BpOffset, 'AHeight offset');
+      Local := LocalOf(Proc, 'AWidth');
+      Assert.AreEqual(Ord(lkStackParam), Ord(Local.Kind), 'AWidth must be a stack parameter');
+      Assert.AreEqual(3 * 4, Local.BpOffset, 'AWidth offset');
+    end;
+
+    ProcIdx := Reader.FindProcByName('I21MixedParams');
+    Assert.IsTrue(ProcIdx >= 0, 'I21MixedParams not found in the .rsm');
+    Proc := Reader.Procs[ProcIdx];
+    Local := LocalOf(Proc, 'ACount');
+    Assert.AreEqual(Ord(lkRegister), Ord(Local.Kind), 'ACount');
+    if AUse64Bit then
+      // Win64 assigns registers by position: second parameter, RDX.
+      Assert.AreEqual(1, Integer(Local.RegParamIdx), 'ACount register index')
+    else
+    begin
+      // Win32: the Double travels on the stack and takes no register.
+      Assert.AreEqual(0, Integer(Local.RegParamIdx), 'ACount register index');
+      Local := LocalOf(Proc, 'ARatio');
+      Assert.AreEqual(Ord(lkStackParam), Ord(Local.Kind), 'ARatio must be a stack parameter');
+      Assert.AreEqual(2 * 4, Local.BpOffset, 'ARatio offset');
+    end;
+  finally
+    Reader.Free;
+  end;
+end;
+
+/// <summary>
+///   Issue #21 follow-up, point 1 (live, second shape): the virtual
+///   TI21Derived.SetBounds(ALeft, ATop, AWidth, AHeight). With Self that is
+///   five parameters -- two on the stack on Win32, one on Win64. The first
+///   call passes (15, 5, 373, 48).
+/// </summary>
+procedure TIssue21Tests.DoTestStackParamsOfMethodLive(AUse64Bit: Boolean);
+const
+  Names   : array[0..3] of String  = ('ALeft', 'ATop', 'AWidth', 'AHeight');
+  Expected: array[0..3] of Integer = (15, 5, 373, 48);
+var
+  Debugger : TDebugger;
+  EvalHint : String;
+  EvalType : String;
+  EvalValue: String;
+  Frame    : TStackFrame;
+  I        : Integer;
+  Local    : TLocalVar;
+  Locals   : TArray<TLocalVar>;
+begin
+  Debugger := StartSession(ResolveExePath(AUse64Bit), AUse64Bit, ['setbounds-body']);
+  try
+    Frame := WaitForPause(Debugger, 'setbounds-body');
+    Assert.AreEqual(MarkerLine(AUse64Bit, 'setbounds-body'), Frame.LineNumber);
+    Locals := Debugger.GetLocals(Debugger.LastThreadHit);
+    for I := 0 to High(Names) do
+    begin
+      Assert.IsTrue(FindLocal(Locals, Names[I], Local), Names[I] + ' missing: ' + LocalNames(Locals));
+      Assert.IsTrue(Length(Local.RawBytes) >= 4,
+        Format('%s has no value bytes (bp_offset %d, kind %d)', [Names[I], Local.BpOffset, Ord(Local.Kind)]));
+      Assert.AreEqual(Expected[I], PInteger(@Local.RawBytes[0])^,
+        Format('%s (bp_offset %d, kind %d)', [Names[I], Local.BpOffset, Ord(Local.Kind)]));
+    end;
+
+    EvalType := '';
+    Assert.IsTrue(Debugger.EvaluateVariable('AHeight', EvalType, EvalValue, EvalHint),
+      'evaluate AHeight failed: ' + EvalHint);
+    Assert.AreEqual('48', EvalNumber(EvalValue), 'evaluate AHeight: ' + EvalValue);
+  finally
+    Debugger.Free;
+  end;
+end;
+
+/// <summary>
+///   Issue #21 follow-up, point 1 (live, register order): in
+///   I21MixedParams(ARatio: Double; ACount: Integer) the Double is passed on
+///   the Win32 stack and takes no register, so ACount arrives in EAX. As
+///   long as every parameter record consumed a register index, ACount was
+///   looked up as the second register parameter (EDX). The call passes
+///   (2.5, 7). ARatio is checked on Win32 only: on Win64 it arrives in XMM0,
+///   which the register reader does not cover.
+/// </summary>
+procedure TIssue21Tests.DoTestRegisterParamBehindStackParamLive(AUse64Bit: Boolean);
+var
+  Debugger: TDebugger;
+  Frame   : TStackFrame;
+  Local   : TLocalVar;
+  Locals  : TArray<TLocalVar>;
+begin
+  Debugger := StartSession(ResolveExePath(AUse64Bit), AUse64Bit, ['mixed-params']);
+  try
+    Frame := WaitForPause(Debugger, 'mixed-params');
+    Assert.AreEqual(MarkerLine(AUse64Bit, 'mixed-params'), Frame.LineNumber);
+    Locals := Debugger.GetLocals(Debugger.LastThreadHit);
+
+    Assert.IsTrue(FindLocal(Locals, 'ACount', Local), 'ACount missing: ' + LocalNames(Locals));
+    Assert.IsTrue(Length(Local.RawBytes) >= 4, 'ACount has no value bytes');
+    Assert.AreEqual(7, PInteger(@Local.RawBytes[0])^,
+      Format('ACount (bp_offset %d, kind %d)', [Local.BpOffset, Ord(Local.Kind)]));
+
+    if not AUse64Bit then
+    begin
+      Assert.IsTrue(FindLocal(Locals, 'ARatio', Local), 'ARatio missing: ' + LocalNames(Locals));
+      Assert.IsTrue(Length(Local.RawBytes) >= 8,
+        Format('ARatio has no value bytes (bp_offset %d, kind %d)', [Local.BpOffset, Ord(Local.Kind)]));
+      Assert.IsTrue(PDouble(@Local.RawBytes[0])^ = 2.5,
+        Format('ARatio (bp_offset %d, kind %d)', [Local.BpOffset, Ord(Local.Kind)]));
+    end;
+  finally
+    Debugger.Free;
+  end;
+end;
+
+/// <summary>
+///   Issue #21 follow-up, point 1 (live, optimised routine):
+///   I21OptimizedSum is compiled with OPTIMIZATION ON. On Win32 the
+///   prologue then loads the two stack-passed parameters into callee-saved
+///   registers, and their records name those registers instead of a stack
+///   offset. On Win64 the fifth parameter stays on the stack, but behind
+///   three saved registers instead of one. Either way the values must be
+///   found -- AFour and AFive on Win32, AFive on Win64. The call passes
+///   (11, 22, 33, 44, 55).
+/// </summary>
+procedure TIssue21Tests.DoTestStackParamsOfOptimizedRoutineLive(AUse64Bit: Boolean);
+var
+  Debugger: TDebugger;
+  Frame   : TStackFrame;
+  Local   : TLocalVar;
+  Locals  : TArray<TLocalVar>;
+begin
+  Debugger := StartSession(ResolveExePath(AUse64Bit), AUse64Bit, ['optimized-sum']);
+  try
+    Frame := WaitForPause(Debugger, 'optimized-sum');
+    Assert.AreEqual(MarkerLine(AUse64Bit, 'optimized-sum'), Frame.LineNumber);
+    Locals := Debugger.GetLocals(Debugger.LastThreadHit);
+
+    Assert.IsTrue(FindLocal(Locals, 'AFive', Local), 'AFive missing: ' + LocalNames(Locals));
+    Assert.IsTrue(Length(Local.RawBytes) >= 4,
+      Format('AFive has no value bytes (bp_offset %d, kind %d)', [Local.BpOffset, Ord(Local.Kind)]));
+    Assert.AreEqual(55, PInteger(@Local.RawBytes[0])^,
+      Format('AFive (bp_offset %d, kind %d)', [Local.BpOffset, Ord(Local.Kind)]));
+
+    if not AUse64Bit then
+    begin
+      Assert.IsTrue(FindLocal(Locals, 'AFour', Local), 'AFour missing: ' + LocalNames(Locals));
+      Assert.IsTrue(Length(Local.RawBytes) >= 4,
+        Format('AFour has no value bytes (bp_offset %d, kind %d)', [Local.BpOffset, Ord(Local.Kind)]));
+      Assert.AreEqual(44, PInteger(@Local.RawBytes[0])^,
+        Format('AFour (bp_offset %d, kind %d)', [Local.BpOffset, Ord(Local.Kind)]));
+    end;
+  finally
+    Debugger.Free;
+  end;
+end;
+
+/// <summary>
+///   The type index of a parameter / local record is local to the routine's
+///   unit: it counts through the unit's type imports, and the unit's own
+///   types follow (Format.md §4.17 "Type index"). Pinned on names, not on
+///   numbers: the locals of the fixture unit resolve to the types they are
+///   declared with -- Integer, Boolean, Double and the System.Types record
+///   TPoint -- and Self to a type of the unit's own. That the number alone
+///   means nothing is shown by LocalA of the program's LocalsProcedure: an
+///   Integer as well, under another index than the fixture unit's Integer
+///   parameter (the unit imports TObject first, the program Integer), and
+///   still resolved to 'Integer'. Guards: a routine index out of range, the
+///   index 0 and bytes that are not a shortest-form varint resolve to
+///   nothing, and an index above the import list is never mapped onto an
+///   import.
+/// </summary>
+procedure TIssue21Tests.DoTestLocalTypeIndexIsPerUnit(AUse64Bit: Boolean);
+var
+  Reader: TRsmReader;
+
+  function TypeOf(const AProcName, ALocalName: String; out ATypeIdx: UInt32;
+    out ATypeName: String): TRsmTypeIndexOrigin;
+  var
+    J      : Integer;
+    Proc   : TRsmProc;
+    ProcIdx: Integer;
+  begin
+    Result := tioUnknown;
+    ProcIdx := Reader.FindProcByName(AProcName);
+    Assert.IsTrue(ProcIdx >= 0, AProcName + ' not found in the .rsm');
+    Proc := Reader.Procs[ProcIdx];
+    for J := 0 to Proc.Locals.Count - 1 do
+      if SameText(Proc.Locals[J].Name, ALocalName) then
+      begin
+        ATypeIdx := Proc.Locals[J].TypeIdx;
+        Exit(Reader.ResolveProcTypeIndex(ProcIdx, ATypeIdx, ATypeName));
+      end;
+    Assert.Fail(ALocalName + ' missing in ' + AProcName + ': ' + ProcLocalNames(Proc));
+  end;
+
+  procedure ExpectImport(const AProcName, ALocalName: String;
+    const AExpected: array of String);
+  var
+    Expected: String;
+    Found   : Boolean;
+    TypeIdx : UInt32;
+    TypeName: String;
+  begin
+    Assert.AreEqual(Ord(tioImported), Ord(TypeOf(AProcName, ALocalName, TypeIdx, TypeName)),
+      Format('%s.%s (type index $%x) must resolve to an imported type', [AProcName, ALocalName, TypeIdx]));
+    Found := False;
+    for Expected in AExpected do
+      Found := Found or SameText(Expected, TypeName);
+    Assert.IsTrue(Found, Format('%s.%s (type index $%x) resolved to "%s"',
+      [AProcName, ALocalName, TypeIdx, TypeName]));
+  end;
+
+var
+  ProcIdx      : Integer;
+  ProgramIntIdx: UInt32;
+  TypeName     : String;
+  UnitIntIdx   : UInt32;
+begin
+  Reader := TRsmReader.Create;
+  try
+    Reader.LoadFromFile(ResolveExePath(AUse64Bit));
+
+    // The fixture unit.
+    ExpectImport('TI21Window.Arrange', 'AChangeWidth', ['Boolean']);
+    ExpectImport('TI21Window.Arrange', 'AExtraRuns', ['Integer']);
+    ExpectImport('TI21Window.Arrange', 'LI21Size', ['TPoint']);
+    ExpectImport('TI21Window.Arrange', 'LI21Run', ['Integer']);
+    ExpectImport('I21MixedParams', 'ARatio', ['Double']);
+    ExpectImport('I21MixedParams', 'Result', ['Integer']);
+    ExpectImport('I21InlineTypes', 'LI21Small', ['ShortInt']);
+    ExpectImport('I21InlineTypes', 'LI21Word', ['Word']);
+    ExpectImport('I21InlineTypes', 'LI21Count', ['Cardinal']);
+    ExpectImport('I21InlineTypes', 'LI21Big', ['Int64']);
+    ExpectImport('I21InlineTypes', 'LI21Text', ['string', 'UnicodeString']);
+    // Self is a class of the unit itself: above the import list, no name.
+    Assert.AreEqual(Ord(tioUnitOwn), Ord(TypeOf('TI21Window.Arrange', 'Self', UnitIntIdx, TypeName)),
+      'Self of TI21Window.Arrange is a type the unit declares');
+    Assert.AreEqual('', TypeName, 'A unit-own type index must not be mapped onto an import');
+
+    // The program: same types, its own numbering.
+    ExpectImport('LocalsProcedure', 'LocalA', ['Integer']);
+    ExpectImport('LocalsProcedure', 'LocalB', ['Int64']);
+    ExpectImport('LocalsProcedure', 'LocalC', ['Cardinal']);
+    ExpectImport('LocalsProcedure', 'LocalString', ['string', 'UnicodeString']);
+    ExpectImport('LocalsProcedure', 'LocalShort', ['ShortString']);
+    TypeOf('TI21Window.Arrange', 'AExtraRuns', UnitIntIdx, TypeName);
+    TypeOf('LocalsProcedure', 'LocalA', ProgramIntIdx, TypeName);
+    Assert.AreNotEqual(UnitIntIdx, ProgramIntIdx,
+      'Integer is expected under different indices in the fixture unit and in the program');
+
+    // Guards.
+    ProcIdx := Reader.FindProcByName('TI21Window.Arrange');
+    Assert.AreEqual(Ord(tioUnknown), Ord(Reader.ResolveProcTypeIndex(-1, UnitIntIdx, TypeName)),
+      'No routine, no resolution');
+    Assert.AreEqual(Ord(tioUnknown), Ord(Reader.ResolveProcTypeIndex(Reader.Procs.Count, UnitIntIdx, TypeName)),
+      'Routine index out of range');
+    Assert.AreEqual(Ord(tioUnknown), Ord(Reader.ResolveProcTypeIndex(ProcIdx, 0, TypeName)),
+      'Type index 0');
+    // $B1 $00 claims two bytes for a value that fits one: a mis-read width.
+    Assert.AreEqual(Ord(tioUnknown), Ord(Reader.ResolveProcTypeIndex(ProcIdx, $00B1, TypeName)),
+      'A varint that is not in its shortest form');
+    // $B1 alone announces a second byte that is not there.
+    Assert.AreEqual(Ord(tioUnknown), Ord(Reader.ResolveProcTypeIndex(ProcIdx, $B1, TypeName)),
+      'A truncated varint');
+    Assert.AreEqual('', TypeName);
+  finally
+    Reader.Free;
+  end;
+end;
+
+/// <summary>
+///   Live counterpart: `evaluate` without a type argument on block-scoped
+///   inline variables of the fixture unit. Each is typed through the name
+///   its type index resolves to in THIS unit -- including the width (a Word
+///   and a ShortInt share their 8-byte read with the neighbours) and the
+///   sign of the narrow integer. I21InlineTypes(5) sets True, -5, 505,
+///   5000, 50000000000, 2.5 and 'xxxxx'.
+/// </summary>
+procedure TIssue21Tests.DoTestInlineVarsTypedByImportNameLive(AUse64Bit: Boolean);
+var
+  Debugger: TDebugger;
+
+  function Eval(const AName, AExpectedType: String): String;
+  var
+    EvalHint: String;
+    EvalType: String;
+  begin
+    EvalType := '';
+    Assert.IsTrue(Debugger.EvaluateVariable(AName, EvalType, Result, EvalHint),
+      Format('evaluate %s failed (type "%s"): %s', [AName, EvalType, EvalHint]));
+    Assert.AreEqual(AExpectedType, LowerCase(EvalType), 'formatter chosen for ' + AName + ': ' + Result);
+  end;
+
+var
+  Frame: TStackFrame;
+begin
+  Debugger := StartSession(ResolveExePath(AUse64Bit), AUse64Bit, ['inline-types']);
+  try
+    Frame := WaitForPause(Debugger, 'inline-types');
+    Assert.AreEqual(MarkerLine(AUse64Bit, 'inline-types'), Frame.LineNumber);
+
+    Assert.AreEqual('True', Eval('LI21Flag', 'bool'), 'LI21Flag');
+    Assert.AreEqual('-5', EvalNumber(Eval('LI21Small', 'int')), 'LI21Small');
+    Assert.AreEqual('505', EvalNumber(Eval('LI21Word', 'int')), 'LI21Word');
+    Assert.AreEqual('5000', EvalNumber(Eval('LI21Count', 'int')), 'LI21Count');
+    Assert.AreEqual('50000000000', EvalNumber(Eval('LI21Big', 'int64')), 'LI21Big');
+    Assert.AreEqual('2.5', Eval('LI21Ratio', 'double'), 'LI21Ratio');
+    Assert.AreEqual('xxxxx', Eval('LI21Text', 'string'), 'LI21Text');
+    Assert.AreEqual('5', EvalNumber(Eval('ASeed', 'int')), 'ASeed');
+  finally
+    Debugger.Free;
+  end;
+end;
+
 procedure TIssue21Tests.TestLocalsAfterProcLocalConstAreKept32;
 begin
   DoTestLocalsAfterProcLocalConstAreKept(False);
@@ -1372,6 +1976,46 @@ end;
 procedure TIssue21Tests.TestStackTraceThroughRoutineSavingSecondRegister32;
 begin
   DoTestStackTraceThroughRoutineSavingSecondRegister(False);
+end;
+
+procedure TIssue21Tests.TestStackParamBehindRegisterParamsLive32;
+begin
+  DoTestStackParamBehindRegisterParamsLive(False);
+end;
+
+procedure TIssue21Tests.TestInlineForLoopVarLive32;
+begin
+  DoTestInlineForLoopVarLive(False);
+end;
+
+procedure TIssue21Tests.TestStackParamRecordsDecoded32;
+begin
+  DoTestStackParamRecordsDecoded(False);
+end;
+
+procedure TIssue21Tests.TestStackParamsOfMethodLive32;
+begin
+  DoTestStackParamsOfMethodLive(False);
+end;
+
+procedure TIssue21Tests.TestRegisterParamBehindStackParamLive32;
+begin
+  DoTestRegisterParamBehindStackParamLive(False);
+end;
+
+procedure TIssue21Tests.TestStackParamsOfOptimizedRoutineLive32;
+begin
+  DoTestStackParamsOfOptimizedRoutineLive(False);
+end;
+
+procedure TIssue21Tests.TestLocalTypeIndexIsPerUnit32;
+begin
+  DoTestLocalTypeIndexIsPerUnit(False);
+end;
+
+procedure TIssue21Tests.TestInlineVarsTypedByImportNameLive32;
+begin
+  DoTestInlineVarsTypedByImportNameLive(False);
 end;
 
 procedure TIssue21Tests.TestStepIntoEntersCalledRoutine32;
@@ -1443,6 +2087,46 @@ end;
 procedure TIssue21Tests.TestStackTraceThroughRoutineSavingSecondRegister64;
 begin
   DoTestStackTraceThroughRoutineSavingSecondRegister(True);
+end;
+
+procedure TIssue21Tests.TestStackParamBehindRegisterParamsLive64;
+begin
+  DoTestStackParamBehindRegisterParamsLive(True);
+end;
+
+procedure TIssue21Tests.TestInlineForLoopVarLive64;
+begin
+  DoTestInlineForLoopVarLive(True);
+end;
+
+procedure TIssue21Tests.TestStackParamRecordsDecoded64;
+begin
+  DoTestStackParamRecordsDecoded(True);
+end;
+
+procedure TIssue21Tests.TestStackParamsOfMethodLive64;
+begin
+  DoTestStackParamsOfMethodLive(True);
+end;
+
+procedure TIssue21Tests.TestRegisterParamBehindStackParamLive64;
+begin
+  DoTestRegisterParamBehindStackParamLive(True);
+end;
+
+procedure TIssue21Tests.TestStackParamsOfOptimizedRoutineLive64;
+begin
+  DoTestStackParamsOfOptimizedRoutineLive(True);
+end;
+
+procedure TIssue21Tests.TestLocalTypeIndexIsPerUnit64;
+begin
+  DoTestLocalTypeIndexIsPerUnit(True);
+end;
+
+procedure TIssue21Tests.TestInlineVarsTypedByImportNameLive64;
+begin
+  DoTestInlineVarsTypedByImportNameLive(True);
 end;
 
 procedure TIssue21Tests.TestStepIntoEntersCalledRoutine64;

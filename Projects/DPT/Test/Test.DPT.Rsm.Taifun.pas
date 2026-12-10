@@ -456,6 +456,8 @@ type
     /// </summary>
     [Test]
     procedure TestComputerLocalRecordBridgePreconditions;
+    [Test]
+    procedure TestTfwLocalTypeIndexResolvesViaUnitImports;
   end;
 
   /// Tests against the Taifun Test.Lib DUnitX runner (`Test.Lib.exe`,
@@ -1037,6 +1039,145 @@ begin
   Assert.IsTrue(FReader.FindClassMember('TComputerOS', 'Name', M),
     '§6.43: the convention-resolved sub-record declares the leaf "Name" -- ' +
     'the deterministic signal the size+name bridge lacked');
+end;
+
+/// <summary>
+///   §4.17 "Type index" pin on the large corpus. The type number in a
+///   <c>$20</c> .. <c>$23</c> sub-record counts the type-import entries
+///   of the routine's unit; this checks that the import walk reaches the
+///   end of every unit's block in TFW and that parameters and locals of
+///   known routines come back with their declared type names. The same
+///   type has a different number in another unit (<c>TComponent</c> in
+///   <c>Tfw.Ad.Form</c> and in <c>Tfw.Main.Form</c>), and one unit's
+///   number read in the other unit names a different type, which is the
+///   guard against treating the number as file-wide. Names and
+///   relationships only, no offsets or fixed numbers.
+/// </summary>
+procedure TRsmTfwTests.TestTfwLocalTypeIndexResolvesViaUnitImports;
+
+  function FindLocal(AReader: TRsmReader; AProcIdx: Integer; const AName: String;
+    out ALocal: TRsmLocal): Boolean;
+  var
+    Locals: IList<TRsmLocal>;
+  begin
+    Result := False;
+    Locals := AReader.Procs[AProcIdx].Locals;
+    if Locals = nil then Exit;
+    for var L := 0 to Locals.Count - 1 do
+      if SameText(Locals[L].Name, AName) then
+      begin
+        ALocal := Locals[L];
+        Exit(True);
+      end;
+  end;
+
+  function ProbeTypeIdx(AReader: TRsmReader; const ATag, AProc, ALocal,
+    AExpectedType: String; out AProcIdx: Integer): UInt32;
+  var
+    Loc     : TRsmLocal;
+    TypeName: String;
+  begin
+    AProcIdx := AReader.FindProcByName(AProc);
+    Assert.IsTrue(AProcIdx >= 0, Format('%s: routine %s not found', [ATag, AProc]));
+    Assert.IsTrue(FindLocal(AReader, AProcIdx, ALocal, Loc),
+      Format('%s: %s has no parameter or local %s', [ATag, AProc, ALocal]));
+    Assert.AreEqual(Ord(tioImported),
+      Ord(AReader.ResolveProcTypeIndex(AProcIdx, Loc.TypeIdx, TypeName)),
+      Format('%s: type of %s.%s is not an imported type', [ATag, AProc, ALocal]));
+    Assert.AreEqual(AExpectedType, TypeName,
+      Format('%s: type name of %s.%s', [ATag, AProc, ALocal]));
+    Result := Loc.TypeIdx;
+  end;
+
+  procedure Check(AReader: TRsmReader; const ATag: String; AMinResolvedPercent: Integer);
+  var
+    AdIdx, AdProc, MainIdx, MainProc, OtherProc: Integer;
+    Complete, Resolved, WithIndex            : Integer;
+    Loc                                      : TRsmLocal;
+    SrcFiles                                 : IList<TRsmSourceFile>;
+    TypeName                                 : String;
+  begin
+    // 1. The walk reads every unit's import block to its end.
+    SrcFiles := AReader.SourceFiles;
+    Assert.IsTrue(SrcFiles.Count > 4000,
+      Format('%s: only %d source files', [ATag, SrcFiles.Count]));
+    Complete := 0;
+    for var I := 0 to SrcFiles.Count - 1 do
+      if SrcFiles[I].TypeImportsComplete then
+        Inc(Complete)
+      else
+        Writeln(Format('  %s: type-import walk stopped early in %s after %d entries',
+          [ATag, SrcFiles[I].UnitName, Length(SrcFiles[I].TypeImportOffsets)]));
+    Assert.AreEqual(Integer(SrcFiles.Count), Complete,
+      Format('%s: the type-import walk did not reach the end of every ' +
+             'unit''s import block (units listed above)', [ATag]));
+
+    // 2. Known routines: declared type names of parameters and locals.
+    AdIdx := Integer(ProbeTypeIdx(AReader, ATag, 'TFormAd.Create', 'AOwner', 'TComponent', AdProc));
+    ProbeTypeIdx(AReader, ATag, 'TFormAd.Create', 'Access', 'TDataAccess', OtherProc);
+    ProbeTypeIdx(AReader, ATag, 'TFormAd.Create', 'Idx', 'Integer', OtherProc);
+    ProbeTypeIdx(AReader, ATag, 'CKonsMisDict.DataLoad', 'Table', 'ITableAccess', OtherProc);
+    ProbeTypeIdx(AReader, ATag, 'CKonsMisDict.DataLoad', 'KonsMis', 'PKonsMis', OtherProc);
+    ProbeTypeIdx(AReader, ATag, 'CKonsMisDict.DataLoad', 'UserGroup', 'TUserGroup', OtherProc);
+    ProbeTypeIdx(AReader, ATag, 'CComputerDict.DataLoad', 'Computer', 'PComputer', OtherProc);
+    MainIdx := Integer(ProbeTypeIdx(AReader, ATag, 'TFormMain.Create', 'AOwner', 'TComponent', MainProc));
+
+    // 3. The number is per unit: the same type under two numbers, and a
+    //    number carried into the other unit names something else.
+    Assert.AreNotEqual(AdIdx, MainIdx,
+      Format('%s: TComponent has the same type number in Tfw.Ad.Form and ' +
+             'Tfw.Main.Form; the per-unit pin needs two different numbers', [ATag]));
+    AReader.ResolveProcTypeIndex(MainProc, UInt32(AdIdx), TypeName);
+    Assert.AreNotEqual('TComponent', TypeName,
+      Format('%s: the Tfw.Ad.Form number of TComponent also names ' +
+             'TComponent in Tfw.Main.Form', [ATag]));
+    AReader.ResolveProcTypeIndex(AdProc, UInt32(MainIdx), TypeName);
+    Assert.AreNotEqual('TComponent', TypeName,
+      Format('%s: the Tfw.Main.Form number of TComponent also names ' +
+             'TComponent in Tfw.Ad.Form', [ATag]));
+
+    // 4. A type the unit declares itself lies behind the imports and has
+    //    no import name.
+    Assert.IsTrue(FindLocal(AReader, MainProc, 'Self', Loc),
+      Format('%s: TFormMain.Create has no Self', [ATag]));
+    Assert.AreEqual(Ord(tioUnitOwn),
+      Ord(AReader.ResolveProcTypeIndex(MainProc, Loc.TypeIdx, TypeName)),
+      Format('%s: Self of TFormMain.Create is not a type of its own unit', [ATag]));
+    Assert.AreEqual('', TypeName,
+      Format('%s: a unit-own type came back with an import name', [ATag]));
+
+    // 5. Corpus share. Counted over the locals that carry a type number
+    //    and belong to a unit. The rest is §6.48 (the classic forms still
+    //    read the type with a width guess), so this is a lower bound that
+    //    a fix there may raise, never a reason to lower it.
+    WithIndex := 0;
+    Resolved := 0;
+    for var P := 0 to AReader.Procs.Count - 1 do
+    begin
+      var Proc := AReader.Procs[P];
+      if (Proc.Locals = nil) or (Proc.SourceFileIdx < 0) then Continue;
+      for var L := 0 to Proc.Locals.Count - 1 do
+      begin
+        if Proc.Locals[L].TypeIdx = 0 then Continue;
+        Inc(WithIndex);
+        if AReader.ResolveProcTypeIndex(P, Proc.Locals[L].TypeIdx, TypeName) <> tioUnknown then
+          Inc(Resolved);
+      end;
+    end;
+    Writeln(Format('  %s: %d of %d type numbers resolve (%d%%)',
+      [ATag, Resolved, WithIndex, Int64(Resolved) * 100 div WithIndex]));
+    Assert.IsTrue(Int64(Resolved) * 100 >= Int64(WithIndex) * AMinResolvedPercent,
+      Format('%s: only %d of %d type numbers resolve, expected at least %d%%',
+        [ATag, Resolved, WithIndex, AMinResolvedPercent]));
+  end;
+
+begin
+  if ShouldSkip then Exit;
+  Check(FReader, 'TFW Win32', 90);
+  {$IFDEF CPUX64}
+  if not ShouldSkipWin64 then
+    Check(FReaderWin64, 'TFW Win64', 75);
+  {$ENDIF}
 end;
 
 procedure TRsmTfwTests.TestTfwGlobalRecordResolves;
