@@ -55,7 +55,41 @@ function RsmIsPrintableAscii(AB: Byte): Boolean; inline;
 ///   not an identifier character.
 /// </summary>
 function RsmReadIdentifier(ABuf: PByte; ASz: NativeInt; AOffset: NativeInt;
-  out AName: String): Boolean;
+  out AName: String): Boolean; overload;
+
+/// <summary>
+///   Length-prefixed identifier reader with a caller-chosen length cap
+///   (1..255, the range of the one-byte length prefix). The 64-byte
+///   default of the two-argument overload is a false-positive filter for
+///   records that have no further structural anchor; callers that validate
+///   the bytes after the name themselves (the <c>$28</c> proc record) pass
+///   255 so long qualified / generic names are not dropped.
+/// </summary>
+function RsmReadIdentifier(ABuf: PByte; ASz: NativeInt; AOffset: NativeInt;
+  AMaxLen: Integer; out AName: String): Boolean; overload;
+
+/// <summary>
+///   Decodes the prefix-coded variable-length integer the CSH7 emitter
+///   uses for symbol / type indices, sizes and constant values: the number
+///   of trailing 1-bits in the first byte (0..3) is the number of extra
+///   bytes, and the value is the little-endian integer over all bytes,
+///   arithmetically shifted right by that count plus one. A first byte of
+///   exactly <c>$0F</c> introduces four raw little-endian value bytes.
+///   Returns False (and leaves the outputs zero) for a first byte outside
+///   that alphabet or a read past the buffer end.
+/// </summary>
+function RsmReadVarInt(ABuf: PByte; ASz: NativeInt; AOffset: NativeInt;
+  out AValue: Int64; out AByteLen: Integer): Boolean;
+
+/// <summary>
+///   Unsigned flavour of <see cref="RsmReadVarInt"/>: same length prefix,
+///   but the value bits are NOT sign-extended. The emitter uses it for
+///   code addresses, which are written with the fewest bytes that hold the
+///   magnitude (a 3-byte form carries 21 bits, a 4-byte form 28, the
+///   <c>$0F</c> form 32), so the top bit of the last byte is a value bit.
+/// </summary>
+function RsmReadVarUInt(ABuf: PByte; ASz: NativeInt; AOffset: NativeInt;
+  out AValue: UInt64; out AByteLen: Integer): Boolean;
 
 /// <summary>
 ///   Validates the 6 bytes that follow a record-field's name. Anchors
@@ -119,6 +153,12 @@ end;
 
 function RsmReadIdentifier(ABuf: PByte; ASz: NativeInt; AOffset: NativeInt;
   out AName: String): Boolean;
+begin
+  Result := RsmReadIdentifier(ABuf, ASz, AOffset, 64, AName);
+end;
+
+function RsmReadIdentifier(ABuf: PByte; ASz: NativeInt; AOffset: NativeInt;
+  AMaxLen: Integer; out AName: String): Boolean;
 var
   L, I: Integer;
   Buf2: TBytes;
@@ -127,13 +167,95 @@ begin
   AName := '';
   if (AOffset < 0) or (AOffset >= ASz) then Exit;
   L := RsmByteAt(ABuf, AOffset);
-  if (L < 1) or (L > 64) then Exit;
+  if (L < 1) or (L > AMaxLen) then Exit;
   if AOffset + 1 + L > ASz then Exit;
   for I := 0 to L - 1 do
     if not RsmIsPrintableAscii(RsmByteAt(ABuf, AOffset + 1 + I)) then Exit;
   SetLength(Buf2, L);
   Move((ABuf + AOffset + 1)^, Buf2[0], L);
   AName := TEncoding.ANSI.GetString(Buf2);
+  Result := True;
+end;
+
+function RsmReadVarInt(ABuf: PByte; ASz: NativeInt; AOffset: NativeInt;
+  out AValue: Int64; out AByteLen: Integer): Boolean;
+// Format.md §2 "Prefix varint". Samples (dcc32 37.0, proc-local constants):
+//   1E -> 15        7E -> 63        01 01 -> 64      FD 7F -> 8191
+//   03 00 01 -> 8192                07 00 00 01 -> 1048576
+//   0F FF FF FF 7F -> MaxInt        FE -> -1         FD FE -> -65
+var
+  B0   : Byte;
+  Extra: Integer;
+  Raw  : Int64;
+  I    : Integer;
+begin
+  Result := False;
+  AValue := 0;
+  AByteLen := 0;
+  if (AOffset < 0) or (AOffset >= ASz) then Exit;
+  B0 := RsmByteAt(ABuf, AOffset);
+  if B0 = $0F then
+  begin
+    if AOffset + 4 >= ASz then Exit;
+    AValue := Int32(RsmDwordAt(ABuf, AOffset + 1));
+    AByteLen := 5;
+    Exit(True);
+  end;
+  if (B0 and $01) = 0 then Extra := 0
+  else if (B0 and $03) = $01 then Extra := 1
+  else if (B0 and $07) = $03 then Extra := 2
+  else if (B0 and $0F) = $07 then Extra := 3
+  else Exit;
+  if AOffset + Extra >= ASz then Exit;
+  Raw := 0;
+  for I := Extra downto 0 do
+    Raw := (Raw shl 8) or RsmByteAt(ABuf, AOffset + I);
+  // Sign-extend from the top bit of the last byte, then drop the
+  // length-prefix bits with an arithmetic shift.
+  if (RsmByteAt(ABuf, AOffset + Extra) and $80) <> 0 then
+    Raw := Raw or (Int64(-1) shl ((Extra + 1) * 8));
+  if Raw >= 0 then
+    AValue := Raw shr (Extra + 1)
+  else
+    AValue := -((-Raw + (Int64(1) shl (Extra + 1)) - 1) shr (Extra + 1));
+  AByteLen := Extra + 1;
+  Result := True;
+end;
+
+function RsmReadVarUInt(ABuf: PByte; ASz: NativeInt; AOffset: NativeInt;
+  out AValue: UInt64; out AByteLen: Integer): Boolean;
+// Format.md §2 "Prefix varint". Samples (proc address slots, DebugTarget):
+//   83 B8 A5    -> $14B710   (Win64 RVA; the signed reading would be negative)
+//   07 D5 DB 04 -> $4DBD50   (Win32 VA)
+var
+  B0   : Byte;
+  Extra: Integer;
+  I    : Integer;
+  Raw  : UInt64;
+begin
+  Result := False;
+  AValue := 0;
+  AByteLen := 0;
+  if (AOffset < 0) or (AOffset >= ASz) then Exit;
+  B0 := RsmByteAt(ABuf, AOffset);
+  if B0 = $0F then
+  begin
+    if AOffset + 4 >= ASz then Exit;
+    AValue := RsmDwordAt(ABuf, AOffset + 1);
+    AByteLen := 5;
+    Exit(True);
+  end;
+  if (B0 and $01) = 0 then Extra := 0
+  else if (B0 and $03) = $01 then Extra := 1
+  else if (B0 and $07) = $03 then Extra := 2
+  else if (B0 and $0F) = $07 then Extra := 3
+  else Exit;
+  if AOffset + Extra >= ASz then Exit;
+  Raw := 0;
+  for I := Extra downto 0 do
+    Raw := (Raw shl 8) or RsmByteAt(ABuf, AOffset + I);
+  AValue := Raw shr (Extra + 1);
+  AByteLen := Extra + 1;
   Result := True;
 end;
 

@@ -119,6 +119,8 @@ type
     procedure LoadFromBuffer(ABuf: PByte; ASize: NativeInt);
     function  FindProcContaining(ASegmentOffset: NativeUInt): Integer;
     function  FindProcByName(const AName: String): Integer;
+    function  FindProcByNameAt(const AName: String;
+      ASegmentOffset: NativeUInt): Integer;
     function  FindClassByName(const AName: String): Integer;
     function  FindGlobalTypeIdx(const AName: String): UInt32;
     function  TryGetGlobalVa(const AName: String; out AVa: UInt32): Boolean;
@@ -975,6 +977,20 @@ begin
   if FScanner.ProcByName.TryGetValue(LowerCase(AName), Result) then
     Exit;
   Result := -1;
+end;
+
+/// <summary>
+///   Index of the proc named <c>AName</c> whose code starts at
+///   <c>ASegmentOffset</c>. One <c>$28</c> name can belong to several
+///   routines (overloads, same-named nested routines, same-named
+///   routines of other units); FindProcByName returns only the name's
+///   index owner, this lookup picks the routine by its start address.
+///   -1 when no proc of that name starts there.
+/// </summary>
+function TRsmReader.FindProcByNameAt(const AName: String;
+  ASegmentOffset: NativeUInt): Integer;
+begin
+  Result := FScanner.FindProcByNameAt(AName, ASegmentOffset);
 end;
 
 function TRsmReader.FindClassByName(const AName: String): Integer;

@@ -138,6 +138,20 @@ type
     FScanSeenLocalSinceProc: Boolean;
     FScanLocalIdx          : Integer;
     FScanRegParam          : Integer;
+    /// FProcs index the open proc scope collects its `$20` / `$21` /
+    /// `$22` records into, or -1 for a parse-and-discard scope (a
+    /// repeated reference record whose re-emitted parameters belong to
+    /// no new proc). NOT simply "the last proc added": a definition
+    /// record that promotes an earlier reference entry re-opens the
+    /// scope on that older index. See §4.1 "Duplicate-name handling".
+    FScanProcIdx           : Integer;
+    /// Index of the additional same-named procs ("twins": overloads,
+    /// same-named nested routines, same-named routines of different
+    /// units), keyed by <c>lower(name) + '#' + hex(SegmentOffset)</c>.
+    /// FProcByName keeps pointing at the first routine of a name; this
+    /// map only stops a repeated definition record from adding the
+    /// same twin twice.
+    FProcTwinByKey         : IKeyValue<String, Integer>;
     function  GetEnumConstNames: IKeyValue<String, String>;
     function  GetEnumTypeIds: IKeyValue<UInt32, Boolean>;
     function  GetCrossUnitEnumIds: IKeyValue<UInt32, Boolean>;
@@ -146,6 +160,11 @@ type
     function  GetEnumDecoder: TRsmEnumDecoder;
     procedure ReportPhase(const APhase: String); inline;
     function  DecodeProcAddrPayload(AStartOff: NativeInt): NativeUInt;
+    function  IsProcPayloadHeaderAt(AOffset: NativeInt): Boolean;
+    function  AddProc(const AName: String; ARecordPos: NativeInt;
+      ASegmentOffset: NativeUInt; AReferenceOnly: Boolean): Integer;
+    procedure BeginProcScope(AProcIdx: Integer);
+    procedure AddLocalToScope(const ALocal: TRsmLocal);
     function  HandleProcRecord(var P: NativeInt): Boolean;
     function  HandleParamRecord(var P: NativeInt): Boolean;
     function  HandleRegVarRecord(var P: NativeInt): Boolean;
@@ -192,7 +211,14 @@ type
     ///   length is implausible for a Delphi identifier or any byte
     ///   in the run is not an identifier character.
     /// </summary>
-    function ReadIdentifier(AOffset: NativeInt; out AName: String): Boolean;
+    function ReadIdentifier(AOffset: NativeInt; out AName: String): Boolean; overload;
+    /// <summary>
+    ///   Length-prefixed identifier reader with a caller-chosen length
+    ///   cap (1..255) for records that validate the bytes behind the
+    ///   name themselves.
+    /// </summary>
+    function ReadIdentifier(AOffset: NativeInt; AMaxLen: Integer;
+      out AName: String): Boolean; overload;
     /// <summary>
     ///   Single byte at the given offset within the loaded buffer.
     ///   No bounds check (callers verify offset).
@@ -237,6 +263,15 @@ type
     property Procs              : IList<TRsmProc> read FProcs;
     property Classes            : IList<TRsmClassInfo> read FClasses;
     property ProcByName         : IKeyValue<String, Integer> read FProcByName;
+    /// <summary>
+    ///   Index of the proc named <c>AName</c> whose code starts at
+    ///   <c>ASegmentOffset</c> -- the name's index owner or one of its
+    ///   same-named twins (overloads, same-named nested routines,
+    ///   same-named routines of other units). -1 when no proc of that
+    ///   name starts there.
+    /// </summary>
+    function FindProcByNameAt(const AName: String;
+      ASegmentOffset: NativeUInt): Integer;
     property ClassByName        : IKeyValue<String, Integer> read FClassByName;
     property GlobalByName       : IKeyValue<String, UInt32> read FGlobalByName;
     property GlobalFileOffset   : IKeyValue<String, NativeInt> read FGlobalFileOffset;
@@ -285,6 +320,7 @@ begin
   FProcs            := Collections.NewPlainList<TRsmProc>;
   FClasses          := Collections.NewPlainList<TRsmClassInfo>;
   FProcByName       := Collections.NewPlainKeyValue<String, Integer>;
+  FProcTwinByKey    := Collections.NewPlainKeyValue<String, Integer>;
   FClassByName      := Collections.NewPlainKeyValue<String, Integer>;
   FGlobalByName     := Collections.NewPlainKeyValue<String, UInt32>;
   FGlobalFileOffset := Collections.NewPlainKeyValue<String, NativeInt>;
@@ -365,6 +401,28 @@ end;
 function TRsmScanner.ReadIdentifier(AOffset: NativeInt; out AName: String): Boolean;
 begin
   Result := RsmReadIdentifier(FBuf, FSz, AOffset, AName);
+end;
+
+function TRsmScanner.FindProcByNameAt(const AName: String;
+  ASegmentOffset: NativeUInt): Integer;
+var
+  Key: String;
+begin
+  Key := LowerCase(AName);
+  if FProcByName.TryGetValue(Key, Result) and
+     (FProcs[Result].SegmentOffset = ASegmentOffset) then
+    Exit;
+  if (ASegmentOffset <> 0) and
+     FProcTwinByKey.TryGetValue(Key + '#' + IntToHex(UInt64(ASegmentOffset), 1), Result) and
+     (FProcs[Result].SegmentOffset = ASegmentOffset) then
+    Exit;
+  Result := -1;
+end;
+
+function TRsmScanner.ReadIdentifier(AOffset: NativeInt; AMaxLen: Integer;
+  out AName: String): Boolean;
+begin
+  Result := RsmReadIdentifier(FBuf, FSz, AOffset, AMaxLen, AName);
 end;
 
 function TRsmScanner.IsValidFieldTypeinfoPrefix(AOffset: NativeInt): Boolean;
@@ -451,6 +509,7 @@ begin
   FProcs.Clear;
   FClasses.Clear;
   FProcByName.Clear;
+  FProcTwinByKey.Clear;
   FClassByName.Clear;
   FGlobalByName.Clear;
   FGlobalFileOffset.Clear;
@@ -482,212 +541,146 @@ begin
 end;
 
 function TRsmScanner.DecodeProcAddrPayload(AStartOff: NativeInt): NativeUInt;
-// Decode the variable-length address payload that follows a
-// $28 PROC record's name. Returns the segment-relative RVA
-// (offset within the .text section) or 0 when the record is a
-// forward-declaration / cross-reference with no usable address.
+// Decodes the code address of a $28 PROC record's payload (Format.md
+// §4.1). Returns the offset within the .text section, or 0 when the
+// record carries no usable address.
 //
-// === Win32 proc-address encoding ===
-// After the name and the fixed "20 00 00" prefix, a 4-byte little-
-// endian DWORD packs the proc's runtime VA into the high 28 bits
-// and a 4-bit type tag (always $7 for code) into the low 4 bits.
-// Recovering the segment-relative RVA is therefore
-//     RVA = (DWORD >> 4) - ($400000 + $1000)
-// where $400000 is the Win32 image base and $1000 is the .text
-// section's typical RVA.
+// The payload opens with a flags byte (see IsProcPayloadHeaderAt). Bits
+// $40 / $20 announce an address slot; without them the record is an
+// external / cross reference ($80, $00) or an address-less nested form
+// ($01). The slot sits behind the header --
+//     <flags> <b1> <b2>              3 bytes,  bit 0 clear
+//     <flags> $02 $10 $00            4 bytes,  bit 0 set (nested routine)
+// plus four more bytes (an opaque per-routine value) when bit 7 is set
+// ($A0 / $E0 forms) -- and is ONE unsigned prefix varint (Format.md §2
+// "Prefix varint", RsmReadVarUInt):
+//     Win32   the routine's virtual address, image base included; always
+//             the 4-byte form   07 D5 DB 04  ->  $4DBD50
+//             (older notes describe it as the DWORD "(VA shl 4) or $07")
+//     Win64   the routine's RVA; 3 bytes below 2 MB, 4 bytes above
+//             83 B8 A5  ->  $14B710
+//             (older notes: "21-bit packed form" / "$A0 variant A / B")
+// A slot value of 0 (seen with the Win64 $40 / $C0 forms; what sets
+// them apart is not decoded, Format.md §6.51) yields no address.
 //
-// === Win64 proc-address encoding ===
-// Two sub-forms are observed:
-//
-// $20 sub-tag (simple inline form, used by small Win64 binaries like
-// DebugTarget):
-//   address block is variable-length: 4 bytes when the proc is small
-//   (size <= $80), 5 bytes for larger procs, followed by the fixed
-//   terminator "04 10 ?? 2E 00". Only bytes 0..2 are needed to
-//   recover the RVA; bytes 3/4 encode proc size + local-layout info.
-//   Decoded layout (LSB-first):
-//     byte 0 bits 0-6 : constant $03 (encoding-kind tag for code)
-//     byte 0 bit  7   : VA bit 4
-//     byte 1          : VA bits 5-12  (full 8 bits)
-//     byte 2          : VA bits 13-20 (full 8 bits)
-//   Procs are 16-byte aligned, so VA bits 0-3 are implicitly zero.
-//   This covers code sections up to 2 MB.
-//
-// $A0 sub-tag (extended form with type-ref / timestamp metadata,
-// used by larger Win64 binaries like TFW.Win64; closed §6.2):
-//   bytes 0..2 are the sub-tag preamble `$A0 $00 $00`. The address
-//   sits at bytes 7..10 of the payload as a 4-byte LE DWORD encoding
-//   `(VA shl 4) or $07`, exactly the same wire format Win32 uses --
-//   but the Win64 VA's high 32 bits ($140000000-shaped image base
-//   bits) don't fit in the 4-byte slot, so the encoder stores only
-//   the lower 32 bits. SegmentOffset is then recovered as
-//   `(DW shr 4) - $1000` (subtracting the .text section's RVA from
-//   the image base only, NOT the Win32 image-base + .text constant
-//   `$401000` that the Win32 decoder uses). The arch-specific
-//   subtraction is what the new `TryWin64A0` handles.
-//   Verified on TFW.Win64: TFormMain.Create at byte 3..10 `A0 00 00
-//   F4 A2 28 8C 07 05 E1 7B` -- DW(7..10) = $7BE10507, shr 4 =
-//   $07BE1050, -$1000 = $07BE0050 which matches the .map entry
-//   `0001:07BE0050 Tfw.Main.Form.TFormMain.Create` byte-exactly.
-
-  function TryWin32(AOff: NativeInt): NativeUInt;
-  // Win32 PROC-address payload: 4 bytes encoding the full
-  // 28-bit virtual address as ((VA shl 4) or $07). The low
-  // nibble of byte 0 is the format marker ($07); the remaining
-  // 28 bits are the VA. There is NO constant tag byte at byte
-  // 3 -- earlier code required byte 3 = $04 because the test
-  // corpus only contained binaries with VAs in [$401000,
-  // $4FFFFF] (the high byte of (VA shl 4) is $04 in that
-  // window). TFW puts most of its code well beyond that range
-  // (e.g. 0x598BBD4), so byte 3 simply carries the VA's high
-  // bits and varies build to build. The decoded-range guard
-  // (0 < Dec < 256 MB, matching the 28-bit encoding capacity)
-  // remains the integrity check.
-  var DW: UInt32; Dec: Int64;
-  begin
-    Result := 0;
-    if AOff + 3 >= FSz then Exit;
-    if (ByteAt(AOff) and $0F) <> $07 then Exit;
-    DW := DwordAt(AOff);
-    Dec := (Int64(DW) shr 4) - $401000;
-    if (Dec > 0) and (Dec < $10000000) then
-      Result := NativeUInt(Dec);
-  end;
-
-  function TryWin64A0(AOff: NativeInt): NativeUInt;
-  // Win64 $A0-form address decoder. Two sub-variants distinguished
-  // by byte 0's low nibble:
-  //
-  // Variant A (high-RVA, low nibble = $07): 4-byte LE DWORD
-  // `(VA shl 4) or $07`. Subtracts $1000 (the .text-section RVA)
-  // instead of $401000 -- the Win32 image base $400000 sits in VA
-  // bits 20-31 there, whereas Win64's image base $140000000 sits in
-  // bits 32-39 which the 4-byte slot doesn't carry. See §6.2.
-  // Used for procs with .text-RVA in (~0, 256 MB]. Capacity caps at
-  // 28 bits.
-  //
-  // Variant B (low-RVA, (byte 0 and $7F) == $03): same 21-bit
-  // packed form the $20 sub-tag's TryWin64 uses, applied to bytes
-  // 0..2 of the $A0 form's address slot:
-  //   byte 0 bit 7 = VA bit 4
-  //   byte 1      = VA bits 5..12
-  //   byte 2      = VA bits 13..20
-  // Verified on TFW.Win64 procs whose .map RVA fits in 21 bits
-  // (TStringList.Add @$145460, TObject.Create @$10EE0,
-  // System.SysUtils.IntToStr @$536C0). See §6.7.
-  var DW: UInt32; Dec: Int64; B0, B1, B2: Byte; Va: UInt32;
-  begin
-    Result := 0;
-    if AOff + 3 >= FSz then Exit;
-    B0 := ByteAt(AOff);
-    if (B0 and $0F) = $07 then
-    begin
-      // Variant A: 28-bit VA in 4-byte slot.
-      DW := DwordAt(AOff);
-      Dec := (Int64(DW) shr 4) - $1000;
-      if (Dec > 0) and (Dec < $10000000) then
-        Result := NativeUInt(Dec);
-      Exit;
-    end;
-    if (B0 and $7F) = $03 then
-    begin
-      // Variant B: 21-bit VA across bytes 0..2.
-      B1 := ByteAt(AOff + 1);
-      B2 := ByteAt(AOff + 2);
-      Va := ((UInt32(B0) shr 7) and 1) shl 4 or
-            (UInt32(B1) shl 5) or
-            (UInt32(B2) shl 13);
-      Va := Va and $1FFFFF;
-      if Va >= $1000 then
-        Result := NativeUInt(Va - $1000);
-    end;
-  end;
-
-  function TryWin64(AOff: NativeInt): NativeUInt;
-  var MOff: NativeInt; B0, B1, B2: Byte; Va: UInt32;
-  begin
-    Result := 0;
-    if AOff + 4 >= FSz then Exit;
-    if (ByteAt(AOff) and $7F) <> $03 then Exit;
-    // Marker layout "04 ?? ?? 2E ??": this 4-byte form is what the
-    // Win64 proc-address payload's trailer looks like, and only bytes
-    // 0 (`$04`) and 3 (`$2E`) are reliably stable in practice. See
-    // Format.md §4.1 for the full per-proc marker shape (variable
-    // length, ends with `<platform-anchor> $2E <owner-ref>`).
-    //
-    // §6.22 finding: the "$2E" here ISN'T a constant -- it's the HI
-    // byte of a 2-byte LE owner-id pair pointing at the owning
-    // class's $2A registry entry. Every observed class on
-    // DebugTarget + TFW lands in the $2E00..$2FFF range so the HI
-    // byte is always $2E or $2F and the sanity check works
-    // coincidence-based. A linker build that scattered class type
-    // ids across a wider range would break this check; the
-    // appropriate fix when that surfaces is to also accept $2F here
-    // and/or move the anchor onto the platform-anchor byte at +2
-    // ($11 on Win32, $3D on Win64).
-    //
-    // §6.17 closure: the earlier `byte 1 = $10 AND byte 4 = $00`
-    // restriction matched only no-Self procs like LocalsProcedure;
-    // every instance method (TDerived.TouchSelf, TStaleSelfHost.Probe)
-    // fell through, landed with SegmentOffset = 0, got Size = 0 in
-    // RecomputeProcSizes, and FindProcContaining for any PC inside
-    // them returned the preceding proc whose Size extended across
-    // the gap.
-    for MOff := AOff + 4 to AOff + 5 do
-      if (MOff + 4 < FSz) and
-         (ByteAt(MOff)     = $04) and
-         (ByteAt(MOff + 3) = $2E) then
-      begin
-        B0 := ByteAt(AOff);
-        B1 := ByteAt(AOff + 1);
-        B2 := ByteAt(AOff + 2);
-        Va := ((UInt32(B0) shr 7) and 1) shl 4 or
-              (UInt32(B1) shl 5) or
-              (UInt32(B2) shl 13);
-        Va := Va and $1FFFFF;
-        if Va >= $1000 then
-          Exit(NativeUInt(Va - $1000));
-      end;
-  end;
-
+// The varint replaces three hand-written decoders. The one for the Win64
+// $20 form additionally required a "04 ?? ?? 2E" byte run behind the
+// slot, which only some records carry, so most Win64 routines used to
+// come out address-less and depended on the .map name patch -- which
+// cannot tell same-named routines apart. Measured on DebugTarget (Win32
+// and Win64) and Test.Lib: every record with an address slot decodes to
+// the .map address of the routine it names.
+const
+  Win32CodeBase    = $401000;     // image base $400000 + .text RVA $1000
+  Win64CodeBase    = $1000;       // .text RVA; the slot holds an RVA
+  MaxSegmentOffset = $10000000;   // integrity bound (256 MB of code)
 var
-  Tag: Byte;
+  Dec    : Int64;
+  Flags  : Byte;
+  Len    : Integer;
+  SlotOff: NativeInt;
+  Value  : UInt64;
 begin
-  // Sub-tag dispatch:
-  //   $20 -- simple inline form, address at +3.
-  //   $A0 -- extended form with type-ref/timestamp metadata,
-  //          address DWORD at +7.
-  //   $41 -- another extended variant seen in large binaries
-  //          (e.g. method records), address DWORD at +4 after
-  //          a "41 02 10 00" header.
-  //   $80, $00, ... -- forward-declaration / cross-reference
-  //          records with no embedded address. The caller's
-  //          dedup-and-patch step picks up the address when a
-  //          later definition record arrives.
   Result := 0;
   if AStartOff + 3 >= FSz then Exit;
-  Tag := ByteAt(AStartOff);
-  case Tag of
-    $20:
-      begin
-        Result := TryWin32(AStartOff + 3);
-        if Result = 0 then
-          Result := TryWin64(AStartOff + 3);
-      end;
-    $A0:
-      begin
-        // On Win64 the $A0 form sits at bytes 7..10 with the same
-        // (VA shl 4) | $07 wire layout as Win32, but the implicit
-        // image base differs ($140000000 vs $400000) so the
-        // subtraction constant changes. See TryWin64A0 / §6.2.
-        if FIs64Bit then
-          Result := TryWin64A0(AStartOff + 7)
-        else
-          Result := TryWin32(AStartOff + 7);
-      end;
-    $41:
-      Result := TryWin32(AStartOff + 4);
-  end;
+  Flags := ByteAt(AStartOff);
+  if (Flags and $60) = 0 then Exit;
+  if (Flags and $01) <> 0 then
+    SlotOff := AStartOff + 4
+  else
+    SlotOff := AStartOff + 3;
+  if (Flags and $80) <> 0 then
+    Inc(SlotOff, 4);
+  if not RsmReadVarUInt(FBuf, FSz, SlotOff, Value, Len) then Exit;
+  // A Win32 virtual address ($401000 and up) never fits the shorter
+  // forms, so a short slot is an RVA even when the bitness is unknown
+  // (LoadFromBytes / LoadFromBuffer have no .exe to inspect).
+  if FIs64Bit or (Len < 4) then
+    Dec := Int64(Value) - Win64CodeBase
+  else
+    Dec := Int64(Value) - Win32CodeBase;
+  if (Dec > 0) and (Dec < MaxSegmentOffset) then
+    Result := NativeUInt(Dec);
+end;
+
+function TRsmScanner.IsProcPayloadHeaderAt(AOffset: NativeInt): Boolean;
+// Structural anchor of the $28 payload (Format.md §4.1). Every real proc
+// record opens its payload with a flags byte whose bits 1..4 are clear
+// ($80 = external reference, $40 / $20 = carries an address slot,
+// $01 = nested routine), followed by
+//   <$00 | $10 | $80> ...      when bit 0 is clear, or
+//   $02 $10 ...                when bit 0 is set (nested routine).
+// Measured on DebugTarget (Win32 + Win64), Test.Lib and TFW: all records
+// with a map-confirmed address pass, and everything the check rejects is
+// an incidental "$28 <len> <printable run>" inside another record -- text,
+// the value / trailer byte $28 of the PRECEDING record followed by a real
+// record's own tag + length + name, parameter-name tables, x64 code bytes.
+// Without the anchor such a hit registered a phantom proc, re-pointed the
+// open scope at it and advanced P past the name, swallowing the real
+// record that started inside the phantom name (issue #21: a method whose
+// record followed a $28 byte lost its registration, so a PC inside it
+// resolved to the preceding nested routine).
+var
+  B0, B1: Byte;
+begin
+  Result := False;
+  if (AOffset < 0) or (AOffset + 2 >= FSz) then Exit;
+  B0 := ByteAt(AOffset);
+  if (B0 and $1E) <> 0 then Exit;
+  B1 := ByteAt(AOffset + 1);
+  if (B0 and $01) <> 0 then
+    Result := (B1 = $02) and (ByteAt(AOffset + 2) = $10)
+  else
+    Result := (B1 = $00) or (B1 = $10) or (B1 = $80);
+end;
+
+function TRsmScanner.AddProc(const AName: String; ARecordPos: NativeInt;
+  ASegmentOffset: NativeUInt; AReferenceOnly: Boolean): Integer;
+// Appends a proc entry and returns its FProcs index. Does NOT touch
+// FProcByName -- the caller decides whether the name index should point
+// at this entry (first routine of a name) or keep its current owner
+// (same-named twin).
+var
+  Proc: TRsmProc;
+begin
+  Proc := Default(TRsmProc);
+  Proc.Name := AName;
+  Proc.SegmentOffset := ASegmentOffset;
+  if ASegmentOffset > 0 then
+    Proc.Size := $1000
+  else
+    Proc.Size := 0;
+  Proc.ReferenceOnly := AReferenceOnly;
+  // §4.18: bind the proc to its declaring source file via the live
+  // $70 source-file introducer cursor. Each unit's proc block is
+  // immediately preceded by exactly one $70 record naming the unit's
+  // own source file; the cursor freezes on it until the next unit's
+  // introducer. -1 here means the proc precedes any $70 (the early-
+  // stream import thunks).
+  Proc.StreamOffset := NativeUInt(ARecordPos);
+  Proc.SourceFileIdx := FCurrentSourceFileIdx;
+  Proc.Locals := Collections.NewPlainList<TRsmLocal>;
+  Result := FProcs.Count;
+  FProcs.Add(Proc);
+end;
+
+procedure TRsmScanner.BeginProcScope(AProcIdx: Integer);
+// Opens the proc scope the following $20 / $21 / $22 records are
+// collected into. AProcIdx = -1 opens a parse-and-discard scope: the
+// records are still consumed (and module-global bookkeeping still runs),
+// but they are attached to no proc.
+begin
+  FScanProcIdx := AProcIdx;
+  FScanInProc := True;
+  FScanSeenLocalSinceProc := False;
+  FScanLocalIdx := 0;
+  FScanRegParam := 0;
+end;
+
+procedure TRsmScanner.AddLocalToScope(const ALocal: TRsmLocal);
+begin
+  if (FScanProcIdx >= 0) and (FScanProcIdx < FProcs.Count) then
+    FProcs[FScanProcIdx].Locals.Add(ALocal);
 end;
 
 function TRsmScanner.HandleProcRecord(var P: NativeInt): Boolean;
@@ -695,78 +688,111 @@ function TRsmScanner.HandleProcRecord(var P: NativeInt): Boolean;
 // Returns True after consuming the record (P advanced past the
 // name); False on rejection so the outer dispatcher single-byte-
 // advances.
+//
+// Duplicate names (Format.md §4.1 "Duplicate-name handling"). The name
+// alone does not identify a routine: overloads, same-named nested
+// routines of different methods and same-named routines of different
+// units all share one $28 name. A record therefore
+//   * creates the entry when the name is new;
+//   * PROMOTES an entry that so far only came from address-less
+//     reference records ($80 / $00 forms) when it is the definition;
+//   * registers a separate "twin" entry when the name already belongs
+//     to a routine at a different code address (or to an address-less
+//     definition form, which is a different, code-less routine);
+//   * and never lets its sub-records fall into whatever proc happened
+//     to be registered last -- the scope follows the record's own entry
+//     (or is a discard scope for a repeated reference).
+const
+  MaxProcNameLen = 255;   // full range of the one-byte length prefix
 var
-  NameLen    : Byte;
+  NameLen    : Integer;
   Name       : String;
+  Key        : String;
+  TwinKey    : String;
   Proc       : TRsmProc;
   Decoded    : NativeUInt;
   ExistingIdx: Integer;
+  NewIdx     : Integer;
+  PayloadOff : NativeInt;
+  IsReference: Boolean;
 begin
   Result := False;
   NameLen := ByteAt(P + 1);
-  if (NameLen < 1) or (NameLen > 64) then Exit;
-  if not ReadIdentifier(P + 1, Name) then Exit;
-  // Real proc declarations are preceded by a distinctive
-  // run-up (e.g. $FF $28 for the extended form, or just $28
-  // for the simple inline form). Detect the address payload
-  // by scanning the post-name window for a recognizable
-  // encoding pattern rather than assuming a fixed offset
-  // because large binaries emit a richer prefix (timestamp /
-  // type-ref / etc.) between name and address.
+  if NameLen < 1 then Exit;
+  PayloadOff := P + 2 + NameLen;
+  // Cheap structural gate first: it rejects the vast majority of the
+  // incidental $28 bytes before the per-byte identifier validation.
+  if not IsProcPayloadHeaderAt(PayloadOff) then Exit;
+  if not ReadIdentifier(P + 1, MaxProcNameLen, Name) then Exit;
+  // The address slot sits at a sub-form specific offset behind the
+  // header; large binaries emit a richer prefix (timestamp / type-ref)
+  // between name and address, see DecodeProcAddrPayload.
   Decoded := 0;
-  if P + 2 + Length(Name) + 4 < FSz then
-    Decoded := DecodeProcAddrPayload(P + 2 + Length(Name));
-  // First time we see this name: add a fresh entry.
-  // Already there: a later occurrence often carries the real
-  // address while the first was a forward declaration, so
-  // patch the existing entry when the new decode yields a
-  // non-zero result.
-  if not FProcByName.TryGetValue(LowerCase(Name), ExistingIdx) then
+  if PayloadOff + 4 < FSz then
+    Decoded := DecodeProcAddrPayload(PayloadOff);
+  // $00 / $80 header: external / cross reference, carries no address.
+  IsReference := (ByteAt(PayloadOff) and $7F) = 0;
+  Key := LowerCase(Name);
+  if not FProcByName.TryGetValue(Key, ExistingIdx) then
     ExistingIdx := -1;
   if ExistingIdx < 0 then
   begin
-    Proc := Default(TRsmProc);
-    Proc.Name := Name;
-    Proc.SegmentOffset := Decoded;
-    if Decoded > 0 then
-      Proc.Size := $1000
-    else
-      Proc.Size := 0;
-    // §4.18: bind the proc to its declaring source file via the live
-    // $70 source-file introducer cursor. Each unit's proc block is
-    // immediately preceded by exactly one $70 record naming the unit's
-    // own source file; the cursor freezes on it until the next unit's
-    // introducer. -1 here means the proc precedes any $70 (the early-
-    // stream import thunks).
-    Proc.StreamOffset := NativeUInt(P);
-    Proc.SourceFileIdx := FCurrentSourceFileIdx;
-    Proc.Locals := Collections.NewPlainList<TRsmLocal>;
-    FProcByName[LowerCase(Name)] := FProcs.Count;
+    NewIdx := AddProc(Name, P, Decoded, IsReference);
+    FProcByName[Key] := NewIdx;
     // Linker-emitted "@Name" aliases should be findable by
     // both the prefixed and the bare form, so register the
     // alias too when the stored name starts with "@".
     if (Length(Name) > 0) and (Name[1] = '@') then
-      FProcByName[LowerCase(Copy(Name, 2, MaxInt))] := FProcs.Count;
-    FProcs.Add(Proc);
-    FScanInProc := True;
-    FScanSeenLocalSinceProc := False;
-    FScanLocalIdx := 0;
-    FScanRegParam := 0;
+      FProcByName[LowerCase(Copy(Name, 2, MaxInt))] := NewIdx;
+    BeginProcScope(NewIdx);
   end
-  else if (FProcs[ExistingIdx].SegmentOffset = 0) and (Decoded > 0) then
+  else if IsReference or (Decoded = 0) then
+    // A further reference to a known routine (or an address-less
+    // definition form of a name that is already taken): its re-emitted
+    // parameter records describe no new proc. Parse and discard them
+    // rather than appending them to an unrelated open scope.
+    BeginProcScope(-1)
+  else if FProcs[ExistingIdx].ReferenceOnly then
   begin
+    // Definition of a routine known only from references so far. The
+    // definition re-emits the parameters and adds the body locals, so
+    // it replaces what the reference record contributed.
     Proc := FProcs[ExistingIdx];
     Proc.SegmentOffset := Decoded;
     Proc.Size := $1000;
+    Proc.ReferenceOnly := False;
+    Proc.Locals := Collections.NewPlainList<TRsmLocal>;
     // The definition record carries the authoritative declaring-unit
-    // cursor; prefer it over a forward declaration's (which may have
-    // preceded the unit's $70 introducer and so be -1).
+    // cursor; prefer it over a reference's (which may have preceded
+    // the unit's $70 introducer and so be -1).
     Proc.StreamOffset := NativeUInt(P);
     if FCurrentSourceFileIdx >= 0 then
       Proc.SourceFileIdx := FCurrentSourceFileIdx;
     FProcs[ExistingIdx] := Proc;
+    BeginProcScope(ExistingIdx);
+  end
+  else if FProcs[ExistingIdx].SegmentOffset = Decoded then
+    // The same definition seen again (not observed in any corpus).
+    BeginProcScope(-1)
+  else
+  begin
+    // Same name, different routine.
+    TwinKey := Key + '#' + IntToHex(UInt64(Decoded), 1);
+    if FProcTwinByKey.TryGetValue(TwinKey, NewIdx) then
+      BeginProcScope(-1)
+    else
+    begin
+      NewIdx := AddProc(Name, P, Decoded, False);
+      FProcTwinByKey[TwinKey] := NewIdx;
+      // An address-less definition form owns no code (e.g. a nested
+      // routine the linker dropped); let the name resolve to the
+      // routine that actually has an address.
+      if FProcs[ExistingIdx].SegmentOffset = 0 then
+        FProcByName[Key] := NewIdx;
+      BeginProcScope(NewIdx);
+    end;
   end;
-  P := P + 2 + Length(Name);
+  P := PayloadOff;
   Result := True;
 end;
 
@@ -895,7 +921,7 @@ begin
     else
       Loc.TypeIdx := DecodeTypeIdByStructuralLookahead(PayloadStart);
   end;
-  FProcs[FProcs.Count - 1].Locals.Add(Loc);
+  AddLocalToScope(Loc);
   Inc(FScanLocalIdx);
   FScanSeenLocalSinceProc := True;
   // Advance past the parameter's payload (3-byte prefix
@@ -949,7 +975,7 @@ begin
     else
       Loc.TypeIdx := DecodeTypeIdByStructuralLookahead(PayloadStart);
   end;
-  FProcs[FProcs.Count - 1].Locals.Add(Loc);
+  AddLocalToScope(Loc);
   Inc(FScanLocalIdx);
   FScanSeenLocalSinceProc := True;
   P := P + 2 + Length(Name);
@@ -1164,7 +1190,7 @@ begin
     end;
   end;
 
-  FProcs[FProcs.Count - 1].Locals.Add(Loc);
+  AddLocalToScope(Loc);
   Inc(FScanLocalIdx);
   FScanSeenLocalSinceProc := True;
   // Also publish the (name, RSM-type-id) pair into the
@@ -1310,35 +1336,81 @@ begin
 end;
 
 function TRsmScanner.HandleEnumConstantRecord(var P: NativeInt): Boolean;
-// Enum-constant record ($25). Works inside or outside a proc scope.
-// Two top-level forms (program-local and cross-unit); the cross-
-// unit form further splits into three body variants chosen by the
-// payload's typeId-hi byte and the LSB of the ordinal byte.
+// Constant record ($25). Works inside or outside a proc scope.
+// Two top-level forms: the true-constant form anchored on $0A $00 $00
+// (enum elements AND every other true constant -- integer, Boolean,
+// Char, Int64, floating point, set, string) and the cross-unit enum
+// form anchored on $8A $00 $00, which further splits into three body
+// variants chosen by the payload's typeId-hi byte and the LSB of the
+// ordinal byte.
+const
+  // Kind byte behind the type id of the $0A form (Format.md §4.6.1).
+  CONST_KIND_ORDINAL = $00;
+  CONST_KIND_FLOAT   = $06;
+  CONST_KIND_RAW     = $08;   // Int64 / set: raw bytes
+  CONST_KIND_STRING  = $0A;
+  // A string constant's blob is its 12-byte StrRec header plus the
+  // UTF-16 text; cap the declared size so a corrupt size cannot skip
+  // megabytes of stream.
+  MaxConstBlobSize   = $100000;
 var
   NameLen: Byte;
   Name   : String;
 begin
   Result := False;
   NameLen := ByteAt(P + 1);
-  // Program-local form (8-byte body).
+  // True-constant form:
+  //   $25 NL Name $0A $00 $00 <typeId: varint> <kind> ...
+  //     kind $00            : $00 <value: varint>       (ordinal)
+  //     kind $06 / $08 / $0A: <size: varint> <size bytes>
+  // The record must be consumed as a whole. Left to the single-byte
+  // fallback, its name and value bytes are tag-dispatched one by one --
+  // a 'c' in the name is $63 SCOPE_END and closed the proc scope, so
+  // every local declared after a proc-local constant was lost
+  // (issue #21), and a value byte of $28 posed as a PROC tag.
   if (NameLen >= 1) and (NameLen <= 64) and
      (P + 2 + Integer(NameLen) + 8 < FSz) and
      (ByteAt(P + 2 + NameLen)     = $0A) and
      (ByteAt(P + 2 + NameLen + 1) = $00) and
      (ByteAt(P + 2 + NameLen + 2) = $00) and
-     (ByteAt(P + 2 + NameLen + 4) = $2E) and
-     (ByteAt(P + 2 + NameLen + 5) = $00) and
-     (ByteAt(P + 2 + NameLen + 6) = $00) and
      ReadIdentifier(P + 1, Name) then
   begin
-    var EnumTypeId: UInt32 :=
-      UInt32(ByteAt(P + 2 + NameLen + 3)) or (UInt32($2E) shl 8);
-    // The ordinal is stored doubled (the LSB is reserved as a
-    // form discriminator the same way BPRel offsets reserve it).
-    var Ordinal: Integer := Integer(ByteAt(P + 2 + NameLen + 7)) shr 1;
-    FEnumDecoder.RecordProgramLocalConstant(EnumTypeId, Ordinal, Name);
-    P := P + 2 + Length(Name) + 8;
-    Exit(True);
+    var TypeOff : NativeInt := P + 2 + NameLen + 3;
+    var TypeRaw : Int64;
+    var TypeLen : Integer;
+    var Value   : Int64;
+    var ValueLen: Integer;
+    if RsmReadVarInt(FBuf, FSz, TypeOff, TypeRaw, TypeLen) and
+       (TypeOff + TypeLen + 2 < FSz) then
+    begin
+      var KindOff: NativeInt := TypeOff + TypeLen;
+      case ByteAt(KindOff) of
+        CONST_KIND_ORDINAL:
+          if (ByteAt(KindOff + 1) = $00) and
+             RsmReadVarInt(FBuf, FSz, KindOff + 2, Value, ValueLen) then
+          begin
+            // Enum element: the type id is a 2-byte id whose raw high
+            // byte is $2E (§6.48 -- an index-range coincidence, kept as
+            // the gate so that plain integer constants are not recorded
+            // as enum element names).
+            if (TypeLen = 2) and (ByteAt(TypeOff + 1) = $2E) and
+               (Value >= 0) and (Value <= High(Integer)) then
+              FEnumDecoder.RecordProgramLocalConstant(
+                UInt32(ByteAt(TypeOff)) or (UInt32($2E) shl 8),
+                Integer(Value), Name);
+            P := KindOff + 2 + ValueLen;
+            Exit(True);
+          end;
+        CONST_KIND_FLOAT, CONST_KIND_RAW, CONST_KIND_STRING:
+          if RsmReadVarInt(FBuf, FSz, KindOff + 1, Value, ValueLen) and
+             (Value >= 0) and (Value <= MaxConstBlobSize) and
+             (KindOff + 1 + ValueLen + Value <= FSz) then
+          begin
+            P := KindOff + 1 + ValueLen + NativeInt(Value);
+            Exit(True);
+          end;
+      end;
+    end;
   end;
   // Cross-unit form -- three body variants depending on whether
   // the enum's primary id is "real cross-unit" (a separately-
@@ -1988,6 +2060,7 @@ begin
   FScanSeenLocalSinceProc := False;
   FScanLocalIdx := 0;
   FScanRegParam := 0;
+  FScanProcIdx := -1;
   FCurrentSourceFileIdx := -1;
   P := 0;
   while P + 2 < FSz do

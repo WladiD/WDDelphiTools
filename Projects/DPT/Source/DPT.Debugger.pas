@@ -184,6 +184,7 @@ type
     FLastExceptionClassName  : String;
     FLastExceptionFirstChance: Boolean;
     FLastPauseWasException   : Boolean;
+    FLastPauseWasStep        : Boolean;
     FLastThreadHit           : THandle;
     FLastThreadId            : Cardinal;
     FLocalsReader            : TRsmReader;
@@ -217,10 +218,26 @@ type
     FProcessHandle           : THandle;
     FProcessId               : Cardinal;
     FReadyEvent              : TEvent;
+    /// Step-over call tracking (see HandleException): the stack pointer
+    /// right after the stepped-over CALL pushed its return address. The
+    /// return counts as "ours" only once SP has risen above it again, so
+    /// a deeper recursive activation returning through the same call
+    /// site does not end the step. 0 = no call is being stepped over.
+    FStepCallSp              : UIntPtr;
+    /// Return address of the stepped-over call when no hardware slot was
+    /// free for a return breakpoint and the callee is single-stepped
+    /// instead. 0 = not in that mode.
+    FStepCallRetAddr         : UIntPtr;
+    /// Instruction pointer / stack pointer before the instruction the
+    /// last single-step executed; lets the step handler recognise that
+    /// this instruction was a CALL.
+    FStepPrevIp              : UIntPtr;
+    FStepPrevSp              : UIntPtr;
     FStepReturnBP            : TBreakpoint;
     FStepStartDepth          : Integer;
     FStepStartLine           : Integer;
     FStepStartUnit           : String;
+    FStepThreadId            : Cardinal;
     FStepType                : TStepType;
     FTargetIs32Bit           : Boolean;
     FTargetPointerSize       : Integer;
@@ -228,6 +245,14 @@ type
     FThreadHandle            : THandle;
     FThreadId                : Cardinal;
     procedure ApplyBreakpointsToThread(AThreadHandle: THandle);
+    procedure BeginStep(AStepType: TStepType);
+    procedure CancelPendingStep;
+    function  HasFreeBreakpointSlot: Boolean;
+    function  IsCallInstructionAt(AAddress: UIntPtr): Boolean;
+    function  Win64LocalsAnchorOffset(ALocalSize: Integer): Integer;
+    function  TryFindRegParamSpillInX64Prologue(const ACode: TBytes;
+      ARegParamIdx: Byte; out ADispFromFramePtr: Integer;
+      out AStoreWidth: Integer): Boolean;
     /// Lazily reserves the target-side scratch page used by getter
     /// call-injection: byte 0 is an INT3 ($CC) return trampoline; offset
     /// 16 is the slot a managed-result getter writes its string pointer
@@ -529,6 +554,9 @@ type
     property  LastExceptionClassName: String read FLastExceptionClassName;
     property  LastExceptionFirstChance: Boolean read FLastExceptionFirstChance;
     property  LastPauseWasException: Boolean read FLastPauseWasException;
+    /// True when the most recent pause is a completed step_into / step_over
+    /// (as opposed to a breakpoint hit or an exception).
+    property  LastPauseWasStep: Boolean read FLastPauseWasStep;
     property  LastThreadHit: THandle read FLastThreadHit;
     property  LastThreadId: Cardinal read FLastThreadId;
     property  LocalsReader: TRsmReader read FLocalsReader;
@@ -932,41 +960,123 @@ end;
 
 procedure TDebugger.ResumeExecution;
 begin
+  // A plain continue abandons whatever step was pending -- including a
+  // return breakpoint left armed by a step-over whose callee never
+  // returned (it raised, or a user breakpoint / exception paused it).
+  CancelPendingStep;
+  FBreakpointHitEvent.ResetEvent;
+  FContinueEvent.SetEvent;
+end;
+
+/// <summary>
+///   Drops every trace of an unfinished step: the step mode, the
+///   temporary return breakpoint of a stepped-over call and the call
+///   tracking state. Safe to call when no step is pending.
+/// </summary>
+procedure TDebugger.CancelPendingStep;
+begin
   FStepType := stNone;
+  FStepCallRetAddr := 0;
+  FStepCallSp := 0;
+  FStepPrevIp := 0;
+  FStepPrevSp := 0;
+  if FStepReturnBP <> nil then
+  begin
+    FBreakpointLock.Enter;
+    try
+      FBreakpoints.Remove(FStepReturnBP);
+    finally
+      FBreakpointLock.Leave;
+    end;
+    FStepReturnBP := nil;
+  end;
+end;
+
+/// <summary>
+///   Common start of StepInto / StepOver: records where the step starts
+///   (source line, frame depth, instruction and stack pointer) and
+///   releases the paused debug thread, which arms the trap flag.
+/// </summary>
+procedure TDebugger.BeginStep(AStepType: TStepType);
+var
+  Regs : TRegisters;
+  Stack: TArray<TStackFrame>;
+begin
+  CancelPendingStep;
+  FStepType := AStepType;
+  FStepThreadId := FLastThreadId;
+  Regs := GetRegisters(FLastThreadHit);
+  FStepPrevIp := Regs.Eip;
+  FStepPrevSp := Regs.Esp;
+  Stack := GetStackTrace(FLastThreadHit);
+  if Length(Stack) > 0 then
+  begin
+    FStepStartUnit := Stack[0].UnitName;
+    FStepStartLine := Stack[0].LineNumber;
+    FStepStartDepth := Length(Stack);
+  end;
   FBreakpointHitEvent.ResetEvent;
   FContinueEvent.SetEvent;
 end;
 
 procedure TDebugger.StepInto;
-var
-  Stack: TArray<TStackFrame>;
 begin
-  FStepType := stInto;
-  Stack := GetStackTrace(FLastThreadHit);
-  if Length(Stack) > 0 then
-  begin
-    FStepStartUnit := Stack[0].UnitName;
-    FStepStartLine := Stack[0].LineNumber;
-    FStepStartDepth := Length(Stack);
-  end;
-  FBreakpointHitEvent.ResetEvent;
-  FContinueEvent.SetEvent;
+  BeginStep(stInto);
 end;
 
 procedure TDebugger.StepOver;
-var
-  Stack: TArray<TStackFrame>;
 begin
-  FStepType := stOver;
-  Stack := GetStackTrace(FLastThreadHit);
-  if Length(Stack) > 0 then
-  begin
-    FStepStartUnit := Stack[0].UnitName;
-    FStepStartLine := Stack[0].LineNumber;
-    FStepStartDepth := Length(Stack);
+  BeginStep(stOver);
+end;
+
+/// <summary>
+///   True when fewer than four address-bound breakpoints exist, i.e. a
+///   temporary return breakpoint would still get a debug register
+///   (ApplyBreakpointsToThread hands Dr0..Dr3 to the first four).
+/// </summary>
+function TDebugger.HasFreeBreakpointSlot: Boolean;
+var
+  Used: Integer;
+begin
+  Used := 0;
+  FBreakpointLock.Enter;
+  try
+    for var I: Integer := 0 to FBreakpoints.Count - 1 do
+      if Assigned(FBreakpoints[I].Address) then
+        Inc(Used);
+  finally
+    FBreakpointLock.Leave;
   end;
-  FBreakpointHitEvent.ResetEvent;
-  FContinueEvent.SetEvent;
+  Result := Used < 4;
+end;
+
+/// <summary>
+///   True when the instruction at AAddress in the target is a CALL:
+///   <c>E8</c> (rel32), <c>FF /2</c> / <c>FF /3</c> (indirect near / far)
+///   or, on x86 only, <c>9A</c> (direct far), behind any legacy prefixes
+///   and, on x64, a REX prefix. Hardware breakpoints leave the code bytes
+///   untouched, so the read sees the real instruction.
+/// </summary>
+function TDebugger.IsCallInstructionAt(AAddress: UIntPtr): Boolean;
+var
+  Code: TBytes;
+  I   : Integer;
+begin
+  Result := False;
+  if AAddress = 0 then Exit;
+  Code := ReadProcessMemory(Pointer(AAddress), 16);
+  I := 0;
+  while (I < Length(Code)) and
+        (Code[I] in [$26, $2E, $36, $3E, $64, $65, $66, $67, $F2, $F3]) do
+    Inc(I);
+  if (not FTargetIs32Bit) and (I < Length(Code)) and ((Code[I] and $F0) = $40) then
+    Inc(I);   // REX
+  if I >= Length(Code) then Exit;
+  case Code[I] of
+    $E8: Result := True;
+    $9A: Result := FTargetIs32Bit;
+    $FF: Result := (I + 1 < Length(Code)) and (((Code[I + 1] shr 3) and 7) in [2, 3]);
+  end;
 end;
 
 procedure TDebugger.WaitForReady(Timeout: Cardinal);
@@ -1310,6 +1420,163 @@ begin
   end;
 end;
 
+/// <summary>
+///   Distance from RBP to the anchor the .rsm frame offsets of a Win64
+///   routine are relative to, given the prologue's <c>sub rsp, N</c>.
+///   RBP is loaded after the allocation and is 16-byte aligned; the anchor
+///   is the highest 16-byte boundary inside the allocation. With an odd
+///   number of pushes (just <c>push rbp</c>) N is a multiple of 16 and the
+///   anchor is the top of the allocation. With an even number (a second
+///   callee-saved register) the compiler allocates 8 bytes more to keep
+///   the stack aligned, and that padding lies ABOVE the locals, so adding
+///   N itself read every local 8 bytes too high. Seen in the fixture as
+///   I21PlaceNextTo (<c>push rbp; push rbx; sub rsp,$48</c>, LI21Top at
+///   offset -4 stored to [rbp+$3C]) and EdgeCaseLocalsProcedure
+///   (<c>push rbp; push rdi; sub rsp,$88</c>, LocalBoolean at -57 stored
+///   to [rbp+$47]). All 2157 framed routines of the Win64 fixture have N
+///   mod 16 = 8 exactly when their push count is even.
+/// </summary>
+function TDebugger.Win64LocalsAnchorOffset(ALocalSize: Integer): Integer;
+begin
+  Result := ALocalSize and not 15;
+end;
+
+/// <summary>
+///   Finds the home slot of a register parameter by decoding a Win64
+///   prologue instruction by instruction:
+///   <c>push rbp; [push reg]...; sub rsp,N; mov rbp,rsp</c>, then the run
+///   of spill stores <c>mov [rbp+disp], reg</c> (and <c>movss / movsd</c>
+///   for floating-point parameters, which are skipped). ACode holds the
+///   routine's first bytes. The store's operand size is returned in
+///   AStoreWidth: 8 with REX.W, 2 with the <c>66</c> prefix, 1 for the
+///   byte opcode, else 4 -- an Integer parameter in RCX is spilled as
+///   <c>89 4D disp</c>, without any REX prefix. The walk ends at the first
+///   instruction that is not such a store, so nothing in the body can
+///   match.
+/// </summary>
+function TDebugger.TryFindRegParamSpillInX64Prologue(const ACode: TBytes;
+  ARegParamIdx: Byte; out ADispFromFramePtr: Integer;
+  out AStoreWidth: Integer): Boolean;
+var
+  Disp   : Integer;
+  HasOp66: Boolean;
+  Len    : Integer;
+  ModRM  : Byte;
+  P      : Integer;
+  Q      : Integer;
+  Reg    : Integer;
+  Rex    : Byte;
+  Wanted : Integer;
+begin
+  Result := False;
+  ADispFromFramePtr := 0;
+  AStoreWidth := 4;
+  case ARegParamIdx of
+    0: Wanted := 1;   // RCX
+    1: Wanted := 2;   // RDX
+    2: Wanted := 8;   // R8
+    3: Wanted := 9;   // R9
+  else
+    Exit;
+  end;
+  Len := Length(ACode);
+
+  // Register pushes.
+  P := 0;
+  while P + 1 < Len do
+    if ACode[P] in [$50..$57] then
+      Inc(P)
+    else if (ACode[P] = $41) and (ACode[P + 1] in [$50..$57]) then
+      Inc(P, 2)
+    else
+      Break;
+  // sub rsp, imm8 / imm32
+  if (P + 3 < Len) and (ACode[P] = $48) and (ACode[P + 1] = $83) and (ACode[P + 2] = $EC) then
+    Inc(P, 4)
+  else if (P + 6 < Len) and (ACode[P] = $48) and (ACode[P + 1] = $81) and (ACode[P + 2] = $EC) then
+    Inc(P, 7);
+  // mov rbp, rsp -- without it the stores are not RBP-relative.
+  if (P + 2 < Len) and (ACode[P] = $48) and
+     (((ACode[P + 1] = $8B) and (ACode[P + 2] = $EC)) or
+      ((ACode[P + 1] = $89) and (ACode[P + 2] = $E5))) then
+    Inc(P, 3)
+  else
+    Exit;
+
+  while P + 3 < Len do
+  begin
+    Q := P;
+    HasOp66 := False;
+    Rex := 0;
+    if ACode[Q] in [$F2, $F3] then
+    begin
+      // movsd / movss [rbp+disp], xmmN:  F2|F3 [REX] 0F 11 /r
+      Inc(Q);
+      if (ACode[Q] and $F0) = $40 then
+        Inc(Q);
+      if (Q + 2 >= Len) or (ACode[Q] <> $0F) or (ACode[Q + 1] <> $11) then
+        Exit;
+      Inc(Q, 2);
+      ModRM := ACode[Q];
+      if (ModRM and $07) <> 5 then Exit;
+      case ModRM shr 6 of
+        1: P := Q + 2;
+        2: P := Q + 5;
+      else
+        Exit;
+      end;
+      Continue;
+    end;
+    if ACode[Q] = $66 then
+    begin
+      HasOp66 := True;
+      Inc(Q);
+    end;
+    if (ACode[Q] and $F0) = $40 then
+    begin
+      Rex := ACode[Q];
+      Inc(Q);
+    end;
+    if (Q + 2 >= Len) or not (ACode[Q] in [$88, $89]) then
+      Exit;
+    ModRM := ACode[Q + 1];
+    // Base must be RBP: rm = 101 without REX.B, mod = disp8 / disp32.
+    if ((ModRM and $07) <> 5) or ((Rex and $01) <> 0) then
+      Exit;
+    case ModRM shr 6 of
+      1:
+        begin
+          Disp := ShortInt(ACode[Q + 2]);
+          P := Q + 3;
+        end;
+      2:
+        begin
+          if Q + 5 >= Len then Exit;
+          Disp := PInteger(@ACode[Q + 2])^;
+          P := Q + 6;
+        end;
+    else
+      Exit;
+    end;
+    Reg := (ModRM shr 3) and $07;
+    if (Rex and $04) <> 0 then
+      Inc(Reg, 8);
+    if Reg = Wanted then
+    begin
+      ADispFromFramePtr := Disp;
+      if ACode[Q] = $88 then
+        AStoreWidth := 1
+      else if (Rex and $08) <> 0 then
+        AStoreWidth := 8
+      else if HasOp66 then
+        AStoreWidth := 2
+      else
+        AStoreWidth := 4;
+      Exit(True);
+    end;
+  end;
+end;
+
 function TDebugger.TryFindRegParamSpillDisp(AProcStart: Pointer;
   ARegParamIdx: Byte; out ADispFromFramePtr: Integer;
   out AStoreWidth: Integer): Boolean;
@@ -1364,6 +1631,14 @@ begin
   Buf := ReadProcessMemory(AProcStart, ScanWindow);
   if Length(Buf) < 4 then
     Exit;
+
+  // x64: read the spill block as instructions first. It finds the stores
+  // the byte scan below cannot express -- a 32-bit or narrower parameter
+  // is spilled WITHOUT the REX.W prefix (mov [rbp+40h],ecx = 89 4D 40) --
+  // and cannot take the tail of another instruction for a store.
+  if (not FTargetIs32Bit) and
+     TryFindRegParamSpillInX64Prologue(Buf, ARegParamIdx, ADispFromFramePtr, AStoreWidth) then
+    Exit(True);
 
   // Take the FIRST matching store: the prologue spill precedes any body
   // reload (which uses the MOV-load opcode $8B, not $89) and any later
@@ -1568,6 +1843,7 @@ var
   IdxOffset  : Integer;
   P          : Integer;
   ProcStartVA: UInt64;
+  Pushes     : Integer;
   RelativeVA : UInt64;
   ReturnAddr : UIntPtr;
 begin
@@ -1605,19 +1881,44 @@ begin
 
     if (not FTargetIs32Bit) and Assigned(FMapScanner) and (Frame.ProcedureName <> '') then
     begin
-      // x64: Delphi prologue is push rbp; sub rsp, N; mov rbp, rsp
-      // So saved RBP is at [RBP + N] and return address at [RBP + N + 8]
+      // x64: Delphi prologue is
+      //   push rbp; [push <callee-saved reg>]...; sub rsp, N; mov rbp, rsp
+      // so with K pushes the saved RBP is at [RBP + N + 8*(K-1)] and the
+      // return address right above it. Counting only "push rbp" walked
+      // into the locals of every routine that saves a second register
+      // (about half of all framed routines) and ended the trace -- or
+      // continued it with garbage -- one frame in.
       ProcStartVA := RelativeVA - UInt64(IdxOffset);
       FrameSize := 0;
-      Buf := ReadProcessMemory(Pointer(FBaseAddress + $1000 + ProcStartVA), 16);
+      Buf := ReadProcessMemory(Pointer(FBaseAddress + $1000 + ProcStartVA), 32);
       if Length(Buf) >= 5 then
       begin
         P := 0;
-        if Buf[P] = $55 then Inc(P); // push rbp
+        Pushes := 0;
+        if Buf[P] = $55 then // push rbp
+        begin
+          Inc(P);
+          Inc(Pushes);
+          while P + 1 < Length(Buf) do
+            if Buf[P] in [$50..$57] then
+            begin
+              Inc(P);
+              Inc(Pushes);
+            end
+            else if (Buf[P] = $41) and (Buf[P + 1] in [$50..$57]) then
+            begin
+              Inc(P, 2);
+              Inc(Pushes);
+            end
+            else
+              Break;
+        end;
         if (P + 3 < Length(Buf)) and (Buf[P] = $48) and (Buf[P+1] = $83) and (Buf[P+2] = $EC) then
           FrameSize := Buf[P+3]
         else if (P + 6 < Length(Buf)) and (Buf[P] = $48) and (Buf[P+1] = $81) and (Buf[P+2] = $EC) then
           FrameSize := PLongWord(@Buf[P+3])^;
+        if Pushes > 1 then
+          Inc(FrameSize, (Pushes - 1) * 8);
       end;
       ReturnAddr := ReadTargetPointer(PByte(FramePtr) + FrameSize + 8);
       FramePtr := ReadTargetPointer(PByte(FramePtr) + FrameSize);
@@ -1697,18 +1998,17 @@ begin
 end;
 
 procedure TDebugger.PatchRsmProcAddressesFromMap;
-// Both Win32 and Win64 proc-address forms are now decoded in
-// TRsmReader.LoadFromBytes, so under normal conditions every
-// proc lands with a non-zero SegmentOffset. This routine remains as
-// a defensive backstop: if the reader fails to recognize a proc's
-// address bytes (e.g. when an unknown encoding variant is encountered
-// or the code section exceeds the 2MB range the Win64 decoder
-// currently covers), the proc would land at SegmentOffset = 0 and be
-// invisible to FindProcContaining. The .map file lists every proc by
-// name in the same segment-relative coordinates SegmentOffset uses,
-// so we cross-reference: for each RSM proc with a missing offset,
-// copy the .map's value into it. After patching, recompute proc
-// Sizes by gap so FindProcContaining ranges become correct again.
+// The scanner decodes the address slot of every proc record that has
+// one (Format.md §4.1), so a proc normally arrives with a non-zero
+// SegmentOffset. This routine is the backstop for the entries that do
+// not: records whose slot is empty (the Win64 forms of Format.md
+// §6.51) and names known only from reference records. Such a proc
+// sits at SegmentOffset = 0 and is invisible to FindProcContaining.
+// The .map file lists every proc by name in the same segment-relative
+// coordinates SegmentOffset uses, so we cross-reference: for each RSM
+// proc with a missing offset, copy the .map's value into it. After
+// patching, recompute proc Sizes by gap so FindProcContaining ranges
+// become correct again.
 var
   I       : Integer;
   P       : TRsmProc;
@@ -1722,6 +2022,12 @@ begin
     P := FLocalsReader.Procs[I];
     if P.SegmentOffset <> 0 then Continue;
     if P.Name = '' then Continue;
+    // Only the name's index owner may borrow the .map address. An
+    // address-less entry whose name now resolves to another routine (a
+    // same-named twin that has code, Format.md §4.1) owns no code of its
+    // own; giving it the twin's address would shadow the twin in
+    // FindProcContaining and hand out the wrong locals.
+    if FLocalsReader.FindProcByName(P.Name) <> I then Continue;
     VA := FMapScanner.VAFromSimpleName(P.Name);
     if VA = 0 then Continue;
     P.SegmentOffset := NativeUInt(VA);
@@ -1807,11 +2113,14 @@ function TDebugger.MapCorrectedProcIdx(ASegmentOffset: NativeUInt;
   end;
 
 var
-  MapName  : String;
-  S        : String;
-  P        : Integer;
-  Guard    : Integer;
-  MapOffset: Integer;
+  MapName    : String;
+  S          : String;
+  P          : Integer;
+  Guard      : Integer;
+  MapOffset  : Integer;
+  MapStart   : NativeUInt;
+  HasMapStart: Boolean;
+  TwinIdx    : Integer;
 begin
   Result := AFindContainingIdx;
   // Default proc-start = the .rsm SegmentOffset (correct on good binaries).
@@ -1828,12 +2137,34 @@ begin
   // code-offset space) is ASegmentOffset - MapOffset.
   MapName := FMapScanner.ProcNameFromAddr(ASegmentOffset, MapOffset);
   if MapName = '' then Exit;
+  HasMapStart := (MapOffset >= 0) and (NativeUInt(MapOffset) <= ASegmentOffset);
+  if HasMapStart then
+    MapStart := ASegmentOffset - NativeUInt(MapOffset)
+  else
+    MapStart := 0;
   // Keep FindProcContaining when it already agrees with the .map -- on
   // binaries whose proc-address decode is correct the two coincide, so this
-  // is a no-op there (no overload/ambiguity risk introduced).
+  // is a no-op there.
   if (AFindContainingIdx >= 0) and
      SuffixMatch(MapName, FLocalsReader.Procs[AFindContainingIdx].Name) then
+  begin
+    // One name can belong to several routines (overloads, same-named
+    // nested routines). FindProcContaining works on estimated sizes, so it
+    // may have picked a same-named neighbour: prefer the routine that
+    // starts exactly where the .map says this one starts.
+    if HasMapStart and
+       (FLocalsReader.Procs[AFindContainingIdx].SegmentOffset <> MapStart) then
+    begin
+      TwinIdx := FLocalsReader.FindProcByNameAt(
+        FLocalsReader.Procs[AFindContainingIdx].Name, MapStart);
+      if TwinIdx >= 0 then
+      begin
+        AProcStartSegmentOffset := MapStart;
+        Exit(TwinIdx);
+      end;
+    end;
     Exit;
+  end;
   // Disagreement (or no containing proc): trust the .map. Bridge its
   // Unit.Class.Method name to the .rsm's Class.Method by stripping leading
   // dotted segments until a proc resolves by name (longest suffix first, so
@@ -1846,13 +2177,35 @@ begin
     var Idx: Integer := FLocalsReader.FindProcByName(S);
     if Idx >= 0 then
     begin
-      if (MapOffset >= 0) and (NativeUInt(MapOffset) <= ASegmentOffset) then
-        AProcStartSegmentOffset := ASegmentOffset - NativeUInt(MapOffset);
+      if HasMapStart then
+      begin
+        AProcStartSegmentOffset := MapStart;
+        // Same-named routines: take the one that starts at the .map start.
+        TwinIdx := FLocalsReader.FindProcByNameAt(S, MapStart);
+        if TwinIdx >= 0 then
+          Idx := TwinIdx;
+      end;
       Exit(Idx);
     end;
     P := Pos('.', S);
     if P <= 0 then Break;
     S := Copy(S, P + 1, Length(S));
+  end;
+  // The .rsm has no proc under the .map's name. If the proc found by
+  // address also starts somewhere else than the routine the .map places
+  // at this PC, it is a DIFFERENT routine whose estimated size merely
+  // reaches across the unrecorded one (RecomputeProcSizes fills the gap to
+  // the next recorded start). Its locals are not this frame's: report "no
+  // proc" instead of presenting a neighbour's variables as the current
+  // ones (issue #21: get_locals showed the preceding nested routine's
+  // locals). A proc that starts exactly at the .map start is the same
+  // routine under a spelling the bridge cannot match (e.g. a generic
+  // instantiation) and is kept.
+  if HasMapStart and (AFindContainingIdx >= 0) and
+     (FLocalsReader.Procs[AFindContainingIdx].SegmentOffset <> MapStart) then
+  begin
+    AProcStartSegmentOffset := MapStart;
+    Result := -1;
   end;
 end;
 
@@ -1924,7 +2277,7 @@ begin
   begin
     FrameInfo := GetStackFrameInfo(AThreadHandle);
     if FrameInfo.LocalSize > 0 then
-      BaseAddr := BaseAddr + FrameInfo.LocalSize;
+      BaseAddr := BaseAddr + Win64LocalsAnchorOffset(FrameInfo.LocalSize);
   end
   else if not ProcUsesEbpFrame(Pointer(NativeUInt(FBaseAddress) +
             CodeSectionRVA + ProcStartOff)) then  // §6.39: .map-corrected proc start
@@ -1999,9 +2352,9 @@ begin
   // On x64 Delphi the prologue is
   //   push rbp; sub rsp, N; mov rbp, rsp
   // so RBP points to the BOTTOM of the local area while TD32 still
-  // emits BPREL offsets relative to the LOGICAL frame top (the slot
-  // above saved RBP). To recover that anchor on x64 we add the prologue's
-  // LocalSize to RBP, mirroring what the IDE debugger does.
+  // emits BPREL offsets relative to the LOGICAL frame top. To recover
+  // that anchor on x64 we add the prologue's allocation to RBP, less the
+  // alignment padding it may contain (Win64LocalsAnchorOffset).
   Proc := FLocalsReader.Procs[ProcIdx];
   // §6.39: ProcStartOff is the .map-corrected proc start (the .rsm
   // Proc.SegmentOffset can be the mis-decoded address); the prologue reads
@@ -2014,7 +2367,7 @@ begin
   begin
     FrameInfo := GetStackFrameInfo(AThreadHandle);
     if FrameInfo.LocalSize > 0 then
-      BaseAddr := BaseAddr + FrameInfo.LocalSize;
+      BaseAddr := BaseAddr + Win64LocalsAnchorOffset(FrameInfo.LocalSize);
   end
   else if not ProcUsesEbpFrame(ProcStart) then
   begin
@@ -2043,16 +2396,19 @@ begin
       begin
         Loc.BpOffset := SpillDisp;
         SlotAddr := UIntPtr(NativeInt(Regs.Ebp) + SpillDisp);
-        if (SpillWidth = 1) or (SpillWidth = 2) then
+        if (SpillWidth = 1) or (SpillWidth = 2) or
+           ((SpillWidth = 4) and not FTargetIs32Bit) then
         begin
           // §6.35: a sub-4-byte (Byte/Word) register param is spilled with
           // a narrow store -- read only that width and zero-extend, so the
           // neighbouring frame bytes don't leak into the high part of an
-          // int read. (Wider/x64 spills keep the full 8-byte read.)
+          // int read. The same holds for a 4-byte store into the 8-byte
+          // home slot of a Win64 parameter. (x86 dword and x64 qword
+          // spills keep the full 8-byte read.)
           SetLength(RegBytes, ReadSize);
           FillChar(RegBytes[0], ReadSize, 0);
           var NarrowBytes := ReadProcessMemory(Pointer(SlotAddr), SpillWidth);
-          // SpillWidth is 1 or 2 here, always < ReadSize, so the copy fits.
+          // SpillWidth is 1, 2 or 4 here, always < ReadSize, so the copy fits.
           if Length(NarrowBytes) > 0 then
             Move(NarrowBytes[0], RegBytes[0], Length(NarrowBytes));
           Loc.RawBytes := RegBytes;
@@ -2164,6 +2520,17 @@ begin
   end;
 end;
 
+/// <summary>
+///   Arms debug register ASlot as an execute breakpoint at AAddress.
+///   Dr7 bits 8 and 9 stay clear on purpose. The CPU ignores them as
+///   LE / GE, but Windows reads them from a thread context as "last branch
+///   record" and "branch trap flag": with bit 9 set the trap flag fires
+///   only after TAKEN BRANCHES instead of after every instruction -- and
+///   only where the CPU or hypervisor offers that, so the granularity of
+///   a step depended on the machine. Stepping needs the single
+///   instruction: the step handler recognises a CALL by the instruction
+///   that just ran (issue #21).
+/// </summary>
 procedure TDebugger.SetHardwareBreakpointInContext(var AContext: TContext;
   {$IFDEF CPUX64}var AWow64Context: TWow64Context;{$ENDIF} AAddress: Pointer; ASlot: Integer);
 begin
@@ -2179,7 +2546,6 @@ begin
     end;
     AWow64Context.Dr7 := AWow64Context.Dr7 or Cardinal(1 shl (ASlot * 2));
     AWow64Context.Dr7 := AWow64Context.Dr7 and not Cardinal($F shl (16 + ASlot * 4));
-    AWow64Context.Dr7 := AWow64Context.Dr7 or $300;
     Exit;
   end;
   {$ENDIF}
@@ -2192,7 +2558,6 @@ begin
   end;
   AContext.Dr7 := AContext.Dr7 or (1 shl (ASlot * 2));
   AContext.Dr7 := AContext.Dr7 and not ($F shl (16 + ASlot * 4));
-  AContext.Dr7 := AContext.Dr7 or $300;
 end;
 
 procedure TDebugger.ApplyBreakpointsToThread(AThreadHandle: THandle);
@@ -2206,12 +2571,13 @@ begin
   if not GetTargetContext(AThreadHandle, CONTEXT_FULL or CONTEXT_DEBUG_REGISTERS, Context{$IFDEF CPUX64}, Wow64Context{$ENDIF}) then
     Exit;
 
+  // L0..G3, plus bits 8 / 9 (branch trap, see SetHardwareBreakpointInContext).
   {$IFDEF CPUX64}
   if FTargetIs32Bit then
-    Wow64Context.Dr7 := Wow64Context.Dr7 and not Cardinal($FF)
+    Wow64Context.Dr7 := Wow64Context.Dr7 and not Cardinal($3FF)
   else
   {$ENDIF}
-    Context.Dr7 := Context.Dr7 and not $FF;
+    Context.Dr7 := Context.Dr7 and not $3FF;
 
   FBreakpointLock.Enter;
   try
@@ -2756,6 +3122,11 @@ procedure TDebugger.HandleException(const ADebugEvent: TDebugEvent; var AContinu
     if FTargetIs32Bit then Result := AWow64Context.Esp
     else Result := AContext.Rsp;
   end;
+  function CtxGetIp(const AContext: TContext; const AWow64Context: TWow64Context): UIntPtr;
+  begin
+    if FTargetIs32Bit then Result := AWow64Context.Eip
+    else Result := AContext.Rip;
+  end;
   {$ELSE}
   procedure CtxSetEFlags(var AContext: TContext; AValue: Cardinal);
   begin
@@ -2776,6 +3147,10 @@ procedure TDebugger.HandleException(const ADebugEvent: TDebugEvent; var AContinu
   function CtxGetSp(const AContext: TContext): UIntPtr;
   begin
     Result := AContext.Esp;
+  end;
+  function CtxGetIp(const AContext: TContext): UIntPtr;
+  begin
+    Result := AContext.Eip;
   end;
   {$ENDIF}
 
@@ -2824,8 +3199,35 @@ begin
 
         if (BP <> nil) and (BP = FStepReturnBP) then
         begin
-          FBreakpoints.Remove(FStepReturnBP);
+          if (FStepCallSp <> 0) and
+             ((ADebugEvent.dwThreadId <> FStepThreadId) or
+              (CtxGetSp(Context{$IFDEF CPUX64}, Wow64Context{$ENDIF}) <= FStepCallSp)) then
+          begin
+            // Not the return the step-over waits for: another thread ran
+            // through the return address, or a deeper recursive
+            // activation returned through the same call site (its stack
+            // pointer is still below the stepped-over call's). Keep the
+            // breakpoint armed and run on.
+            EF := CtxGetEFlags(Context{$IFDEF CPUX64}, Wow64Context{$ENDIF});
+            EF := (EF or $10000) and not $100; // RF, no TF
+            CtxSetEFlags(Context, {$IFDEF CPUX64}Wow64Context,{$ENDIF} EF);
+            CtxClearDr6Bits(Context{$IFDEF CPUX64}, Wow64Context{$ENDIF});
+            SetTargetContext(CurrentThread, Context{$IFDEF CPUX64}, Wow64Context{$ENDIF});
+            AContinueStatus := DBG_CONTINUE;
+            Exit;
+          end;
+
+          FBreakpointLock.Enter;
+          try
+            FBreakpoints.Remove(FStepReturnBP);
+          finally
+            FBreakpointLock.Leave;
+          end;
           FStepReturnBP := nil;
+          FStepCallSp := 0;
+          // Single-stepping resumes from the return address.
+          FStepPrevIp := CtxGetIp(Context{$IFDEF CPUX64}, Wow64Context{$ENDIF});
+          FStepPrevSp := CtxGetSp(Context{$IFDEF CPUX64}, Wow64Context{$ENDIF});
 
           var Stack := GetStackTrace(CurrentThread);
           var CurLine := 0;
@@ -2846,6 +3248,7 @@ begin
               FLastThreadHit := CurrentThread;
               FLastThreadId := ADebugEvent.dwThreadId;
               FLastPauseWasException := False;
+              FLastPauseWasStep := True;
               FBreakpointHitEvent.SetEvent;
               if Assigned(FOnStepped) then FOnStepped(Self, FLastBreakpointHit);
               FContinueEvent.ResetEvent;
@@ -2880,10 +3283,16 @@ begin
         end
         else if BP <> nil then
         begin
+          // A user breakpoint ends a pending step (e.g. it sits inside
+          // the routine being stepped over): drop the step state so the
+          // armed return breakpoint cannot surface later as a phantom
+          // step stop.
+          CancelPendingStep;
           FLastBreakpointHit := BP;
           FLastThreadHit := CurrentThread;
           FLastThreadId := ADebugEvent.dwThreadId;
           FLastPauseWasException := False;
+          FLastPauseWasStep := False;
           FBreakpointHitEvent.SetEvent;
           if Assigned(FOnBreakpoint) then
             FOnBreakpoint(Self, BP);
@@ -2919,6 +3328,72 @@ begin
         end
         else if FStepType <> stNone then
         begin
+          var CurIp := CtxGetIp(Context{$IFDEF CPUX64}, Wow64Context{$ENDIF});
+          var CurSp := CtxGetSp(Context{$IFDEF CPUX64}, Wow64Context{$ENDIF});
+
+          // Step-over must run a called routine to its return (issue #21).
+          // The frame-depth test further down cannot see a call at its
+          // first instruction: the callee has not pushed its frame yet,
+          // so the EBP chain is exactly as deep as in the caller, and the
+          // callee's first source line used to be reported as the next
+          // statement. Recognise the call itself instead -- the
+          // instruction just executed was a CALL and it pushed exactly
+          // one return address -- and resume at that return address.
+          if FStepCallRetAddr <> 0 then
+          begin
+            // No debug register was free for a return breakpoint: the
+            // callee is single-stepped until control is back at the
+            // return address with the call's stack slot popped.
+            if (CurIp = FStepCallRetAddr) and (CurSp > FStepCallSp) then
+            begin
+              FStepCallRetAddr := 0;
+              FStepCallSp := 0;
+            end
+            else
+            begin
+              EF := CtxGetEFlags(Context{$IFDEF CPUX64}, Wow64Context{$ENDIF});
+              CtxSetEFlags(Context, {$IFDEF CPUX64}Wow64Context,{$ENDIF} EF or $100);
+              SetTargetContext(CurrentThread, Context{$IFDEF CPUX64}, Wow64Context{$ENDIF});
+              AContinueStatus := DBG_CONTINUE;
+              Exit;
+            end;
+          end
+          else if (FStepType = stOver) and (FStepPrevIp <> 0) and
+                  (CurSp + UIntPtr(FTargetPointerSize) = FStepPrevSp) and
+                  IsCallInstructionAt(FStepPrevIp) then
+          begin
+            var CallRet := ReadTargetPointer(Pointer(CurSp));
+            // CallRet = CurIp is the "call $+5" get-PC idiom, not a call
+            // into a routine.
+            if (CallRet <> 0) and (CallRet <> CurIp) then
+            begin
+              FStepCallSp := CurSp;
+              EF := CtxGetEFlags(Context{$IFDEF CPUX64}, Wow64Context{$ENDIF});
+              if HasFreeBreakpointSlot then
+              begin
+                FStepReturnBP := TBreakpoint.Create('', 0, Pointer(CallRet));
+                FBreakpointLock.Enter;
+                try
+                  FBreakpoints.Add(FStepReturnBP);
+                finally
+                  FBreakpointLock.Leave;
+                end;
+                EF := EF and not $100;   // run freely up to the return
+              end
+              else
+              begin
+                FStepCallRetAddr := CallRet;
+                EF := EF or $100;        // single-step through the callee
+              end;
+              CtxSetEFlags(Context, {$IFDEF CPUX64}Wow64Context,{$ENDIF} EF);
+              SetTargetContext(CurrentThread, Context{$IFDEF CPUX64}, Wow64Context{$ENDIF});
+              AContinueStatus := DBG_CONTINUE;
+              Exit;
+            end;
+          end;
+          FStepPrevIp := CurIp;
+          FStepPrevSp := CurSp;
+
           var Stack := GetStackTrace(CurrentThread);
           var StopStepping := False;
 
@@ -2945,8 +3420,17 @@ begin
               var RetAddr := ReadTargetPointer(Pointer(Sp));
               if RetAddr <> 0 then
               begin
+                // No stack-pointer ownership test for this legacy path
+                // (FStepCallSp = 0): it also runs when the location is
+                // not a routine entry.
+                FStepCallSp := 0;
                 FStepReturnBP := TBreakpoint.Create('', 0, Pointer(RetAddr));
-                FBreakpoints.Add(FStepReturnBP);
+                FBreakpointLock.Enter;
+                try
+                  FBreakpoints.Add(FStepReturnBP);
+                finally
+                  FBreakpointLock.Leave;
+                end;
                 EF := CtxGetEFlags(Context{$IFDEF CPUX64}, Wow64Context{$ENDIF});
                 CtxSetEFlags(Context, {$IFDEF CPUX64}Wow64Context,{$ENDIF} EF and not $100);
                 SetTargetContext(CurrentThread, Context{$IFDEF CPUX64}, Wow64Context{$ENDIF});
@@ -2977,6 +3461,7 @@ begin
             FLastThreadHit := CurrentThread;
             FLastThreadId := ADebugEvent.dwThreadId;
             FLastPauseWasException := False;
+            FLastPauseWasStep := True;
             FBreakpointHitEvent.SetEvent;
             if Assigned(FOnStepped) then
               FOnStepped(Self, FLastBreakpointHit);
@@ -3038,6 +3523,7 @@ begin
     FLastExceptionFirstChance := LFirstChance;
     FLastExceptionClassName := ExClass;
     FLastPauseWasException := True;
+    FLastPauseWasStep := False;
     CurrentThread := OpenThread(THREAD_GET_CONTEXT or THREAD_SET_CONTEXT, False, ADebugEvent.dwThreadId);
     if CurrentThread <> 0 then
     begin

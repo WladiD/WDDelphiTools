@@ -13,6 +13,7 @@ uses
   DUnitX.TestFramework,
 
   Test.DPT.Debugger,
+  Test.DPT.Issue21,
   Test.DPT.MapFileParser,
   Test.DPT.McpFixture,
   Test.DPT.MCP.Server,

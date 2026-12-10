@@ -913,7 +913,7 @@ begin
 
   var ToolGetState := TJSONObject.Create;
   ToolGetState.AddPair('name', 'get_state');
-  ToolGetState.AddPair('description', 'Returns the current debugger state instantly as a JSON object with "state" ("no_session", "paused", "running", "exited", "building", "build_failed") and, when paused, "unit"/"line"/"procedure" for the current source location plus "paused_reason" ("breakpoint" or "exception"). When paused_reason is "exception" it also includes "exception_code" (hex), "first_chance" (bool) and, for Delphi exceptions, "exception_class" - so you can tell an ignorable Delphi exception (use ignore_exception) from an unavoidable native one like code C0000005 (use set_break_on_native_first_chance / ignore_exception_code). When "building" it includes "build_elapsed_ms"; when "build_failed" it includes "build_log" (tail of the compiler output). Use wait_until_paused instead if you intend to poll after an execution movement command or while a build is in progress. Can be called at any time.');
+  ToolGetState.AddPair('description', 'Returns the current debugger state instantly as a JSON object with "state" ("no_session", "paused", "running", "exited", "building", "build_failed") and, when paused, "unit"/"line"/"procedure" for the current source location plus "paused_reason" ("breakpoint", "step" - a completed step_into / step_over - or "exception"). When paused_reason is "exception" it also includes "exception_code" (hex), "first_chance" (bool) and, for Delphi exceptions, "exception_class" - so you can tell an ignorable Delphi exception (use ignore_exception) from an unavoidable native one like code C0000005 (use set_break_on_native_first_chance / ignore_exception_code). When "building" it includes "build_elapsed_ms"; when "build_failed" it includes "build_log" (tail of the compiler output). Use wait_until_paused instead if you intend to poll after an execution movement command or while a build is in progress. Can be called at any time.');
   ToolGetState.AddPair('inputSchema', TJSONObject.Create.AddPair('type', 'object').AddPair('properties', TJSONObject.Create));
   ToolsArr.Add(ToolGetState);
 
@@ -1432,9 +1432,20 @@ end;
 //                             option "Place debug information in separate TDS
 //                             file"; it yields -VT (not the embedded -V), so
 //                             the EXE stays lean and the .tds carries TD32.
+//   DCC_ForceExecute=true  -> the Delphi targets write the unit / include /
+//                             resource / object search paths to a
+//                             <project>.cmds response file next to the EXE
+//                             instead of onto the dcc command line. Without it
+//                             a project with many search paths exceeds the
+//                             32,000-character command-line limit and msbuild
+//                             aborts with MSB6003 before the compiler starts
+//                             (issue #21). The IDE builds the same way, so
+//                             this only matters for the msbuild route taken
+//                             here.
 function TMcpServer.ForcedDebugBuildArgs: String;
 begin
-  Result := '/p:DCC_MapFile=3 /p:DCC_RemoteDebug=true /p:DCC_DebugInfoInTds=true';
+  Result := '/p:DCC_MapFile=3 /p:DCC_RemoteDebug=true /p:DCC_DebugInfoInTds=true' +
+    ' /p:DCC_ForceExecute=true';
 end;
 
 // Decide whether an incremental (--OnlyIfChanged) build is unsafe and a full
@@ -1892,6 +1903,8 @@ begin
         if FDebugger.LastExceptionClassName <> '' then
           StateObj.AddPair('exception_class', FDebugger.LastExceptionClassName);
       end
+      else if FDebugger.LastPauseWasStep then
+        StateObj.AddPair('paused_reason', 'step')
       else
         StateObj.AddPair('paused_reason', 'breakpoint');
 
@@ -2456,8 +2469,11 @@ begin
   if ProcName = '' then
     Exit(MakeErrorResult(
       'Current PC is not inside any procedure covered by the .rsm sidecar ' +
-      '(typical inside RTL or import thunks). Step or continue until a ' +
-      'breakpoint inside debugged user code, then call get_locals again.'));
+      '(typical inside RTL or import thunks; also reported when the .rsm ' +
+      'carries no usable record for the routine the .map places at this ' +
+      'address, rather than showing a neighbouring routine''s variables). ' +
+      'Step or continue until a breakpoint inside debugged user code, then ' +
+      'call get_locals again.'));
 
   Locals := FDebugger.GetLocals(FDebugger.LastThreadHit);
   if Length(Locals) = 0 then
