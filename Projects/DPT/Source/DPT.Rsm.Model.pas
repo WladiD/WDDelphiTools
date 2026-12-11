@@ -48,8 +48,38 @@ type
   ///   entry in one without, and the <c>push rbp</c> slot on Win64. That is
   ///   not always the anchor of the routine's own locals (lkBpRel), which
   ///   is why the kind is kept apart (DPT.Rsm.Format.md §4.3).
+  ///
+  ///   <c>lkNoLocation</c> is a local whose record declares no storage
+  ///   (neither <c>TRsmLocalForm.IN_REGISTER</c> nor
+  ///   <c>TRsmLocalForm.IN_MEMORY</c>): the variables of a routine written
+  ///   in assembler, a result or temporary the compiler never materialised.
+  ///   There is nothing to read; <c>BpOffset</c> is 0.
   /// </summary>
-  TRsmLocalKind = (lkBpRel, lkRegister, lkRegisterResident, lkStackParam);
+  TRsmLocalKind = (lkBpRel, lkRegister, lkRegisterResident, lkStackParam, lkNoLocation);
+
+  /// <summary>
+  ///   Bits of the form field of a parameter / local sub-record
+  ///   (<c>TRsmLocal.Form</c>, DPT.Rsm.Format.md §4.2 "Sub-record
+  ///   grammar"). The field is a prefix varint; the bits are given here as
+  ///   they stand in a one-byte field (<c>$66</c> = IN_MEMORY + $40 +
+  ///   ASSIGNABLE + $02), so a two-byte field continues at <c>$100</c>.
+  ///   Bits <c>$02</c> and <c>$40</c> are not decoded (§6.60).
+  /// </summary>
+  TRsmLocalForm = record
+  const
+    /// Clear for a <c>const</c> parameter and a typed constant.
+    ASSIGNABLE  = $004;
+    /// The location is a register number.
+    IN_REGISTER = $010;
+    /// The location is a frame offset or, for a unit-level variable, a
+    /// static address.
+    IN_MEMORY   = $020;
+    /// A 4-byte link token stands in front of the type index: the token
+    /// of the variable's <c>$67</c> import entry in the units that use it.
+    HAS_LINK_TOKEN = $080;
+    /// An <c>out</c> parameter.
+    OUT_PARAM   = $100;
+  end;
 
   /// <summary>
   ///   A single local variable extracted from an RSM symbol stream:
@@ -80,12 +110,22 @@ type
     ///   For <c>Kind = lkRegister</c> it is the register the parameter's
     ///   record itself declares (register form <c>$16</c> / <c>$12</c>, the
     ///   same numbering), or <c>$FF</c> when the record declares a memory
-    ///   location. The reader still locates such a parameter by its
+    ///   location or none. The reader still locates such a parameter by its
     ///   position (<c>RegParamIdx</c>) first; the declared register is the
     ///   fallback for a parameter the optimiser moved into a callee-saved
     ///   register. Meaningless for the other kinds.
     /// </summary>
     CpuRegIndex: Byte;
+    /// <summary>
+    ///   The form field of the sub-record, see <c>TRsmLocalForm</c>.
+    /// </summary>
+    Form: Word;
+    /// <summary>
+    ///   File offset of the sub-record's tag byte (<c>$20</c> ..
+    ///   <c>$22</c>) in the RSM symbol stream, so a reader of the model can
+    ///   go back to the bytes the entry was decoded from.
+    /// </summary>
+    StreamOffset: NativeUInt;
   end;
 
   /// <summary>

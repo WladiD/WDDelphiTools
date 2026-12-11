@@ -256,6 +256,10 @@ type
     function  DeclaringUnitOfProc(AProcIdx: Integer): String;
     function  ResolveProcTypeIndex(AProcIdx: Integer; ATypeIdx: UInt32;
       out ATypeName: String): TRsmTypeIndexOrigin;
+    function  ResolveUnitTypeIndex(ASourceFileIdx: Integer; ATypeIdx: UInt32;
+      out ATypeName: String): TRsmTypeIndexOrigin;
+    function  ResolveGlobalTypeIndex(const AName: String; out ATypeIdx: UInt32;
+      out ATypeName: String): TRsmTypeIndexOrigin;
     /// <summary>
     ///   Convenience overload of <see cref="DeclaringUnitOfProc"/> that
     ///   resolves a proc by (case-insensitive) name first. Returns the
@@ -499,9 +503,25 @@ end;
 function TRsmReader.ResolveProcTypeIndex(AProcIdx: Integer; ATypeIdx: UInt32;
   out ATypeName: String): TRsmTypeIndexOrigin;
 var
+  Procs: IList<TRsmProc>;
+begin
+  Result := tioUnknown;
+  ATypeName := '';
+  Procs := FScanner.Procs;
+  if (Procs = nil) or (AProcIdx < 0) or (AProcIdx >= Procs.Count) then Exit;
+  Result := ResolveUnitTypeIndex(Procs[AProcIdx].SourceFileIdx, ATypeIdx, ATypeName);
+end;
+
+/// <summary>
+///   Resolves a type index in the numbering of the unit
+///   <paramref name="ASourceFileIdx"/> (an index into
+///   <c>Scanner.SourceFiles</c>); see <c>ResolveProcTypeIndex</c> for what
+///   the index is and what the results mean.
+/// </summary>
+function TRsmReader.ResolveUnitTypeIndex(ASourceFileIdx: Integer; ATypeIdx: UInt32;
+  out ATypeName: String): TRsmTypeIndexOrigin;
+var
   ByteLen : Integer;
-  Idx     : Integer;
-  Procs   : IList<TRsmProc>;
   Raw     : array[0..4] of Byte;
   SrcFile : TRsmSourceFile;
   SrcFiles: IList<TRsmSourceFile>;
@@ -510,11 +530,8 @@ begin
   Result := tioUnknown;
   ATypeName := '';
   if ATypeIdx = 0 then Exit;
-  Procs := FScanner.Procs;
-  if (Procs = nil) or (AProcIdx < 0) or (AProcIdx >= Procs.Count) then Exit;
-  Idx := Procs[AProcIdx].SourceFileIdx;
   SrcFiles := FScanner.SourceFiles;
-  if (SrcFiles = nil) or (Idx < 0) or (Idx >= SrcFiles.Count) then Exit;
+  if (SrcFiles = nil) or (ASourceFileIdx < 0) or (ASourceFileIdx >= SrcFiles.Count) then Exit;
 
   Raw[0] := Byte(ATypeIdx);
   Raw[1] := Byte(ATypeIdx shr 8);
@@ -524,14 +541,13 @@ begin
   if not RsmReadVarUInt(@Raw[0], SizeOf(Raw), 0, Value, ByteLen) then Exit;
   // Every stored byte must belong to the varint, and the varint must be
   // the shortest one for its value (a 1-byte form holds 0..127, each
-  // further byte adds 7 bits). Otherwise the scanner read the type with
-  // the wrong width and the number means nothing.
+  // further byte adds 7 bits). Otherwise the bytes are no type index.
   if (ByteLen < 1) or (ByteLen > 4) then Exit;
   if (ByteLen < 4) and ((ATypeIdx shr (8 * ByteLen)) <> 0) then Exit;
   if (ByteLen > 1) and (Value < (UInt64(1) shl (7 * (ByteLen - 1)))) then Exit;
   if Value = 0 then Exit;
 
-  SrcFile := SrcFiles[Idx];
+  SrcFile := SrcFiles[ASourceFileIdx];
   if Value <= UInt64(Length(SrcFile.TypeImportOffsets)) then
   begin
     ATypeName := FScanner.TypeImportName(SrcFile.TypeImportOffsets[Integer(Value) - 1]);
@@ -540,6 +556,31 @@ begin
   end
   else if SrcFile.TypeImportsComplete then
     Result := tioUnitOwn;
+end;
+
+/// <summary>
+///   The type of the unit-level variable <paramref name="AName"/>: its
+///   type index (0 when the name is unknown) and what the index means in
+///   the unit the variable's record stands in. The index of a variable is
+///   as local to its unit as that of a parameter; the same number is
+///   another type in the next unit.
+/// </summary>
+function TRsmReader.ResolveGlobalTypeIndex(const AName: String; out ATypeIdx: UInt32;
+  out ATypeName: String): TRsmTypeIndexOrigin;
+var
+  Key       : String;
+  SrcFileIdx: Integer;
+begin
+  Result := tioUnknown;
+  ATypeName := '';
+  Key := LowerCase(AName);
+  if not FScanner.GlobalByName.TryGetValue(Key, ATypeIdx) then
+  begin
+    ATypeIdx := 0;
+    Exit;
+  end;
+  if not FScanner.GlobalSourceFileIdx.TryGetValue(Key, SrcFileIdx) then Exit;
+  Result := ResolveUnitTypeIndex(SrcFileIdx, ATypeIdx, ATypeName);
 end;
 
 function TRsmReader.DeclaringUnitOfProcNamed(const AProcName: String): String;
@@ -1065,11 +1106,11 @@ begin
 end;
 
 /// <summary>
-///   Returns the 2-byte RSM type id of the module-level global
-///   <c>AName</c>, or 0 when the name is not a known global
-///   (either it's a local / parameter / proc, or the reader
-///   didn't pick it up). Combine with FindStructByTypeIdx to
-///   resolve to a record / class entry in Classes.
+///   Returns the type index of the unit-level variable <c>AName</c> (the
+///   raw bytes of its varint), or 0 when the name is not known. The
+///   locals of routines are entered under their names as well (see
+///   TRsmScanner.HandleLocalRecord). The index is local to the unit of
+///   the variable; <c>ResolveGlobalTypeIndex</c> says what it means there.
 /// </summary>
 function TRsmReader.FindGlobalTypeIdx(const AName: String): UInt32;
 begin
@@ -1078,14 +1119,14 @@ begin
 end;
 
 /// <summary>
-///   Returns True with the decoded 4-byte VA slot recovered from
-///   the module-global's $27 / $20 record. Platform semantics:
+///   Returns True with the static address the $27 / $20 record of the
+///   unit-level variable carries as its location. Platform semantics:
 ///   on Win32 this is the absolute VA (image base $00400000 already
 ///   included); on Win64 this is the RVA relative to image base
 ///   $140000000. Caller knows the platform via the loaded EXE and
-///   applies the offset accordingly. Returns False when the global
-///   was not registered or its VA slot did not carry the expected
-///   $07 low-nibble tag.
+///   applies the offset accordingly. Returns False when the variable is
+///   not known or its record has no address (a variable the linker
+///   removed).
 /// </summary>
 function TRsmReader.TryGetGlobalVa(const AName: String;
   out AVa: UInt32): Boolean;

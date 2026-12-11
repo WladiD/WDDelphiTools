@@ -45,6 +45,37 @@ uses
 type
 
   /// <summary>
+  ///   The body of a parameter / local / unit-level variable record
+  ///   (<c>$20</c> .. <c>$23</c>, <c>$27</c>) behind its name, as
+  ///   <c>TRsmScanner.ReadSubRecord</c> reads it. See DPT.Rsm.Format.md
+  ///   §4.2 "Sub-record grammar".
+  /// </summary>
+  TRsmSubRecord = record
+    /// The form field, see <c>TRsmLocalForm</c>.
+    Form         : Word;
+    /// Declared in a nested block (an inline variable) or a temporary of
+    /// the compiler: the record has <c>n = 1</c>.
+    IsBlockScoped: Boolean;
+    /// The raw little-endian bytes of the type-index varint.
+    TypeIdx      : UInt32;
+    /// A frame offset, a register number or a static address, depending
+    /// on the form.
+    Location     : Int64;
+    /// Byte length of the location varint.
+    LocationLen  : Integer;
+    /// First byte behind the record.
+    EndPos       : NativeInt;
+    /// True when the location is in memory.
+    function InMemory: Boolean; inline;
+    /// True when the location is a register number.
+    function InRegister: Boolean; inline;
+    /// True when the location is the address of a unit-level variable
+    /// and not a frame offset: a memory form whose location needs four
+    /// bytes or more. A frame offset that long would be a megabyte away.
+    function HasStaticAddress: Boolean; inline;
+  end;
+
+  /// <summary>
   ///   Owns the raw RSM byte buffer and the collections that the
   ///   scan phases populate. After <see cref="LoadFromFile"/> or
   ///   <see cref="LoadFromBuffer"/> returns, the buffer is still
@@ -85,6 +116,10 @@ type
     /// $07 tag; absent for records where the VA cannot be
     /// recovered.
     FGlobalVa        : IKeyValue<String, UInt32>;
+    /// Case-insensitive variable name -> FSourceFiles index of the unit
+    /// whose numbering the variable's type index uses (the unit the
+    /// record stands in), or -1. See <c>TRsmReader.ResolveGlobalTypeIndex</c>.
+    FGlobalSourceFileIdx: IKeyValue<String, Integer>;
     /// §6.21 cross-unit symbol-import segments, in scan order.
     /// Populated by HandleUnitUseIntroRecord on each $64-prefixed
     /// segment that matches the structural anchor (`$64 NL UnitName
@@ -136,7 +171,6 @@ type
     /// parameter lists.
     FScanInProc            : Boolean;
     FScanSeenLocalSinceProc: Boolean;
-    FScanLocalIdx          : Integer;
     FScanRegParam          : Integer;
     /// FProcs index the open proc scope collects its `$20` / `$21` /
     /// `$22` records into, or -1 for a parse-and-discard scope (a
@@ -166,16 +200,15 @@ type
     procedure BeginProcScope(AProcIdx: Integer);
     procedure AddLocalToScope(const ALocal: TRsmLocal);
     function  HandleProcRecord(var P: NativeInt): Boolean;
-    function  ReadSubRecordBody(ABodyPos: NativeInt; out ATypeIdx: UInt32;
-      out ALocation: Int64; out AEndPos: NativeInt): Boolean;
-    function  IsStackPassedParam(APayloadStart: NativeInt; out AOffset: Int32;
-      out ATypeIdx: UInt32; out AEndPos: NativeInt): Boolean;
-    function  DeclaredParamRegister(APayloadStart: NativeInt): Byte;
+    function  ReadSubRecord(ABodyPos: NativeInt; out ARecord: TRsmSubRecord): Boolean;
+    function  ReadNamedSubRecord(P: NativeInt; out AName: String;
+      out ARecord: TRsmSubRecord): Boolean;
+    function  IsStackPassedParam(const ARecord: TRsmSubRecord): Boolean;
+    function  Win64DeclaredParamPosition(const ARecord: TRsmSubRecord): Integer;
+    procedure PublishUnitVariable(const AName: String; ARecordPos: NativeInt;
+      const ARecord: TRsmSubRecord);
     function  HandleParamRecord(var P: NativeInt): Boolean;
-    function  HandleRegVarRecord(var P: NativeInt): Boolean;
     function  HandleLocalRecord(var P: NativeInt): Boolean;
-    function  DecodeTypeIdByStructuralLookahead(APayloadStart: NativeInt): UInt32;
-    function  IsLocalOffsetTerminatorAt(APos: NativeInt): Boolean;
     function  HandleModuleGlobalLocalTagRecord(var P: NativeInt): Boolean;
     function  HandleGlobalPrimRecord(var P: NativeInt): Boolean;
     function  HandleEnumConstantRecord(var P: NativeInt): Boolean;
@@ -283,6 +316,7 @@ type
     property GlobalByName       : IKeyValue<String, UInt32> read FGlobalByName;
     property GlobalFileOffset   : IKeyValue<String, NativeInt> read FGlobalFileOffset;
     property GlobalVa           : IKeyValue<String, UInt32> read FGlobalVa;
+    property GlobalSourceFileIdx: IKeyValue<String, Integer> read FGlobalSourceFileIdx;
     /// §6.21 cross-unit symbol-import segments. See
     /// <c>FUnitUseSegments</c> for the per-segment shape.
     property UnitUseSegments    : IList<TRsmUnitUseSegment> read FUnitUseSegments;
@@ -339,6 +373,7 @@ begin
   FGlobalByName     := Collections.NewPlainKeyValue<String, UInt32>;
   FGlobalFileOffset := Collections.NewPlainKeyValue<String, NativeInt>;
   FGlobalVa         := Collections.NewPlainKeyValue<String, UInt32>;
+  FGlobalSourceFileIdx := Collections.NewPlainKeyValue<String, Integer>;
   FUnitUseSegments  := Collections.NewPlainList<TRsmUnitUseSegment>;
   FSourceFiles      := Collections.NewPlainList<TRsmSourceFile>;
   FSourceFileByName := Collections.NewPlainKeyValue<String, Integer>;
@@ -528,6 +563,7 @@ begin
   FGlobalByName.Clear;
   FGlobalFileOffset.Clear;
   FGlobalVa.Clear;
+  FGlobalSourceFileIdx.Clear;
   FUnitUseSegments.Clear;
   FSourceFiles.Clear;
   FSourceFileByName.Clear;
@@ -687,7 +723,6 @@ begin
   FScanProcIdx := AProcIdx;
   FScanInProc := True;
   FScanSeenLocalSinceProc := False;
-  FScanLocalIdx := 0;
   FScanRegParam := 0;
 end;
 
@@ -810,664 +845,380 @@ begin
   Result := True;
 end;
 
-function TRsmScanner.DecodeTypeIdByStructuralLookahead(
-  APayloadStart: NativeInt): UInt32;
-// §6.15 closure: when the typeId Hi byte (at APayloadStart+4) is
-// neither $2E nor $2F (the well-known structured-type markers), the
-// record may still be a 2-byte typeId — cross-unit RTL types use a
-// linker-minted per-binary alias whose Hi byte varies widely. The
-// distinguishing feature is the position of the NEXT record's tag
-// byte:
-//
-//   1-byte typeId form:  <lo> <pad>  <next-tag>           (next tag at +5)
-//   2-byte typeId form:  <lo> <hi>   <pad>  <next-tag>    (next tag at +6)
-//
-// Continuation tag set: the param/regvar/local/proc/scope-end tags
-// (plus $25 ENUM_CONST when the proc body has cross-unit constants
-// inline, $03 ENUM_DEF, $28 PROC for the next proc record).
-// Falls back to 1-byte read when neither +5 nor +6 carries a
-// recognizable continuation byte (e.g. the open-array hidden
-// sub-record `$20 $21` case, handled by the caller's existing
-// post-advance check).
-const
-  // Continuation tags that can follow a $21/$22 record's payload
-  // within the proc-body byte stream. Wider than HandleLocalRecord's
-  // set (which only needs $20/$28/$63) because param records can be
-  // followed by another param ($21/$22) BEFORE the proc body starts.
-  ContTags = [$20, $21, $22, $25, $28, $63, $03];
+function TRsmSubRecord.InMemory: Boolean;
 begin
-  if APayloadStart + 6 >= FSz then
-  begin
-    // Not enough bytes to apply the lookahead; default to 1-byte.
-    Result := ByteAt(APayloadStart + 3);
-    Exit;
-  end;
-  var Byte5: Byte := ByteAt(APayloadStart + 5);
-  if Byte5 in ContTags then
-  begin
-    // 1-byte typeId at +3, byte +4 is padding, next record at +5.
-    Result := ByteAt(APayloadStart + 3);
-    Exit;
-  end;
-  var Byte6: Byte := ByteAt(APayloadStart + 6);
-  if Byte6 in ContTags then
-  begin
-    // 2-byte typeId at +3..+4, byte +5 is padding, next record at +6.
-    Result := UInt32(ByteAt(APayloadStart + 3)) or
-              (UInt32(ByteAt(APayloadStart + 4)) shl 8);
-    Exit;
-  end;
-  // Neither position carries a known tag — fall back to the
-  // historical 1-byte read so callers that rely on the existing
-  // post-advance heuristics (open-array $20 $21 detection) keep
-  // working.
-  Result := ByteAt(APayloadStart + 3);
+  Result := (Form and TRsmLocalForm.IN_MEMORY) <> 0;
 end;
 
-function TRsmScanner.IsLocalOffsetTerminatorAt(APos: NativeInt): Boolean;
-// True when the byte at APos opens a record that can legally follow a
-// proc-body local's BPREL-offset payload: the next local/param/regvar,
-// the next proc, a scope-end, an inline enum const/def, the type
-// registry, or the $9C $17 trailing-init signature. Used to validate
-// a speculatively-decoded offset (the byte after a real offset must be
-// one of these), shared by the inline-var form and the §6.36 2-byte
-// cross-unit-type form below.
-var
-  TB: Byte;
+function TRsmSubRecord.InRegister: Boolean;
 begin
-  Result := False;
-  if (APos < 0) or (APos >= FSz) then Exit;
-  TB := ByteAt(APos);
-  Result := (TB = TRsmTag.LOCAL_TAG) or (TB = TRsmTag.PROC_TAG) or
-            (TB = TRsmTag.SCOPE_END) or (TB = TRsmTag.PARAM_TAG) or
-            (TB = TRsmTag.REGVAR_TAG) or (TB = TRsmTag.ENUM_CONST_TAG) or
-            (TB = TRsmTag.ENUM_DEF_TAG) or (TB = TRsmTag.TYPE_REGISTRY_TAG) or
-            ((TB = $9C) and (APos + 1 < FSz) and (ByteAt(APos + 1) = $17));
+  Result := (Form and TRsmLocalForm.IN_REGISTER) <> 0;
+end;
+
+function TRsmSubRecord.HasStaticAddress: Boolean;
+begin
+  Result := InMemory and (LocationLen >= 4);
 end;
 
 /// <summary>
-///   Reads the two fields every $20..$23 sub-record ends with, starting at
-///   ABodyPos (behind the 3-byte form header, or behind the extra $04 of
-///   the inline-variable header): the type index and the location, both
-///   prefix varints (DPT.Rsm.Format.md §2 "Prefix varint", §4.3). The type
-///   index is returned as its raw little-endian bytes -- the representation
-///   every TypeIdx consumer already works with -- and the location as a
-///   signed value: a frame offset, or a register number for the register
-///   forms. AEndPos is the first byte behind the record.
+///   Reads the body every parameter / local / unit-level variable record
+///   has behind its name (DPT.Rsm.Format.md §4.2 "Sub-record grammar"):
+///
+///     form: varint  $00  n  [$04 when n = 1]  [4 bytes when the form has
+///     HAS_LINK_TOKEN]  type: varint  location: varint
+///
+///   ABodyPos is the first byte behind the name. Every width follows from
+///   the bytes themselves, so nothing depends on what comes behind the
+///   record. False when the bytes are not such a body; besides the fixed
+///   bytes that takes a type index written in the shortest form (as the
+///   emitter always does) and, in a register form, a register number.
+///   Those two checks are what keeps byte runs that merely look like a
+///   record out: there is no length field to tell them apart by.
 /// </summary>
-function TRsmScanner.ReadSubRecordBody(ABodyPos: NativeInt; out ATypeIdx: UInt32;
-  out ALocation: Int64; out AEndPos: NativeInt): Boolean;
+function TRsmScanner.ReadSubRecord(ABodyPos: NativeInt; out ARecord: TRsmSubRecord): Boolean;
+const
+  // Smallest value that needs a type varint of 2, 3 and 4 bytes (7, 14
+  // and 21 value bits fit the shorter forms).
+  MinValueOfLen: array[1..4] of UInt64 = (0, 1 shl 7, 1 shl 14, 1 shl 21);
+  // Register numbers go up to the XMM registers (16 + 15 on Win64).
+  MaxRegisterNumber = 63;
 var
-  I       : Integer;
-  LocLen  : Integer;
-  TypeLen : Integer;
-  TypeVal : Int64;
+  First  : Byte;
+  I      : Integer;
+  N      : Byte;
+  Pos    : NativeInt;
+  TypeLen: Integer;
+  TypeVal: UInt64;
 begin
   Result := False;
-  ATypeIdx := 0;
-  ALocation := 0;
-  AEndPos := ABodyPos;
-  if not RsmReadVarInt(FBuf, FSz, ABodyPos, TypeVal, TypeLen) then Exit;
+  ARecord := Default(TRsmSubRecord);
+  // The longest header: two form bytes, $00, n, $04 and four extra bytes.
+  if (ABodyPos < 0) or (ABodyPos + 9 >= FSz) then Exit;
+  First := ByteAt(ABodyPos);
+  if (First and 1) = 0 then
+  begin
+    ARecord.Form := First;
+    Pos := ABodyPos + 1;
+  end
+  else if (First and 3) = 1 then
+  begin
+    // A two-byte varint: the value stands above the two marker bits. It
+    // is kept doubled, so that a one-byte field reads as its raw byte
+    // (see TRsmLocalForm).
+    ARecord.Form := (Word(First) or (Word(ByteAt(ABodyPos + 1)) shl 8)) shr 1;
+    // A value that fits one byte is not written in two.
+    if ARecord.Form < $100 then Exit;
+    Pos := ABodyPos + 2;
+  end
+  else
+    Exit;
+  if ByteAt(Pos) <> $00 then Exit;
+  N := ByteAt(Pos + 1);
+  if N > 1 then Exit;
+  Inc(Pos, 2);
+  if N = 1 then
+  begin
+    if ByteAt(Pos) <> $04 then Exit;
+    ARecord.IsBlockScoped := True;
+    Inc(Pos);
+  end;
+  if (ARecord.Form and TRsmLocalForm.HAS_LINK_TOKEN) <> 0 then
+    Inc(Pos, 4);
+  if not RsmReadVarUInt(FBuf, FSz, Pos, TypeVal, TypeLen) then Exit;
   // The 5-byte form ($0F + four raw bytes) is not a type index.
   if TypeLen > 4 then Exit;
+  if TypeVal < MinValueOfLen[TypeLen] then Exit;
+  // The index is kept as its raw bytes -- the representation every
+  // TypeIdx consumer works with.
   for I := 0 to TypeLen - 1 do
-    ATypeIdx := ATypeIdx or (UInt32(ByteAt(ABodyPos + I)) shl (8 * I));
-  if not RsmReadVarInt(FBuf, FSz, ABodyPos + TypeLen, ALocation, LocLen) then Exit;
-  AEndPos := ABodyPos + TypeLen + LocLen;
+    ARecord.TypeIdx := ARecord.TypeIdx or (UInt32(ByteAt(Pos + I)) shl (8 * I));
+  if not RsmReadVarInt(FBuf, FSz, Pos + TypeLen, ARecord.Location, ARecord.LocationLen) then Exit;
+  if ARecord.InRegister and
+     ((ARecord.Location < 0) or (ARecord.Location > MaxRegisterNumber)) then Exit;
+  ARecord.EndPos := Pos + TypeLen + ARecord.LocationLen;
   Result := True;
 end;
 
 /// <summary>
-///   True when the $21 / $22 parameter record whose payload starts at
-///   APayloadStart describes a parameter the CALLER put on the stack, and
-///   then returns its offset from the saved-frame-pointer slot (see
-///   lkStackParam). Win32 writes such a parameter with the form byte $26
-///   (or $22 for a const parameter) and a positive offset, where a register
-///   parameter the prologue spilled has $66 / $62 and a negative one. Win64
-///   has no form of its own for it: the four register parameters own the
-///   home slots at +16..+40, so every memory form at +48 or above is a
-///   stack parameter. See DPT.Rsm.Format.md §4.3.
+///   Reads the record whose tag byte is at P: the length-prefixed name and
+///   the body behind it. False when the name is not an identifier of 1 to
+///   64 characters or the body does not follow the grammar.
 /// </summary>
-function TRsmScanner.IsStackPassedParam(APayloadStart: NativeInt; out AOffset: Int32;
-  out ATypeIdx: UInt32; out AEndPos: NativeInt): Boolean;
+function TRsmScanner.ReadNamedSubRecord(P: NativeInt; out AName: String;
+  out ARecord: TRsmSubRecord): Boolean;
+var
+  NameLen: Byte;
+begin
+  Result := False;
+  AName := '';
+  ARecord := Default(TRsmSubRecord);
+  if P + 2 >= FSz then Exit;
+  NameLen := ByteAt(P + 1);
+  if (NameLen < 1) or (NameLen > 64) then Exit;
+  if not ReadIdentifier(P + 1, AName) then Exit;
+  Result := ReadSubRecord(P + 2 + NameLen, ARecord);
+end;
+
+/// <summary>
+///   True when a parameter record describes a parameter the CALLER put on
+///   the stack (see lkStackParam). Win32 writes such a parameter as a
+///   memory form without bit $40 and with a positive offset, where a
+///   register parameter the prologue spilled has $66 / $62 and a negative
+///   one. Win64 has no form of its own for it: the four register
+///   parameters own the home slots at +16..+40, so every memory form at
+///   +48 or above is a stack parameter. See DPT.Rsm.Format.md §4.2
+///   "Stack-passed parameters".
+/// </summary>
+function TRsmScanner.IsStackPassedParam(const ARecord: TRsmSubRecord): Boolean;
 const
+  // Bit $40 of the form (not decoded, §6.60): set on the spilled
+  // register parameters and the locals of a routine.
+  FormBit40 = $040;
   // Return address and saved RBP (2 * 8) plus the four home slots.
   Win64FirstStackParamOffset = 16 + 4 * 8;
-var
-  Form    : Byte;
-  Location: Int64;
 begin
   Result := False;
-  AOffset := 0;
-  ATypeIdx := 0;
-  AEndPos := APayloadStart;
-  if APayloadStart + 4 >= FSz then Exit;
-  Form := ByteAt(APayloadStart);
-  if not (Form in [$22, $26, $62, $66]) then Exit;
-  if (ByteAt(APayloadStart + 1) <> $00) or (ByteAt(APayloadStart + 2) <> $00) then Exit;
-  if not ReadSubRecordBody(APayloadStart + 3, ATypeIdx, Location, AEndPos) then Exit;
-  if Location > High(Int32) then Exit;
+  if not ARecord.InMemory then Exit;
+  if (ARecord.Location < Low(Int32)) or (ARecord.Location > High(Int32)) then Exit;
   if FIs64Bit then
-    Result := Location >= Win64FirstStackParamOffset
+    Result := ARecord.Location >= Win64FirstStackParamOffset
   else
-    Result := (Form in [$22, $26]) and (Location > 0);
-  if Result then
-    AOffset := Int32(Location);
+    Result := ((ARecord.Form and FormBit40) = 0) and (ARecord.Location > 0);
 end;
 
 /// <summary>
-///   The CPU register a $21 / $22 parameter record names with the register
-///   form ($16, or $12 for a const parameter): the optimiser keeps the
-///   parameter there for the whole body. Returns the register number the
-///   record carries, or $FF when the record has another form.
+///   Position (0-based) a Win64 parameter record declares for itself in
+///   the argument list the caller built, or -1 when the record does not
+///   say. Win64 gives every argument one slot: position N arrives in the
+///   N-th parameter register (RCX, RDX, R8, R9 or XMM0..XMM3) and owns the
+///   home slot at +16 + 8 * N; from position 4 on that slot is where the
+///   caller put the argument. So a memory form with such an offset names
+///   the position, and so does a register form that is still in its
+///   parameter register.
+///
+///   The position in the DECLARATION is not the same thing: a hidden
+///   result pointer (string, record, interface ... results) and the parent
+///   frame of a nested routine take a slot in front of the declared
+///   parameters (behind Self), for which the stream has no parameter
+///   record. See DPT.Rsm.Format.md §4.2 "Win64: the record names the
+///   argument slot".
 /// </summary>
-function TRsmScanner.DeclaredParamRegister(APayloadStart: NativeInt): Byte;
-var
-  EndPos  : NativeInt;
-  Location: Int64;
-  TypeIdx : UInt32;
+function TRsmScanner.Win64DeclaredParamPosition(const ARecord: TRsmSubRecord): Integer;
+const
+  FirstHomeSlotOffset = 16;
+  SlotSize            = 8;
+  // Slots beyond this are not plausible for a parameter list.
+  MaxPosition         = 250;
+  // Register numbers of the register form (processor encoding).
+  RegRcx  = 1;
+  RegRdx  = 2;
+  RegR8   = 8;
+  RegR9   = 9;
+  RegXmm0 = 16;
+  RegXmm3 = 19;
 begin
-  Result := $FF;
-  if APayloadStart + 4 >= FSz then Exit;
-  if not (ByteAt(APayloadStart) in [$12, $16]) then Exit;
-  if (ByteAt(APayloadStart + 1) <> $00) or (ByteAt(APayloadStart + 2) <> $00) then Exit;
-  if not ReadSubRecordBody(APayloadStart + 3, TypeIdx, Location, EndPos) then Exit;
-  if (Location >= 0) and (Location <= 15) then
-    Result := Byte(Location);
+  Result := -1;
+  if ARecord.InRegister then
+  begin
+    case ARecord.Location of
+      RegRcx: Result := 0;
+      RegRdx: Result := 1;
+      RegR8 : Result := 2;
+      RegR9 : Result := 3;
+      RegXmm0..RegXmm3: Result := Integer(ARecord.Location) - RegXmm0;
+    end;
+  end
+  else if ARecord.InMemory and (ARecord.Location >= FirstHomeSlotOffset) and
+          (ARecord.Location <= FirstHomeSlotOffset + SlotSize * MaxPosition) and
+          ((ARecord.Location and (SlotSize - 1)) = 0) then
+    Result := Integer((ARecord.Location - FirstHomeSlotOffset) div SlotSize);
 end;
 
+/// <summary>
+///   Enters a variable into the by-name maps of unit-level variables: its
+///   type index, the record's position, the unit the record stands in
+///   (whose numbering the type index uses) and, when the record carries a
+///   static address, that address.
+/// </summary>
+procedure TRsmScanner.PublishUnitVariable(const AName: String; ARecordPos: NativeInt;
+  const ARecord: TRsmSubRecord);
+var
+  Key: String;
+begin
+  Key := LowerCase(AName);
+  FGlobalByName[Key] := ARecord.TypeIdx;
+  FGlobalFileOffset[Key] := ARecordPos;
+  FGlobalSourceFileIdx[Key] := FCurrentSourceFileIdx;
+  if ARecord.HasStaticAddress then
+    FGlobalVa[Key] := UInt32(ARecord.Location and $FFFFFFFF);
+end;
+
+/// <summary>
+///   Parameter record: $21 (value parameter) or $22 (by-reference
+///   parameter) with the common body. The record says where the parameter
+///   is once the prologue has run:
+///
+///     * register form -- in the register named by the location
+///       (CpuRegIndex);
+///     * memory form -- in a frame slot: the home the prologue spills a
+///       register parameter to (kept in BpOffset), or the slot the caller
+///       pushed it to (lkStackParam);
+///     * neither -- declarations of imported and assembler routines.
+///
+///   A parameter that is not stack-passed is numbered by position
+///   (RegParamIdx); the consumer maps the number to the register of the
+///   calling convention. The hidden high index of an open array is a
+///   parameter record of its own (named "."), so it takes its position
+///   without further ado. Other hidden parameters (result pointer, parent
+///   frame of a nested routine) have no record; on Win64 they take a slot
+///   in front of the declared parameters, so there the position is taken
+///   from the record's own location wherever it names one
+///   (Win64DeclaredParamPosition) and only counted on from the previous
+///   parameter where it does not. See DPT.Rsm.Format.md §4.2.
+/// </summary>
 function TRsmScanner.HandleParamRecord(var P: NativeInt): Boolean;
-// Parameter record: $22 NameLen Name $62 $00 $00 <type-id 2 bytes>.
-// Unlike LOCAL_TAG, this record does NOT carry a frame offset:
-// open-array parameters (and other parameters in the calling
-// convention's register slots) live in CPU registers, not on
-// the stack. We capture the parameter so callers see it in the
-// Locals list, tagged as register-passed with its zero-based
-// register-param index; the higher layer resolves the index to
-// the concrete register (RCX/RDX/... on Win64, EAX/EDX/ECX on
-// Win32 default register convention).
 var
-  NameLen: Byte;
-  Name   : String;
-  Loc    : TRsmLocal;
+  DeclaredPos: Integer;
+  Loc        : TRsmLocal;
+  Name       : String;
+  Rec        : TRsmSubRecord;
 begin
   Result := False;
-  NameLen := ByteAt(P + 1);
-  if (NameLen < 1) or (NameLen > 64) then Exit;
-  if not ReadIdentifier(P + 1, Name) then Exit;
+  if not ReadNamedSubRecord(P, Name, Rec) then Exit;
   Loc := Default(TRsmLocal);
-  Loc.Name        := Name;
-  Loc.BpOffset    := 0;
-  Loc.TypeIdx     := 0;
-  var PayloadStart: NativeInt := P + 2 + Length(Name);
-  // A parameter the caller passed on the stack: its record says where it
-  // is. It takes no register on Win32; Win64 assigns registers by
-  // position, so the position still counts there.
-  var StackOffset: Int32;
-  var StackType  : UInt32;
-  var StackEnd   : NativeInt;
-  if IsStackPassedParam(PayloadStart, StackOffset, StackType, StackEnd) then
+  Loc.StreamOffset := NativeUInt(P);
+  Loc.Name         := Name;
+  Loc.Form         := Rec.Form;
+  Loc.TypeIdx      := Rec.TypeIdx;
+  Loc.CpuRegIndex  := $FF;
+  if FIs64Bit then
   begin
-    Loc.Kind        := lkStackParam;
-    Loc.BpOffset    := StackOffset;
-    Loc.TypeIdx     := StackType;
-    Loc.CpuRegIndex := $FF;
+    // A home slot is exact. A register only moves the count forward: the
+    // optimiser may have moved the parameter into a scratch register that
+    // happens to be an earlier parameter register.
+    DeclaredPos := Win64DeclaredParamPosition(Rec);
+    if (DeclaredPos >= 0) and (Rec.InMemory or (DeclaredPos > FScanRegParam)) then
+      FScanRegParam := DeclaredPos;
+  end;
+  if IsStackPassedParam(Rec) then
+  begin
+    // It takes no register on Win32; Win64 assigns registers by position,
+    // so the position still counts there.
+    Loc.Kind     := lkStackParam;
+    Loc.BpOffset := Int32(Rec.Location);
     if FIs64Bit then
       Inc(FScanRegParam);
-    AddLocalToScope(Loc);
-    Inc(FScanLocalIdx);
-    FScanSeenLocalSinceProc := True;
-    P := StackEnd;
-    Exit(True);
-  end;
-  Loc.Kind        := lkRegister;
-  Loc.RegParamIdx := Byte(FScanRegParam);
-  Loc.CpuRegIndex := DeclaredParamRegister(PayloadStart);
-  Inc(FScanRegParam);
-  if (PayloadStart + 4 < FSz) and
-     (ByteAt(PayloadStart)     = $62) and
-     (ByteAt(PayloadStart + 1) = $00) and
-     (ByteAt(PayloadStart + 2) = $00) then
+  end
+  else
   begin
-    // Type-id is the LE 16-bit value "<lo> <hi>" when hi is
-    // a structured-type marker ($2E for most types, $2F for
-    // some Win64 sets); otherwise structural disambiguation by
-    // continuation-tag position decides 1-byte vs 2-byte read.
-    // 2-byte typeIds with non-$2E/$2F Hi bytes occur for cross-
-    // unit RTL types where the linker mints a per-binary alias
-    // id whose Hi byte varies (§6.15 — observed: Self at Hi=$04
-    // through $13 for various RTL classes, AStatusPriority
-    // TThreadPriority at Hi=$06). Without this disambiguator the
-    // 1-byte fallback truncates the alias into random foreign
-    // type ids.
-    var Hi: Byte := ByteAt(PayloadStart + 4);
-    if (Hi = $2E) or (Hi = $2F) then
-      Loc.TypeIdx := UInt32(ByteAt(PayloadStart + 3)) or
-                      (UInt32(Hi) shl 8)
-    else
-      Loc.TypeIdx := DecodeTypeIdByStructuralLookahead(PayloadStart);
-  end;
-  AddLocalToScope(Loc);
-  Inc(FScanLocalIdx);
-  FScanSeenLocalSinceProc := True;
-  // Advance past the parameter's payload (3-byte prefix
-  // "$62 $00 $00" + 2-byte type-id = 5 bytes), then look for
-  // the hidden high-index sub-record "$20 $21 ..." that
-  // follows an open-array parameter. Open-array params occupy
-  // TWO register slots (pointer + high-index), so when the
-  // compiler emitted that hidden record we consume an extra
-  // RegParam slot to keep subsequent params' indices correct.
-  P := P + 2 + Length(Name);
-  if (P + 4 < FSz) and (ByteAt(P) = $62) and
-     (ByteAt(P + 1) = $00) and (ByteAt(P + 2) = $00) then
-    P := P + 5;
-  if (P + 1 < FSz) and (ByteAt(P) = $20) and (ByteAt(P + 1) = $21) then
+    Loc.Kind        := lkRegister;
+    Loc.RegParamIdx := Byte(FScanRegParam);
     Inc(FScanRegParam);
-  Result := True;
-end;
-
-function TRsmScanner.HandleRegVarRecord(var P: NativeInt): Boolean;
-// Register-passed variable: $21 NameLen Name $66 $00 $00 <typeidLo> <typeidHi>.
-var
-  NameLen: Byte;
-  Name   : String;
-  Loc    : TRsmLocal;
-begin
-  Result := False;
-  NameLen := ByteAt(P + 1);
-  if (NameLen < 1) or (NameLen > 64) then Exit;
-  if not ReadIdentifier(P + 1, Name) then Exit;
-  Loc := Default(TRsmLocal);
-  Loc.Name        := Name;
-  Loc.BpOffset    := 0;
-  Loc.TypeIdx     := 0;
-  var PayloadStart: NativeInt := P + 2 + Length(Name);
-  // Stack-passed parameter: see HandleParamRecord.
-  var StackOffset: Int32;
-  var StackType  : UInt32;
-  var StackEnd   : NativeInt;
-  if IsStackPassedParam(PayloadStart, StackOffset, StackType, StackEnd) then
-  begin
-    Loc.Kind        := lkStackParam;
-    Loc.BpOffset    := StackOffset;
-    Loc.TypeIdx     := StackType;
-    Loc.CpuRegIndex := $FF;
-    if FIs64Bit then
-      Inc(FScanRegParam);
-    AddLocalToScope(Loc);
-    Inc(FScanLocalIdx);
-    FScanSeenLocalSinceProc := True;
-    P := StackEnd;
-    Exit(True);
-  end;
-  Loc.Kind        := lkRegister;
-  Loc.RegParamIdx := Byte(FScanRegParam);
-  Loc.CpuRegIndex := DeclaredParamRegister(PayloadStart);
-  Inc(FScanRegParam);
-  if (PayloadStart + 4 < FSz) and
-     (ByteAt(PayloadStart)     = $66) and
-     (ByteAt(PayloadStart + 1) = $00) and
-     (ByteAt(PayloadStart + 2) = $00) then
-  begin
-    // Same structural-lookahead disambiguation as $22 PARAM
-    // (see comment in HandleParamRecord). §6.15 closure for
-    // the most common case: cross-unit RTL types whose alias
-    // Hi byte is not $2E/$2F.
-    var Hi: Byte := ByteAt(PayloadStart + 4);
-    if (Hi = $2E) or (Hi = $2F) then
-      Loc.TypeIdx := UInt32(ByteAt(PayloadStart + 3)) or
-                      (UInt32(Hi) shl 8)
-    else
-      Loc.TypeIdx := DecodeTypeIdByStructuralLookahead(PayloadStart);
+    if Rec.InRegister then
+    begin
+      if (Rec.Location >= 0) and (Rec.Location < $FF) then
+        Loc.CpuRegIndex := Byte(Rec.Location);
+    end
+    else if Rec.InMemory and (Rec.Location >= Low(Int32)) and (Rec.Location <= High(Int32)) then
+      Loc.BpOffset := Int32(Rec.Location);
   end;
   AddLocalToScope(Loc);
-  Inc(FScanLocalIdx);
   FScanSeenLocalSinceProc := True;
-  P := P + 2 + Length(Name);
-  if (P + 4 < FSz) and (ByteAt(P) = $66) and
-     (ByteAt(P + 1) = $00) and (ByteAt(P + 2) = $00) then
-    P := P + 5;
+  P := Rec.EndPos;
   Result := True;
 end;
 
+/// <summary>
+///   Local record ($20) inside a proc scope, with the common body. A
+///   register form is a local the optimiser keeps in a register
+///   (lkRegisterResident), a memory form a frame slot (lkBpRel; the offset
+///   is not negative in a routine that addresses its frame off the stack
+///   pointer), and a record without a location a local that was never
+///   materialised (lkNoLocation).
+///
+///   A memory form with a static address is not a local at all but a
+///   unit-level variable: the scope of a routine without locals is not
+///   closed by its $63 (FScanSeenLocalSinceProc), so the variables behind
+///   it arrive here. They are published like the ones
+///   HandleModuleGlobalLocalTagRecord sees and attached to no routine.
+///   See DPT.Rsm.Format.md §4.4.
+/// </summary>
 function TRsmScanner.HandleLocalRecord(var P: NativeInt): Boolean;
-// Stack local: $20 NameLen Name <typeinfo + BP-offset payload>.
-// Only valid inside a proc scope (gated by the dispatcher).
 var
-  NameLen: Byte;
-  Name   : String;
-  Loc    : TRsmLocal;
+  Loc      : TRsmLocal;
+  Name     : String;
+  Rec      : TRsmSubRecord;
+  RecordPos: NativeInt;
 begin
   Result := False;
-  NameLen := ByteAt(P + 1);
-  if (NameLen < 1) or (NameLen > 64) then Exit;
-  if not ReadIdentifier(P + 1, Name) then Exit;
-  Loc := Default(TRsmLocal);
-  Loc.Name     := Name;
-  Loc.BpOffset := -10000 - (FScanLocalIdx * 4);
-  Loc.TypeIdx  := 0;
-  Loc.Kind     := lkBpRel;
-  var PayloadStart: NativeInt := P + 2 + Length(Name);
-  // First byte behind the record when its extent is known (inline-var
-  // form); otherwise 0 and only the name is skipped, as before.
-  var RecordEnd: NativeInt := 0;
-  // §6.35 register-resident local: the $16 00 00 <type> <2*regindex> form.
-  // The optimiser ({$O+}) kept this local wholly in a CPU register with no
-  // stack home. The payload mirrors the stack form $66 00 00 <type>
-  // <2*offset> byte-for-byte except the leading FORM byte ($16 vs $66) and
-  // the meaning of byte+4 (register index, not 2*offset). The form byte is
-  // independent of the <type> byte at +3 (LExtra/LScratch are both Integer
-  // type $02 yet differ in the form byte). Record the register index --
-  // byte+4 div 2 over the allocatable GP set [EAX,ECX,EDX,EBX,ESI,EDI]
-  // (verified EBX=$06, ESI=$08, EDI=$0A) -- and leave the frame offset out;
-  // the consumer reads the live register. See DPT.Rsm.Format.md §4.4.
-  if (PayloadStart + 4 < FSz) and
-     (ByteAt(PayloadStart)     = $16) and
-     (ByteAt(PayloadStart + 1) = $00) and
-     (ByteAt(PayloadStart + 2) = $00) then
-  begin
-    Loc.Kind        := lkRegisterResident;
-    Loc.CpuRegIndex := ByteAt(PayloadStart + 4) div 2;
-    Loc.TypeIdx     := ByteAt(PayloadStart + 3);
-    Loc.BpOffset    := 0;
-  end
-  // Inline-declared var form (Delphi "var X := expr;" / "for var I := ..."
-  // in a proc body, and the compiler's own unnamed temporaries): the body
-  // opens with the 4-byte anchor $66 $00 $01 $04 instead of the classic
-  // stack-local $66 $00 $00. Behind the anchor follow the type index and
-  // the frame offset, both prefix varints, so the record's extent is known
-  // without looking at what comes next. That matters: such a local need
-  // not be followed by a record tag. In a routine with default-valued
-  // parameters the last local is followed by $9A items, and the earlier
-  // rule -- accept an offset only in front of a known tag, trying "type is
-  // one byte" first -- left its placeholder there (issue #21: the
-  // for-loop variable at "-10020") or, for a 2-byte type index whose second
-  // byte is odd, took that byte for the start of a wide offset (issue #21:
-  // "-2047" for a local at -16). A positive offset is legitimate: the
-  // locals of a frameless x86 routine count from ESP. See
-  // DPT.Rsm.Format.md §4.4 (inline-var form). The classic forms
-  // (LocalA/B/C, EdgeCase locals) keep $66 $00 $00 and fall through to
-  // the Shape-A/B decoder below.
-  else if (PayloadStart + 6 < FSz) and
-     // Anchor $66 $00 $01 $04 in one 32-bit load (vs four ByteAt calls);
-     // the byte values are spelled out so the call doubles as the doc.
-     DwordAtEquals(PayloadStart, $66, $00, $01, $04) then
-  begin
-    var InlType: UInt32;
-    var InlOfs : Int64;
-    var InlEnd : NativeInt;
-    if ReadSubRecordBody(PayloadStart + 4, InlType, InlOfs, InlEnd) and
-       (InlOfs >= Low(Int32)) and (InlOfs <= High(Int32)) then
-    begin
-      Loc.BpOffset := Int32(InlOfs);
-      Loc.TypeIdx  := InlType;
-      RecordEnd    := InlEnd;
-    end;
-    // An unreadable body leaves the synthesized placeholder in BpOffset
-    // so the canary tests still surface the miss.
-  end
-  else if PayloadStart + 5 < FSz then
-  begin
-    var Byte4: Byte := ByteAt(PayloadStart + 4);
-    // 2-byte type id at +3..+4 (offset at +5). The Hi byte at +4 marks
-    // the width: $2E/$2F are the same-compilation 2-byte type refs, and
-    // $1E is the per-(unit,type) cross-unit alias (records imported from
-    // another unit -- §4.2/§4.15 -- AND scope-local enums; see §4.4's
-    // "hi byte at +4 is one of $2E,$2F,$1E -> id is 2 bytes" rule). $1E
-    // was previously NOT gated here, so a cross-unit pointer-to-record
-    // local like <CxPtr: PComplexRec> (payload 66 00 00 B1 1E F8 63) fell
-    // through to Shape B below, which read the alias Hi byte $1E as the
-    // low byte of a wide offset ($F81E -> -504, an out-of-frame slot)
-    // because the SCOPE_END terminator at +6 made the malformed wide
-    // shape validate. Treating $1E as a 2-byte-type marker decodes the
-    // offset at +5 ($F8 -> ShortInt(-8) div 2 = -4) like CxLoc/AdrLoc.
-    // ($1E can never be a 1-byte-type local's offset-low byte: a single
-    // offset is negative, so its byte is $80..$FE, and a wide offset's
-    // low byte is odd -- $1E = 30 is even and positive.)
-    if (Byte4 = $2E) or (Byte4 = $2F) or (Byte4 = $1E) then
-    begin
-      var Byte5: Byte := ByteAt(PayloadStart + 5);
-      if (Byte5 and 1) = 1 then
-      begin
-        if PayloadStart + 6 < FSz then
-        begin
-          var Hi : Byte := ByteAt(PayloadStart + 6);
-          var W  : Word := Word(Byte5) or (Word(Hi) shl 8);
-          var SW : SmallInt := SmallInt(W);
-          Loc.BpOffset := (Int32(SW) - 1) div 4;
-        end;
-      end
-      else
-      begin
-        var Ofs8: ShortInt := ShortInt(Byte5);
-        Loc.BpOffset := Int32(Ofs8) div 2;
-      end;
-      Loc.TypeIdx := UInt32(ByteAt(PayloadStart + 3)) or
-                     (UInt32(Byte4) shl 8);
-    end
-    else
-    begin
-      var Next5: Byte := ByteAt(PayloadStart + 5);
-      if (Next5 = TRsmTag.LOCAL_TAG) or (Next5 = TRsmTag.PROC_TAG) or
-         (Next5 = TRsmTag.SCOPE_END) then
-      begin
-        var Ofs8: ShortInt := ShortInt(Byte4);
-        Loc.BpOffset := Int32(Ofs8) div 2;
-        Loc.TypeIdx  := ByteAt(PayloadStart + 3);
-      end
-      else if PayloadStart + 6 < FSz then
-      begin
-        var Next6: Byte := ByteAt(PayloadStart + 6);
-        // A genuine 1-byte-type WIDE offset has an ODD low byte (Byte4):
-        // the LSB is the wide-form continuation marker and the
-        // (W - 1) div 4 decode only reconstructs the offset when it is
-        // set. An EVEN Byte4 here is NOT a wide offset at all -- it is
-        // the Hi byte of a 2-byte cross-unit type alias whose marker is
-        // none of $2E/$2F/$1E (e.g. PKonsMis's alias $02E5: Byte4=$02),
-        // with the real single-byte offset sitting one byte later at +5.
-        // Without the odd-LSB gate the wide path swallowed such records
-        // and produced an out-of-frame garbage offset (§6.40: KonsMis ->
-        // -1535 instead of -12), starving the §6.36 Shape-C 2-byte-alias
-        // fallback below of its chance to read the offset at +5.
-        if ((Byte4 and 1) = 1) and
-           ((Next6 = TRsmTag.LOCAL_TAG) or (Next6 = TRsmTag.PROC_TAG) or
-            (Next6 = TRsmTag.SCOPE_END)) then
-        begin
-          var Hi : Byte := ByteAt(PayloadStart + 5);
-          var W  : Word := Word(Byte4) or (Word(Hi) shl 8);
-          var SW : SmallInt := SmallInt(W);
-          Loc.BpOffset := (Int32(SW) - 1) div 4;
-          Loc.TypeIdx  := ByteAt(PayloadStart + 3);
-        end;
-      end;
-    end;
-  end;
-
-  // §6.36 closure (offset side): a record LOCAL of a CROSS-UNIT type
-  // carries a linker-minted 2-byte per-proc type alias whose Hi byte
-  // (PayloadStart+4) is NOT $2E/$2F, so the $2E/$2F branch above misses
-  // and the classic 1-byte-type branches read the alias Hi byte as the
-  // offset and fail (the BPREL offset actually sits one byte later, at
-  // PayloadStart+5). Observed on DebugTarget's
-  //   AdrLoc: DebugTarget.RecTypes.TXAdresse
-  // -> payload <66 00 00 A5 1E 9D FD 63>: type alias $1EA5 at +3..+4,
-  // wide offset $FD9D at +5..+6 = (SmallInt-1) div 4 = -153 (= -$99,
-  // the 153-byte record at the frame bottom), SCOPE_END ($63) at +7.
-  // This is the offset-side analogue of the §6.15 type-id structural
-  // lookahead: only taken when the classic decode left the synthesized
-  // sentinel, and accepted only when the decoded offset is non-positive
-  // (locals sit below EBP) AND a valid continuation tag follows it.
-  if (Loc.BpOffset <= -10000) and (PayloadStart + 6 < FSz) and
-     (ByteAt(PayloadStart) = $66) and (ByteAt(PayloadStart + 1) = $00) and
-     (ByteAt(PayloadStart + 2) = $00) then
-  begin
-    var OB: Byte := ByteAt(PayloadStart + 5);
-    var Ofs: Int32;
-    var TermPos: NativeInt;
-    if (OB and 1) = 0 then
-    begin
-      Ofs     := Int32(ShortInt(OB)) div 2;
-      TermPos := PayloadStart + 6;
-    end
-    else
-    begin
-      var W: Word := Word(OB) or (Word(ByteAt(PayloadStart + 6)) shl 8);
-      Ofs     := (Int32(SmallInt(W)) - 1) div 4;
-      TermPos := PayloadStart + 7;
-    end;
-    if (Ofs <= 0) and IsLocalOffsetTerminatorAt(TermPos) then
-    begin
-      Loc.BpOffset := Ofs;
-      Loc.TypeIdx  := UInt32(ByteAt(PayloadStart + 3)) or
-                      (UInt32(ByteAt(PayloadStart + 4)) shl 8);
-    end;
-  end;
-
-  AddLocalToScope(Loc);
-  Inc(FScanLocalIdx);
+  if not ReadNamedSubRecord(P, Name, Rec) then Exit;
+  RecordPos := P;
+  // The by-name maps take every $20 record of a proc scope, frame locals
+  // included: the evaluator's recoveries for record-typed locals read
+  // them from there (§6.41 / §6.42).
+  PublishUnitVariable(Name, P, Rec);
   FScanSeenLocalSinceProc := True;
-  // Also publish the (name, RSM-type-id) pair into the
-  // global type-index. The InProc gate above can't reliably
-  // tell a stack local apart from a module-level variable
-  // emitted in the same byte run (procs and globals share
-  // the $20 tag and SCOPE_END doesn't always fire between
-  // them), so we record the type info for both.
-  if P + 2 + Integer(NameLen) + 4 < FSz then
-  begin
-    var GLo: Byte := ByteAt(P + 2 + NameLen + 3);
-    var GHi: Byte := ByteAt(P + 2 + NameLen + 4);
-    FGlobalByName[LowerCase(Name)] :=
-      UInt32(GLo) or (UInt32(GHi) shl 8);
-    FGlobalFileOffset[LowerCase(Name)] := P;
-    // When the body opens with the distinctive $66 $00 $00 anchor
-    // (a real module-global record the dispatcher mis-routed to us
-    // because FScanInProc was still True), the 4-byte VA slot at
-    // +5..+8 carries (Value shl 4) | $07 -- see §4.4/§4.5 of
-    // DPT.Rsm.Format.md. Decode it only when the anchor + low-
-    // nibble tag both line up; stack-locals never carry this pair.
-    if (P + 2 + Integer(NameLen) + 8 < FSz) and
-       (ByteAt(P + 2 + NameLen)     = $66) and
-       (ByteAt(P + 2 + NameLen + 1) = $00) and
-       (ByteAt(P + 2 + NameLen + 2) = $00) then
-    begin
-      var VaByte0: Byte := ByteAt(P + 2 + NameLen + 5);
-      if (VaByte0 and $0F) = $07 then
-      begin
-        var VaDword: UInt32 := DwordAt(P + 2 + NameLen + 5);
-        FGlobalVa[LowerCase(Name)] := VaDword shr 4;
-      end;
-    end;
-  end;
-  if RecordEnd > 0 then
-    P := RecordEnd
-  else
-    P := P + 2 + Length(Name);
+  P := Rec.EndPos;
   Result := True;
+  if Rec.HasStaticAddress then Exit;
+
+  Loc := Default(TRsmLocal);
+  Loc.StreamOffset := NativeUInt(RecordPos);
+  Loc.Name         := Name;
+  Loc.Form         := Rec.Form;
+  Loc.TypeIdx      := Rec.TypeIdx;
+  Loc.CpuRegIndex  := $FF;
+  if Rec.InRegister then
+  begin
+    Loc.Kind := lkRegisterResident;
+    if (Rec.Location >= 0) and (Rec.Location < $FF) then
+      Loc.CpuRegIndex := Byte(Rec.Location);
+  end
+  else if Rec.InMemory then
+  begin
+    Loc.Kind     := lkBpRel;
+    Loc.BpOffset := Int32(Rec.Location);
+  end
+  else
+    Loc.Kind := lkNoLocation;
+  AddLocalToScope(Loc);
 end;
 
+/// <summary>
+///   Unit-level variable written with the local tag ($20) outside any
+///   proc scope: the same body, its location being the variable's static
+///   address (or nothing, for a variable the linker removed).
+/// </summary>
 function TRsmScanner.HandleModuleGlobalLocalTagRecord(var P: NativeInt): Boolean;
-// Module-level global variable emitted with the LOCAL_TAG ($20)
-// outside any proc scope. The compiler reuses $20 for both stack
-// locals and module-level variables; the dispatcher's FScanInProc
-// gate picks the right handler.
 var
-  NameLen: Byte;
-  Name   : String;
+  Name: String;
+  Rec : TRsmSubRecord;
 begin
   Result := False;
-  NameLen := ByteAt(P + 1);
-  if (NameLen < 1) or (NameLen > 40) then Exit;
-  if P + 2 + Integer(NameLen) + 5 >= FSz then Exit;
-  if (ByteAt(P + 2 + NameLen + 1) <> $00) or
-     (ByteAt(P + 2 + NameLen + 2) <> $00) then Exit;
-  if not ReadIdentifier(P + 1, Name) then Exit;
-  var Lo: Byte := ByteAt(P + 2 + NameLen + 3);
-  var Hi: Byte := ByteAt(P + 2 + NameLen + 4);
-  FGlobalByName[LowerCase(Name)] := UInt32(Lo) or (UInt32(Hi) shl 8);
-  FGlobalFileOffset[LowerCase(Name)] := P;
-  // Module-global $20 form carries the same 4-byte (Value shl 4) | $07
-  // VA slot the $27 GLOBAL_PRIM record uses; the slot sits right
-  // after the 2-byte type id (NameEnd+5..+8). Decode only when the
-  // low nibble matches the expected $07 tag.
-  if P + 2 + Integer(NameLen) + 8 < FSz then
-  begin
-    var VaByte0: Byte := ByteAt(P + 2 + NameLen + 5);
-    if (VaByte0 and $0F) = $07 then
-    begin
-      var VaDword: UInt32 := DwordAt(P + 2 + NameLen + 5);
-      FGlobalVa[LowerCase(Name)] := VaDword shr 4;
-    end;
-  end;
-  P := P + 2 + Length(Name) + 5;
+  if not ReadNamedSubRecord(P, Name, Rec) then Exit;
+  PublishUnitVariable(Name, P, Rec);
+  P := Rec.EndPos;
   Result := True;
 end;
 
+/// <summary>
+///   Initialised unit-level variable or typed constant ($27), the same
+///   body again.
+///
+///   Not gated on "outside a proc scope": the tag never stands for a
+///   frame local, and an earlier routine without locals leaves its scope
+///   open (its $63 cannot close it, see FScanSeenLocalSinceProc), so
+///   every $27 record behind it would be skipped.
+/// </summary>
 function TRsmScanner.HandleGlobalPrimRecord(var P: NativeInt): Boolean;
-// Top-level primitive global: $27 NL Name $66 $00 $00 <id> <4-byte VA>.
-//
-// We deliberately do NOT gate this branch on `not InProc`. The $27
-// tag is reserved for top-level primitive globals -- it never
-// appears as an in-proc local record, so the InProc state is not a
-// valid filter here. Gating on InProc breaks early-region globals
-// (GGlobalInt / GGlobalString in DebugTarget) when an earlier
-// proc record opens InProc but emits no LOCAL/PARAM/REGVAR record
-// to flip SeenLocalSinceProc -- in that case SCOPE_END can never
-// close the scope, and every subsequent $27 record is silently
-// skipped. The $27 + $66 + $00 $00 + ReadIdentifier validation
-// chain is strong enough to anchor the decode without the InProc
-// guard.
 var
-  NameLen: Byte;
-  Name   : String;
+  Name: String;
+  Rec : TRsmSubRecord;
 begin
   Result := False;
-  NameLen := ByteAt(P + 1);
-  if (NameLen < 1) or (NameLen > 40) then Exit;
-  if P + 2 + Integer(NameLen) + 4 >= FSz then Exit;
-  if (ByteAt(P + 2 + NameLen)     <> $66) or
-     (ByteAt(P + 2 + NameLen + 1) <> $00) or
-     (ByteAt(P + 2 + NameLen + 2) <> $00) then Exit;
-  if not ReadIdentifier(P + 1, Name) then Exit;
-  // Two-byte vs single-byte type id. Structured-typed globals
-  // carry a 2-byte id where the hi byte is a "kind" marker:
-  //   $2E -- program-local enum primary (e.g. $2E75 = TLightStatus)
-  //   $2F -- some Win64 set types
-  //   $1E -- scope-local enum alias for same-compilation cross-
-  //          unit enums (e.g. TStatus from sibling units). The
-  //          lo byte is sequentially allocated per scope, and
-  //          the bridge from this alias to the enum's primary
-  //          lives in the $03 ENUM_DEF + $63 $65 UNIT_BRIDGE
-  //          record pair, not in this $27 record.
-  // Plain primitives have a single byte ($02 = Integer,
-  // $04 = string, ...) with whatever byte follows as the start
-  // of the 4-byte VA.
-  var PrimId: UInt32;
-  var HiByte: Byte := ByteAt(P + 2 + NameLen + 4);
-  if (HiByte = $2E) or (HiByte = $2F) or (HiByte = $1E) then
-    PrimId := UInt32(ByteAt(P + 2 + NameLen + 3)) or
-              (UInt32(HiByte) shl 8)
-  else
-    PrimId := ByteAt(P + 2 + NameLen + 3);
-  FGlobalByName[LowerCase(Name)] := PrimId;
-  FGlobalFileOffset[LowerCase(Name)] := P;
-  // 4-byte VA slot: starts at the byte after the type id (offset +4
-  // for 1-byte ids, +5 for 2-byte structured ids). Encoded as
-  // (Value shl 4) or $07; decode only when the low nibble matches.
-  var VaOffset: Integer;
-  if (HiByte = $2E) or (HiByte = $2F) or (HiByte = $1E) then
-    VaOffset := 5
-  else
-    VaOffset := 4;
-  if P + 2 + Integer(NameLen) + VaOffset + 3 < FSz then
-  begin
-    var VaByte0: Byte := ByteAt(P + 2 + NameLen + VaOffset);
-    if (VaByte0 and $0F) = $07 then
-    begin
-      var VaDword: UInt32 := DwordAt(P + 2 + NameLen + VaOffset);
-      FGlobalVa[LowerCase(Name)] := VaDword shr 4;
-    end;
-  end;
-  P := P + 2 + Length(Name) + 4;
+  if not ReadNamedSubRecord(P, Name, Rec) then Exit;
+  PublishUnitVariable(Name, P, Rec);
+  P := Rec.EndPos;
   Result := True;
 end;
 
@@ -1526,7 +1277,7 @@ begin
              RsmReadVarInt(FBuf, FSz, KindOff + 2, Value, ValueLen) then
           begin
             // Enum element: the type id is a 2-byte id whose raw high
-            // byte is $2E (§6.48 -- an index-range coincidence, kept as
+            // byte is $2E (§6.62 -- an index-range coincidence, kept as
             // the gate so that plain integer constants are not recorded
             // as enum element names).
             if (TypeLen = 2) and (ByteAt(TypeOff + 1) = $2E) and
@@ -2387,7 +2138,6 @@ var
 begin
   FScanInProc := False;
   FScanSeenLocalSinceProc := False;
-  FScanLocalIdx := 0;
   FScanRegParam := 0;
   FScanProcIdx := -1;
   FCurrentSourceFileIdx := -1;
@@ -2398,12 +2148,9 @@ begin
     case Tag of
       PROC_TAG:
         if HandleProcRecord(P) then Continue;
-      PARAM_TAG:
+      PARAM_TAG, REGVAR_TAG:
         if FScanInProc and (FProcs.Count > 0) and
            HandleParamRecord(P) then Continue;
-      REGVAR_TAG:
-        if FScanInProc and (FProcs.Count > 0) and
-           HandleRegVarRecord(P) then Continue;
       LOCAL_TAG:
         if FScanInProc and (FProcs.Count > 0) then
         begin
@@ -2430,7 +2177,6 @@ begin
         begin
           FScanInProc := False;
           FScanSeenLocalSinceProc := False;
-          FScanLocalIdx := 0;
         end;
     end;
     Inc(P);

@@ -3,7 +3,7 @@ program DebugTarget;
 {$O-}
 {$D+}
 {$STACKFRAMES ON}
-uses System.SysUtils, System.Classes, Winapi.Windows, DebugTarget.EnumAlpha, DebugTarget.EnumBeta, DebugTarget.EnumGamma, DebugTarget.RecTypes, DebugTarget.IfaceProbe, DebugTarget.ComplexRec, DebugTarget.SharedHdr, DebugTarget.Issue21;
+uses System.SysUtils, System.Classes, Winapi.Windows, DebugTarget.EnumAlpha, DebugTarget.EnumBeta, DebugTarget.EnumGamma, DebugTarget.RecTypes, DebugTarget.IfaceProbe, DebugTarget.ComplexRec, DebugTarget.SharedHdr, DebugTarget.Issue21, DebugTarget.SubRecords;
 var
   GGlobalInt: Integer = Integer($87654321);
   GGlobalString: string = 'Hello Global';
@@ -1336,6 +1336,10 @@ begin
     // virtual call, same-named nested routines (separate unit, marker-based
     // breakpoint lines -- see DebugTarget.Issue21.pas).
     Issue21Probe;
+    // Sub-record forms of parameters and locals in a unit with 2-byte type
+    // numbers (separate unit, marker-based breakpoint lines -- see
+    // DebugTarget.SubRecords.pas).
+    SubRecordsProbe;
   finally
     GGlobalOuter.FOuterInner.Free;
     GGlobalOuter.Free;

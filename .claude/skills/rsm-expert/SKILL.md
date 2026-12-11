@@ -850,8 +850,7 @@ Per-tag handlers (all in [DPT.Rsm.Scanner.pas](../../../Projects/DPT/Source/DPT.
 | Tag    | Handler                                                                       |
 |--------|-------------------------------------------------------------------------------|
 | `$28`  | `HandleProcRecord` + `DecodeProcAddrPayload`                                  |
-| `$22`  | `HandleParamRecord`                                                           |
-| `$21`  | `HandleRegVarRecord`                                                          |
+| `$21` / `$22` | `HandleParamRecord` (body via `ReadSubRecord`)                         |
 | `$20`  | `HandleLocalRecord` / `HandleModuleGlobalLocalTagRecord`                      |
 | `$27`  | `HandleGlobalPrimRecord`                                                      |
 | `$25`  | `HandleEnumConstantRecord`                                                    |

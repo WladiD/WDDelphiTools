@@ -40,7 +40,9 @@ uses
   DPT.MapFileParser,
   DPT.Rsm.Model,
   DPT.Rsm.Reader,
-  DPT.Rsm.Scanner;
+  DPT.Rsm.Scanner,
+
+  Test.DPT.Rsm.SubRecords;
 
 type
 
@@ -130,27 +132,19 @@ type
     procedure TestTfwLoadDiagnostic;
 
     /// <summary>
-    ///   §6.27 PIN (large-binary / gap regime). On TFW the `$21` Self
-    ///   register-param TypeIdx slot carries a 1-byte per-proc reference
-    ///   (the hi byte is truncated by the structural-lookahead 1-byte
-    ///   path), NOT the class's `$2A` registry primary. For
-    ///   `TFormMain.Create` Self.TypeIdx = $84 while TFormMain's primary
-    ///   is a wholly different id, so:
-    ///   <list type="bullet">
-    ///     <item>Self.TypeIdx ≠ FindTypeIdByName('TFormMain');</item>
-    ///     <item>FindClassIdxByRsmTypeId(Self.TypeIdx) mis-resolves to an
-    ///       UNRELATED class (the last writer of id $0084 —
-    ///       TLayerCollectionAccess in this build), NOT TFormMain;</item>
-    ///     <item>the proc-name split (FindClassByName('TFormMain')) is
-    ///       the reliable static path; and</item>
-    ///     <item>the per-proc ref is type-stable within the class
-    ///       (TFormMain.Create and TFormMain.AfterMenuRebuild agree).</item>
-    ///   </list>
-    ///   Contrast with the small-binary clean regime pinned by
-    ///   TestSelfTypeIdxResolvesInCleanRegime32. Skips when TFW absent.
+    ///   The type number in the record of <c>Self</c> is the class's index
+    ///   among the types of its unit (DPT.Rsm.Format.md §4.17 "Type
+    ///   index"), and the class's <c>$2A</c> type-registry entry carries
+    ///   the same number. Replaces the earlier pin of a "per-proc
+    ///   reference that no table explains" (§6.27, closed as a design
+    ///   limit at the time): that reading came from two misreads -- the
+    ///   parameter's type number was cut to one byte by the width
+    ///   guessing, and the registry entry of an exported class has four
+    ///   more bytes in front of its number, which the registry reader
+    ///   takes for the number (§6.63). Skips when TFW is absent.
     /// </summary>
     [Test]
-    procedure TestTfwSelfTypeIdxIsPerProcRefNotRegistryId;
+    procedure TestTfwSelfTypeIdxIsUnitTypeIndexOfItsClass;
 
     /// <summary>
     ///   Developer-machine-only counterpart to TestFindGlobalTypeIdx32:
@@ -358,29 +352,22 @@ type
     procedure TestTfwUnitUseTableLtInlandTokenMatchesCanonicalBlock;
 
     /// <summary>
-    ///   §6.27 REFUTATION PIN (closed-as-design-limit). The per-proc
-    ///   `$21`/`$22` TypeIdx low byte is a per-(unit,type) ref number,
-    ///   NOT a registry id (Hypotheses A/B/C, pinned by
-    ///   TestTfwSelfTypeIdxIsPerProcRefNotRegistryId). This pin nails the
-    ///   last decode lead — Hypothesis D: "the ref is an INDEX into the
-    ///   owning unit's §4.17 `$64`/`$66` unit-use table" — as REFUTED, so
-    ///   no decoder work could make a class-typed local/param statically
-    ///   resolvable, and §6.27 is a design limit (not an open gap). Three
-    ///   refuting facts, all computed from the loaded reader so they
-    ///   survive rebuild drift:
+    ///   The type number of a parameter is the 1-based position of its
+    ///   type among the type imports of the routine's unit. Replaces the
+    ///   pin that had this as "Hypothesis D, refuted" (§6.27): its three
+    ///   facts were measured on type numbers cut to one byte and against
+    ///   an index that left out part of the import list. Stated the right
+    ///   way round, from the loaded reader:
     ///   <list type="number">
-    ///     <item>AOwner is TComponent in BOTH TFormMain.Create and
-    ///       TFormVBh.Create, yet its per-proc ref differs ($10 vs $66) —
-    ///       not a stable type identifier.</item>
-    ///     <item>TComponent IS present in Tfw.Main.Form's unit-use refs,
-    ///       but at an index ≠ AOwner's ref ($10).</item>
-    ///     <item>TFormMain (Self's type) is NOT in Tfw.Main.Form's
-    ///       unit-use refs at all, yet Self carries a ref ($84) — so the
-    ///       ref cannot be sourced from the import table.</item>
+    ///     <item>AOwner is TComponent in TFormMain.Create and in
+    ///       TFormVBh.Create under two different numbers, and each number
+    ///       names TComponent in its own unit's import list.</item>
+    ///     <item>TFormMain is not an import of its own unit, and the
+    ///       number of Self lies behind the last import.</item>
     ///   </list>
     /// </summary>
     [Test]
-    procedure TestTfwPerProcRefIsNotUnitUseTableIndex;
+    procedure TestTfwParamTypeNumberIsUnitImportIndex;
 
     /// <summary>
     ///   §6.25 CLOSURE PIN (naming-convention phantom drop). The
@@ -458,6 +445,8 @@ type
     procedure TestComputerLocalRecordBridgePreconditions;
     [Test]
     procedure TestTfwLocalTypeIndexResolvesViaUnitImports;
+    [Test]
+    procedure TestTfwEveryLocalMatchesItsRecord;
   end;
 
   /// Tests against the Taifun Test.Lib DUnitX runner (`Test.Lib.exe`,
@@ -1146,10 +1135,20 @@ procedure TRsmTfwTests.TestTfwLocalTypeIndexResolvesViaUnitImports;
     Assert.AreEqual('', TypeName,
       Format('%s: a unit-own type came back with an import name', [ATag]));
 
-    // 5. Corpus share. Counted over the locals that carry a type number
-    //    and belong to a unit. The rest is §6.48 (the classic forms still
-    //    read the type with a width guess), so this is a lower bound that
-    //    a fix there may raise, never a reason to lower it.
+    // 4b. A class whose number needs two bytes outside the $2E / $2F
+    //     marker range: Self of TFormAd.Create. The Win64 file stored only
+    //     the first of the two bytes as long as the width was guessed.
+    Assert.IsTrue(FindLocal(AReader, AdProc, 'Self', Loc),
+      Format('%s: TFormAd.Create has no Self', [ATag]));
+    Assert.AreEqual(Ord(tioUnitOwn),
+      Ord(AReader.ResolveProcTypeIndex(AdProc, Loc.TypeIdx, TypeName)),
+      Format('%s: Self of TFormAd.Create (type number $%x) is not a type of its own unit',
+        [ATag, Loc.TypeIdx]));
+
+    // 5. Corpus share. Counted over the parameters and locals that belong
+    //    to a unit and whose record carries a type number. Every record is
+    //    read by the grammar, so what does not resolve is a record of a
+    //    form outside it.
     WithIndex := 0;
     Resolved := 0;
     for var P := 0 to AReader.Procs.Count - 1 do
@@ -1158,7 +1157,6 @@ procedure TRsmTfwTests.TestTfwLocalTypeIndexResolvesViaUnitImports;
       if (Proc.Locals = nil) or (Proc.SourceFileIdx < 0) then Continue;
       for var L := 0 to Proc.Locals.Count - 1 do
       begin
-        if Proc.Locals[L].TypeIdx = 0 then Continue;
         Inc(WithIndex);
         if AReader.ResolveProcTypeIndex(P, Proc.Locals[L].TypeIdx, TypeName) <> tioUnknown then
           Inc(Resolved);
@@ -1173,10 +1171,45 @@ procedure TRsmTfwTests.TestTfwLocalTypeIndexResolvesViaUnitImports;
 
 begin
   if ShouldSkip then Exit;
-  Check(FReader, 'TFW Win32', 90);
+  Check(FReader, 'TFW Win32', 99);
   {$IFDEF CPUX64}
   if not ShouldSkipWin64 then
-    Check(FReaderWin64, 'TFW Win64', 75);
+    Check(FReaderWin64, 'TFW Win64', 99);
+  {$ENDIF}
+end;
+
+/// <summary>
+///   §4.2 "Sub-record grammar" on the large corpus: what the scanner stored
+///   for every parameter and local of TFW is what its record says when it
+///   is read as "form 00 n [04] type location" with two prefix varints
+///   (Test.DPT.Rsm.SubRecords.AuditSubRecords, a reader of its own). About
+///   a million records per file.
+/// </summary>
+procedure TRsmTfwTests.TestTfwEveryLocalMatchesItsRecord;
+
+  procedure Check(AReader: TRsmReader; const ATag: String);
+  var
+    Audit: TSubRecordAudit;
+  begin
+    Audit := AuditSubRecords(AReader);
+    Writeln(Format('  %s: %d records audited, %d not readable by the grammar, %d mismatches',
+      [ATag, Audit.Checked, Audit.Unreadable, Audit.Mismatches]));
+    Assert.IsTrue(Audit.Checked > 500000,
+      Format('%s: only %d records audited', [ATag, Audit.Checked]));
+    Assert.AreEqual(0, Audit.Unreadable,
+      Format('%s: %d of %d parameters and locals do not go back to a record of the grammar, e.g.%s',
+        [ATag, Audit.Unreadable, Audit.Checked, Audit.UnreadableExamples]));
+    Assert.AreEqual(0, Audit.Mismatches,
+      Format('%s: %d of %d parameters and locals differ from their record, e.g.%s',
+        [ATag, Audit.Mismatches, Audit.Checked, Audit.Examples]));
+  end;
+
+begin
+  if ShouldSkip then Exit;
+  Check(FReader, 'TFW Win32');
+  {$IFDEF CPUX64}
+  if not ShouldSkipWin64 then
+    Check(FReaderWin64, 'TFW Win64');
   {$ENDIF}
 end;
 
@@ -2021,161 +2054,225 @@ begin
            [DecodedToken, CanonToken, CanonOff]));
 end;
 
-procedure TRsmTfwTests.TestTfwSelfTypeIdxIsPerProcRefNotRegistryId;
+procedure TRsmTfwTests.TestTfwSelfTypeIdxIsUnitTypeIndexOfItsClass;
 
-  function SelfIdxOf(const AProcName: String): UInt32;
+  function SelfIdxOf(AReader: TRsmReader; const AProcName: String; out AProcIdx: Integer): UInt32;
   var
-    PIdx, I: Integer;
-    Proc   : TRsmProc;
+    Proc: TRsmProc;
   begin
     Result := 0;
-    PIdx := FReader.FindProcByName(AProcName);
-    Assert.IsTrue(PIdx >= 0, AProcName + ' not found in TFW procs');
-    Proc := FReader.Procs[PIdx];
-    for I := 0 to Proc.Locals.Count - 1 do
-      if (Proc.Locals[I].Kind = lkRegister) and
-         SameText(Proc.Locals[I].Name, 'Self') then
+    AProcIdx := AReader.FindProcByName(AProcName);
+    Assert.IsTrue(AProcIdx >= 0, AProcName + ' not found in the procs');
+    Proc := AReader.Procs[AProcIdx];
+    for var I := 0 to Proc.Locals.Count - 1 do
+      if (Proc.Locals[I].Kind = lkRegister) and SameText(Proc.Locals[I].Name, 'Self') then
         Exit(Proc.Locals[I].TypeIdx);
-    Assert.Fail(AProcName + ' has no Self register-param ($21 REGVAR)');
+    Assert.Fail(AProcName + ' has no Self parameter');
   end;
 
-var
-  SelfId   : UInt32;
-  Primary  : UInt32;
-  MisIdx   : Integer;
-  ClassIdx : Integer;
-begin
-  if ShouldSkip then Exit;
-
-  SelfId := SelfIdxOf('TFormMain.Create');
-  Primary := FReader.FindTypeIdByName('TFormMain');
-  ClassIdx := FReader.FindClassByName('TFormMain');
-
-  Assert.IsTrue(Primary <> 0,
-    'TFormMain must have a $2A registry primary id');
-  Assert.IsTrue(ClassIdx >= 0,
-    'TFormMain must be a discovered class (proc-name-split reliable path)');
-
-  // Gap regime: the per-proc ref the slot carries is NOT the registry id.
-  Assert.IsTrue(SelfId <> Primary,
-    Format('Gap regime: TFormMain.Create Self.TypeIdx ($%x) must NOT equal ' +
-           'TFormMain''s $2A primary ($%x) on the large TFW binary -- the ' +
-           'slot carries a per-proc ref, not the registry id. If they now ' +
-           'match, the large-binary encoding changed; revisit §6.27.',
-           [SelfId, Primary]));
-
-  // The bug §6.27 documents: routing the per-proc ref through the
-  // registry lands on an UNRELATED class, never TFormMain.
-  MisIdx := FReader.FindClassIdxByRsmTypeId(SelfId);
-  Assert.IsTrue(MisIdx <> ClassIdx,
-    Format('FindClassIdxByRsmTypeId(Self.TypeIdx=$%x) must NOT resolve to ' +
-           'the TFormMain class (idx %d); on TFW it mis-resolves to whatever ' +
-           'type last registered the truncated 1-byte id. This is the §6.27 ' +
-           'mis-resolution the consumer must avoid for class instances.',
-           [SelfId, ClassIdx]));
-
-  // Type-stable within the class: a second TFormMain method agrees.
-  Assert.AreEqual<UInt32>(SelfId, SelfIdxOf('TFormMain.AfterMenuRebuild'),
-    'TFormMain.Create and TFormMain.AfterMenuRebuild must carry the same ' +
-    'Self per-proc ref (the ref is per-(unit,type), stable within a class).');
-end;
-
-procedure TRsmTfwTests.TestTfwPerProcRefIsNotUnitUseTableIndex;
-
-  // TypeIdx of a named register-param/local in a named proc.
-  function ParamTypeIdx(const AProc, AParam: String): UInt32;
+  /// True when a $2A entry named AClassName carries the bytes of ATypeIdx
+  /// as its type number: "2A NL Name form 00 00 [4 bytes when the form
+  /// has $80] number".
+  function RegistryEntryCarries(AReader: TRsmReader; const AClassName: String; ATypeIdx: UInt32): Boolean;
+  const
+    REGISTRY_TAG   = $2A;
+    FORM_HAS_LINK_TOKEN = $80;
   var
-    PIdx, I: Integer;
-    Proc   : TRsmProc;
+    Body   : NativeInt;
+    Form   : Byte;
+    Matches: Boolean;
+    NameLen: Integer;
+    Needle : UInt32;
+    P      : NativeInt;
+    Rest   : UInt32;
+    Sc     : TRsmScanner;
   begin
-    Result := 0;
-    PIdx := FReader.FindProcByName(AProc);
-    Assert.IsTrue(PIdx >= 0, AProc + ' not found in TFW procs');
-    Proc := FReader.Procs[PIdx];
-    for I := 0 to Proc.Locals.Count - 1 do
-      if SameText(Proc.Locals[I].Name, AParam) then
-        Exit(Proc.Locals[I].TypeIdx);
-    Assert.Fail(Format('%s has no param/local named %s', [AProc, AParam]));
-  end;
-
-  // Concatenated 0-based index of the first uukType ref named ATypeName
-  // among all unit-use segments whose IMPORTING unit is AUnit; -1 if
-  // absent (concatenated across the unit's segments in stream order --
-  // the natural "table index" Hyp D would require).
-  function UnitUseTypeIndex(const AUnit, ATypeName: String): Integer;
-  var
-    Segs: IList<TRsmUnitUseSegment>;
-    I, J: Integer;
-    Seg : TRsmUnitUseSegment;
-    SrcU: String;
-    Ctr : Integer;
-  begin
-    Result := -1;
-    Ctr := 0;
-    Segs := FReader.UnitUseSegments;
-    for I := 0 to Segs.Count - 1 do
+    Result := False;
+    Sc := AReader.Scanner;
+    NameLen := Length(AClassName);
+    // Tag, name length and the first two characters as one DWORD.
+    Needle := REGISTRY_TAG or (UInt32(NameLen) shl 8) or
+              (UInt32(Ord(AClassName[1])) shl 16) or (UInt32(Ord(AClassName[2])) shl 24);
+    P := 0;
+    while P + NameLen + 16 < Sc.Sz do
     begin
-      Seg := Segs[I];
-      if Seg.Refs = nil then Continue;
-      SrcU := '';
-      if (Seg.SourceFileIdx >= 0) and
-         (Seg.SourceFileIdx < FReader.SourceFiles.Count) then
-        SrcU := FReader.SourceFiles[Seg.SourceFileIdx].UnitName;
-      if not SameText(SrcU, AUnit) then Continue;
-      for J := 0 to Seg.Refs.Count - 1 do
-        if Seg.Refs[J].Kind = uukType then
+      if Sc.DwordAt(P) = Needle then
+      begin
+        Matches := True;
+        for var K := 3 to NameLen do
+          if Sc.ByteAt(P + 1 + K) <> Ord(AClassName[K]) then
+          begin
+            Matches := False;
+            Break;
+          end;
+        Body := P + 2 + NameLen;
+        Form := Sc.ByteAt(Body);
+        if Matches and ((Form and 1) = 0) and (Sc.ByteAt(Body + 1) = 0) and (Sc.ByteAt(Body + 2) = 0) then
         begin
-          if SameText(Seg.Refs[J].Name, ATypeName) then Exit(Ctr);
-          Inc(Ctr);
+          Inc(Body, 3);
+          if (Form and FORM_HAS_LINK_TOKEN) <> 0 then
+            Inc(Body, 4);
+          Rest := ATypeIdx;
+          repeat
+            Matches := Sc.ByteAt(Body) = Byte(Rest);
+            Rest := Rest shr 8;
+            Inc(Body);
+          until (Rest = 0) or not Matches;
+          if Matches then
+            Exit(True);
         end;
+      end;
+      Inc(P);
     end;
   end;
 
-var
-  AOwnerMain, AOwnerVBh, SelfMain: UInt32;
-  TComponentIdx, TFormMainIdx    : Integer;
+  procedure Check(AReader: TRsmReader; const ATag: String);
+  var
+    AdProc  : Integer;
+    AdSelf  : UInt32;
+    MainProc: Integer;
+    MainSelf: UInt32;
+    Other   : Integer;
+    TypeName: String;
+  begin
+    MainSelf := SelfIdxOf(AReader, 'TFormMain.Create', MainProc);
+    AdSelf := SelfIdxOf(AReader, 'TFormAd.Create', AdProc);
+
+    // A type the unit declares itself: behind the imports, no import name.
+    Assert.AreEqual(Ord(tioUnitOwn), Ord(AReader.ResolveProcTypeIndex(MainProc, MainSelf, TypeName)),
+      Format('%s: Self of TFormMain.Create (type number $%x) is not a type of its own unit',
+        [ATag, MainSelf]));
+    Assert.AreEqual(Ord(tioUnitOwn), Ord(AReader.ResolveProcTypeIndex(AdProc, AdSelf, TypeName)),
+      Format('%s: Self of TFormAd.Create (type number $%x) is not a type of its own unit',
+        [ATag, AdSelf]));
+
+    // One number per class, whatever the method.
+    Assert.AreEqual<UInt32>(MainSelf, SelfIdxOf(AReader, 'TFormMain.AfterMenuRebuild', Other),
+      ATag + ': Self has different type numbers in two methods of TFormMain');
+
+    // The class's registry entry carries that number.
+    Assert.IsTrue(RegistryEntryCarries(AReader, 'TFormMain', MainSelf),
+      Format('%s: no $2A entry of TFormMain carries the type number of Self ($%x)', [ATag, MainSelf]));
+    Assert.IsTrue(RegistryEntryCarries(AReader, 'TFormAd', AdSelf),
+      Format('%s: no $2A entry of TFormAd carries the type number of Self ($%x)', [ATag, AdSelf]));
+    // Leakage guard: the entry is not matched by just any number.
+    Assert.AreNotEqual<UInt32>(MainSelf, AdSelf,
+      ATag + ': fixture -- TFormMain and TFormAd have the same type number, the guard below needs two');
+    Assert.IsFalse(RegistryEntryCarries(AReader, 'TFormMain', AdSelf),
+      Format('%s: a $2A entry of TFormMain carries the type number of TFormAd ($%x)', [ATag, AdSelf]));
+  end;
+
 begin
   if ShouldSkip then Exit;
+  Check(FReader, 'TFW Win32');
+  {$IFDEF CPUX64}
+  if not ShouldSkipWin64 then
+    Check(FReaderWin64, 'TFW Win64');
+  {$ENDIF}
+end;
 
-  AOwnerMain := ParamTypeIdx('TFormMain.Create', 'AOwner');
-  AOwnerVBh  := ParamTypeIdx('TFormVBh.Create', 'AOwner');
-  SelfMain   := ParamTypeIdx('TFormMain.Create', 'Self');
+procedure TRsmTfwTests.TestTfwParamTypeNumberIsUnitImportIndex;
 
-  // (1) Same type (TComponent) in both procs, yet the per-proc ref
-  // differs -> it is not any stable (global/per-type) identifier.
-  Assert.AreNotEqual<UInt32>(AOwnerMain, AOwnerVBh,
-    Format('AOwner is TComponent in BOTH TFormMain.Create and ' +
-           'TFormVBh.Create, yet its per-proc ref differs ($%x vs $%x). ' +
-           'A unit-use/type table index would be stable for the same ' +
-           'type; differing values confirm a per-proc number (Hyp D ' +
-           'refuted).', [AOwnerMain, AOwnerVBh]));
+  function FindParam(AReader: TRsmReader; const AProc, AParam: String; out AProcIdx: Integer): TRsmLocal;
+  var
+    Proc: TRsmProc;
+  begin
+    Result := Default(TRsmLocal);
+    AProcIdx := AReader.FindProcByName(AProc);
+    Assert.IsTrue(AProcIdx >= 0, AProc + ' not found in the procs');
+    Proc := AReader.Procs[AProcIdx];
+    for var I := 0 to Proc.Locals.Count - 1 do
+      if SameText(Proc.Locals[I].Name, AParam) then
+        Exit(Proc.Locals[I]);
+    Assert.Fail(Format('%s has no parameter or local named %s', [AProc, AParam]));
+  end;
 
-  // (2) TComponent IS an import of Tfw.Main.Form (so it has a unit-use
-  // index), but that index is NOT AOwner's ref -> the ref is not the
-  // §4.17 table index for the param's type.
-  TComponentIdx := UnitUseTypeIndex('Tfw.Main.Form', 'TComponent');
-  Assert.IsTrue(TComponentIdx >= 0,
-    'TComponent must appear in Tfw.Main.Form''s §4.17 unit-use type refs ' +
-    '(it is an import of that unit) for this refutation to be meaningful.');
-  Assert.AreNotEqual<Integer>(TComponentIdx, Integer(AOwnerMain),
-    Format('Hyp D refuted: AOwner''s per-proc ref ($%x = %d) does NOT ' +
-           'equal TComponent''s index (%d) in Tfw.Main.Form''s unit-use ' +
-           'type refs.', [AOwnerMain, AOwnerMain, TComponentIdx]));
+  /// The number a type index of one or two bytes stands for (prefix
+  /// varint, DPT.Rsm.Format.md §2), decoded here on its own.
+  function TypeNumber(ATypeIdx: UInt32): Integer;
+  begin
+    if (ATypeIdx and 1) = 0 then
+    begin
+      Assert.IsTrue(ATypeIdx <= $FF, Format('type index $%x is not a 1-byte varint', [ATypeIdx]));
+      Result := Integer(ATypeIdx shr 1);
+    end
+    else
+    begin
+      Assert.IsTrue(((ATypeIdx and 3) = 1) and (ATypeIdx <= $FFFF),
+        Format('type index $%x is not a 2-byte varint', [ATypeIdx]));
+      Result := Integer(ATypeIdx shr 2);
+    end;
+  end;
 
-  // (3) TFormMain (Self's type) is NOT an import of its own unit, so it
-  // has no unit-use index at all -- yet Self carries a non-zero ref.
-  // The ref therefore cannot be sourced from the import table; it comes
-  // from the un-decoded per-proc local type table (the design limit).
-  TFormMainIdx := UnitUseTypeIndex('Tfw.Main.Form', 'TFormMain');
-  Assert.AreEqual<Integer>(-1, TFormMainIdx,
-    'TFormMain must NOT appear in its own unit''s (Tfw.Main.Form) ' +
-    'unit-use import refs -- it is the unit''s own type. If it does, the ' +
-    '§4.17 decode changed; revisit this refutation.');
-  Assert.AreNotEqual<UInt32>(0, SelfMain,
-    Format('TFormMain.Create Self carries a non-zero per-proc ref ($%x) ' +
-           'even though TFormMain is absent from the unit-use table -- so ' +
-           'the ref is sourced from the un-decoded per-proc local type ' +
-           'table, not the §4.17 import table (Hyp D refuted).', [SelfMain]));
+  /// Name of the ANumber-th (1-based) type import of the routine's unit.
+  function ImportName(AReader: TRsmReader; AProcIdx, ANumber: Integer; out AImportCount: Integer): String;
+  var
+    SrcFile: TRsmSourceFile;
+    SrcIdx : Integer;
+  begin
+    Result := '';
+    SrcIdx := AReader.Procs[AProcIdx].SourceFileIdx;
+    Assert.IsTrue((SrcIdx >= 0) and (SrcIdx < AReader.SourceFiles.Count),
+      AReader.Procs[AProcIdx].Name + ' is not attributed to a unit');
+    SrcFile := AReader.SourceFiles[SrcIdx];
+    Assert.IsTrue(SrcFile.TypeImportsComplete,
+      'the import list of ' + SrcFile.UnitName + ' was not read to its end');
+    AImportCount := Length(SrcFile.TypeImportOffsets);
+    if (ANumber >= 1) and (ANumber <= AImportCount) then
+      Result := AReader.Scanner.TypeImportName(SrcFile.TypeImportOffsets[ANumber - 1]);
+  end;
+
+  procedure Check(AReader: TRsmReader; const ATag: String);
+  var
+    ImportCount: Integer;
+    MainOwner  : TRsmLocal;
+    MainProc   : Integer;
+    MainSelf   : TRsmLocal;
+    SrcFile    : TRsmSourceFile;
+    VBhOwner   : TRsmLocal;
+    VBhProc    : Integer;
+  begin
+    MainOwner := FindParam(AReader, 'TFormMain.Create', 'AOwner', MainProc);
+    VBhOwner  := FindParam(AReader, 'TFormVBh.Create', 'AOwner', VBhProc);
+    MainSelf  := FindParam(AReader, 'TFormMain.Create', 'Self', MainProc);
+
+    // (1) Two numbers for one type, each the position of TComponent in
+    //     its own unit's import list.
+    Assert.AreNotEqual<UInt32>(MainOwner.TypeIdx, VBhOwner.TypeIdx,
+      ATag + ': fixture -- TComponent has the same number in Tfw.Main.Form and in ' +
+      'the unit of TFormVBh; the pin needs two units that number it differently');
+    Assert.AreEqual('TComponent',
+      ImportName(AReader, MainProc, TypeNumber(MainOwner.TypeIdx), ImportCount),
+      Format('%s: import number %d of the unit of TFormMain.Create',
+        [ATag, TypeNumber(MainOwner.TypeIdx)]));
+    Assert.AreEqual('TComponent',
+      ImportName(AReader, VBhProc, TypeNumber(VBhOwner.TypeIdx), ImportCount),
+      Format('%s: import number %d of the unit of TFormVBh.Create',
+        [ATag, TypeNumber(VBhOwner.TypeIdx)]));
+    // Leakage guard: the other unit's number names another type here.
+    Assert.AreNotEqual('TComponent',
+      ImportName(AReader, MainProc, TypeNumber(VBhOwner.TypeIdx), ImportCount),
+      ATag + ': the number TComponent has in the unit of TFormVBh also names it in Tfw.Main.Form');
+
+    // (2) TFormMain is a type of the unit itself: not among the imports,
+    //     numbered behind them.
+    ImportName(AReader, MainProc, 1, ImportCount);
+    SrcFile := AReader.SourceFiles[AReader.Procs[MainProc].SourceFileIdx];
+    for var I := 0 to ImportCount - 1 do
+      Assert.AreNotEqual('TFormMain', AReader.Scanner.TypeImportName(SrcFile.TypeImportOffsets[I]),
+        Format('%s: TFormMain is import number %d of its own unit', [ATag, I + 1]));
+    Assert.IsTrue(TypeNumber(MainSelf.TypeIdx) > ImportCount,
+      Format('%s: Self of TFormMain.Create has type number %d, not behind the %d imports of its unit',
+        [ATag, TypeNumber(MainSelf.TypeIdx), ImportCount]));
+  end;
+
+begin
+  if ShouldSkip then Exit;
+  Check(FReader, 'TFW Win32');
+  {$IFDEF CPUX64}
+  if not ShouldSkipWin64 then
+    Check(FReaderWin64, 'TFW Win64');
+  {$ENDIF}
 end;
 
 procedure TRsmTfwTests.TestTfwSynthEnumPhantomResidual;

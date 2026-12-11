@@ -1539,17 +1539,26 @@ begin
     if AType = '' then
       AType := AutoDetectFormatterName(AName, IsLocal, MatchedLocalTypeIdx,
         MatchedLocalTypeOrigin, MatchedLocalTypeName, Member);
-    // A whole-name local whose type is known by its imported name: the
-    // name also says how wide the value is, whichever source picked the
-    // formatter above. The 8 bytes read from the slot reach into the
-    // neighbouring variable for a Byte / Word / Boolean, so clamp the read
-    // -- and sign-extend a ShortInt / SmallInt, which the integer
-    // formatter would otherwise show as 251 / 65531 for -5.
-    if IsLocal and (FieldKnownSize = 0) and (MatchedLocalTypeOrigin = tioImported) then
+    // A whole-name local or unit-level variable whose type is known by
+    // its imported name: the name also says how wide the value is,
+    // whichever source picked the formatter above. The 8 bytes read from
+    // the slot reach into the neighbouring variable for a Byte / Word /
+    // Boolean, so clamp the read -- and sign-extend a ShortInt /
+    // SmallInt, which the integer formatter would otherwise show as 251 /
+    // 65531 for -5.
+    var WholeNameOrigin  : TRsmTypeIndexOrigin := MatchedLocalTypeOrigin;
+    var WholeNameTypeName: String := MatchedLocalTypeName;
+    if (not IsLocal) and Assigned(LocalsReader) and (Length(RawBytes) > 0) and
+       (not AName.Contains('.')) then
+    begin
+      var GlobalTypeIdx: UInt32;
+      WholeNameOrigin := LocalsReader.ResolveGlobalTypeIndex(AName, GlobalTypeIdx, WholeNameTypeName);
+    end;
+    if (FieldKnownSize = 0) and (WholeNameOrigin = tioImported) then
     begin
       var ImpWidth : Integer;
       var ImpSigned: Boolean;
-      if SameText(FormatterForImportedType(MatchedLocalTypeName, ImpWidth, ImpSigned), AType) and
+      if SameText(FormatterForImportedType(WholeNameTypeName, ImpWidth, ImpSigned), AType) and
          (ImpWidth > 0) and (Length(RawBytes) >= ImpWidth) then
       begin
         if ImpSigned and (ImpWidth < 4) and (Length(RawBytes) >= 4) then
@@ -2209,9 +2218,11 @@ function TVariableEvaluator.AutoDetectFormatterName(const AName: String; AIsLoca
   end;
 
 var
-  DummySigned: Boolean;
-  DummyWidth : Integer;
-  GlobTypeIdx: UInt32;
+  DummySigned : Boolean;
+  DummyWidth  : Integer;
+  GlobOrigin  : TRsmTypeIndexOrigin;
+  GlobTypeIdx : UInt32;
+  GlobTypeName: String;
 begin
   Result := '';
   // Path 1: terminal primitive field captured during the field-scan.
@@ -2251,15 +2262,26 @@ begin
     Result := ClassLookup(AMatchedLocalTypeIdx, True);
     if Result <> '' then Exit;
   end;
-  // Path 4: whole-name global. Same triple lookup against the
-  // global's registry type id.
+  // Path 4: whole-name global. Its type index is as local to its unit
+  // as a local's is to the routine's (TRsmReader.ResolveGlobalTypeIndex),
+  // so the same order applies: the imported type's name first, the fixed
+  // table only while the index could not be resolved, then the enum and
+  // class lookups.
   if (not AIsLocal) and Assigned(LocalsReader) then
   begin
-    GlobTypeIdx := LocalsReader.FindGlobalTypeIdx(AName);
+    GlobOrigin := LocalsReader.ResolveGlobalTypeIndex(AName, GlobTypeIdx, GlobTypeName);
     if GlobTypeIdx <> 0 then
     begin
-      if PrimitiveTypeFormatters.TryGetValue(UInt16(GlobTypeIdx), Result) then
-        Exit;
+      if GlobOrigin = tioImported then
+      begin
+        Result := FormatterForImportedType(GlobTypeName, DummyWidth, DummySigned);
+        if Result <> '' then Exit;
+      end
+      else if GlobOrigin = tioUnknown then
+      begin
+        if PrimitiveTypeFormatters.TryGetValue(UInt16(GlobTypeIdx), Result) then
+          Exit;
+      end;
       Result := EnumLookup(GlobTypeIdx);
       if Result <> '' then Exit;
       Result := ClassLookup(GlobTypeIdx, True);

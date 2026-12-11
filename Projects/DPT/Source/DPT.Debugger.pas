@@ -255,6 +255,8 @@ type
     function  Win64LocalsAnchorOffset(ALocalSize: Integer): Integer;
     function  TryGetStackParamBase(AThreadHandle: THandle; const ARegs: TRegisters;
       AProcStart: Pointer; out ABase: NativeInt): Boolean;
+    function  TryGetRecordRegister(const ARegs: TRegisters; ACpuRegIndex: Byte;
+      out AValue: UIntPtr): Boolean;
     function  TryReadDeclaredParamRegister(const ARegs: TRegisters; ACpuRegIndex: Byte;
       out ABytes: TBytes): Boolean;
     function  TryFindRegParamSpillInX64Prologue(const ACode: TBytes;
@@ -1487,12 +1489,62 @@ begin
 end;
 
 /// <summary>
+///   The live value of the register a parameter / local record names with
+///   its register form (TRsmLocal.CpuRegIndex). The numbers are the
+///   compiler's: on a 32-bit target 0 = EAX, 1 = EDX, 2 = ECX (the order
+///   the register convention passes parameters in), 3 = EBX, 4 = ESI,
+///   5 = EDI; on a 64-bit target the processor's own encoding, 0 = RAX,
+///   1 = RCX, 2 = RDX, 3 = RBX, 6 = RSI, 7 = RDI, 8..15 = R8..R15. False
+///   for every other number (the stack and frame pointers, the
+///   floating-point registers from 16 on). See DPT.Rsm.Format.md §4.2
+///   "Register numbers".
+/// </summary>
+function TDebugger.TryGetRecordRegister(const ARegs: TRegisters; ACpuRegIndex: Byte;
+  out AValue: UIntPtr): Boolean;
+begin
+  Result := True;
+  AValue := 0;
+  if FTargetIs32Bit then
+    case ACpuRegIndex of
+      0: AValue := ARegs.Eax;
+      1: AValue := ARegs.Edx;
+      2: AValue := ARegs.Ecx;
+      3: AValue := ARegs.Ebx;
+      4: AValue := ARegs.Esi;
+      5: AValue := ARegs.Edi;
+    else
+      Result := False;
+    end
+  else
+    case ACpuRegIndex of
+      0: AValue := ARegs.Eax;
+      1: AValue := ARegs.Ecx;
+      2: AValue := ARegs.Edx;
+      3: AValue := ARegs.Ebx;
+      6: AValue := ARegs.Esi;
+      7: AValue := ARegs.Edi;
+      {$IFDEF CPUX64}
+      8 : AValue := ARegs.R8;
+      9 : AValue := ARegs.R9;
+      10: AValue := ARegs.R10;
+      11: AValue := ARegs.R11;
+      12: AValue := ARegs.R12;
+      13: AValue := ARegs.R13;
+      14: AValue := ARegs.R14;
+      15: AValue := ARegs.R15;
+      {$ENDIF}
+    else
+      Result := False;
+    end;
+end;
+
+/// <summary>
 ///   Reads a parameter from the register its record declares (register
-///   form, TRsmLocal.CpuRegIndex) -- for the callee-saved registers of a
-///   32-bit target only: EBX, ESI and EDI hold the parameter for the whole
-///   body once the optimiser moved it there, and their numbers (3, 4, 5)
-///   are the ones verified against generated code. The scratch registers
-///   are left to the caller's inbound-register logic, and so is Win64.
+///   form, TRsmLocal.CpuRegIndex) -- for the callee-saved registers only:
+///   EBX, ESI and EDI on a 32-bit target, RBX, RSI, RDI and R12..R15 on a
+///   64-bit one. They hold the parameter for the whole body once the
+///   optimiser moved it there. The scratch registers are left to the
+///   caller's inbound-register logic.
 /// </summary>
 function TDebugger.TryReadDeclaredParamRegister(const ARegs: TRegisters;
   ACpuRegIndex: Byte; out ABytes: TBytes): Boolean;
@@ -1500,18 +1552,21 @@ var
   Val: UIntPtr;
 begin
   ABytes := nil;
-  if not FTargetIs32Bit then
+  if FTargetIs32Bit then
+  begin
+    if not (ACpuRegIndex in [3, 4, 5]) then
+      Exit(False);
+  end
+  else if not (ACpuRegIndex in [3, 6, 7, 12, 13, 14, 15]) then
     Exit(False);
-  case ACpuRegIndex of
-    3: Val := ARegs.Ebx;
-    4: Val := ARegs.Esi;
-    5: Val := ARegs.Edi;
-  else
+  if not TryGetRecordRegister(ARegs, ACpuRegIndex, Val) then
     Exit(False);
-  end;
   SetLength(ABytes, 8);
   FillChar(ABytes[0], 8, 0);
-  PCardinal(@ABytes[0])^ := Cardinal(Val);
+  if FTargetIs32Bit then
+    PCardinal(@ABytes[0])^ := Cardinal(Val)
+  else
+    PUInt64(@ABytes[0])^ := UInt64(Val);
   Result := True;
 end;
 
@@ -2370,8 +2425,9 @@ begin
       // it were the parameter's value. The dotted-walk has a
       // dedicated path that sources the instance pointer from
       // <Locals[].RawBytes> for lkRegister; here we just decline.
-      // §6.35 lkRegisterResident locals likewise have no stack address.
-      if Proc.Locals[I].Kind in [lkRegister, lkRegisterResident] then
+      // §6.35 lkRegisterResident locals likewise have no stack address,
+      // and an lkNoLocation local has no storage at all.
+      if Proc.Locals[I].Kind in [lkRegister, lkRegisterResident, lkNoLocation] then
         Exit(False);
       // A stack-passed parameter counts from the saved-frame-pointer
       // slot, not from the anchor of the routine's own locals.
@@ -2393,6 +2449,9 @@ const
   // a TD32 lookup we subtract image base + $1000.
   CodeSectionRVA = $1000;
   ReadSize       = 8;
+  // Return address and saved RBP: the home slot of the first register
+  // parameter of a Win64 routine, counted from the saved-RBP slot.
+  Win64FirstHomeSlotOffset = 16;
 var
   BaseAddr  : NativeInt;
   Frameless : Boolean;
@@ -2472,6 +2531,10 @@ begin
     Loc.TypeOrigin := FLocalsReader.ResolveProcTypeIndex(ProcIdx, Loc.TypeIdx, Loc.TypeName);
     if Proc.Locals[I].Kind = lkRegister then
     begin
+      // The record's own home slot (TRsmLocal.BpOffset of a memory form)
+      // is not what bp_offset reports: that is the slot the value was
+      // actually read from, or 0.
+      Loc.BpOffset := 0;
       // Register-passed (Self / leading params): prefer the prologue's
       // frame home slot over the live register, which goes stale once the
       // body reuses the register. The spill displacement is relative to
@@ -2502,6 +2565,20 @@ begin
         end
         else
           Loc.RawBytes := ReadProcessMemory(Pointer(SlotAddr), ReadSize);
+      end
+      else if (not FTargetIs32Bit) and
+              ((Proc.Locals[I].Form and TRsmLocalForm.IN_MEMORY) <> 0) and
+              (Proc.Locals[I].BpOffset >= Win64FirstHomeSlotOffset) and
+              TryGetStackParamBase(AThreadHandle, Regs, ProcStart, StackParamBase) then
+      begin
+        // Win64: no integer-register spill was found, but the record
+        // names the home slot. That is the case of a floating-point
+        // parameter, which arrives in XMM0..XMM3 and is stored with
+        // movss / movsd. The home slots count from the same anchor as the
+        // stack-passed parameters behind them.
+        SlotAddr := UIntPtr(StackParamBase + Proc.Locals[I].BpOffset);
+        Loc.RawBytes := ReadProcessMemory(Pointer(SlotAddr), ReadSize);
+        Loc.BpOffset := Int32(NativeInt(SlotAddr) - NativeInt(Regs.Ebp));
       end
       else if Frameless and TryFindRegParamRegSpill(ProcStart,
                 Proc.Locals[I].RegParamIdx, Regs, RegBytes) then
@@ -2535,28 +2612,26 @@ begin
     else if Proc.Locals[I].Kind = lkRegisterResident then
     begin
       // §6.35: a LOCAL the optimiser kept wholly in a CPU register (no
-      // stack home). CpuRegIndex selects the live register over the
-      // x86 allocatable GP set [EAX,ECX,EDX,EBX,ESI,EDI]; read its 4 bytes
-      // zero-extended. The map was reverse-engineered on x86, so only
-      // resolve it for a 32-bit target -- on x64 leave the bytes zero
-      // (honest "unknown") rather than read a wrong register.
-      SetLength(RegBytes, ReadSize);
-      FillChar(RegBytes[0], ReadSize, 0);
-      if FTargetIs32Bit then
+      // stack home). CpuRegIndex names the register; a 32-bit target's
+      // value is zero-extended. A register this debugger does not read
+      // (a floating-point one) leaves the local without a value.
+      var RegVal: UIntPtr;
+      if TryGetRecordRegister(Regs, Proc.Locals[I].CpuRegIndex, RegVal) then
       begin
-        var RegVal: UIntPtr := 0;
-        case Proc.Locals[I].CpuRegIndex of
-          0: RegVal := Regs.Eax;
-          1: RegVal := Regs.Ecx;
-          2: RegVal := Regs.Edx;
-          3: RegVal := Regs.Ebx;
-          4: RegVal := Regs.Esi;
-          5: RegVal := Regs.Edi;
-        end;
-        PCardinal(@RegBytes[0])^ := Cardinal(RegVal);
-      end;
-      Loc.RawBytes := RegBytes;
+        SetLength(RegBytes, ReadSize);
+        FillChar(RegBytes[0], ReadSize, 0);
+        if FTargetIs32Bit then
+          PCardinal(@RegBytes[0])^ := Cardinal(RegVal)
+        else
+          PUInt64(@RegBytes[0])^ := UInt64(RegVal);
+        Loc.RawBytes := RegBytes;
+      end
+      else
+        Loc.RawBytes := nil;
     end
+    else if Proc.Locals[I].Kind = lkNoLocation then
+      // The record declares no storage: nothing to read.
+      Loc.RawBytes := nil
     else
     begin
       SlotAddr := UIntPtr(BaseAddr + Loc.BpOffset);

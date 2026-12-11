@@ -20,6 +20,7 @@ uses
   Test.DPT.Rsm.LocalsReader,
   Test.DPT.Rsm.Model,
   Test.DPT.Rsm.Scanner,
+  Test.DPT.Rsm.SubRecords,
   Test.DPT.Rsm.Reader,
   Test.DPT.Rsm.Taifun,
   Test.DPT.Td32.Reader;
