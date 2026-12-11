@@ -137,6 +137,16 @@ any view** but enable richer navigation (cross-links, jump-to-type):
     short-circuits `$0` → unresolved (blank), the honest result for a
     raw/untyped pointer field. Same "a plausible name is not a correct
     one" trap as §6.27, different id.
+  - **Outdated since December 2026 — the two bullets below describe a
+    claim that was refuted.** The `TypeIdx` of a local or parameter is
+    the type index of the routine's **unit** (its type imports, then its
+    own types; `DPT.Rsm.Format.md` §4.2 "The type number of a parameter
+    or local is the per-unit type index", §4.17). The reader resolves it
+    with `ResolveProcTypeIndex` / `ResolveUnitTypeIndex`; the registry
+    lookup stays wrong for it (§6.63). RsmDesk still shows the raw id —
+    switching it to the per-unit lookup is open. The old pins were
+    replaced by `TestTfwSelfTypeIdxIsUnitTypeIndexOfItsClass` and
+    `TestTfwParamTypeNumberIsUnitImportIndex`.
   - **Local/param `TypeIdx` is a per-proc local-ref index, NOT a type
     id** — routing it through the registry gave confident WRONG names
     (`TFormMain.Create`'s `Self`=$84 → an unrelated class

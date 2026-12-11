@@ -114,21 +114,22 @@ type
     /// non-T fixture class CNonTPrefixHost is discovered with its fields.
     [Test]
     procedure TestNonTPrefixClassDiscovered32;
-    /// §6.27 PIN (clean regime). On the SMALL DebugTarget binary the
-    /// `$21` Self register-param TypeIdx slot carries the owning class's
-    /// real 2-byte `$2A` registry primary (hi byte $2E/$2F → the
-    /// structural-lookahead 2-byte fast path), so:
-    ///   * Self.TypeIdx EQUALS FindTypeIdByName(<class>) -- it IS the
-    ///     registry id here, NOT a per-proc ref;
+    /// The type number in the record of Self is the class's index among
+    /// the types of its unit, and the class's `$2A` registry entry carries
+    /// the same number (DPT.Rsm.Format.md §4.17 "Type index"). For a class
+    /// the program declares itself the registry reader gets that number
+    /// right, so:
+    ///   * Self.TypeIdx EQUALS FindTypeIdByName(<class>);
     ///   * FindClassIdxByRsmTypeId(Self.TypeIdx) resolves to the CORRECT
     ///     class; and
-    ///   * it is type-stable (TPropHost.Create and TPropHost.GetCalcInt
-    ///     share one Self id).
-    /// This is the boundary condition for §6.27: the mis-resolution the
-    /// gap documents is the LARGE-binary regime (see the TFW pin
-    /// TestTfwSelfTypeIdxIsPerProcRefNotRegistryId), NOT universal. The
-    /// proc-name split (Self : <class-before-last-dot>) is the reliable
-    /// path on both regimes and is asserted here too.
+    ///   * it is the same in every method (TPropHost.Create and
+    ///     TPropHost.GetCalcInt share one Self id).
+    /// The number is per unit, so the lookup by number is only safe
+    /// inside one unit; and for a class a unit exports the registry reader
+    /// takes four other bytes for the number (§6.63; the TFW counterpart
+    /// is Test.DPT.Rsm.Taifun.TestTfwSelfTypeIdxIsUnitTypeIndexOfItsClass).
+    /// The proc-name split (Self : <class-before-last-dot>) works without
+    /// either and is asserted here too. (Was the "§6.27 clean regime" pin.)
     [Test]
     procedure TestSelfTypeIdxResolvesInCleanRegime32;
     {$IFDEF CPUX64}
@@ -1649,9 +1650,8 @@ begin
 
     Assert.AreEqual<UInt32>(Reader.FindTypeIdByName('TDerived'), SelfIdx,
       'Clean regime: Self.TypeIdx must EQUAL TDerived''s $2A registry ' +
-      'primary on the small DebugTarget binary (the slot carries the ' +
-      'registry id, not a per-proc ref). If this drifts, the small-binary ' +
-      'regime changed and §6.27 needs revisiting.');
+      'primary on the small DebugTarget binary (both are the class''s ' +
+      'type number in the program unit).');
 
     ClsIdx := Reader.FindClassIdxByRsmTypeId(SelfIdx);
     Assert.AreEqual(Reader.FindClassByName('TDerived'), ClsIdx,

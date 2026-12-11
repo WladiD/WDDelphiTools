@@ -54,11 +54,10 @@ the tag byte:
 while P + 2 < Sz do
   case Buf[P] of
     $28: HandleProcRecord(P);            // proc
-    $22: HandleParamRecord(P);           // param (in proc)
-    $21: HandleRegVarRecord(P);          // register-passed var (in proc)
-    $20: HandleLocalRecord(P)            // stack local (in proc)
-         or HandleModuleGlobalLocalTagRecord(P); // module global (out of proc)
-    $27: HandleGlobalPrimRecord(P);      // primitive global
+    $21, $22: HandleParamRecord(P);      // parameter (in proc)
+    $20: HandleLocalRecord(P)            // local (in proc)
+         or HandleModuleGlobalLocalTagRecord(P); // unit-level variable (out of proc)
+    $27: HandleGlobalPrimRecord(P);      // initialised unit-level variable
     $25: HandleEnumConstantRecord(P);    // enum constant
     $03: HandleEnumDefRecord(P);         // enum type def
     $2A: HandleTypeRegistryRecord(P);    // type registry
@@ -145,9 +144,8 @@ primitive seen at a single width:
 * the "2-byte RSM type id" (next section) — see the note there.
 
 The proc address slot, the `$25` constant record (§4.6.1), the proc-name
-cap, the stack-passed parameter records (§4.2) and the inline-variable
-form of `$20` (§4.4) are read with the varint readers; the classic
-`$20` / `$21` / `$22` forms keep their width-specific rules (§6.48).
+cap and every parameter / local / unit-level variable record (§4.2,
+§4.4, §4.5) are read with the varint readers.
 
 ### 2-byte RSM type id
 
@@ -163,11 +161,11 @@ acts as a kind discriminator:
 | `$00`   | Same-compilation shared **secondary** (e.g. `$0002` collides across sibling enums) |
 | other   | Plain primitive byte (Integer, string, Int64, ShortString, ...) is encoded as a **single byte** with whatever follows being the next field |
 
-Several scanner branches use the hi byte to decide between a 1-byte
-primitive id and a 2-byte structured id; in
-[`TRsmScanner.HandleRegVarRecord` / `HandleParamRecord`](DPT.Rsm.Scanner.pas)
-for example, `Hi == $2E` or `Hi == $2F` selects the 2-byte read, anything
-else falls back to the 1-byte read.
+The parameter, local and unit-variable handlers of the scanner used to
+decide between a 1-byte and a 2-byte id by this byte; they read the id
+as the varint it is now (§4.2 "Sub-record grammar"). The gate is still
+in the `$25` constant record and in the pin tests and consumers that
+look for "the program's own types" by it (§6.62).
 
 > **The width is the varint's, not a kind marker, and the number is a
 > per-unit type index.** A 2-byte id `Lo Hi` with an odd `Lo` is the
@@ -183,9 +181,11 @@ else falls back to the 1-byte read.
 > byte** wide: `Self` of `TI21Window.Arrange` has type `$32` (Win32) /
 > `$36` (Win64), while `Self` of `TDerived.TouchSelf` in DebugTarget.dpr
 > has `21 2E`. The hi-byte table above therefore describes where
-> DebugTarget.dpr's and TFW's own types happen to land; the hi-byte
-> gates work on those corpora and read a 1-byte class index as a
-> "primitive" (§6.48).
+> DebugTarget.dpr's and TFW's own types happen to land, which depends on
+> nothing but how many types the program imports: while the fixture unit
+> DebugTarget.SubRecords declared its 200 padding types in its
+> interface, the program imported them, `TInner` moved from `$2Exx` to
+> `71 31`, and every gate and pin test keyed on `$2E` failed (§6.62).
 
 The well-known compiler-built-in primitive ids — `Integer = $03FD`,
 `Word = $0415`, `Double = $041D`, etc. — are documented as a comment on
@@ -203,8 +203,10 @@ following byte extends it into a 16-bit word and the recovered value is
 `(W - 1) div 2` (for ordinals) or `(W - 1) div 4` (for BPRel offsets and
 some sparse ordinals). This shows up in:
 
-* [`TRsmScanner.HandleLocalRecord`](DPT.Rsm.Scanner.pas) BPRel-offset decoder
 * [`TRsmScanner.HandleEnumConstantRecord`](DPT.Rsm.Scanner.pas) sparse-ordinal form
+
+(The frame offset of a local was the other user; `HandleLocalRecord`
+reads it with the varint reader now, §4.4.)
 
 ---
 
@@ -216,11 +218,11 @@ Tag constants live in [`TRsmTag`](DPT.Rsm.Model.pas).
 |--------|---------------------|---------------------------------------------------------------------------------------------------------|
 | `$03`  | `ENUM_DEF_TAG`      | Authoritative enum type definition: ordered element list + owning unit name                             |
 | `$0E`  | `RECORD_SENTINEL`   | Marker preceding every record-type name in the type stream (no sentinel for classes)                    |
-| `$20`  | `LOCAL_TAG`         | Stack-local (inside proc) **or** module-level global (outside proc) — dispatcher disambiguates via state |
-| `$21`  | `REGVAR_TAG`        | Register-passed variable (e.g. `Self`, `AOwner` for class methods)                                      |
-| `$22`  | `PARAM_TAG`         | Stack / open-array parameter                                                                            |
+| `$20`  | `LOCAL_TAG`         | Local of a routine (inside a proc scope) **or** uninitialised unit-level variable — told apart by the record's location, §4.4 |
+| `$21`  | `REGVAR_TAG`        | Value parameter, wherever it is passed (register, home slot, stack); the constant's name is historical — §4.2 |
+| `$22`  | `PARAM_TAG`         | `var` / `out` / open-array parameter — same body, same handler as `$21` (§4.2)                           |
 | `$25`  | `ENUM_CONST_TAG`    | One enum element (`(typeId, ordinal, name)`) or any other true constant (§4.6.1); 4 body variants         |
-| `$27`  | `GLOBAL_PRIM_TAG`   | Top-level primitive global (Integer, string, Int64, ShortString, object-typed nil)                      |
+| `$27`  | `GLOBAL_PRIM_TAG`   | Initialised unit-level variable or typed constant, of any type — same body as `$20` (§4.5)              |
 | `$28`  | `PROC_TAG`          | Procedure / method: definition (address, code size, signature) or reference; validated by its payload header |
 | `$2A`  | `TYPE_REGISTRY_TAG` | Type-registry entry — joins a type name to its 2-byte primary id                                        |
 | `$2C`  | (Format-A field)    | Named field record carrying the field's type and parent record id                                       |
@@ -235,9 +237,11 @@ Tag constants live in [`TRsmTag`](DPT.Rsm.Model.pas).
 `$28 PROC_TAG`, `$25`, `$03`, `$2A`, `$2C`, `$31` and the `$64`
 unit-use family are valid both inside and outside a proc scope —
 the structural anchors on each handler are tight enough that the
-scope state isn't needed to disambiguate. The `$22`, `$21`, `$20`
-(local-form), and `$27` paths gate on the scanner's `FScanInProc`
-state.
+scope state isn't needed to disambiguate. `$21` and `$22` are only read
+inside a proc scope (`FScanInProc`); `$20` goes to `HandleLocalRecord`
+inside one and to `HandleModuleGlobalLocalTagRecord` outside; `$27` is
+read in either state. A fourth sub-record tag, `$23` (the hidden result
+parameter), has no constant and no handler (§6.54).
 
 The dispatcher uses **single-byte fallback advance** on shape mismatch:
 when a handler rejects a candidate record (`Result := False`), the
@@ -497,7 +501,7 @@ and `…TestOverloadsKeepTheirOwnLocals32/64`.
 
 A successful `$28` opens the scope its `$20` / `$21` / `$22` sub-records
 are collected into (`BeginProcScope`): `FScanInProc := True`,
-`FScanLocalIdx` and `FScanRegParam` reset, `FScanSeenLocalSinceProc`
+`FScanRegParam` reset, `FScanSeenLocalSinceProc`
 cleared, and `FScanProcIdx` set to the record's **own** entry — or to
 `-1` for the discard cases of the table above. `AddLocalToScope` appends
 to `FProcs[FScanProcIdx]` and drops the record when the index is `-1`.
@@ -523,52 +527,144 @@ to `FProcs[FScanProcIdx]` and drops the record when the index is `-1`.
   `Test.DPT.Issue21.TestProcMissingFromRsmYieldsNoForeignLocals32/64` on
   a copy of the fixture whose `.rsm` has one proc tag blanked.
 
-### 4.2 `$22` PARAM_TAG — stack / open-array parameter
+### 4.2 `$21` / `$22` — parameter records, and the body every variable record shares
 
-#### Sub-record grammar (`$20` .. `$23`)
+#### Sub-record grammar (`$20` .. `$23`, `$27`)
 
-All four sub-records of a routine share one body. Read off the fixture
-records and checked on the corpora where stated below:
+Parameters, locals and unit-level variables are written with one body.
+The width of every field follows from its own bytes, so the extent of a
+record is known without looking at what stands behind it:
 
 ```
-<tag>  <NL: u8>  <Name>  <form: u8>  $00  <n: u8>  [$04 when n = 1]  <type: varint>  <location: varint>
+<tag>  <NL: u8>  <Name>  <form: varint>  $00  <n: u8>  [$04 when n = 1]  [<token: 4 bytes> when form has $080]  <type: varint>  <location: varint>
 ```
 
-* **tag** — `$20` local, `$21` value parameter, `$22` by-reference
-  parameter (`var` / `const` record / open array), `$23` the hidden
-  result pointer of a function that returns a managed or large type
-  (`23 06 'Result' 66 00 00 10 F0`; no handler, §6.54).
-* **form** — low nibble `6` = assignable, `2` = `const` parameter. High
-  nibble: `$1x` the variable lives in a **register** and *location* is
-  the register number; `$2x` / `$6x` it lives in **memory** and
-  *location* is a signed frame offset; `$0x` no location; `$4x` / `$Cx` /
-  `$Ex` a static address (module-level variables).
+* **tag** — `$20` a local of a routine or an uninitialised unit-level
+  variable (§4.4); `$21` a value parameter, `const` ones included even
+  where the ABI passes a reference (`ADelta: TSrPoint` below); `$22` a
+  `var` / `out` / open-array parameter; `$23` the hidden result
+  parameter of a function that returns through a pointer (`23 06
+  'Result' 66 00 00 35 03 E8`; no handler, §6.54); `$27` an initialised
+  unit-level variable or typed constant (§4.5).
+* **form** — an unsigned prefix varint (§2) of one or two bytes that
+  holds flags. `TRsmLocal.Form` and `TRsmSubRecord.Form` keep its value
+  **doubled**, so that a one-byte field reads as its raw byte (`66` is
+  `$066`) and the two-byte field `CD 02` as `$166`. In that notation
+  ([`TRsmLocalForm`](DPT.Rsm.Model.pas)):
+
+  | Bit            | Meaning |
+  |----------------|---------|
+  | `$004`         | Assignable. Clear on `const` parameters and typed constants: `$062` / `$022` / `$012` where a `var`-list item has `$066` / `$026` / `$016`. |
+  | `$010`         | The variable lives in a **register**; *location* is the register number ("Register numbers" below). |
+  | `$020`         | The variable lives in **memory**; *location* is a frame offset, or a static address when it is written with four bytes or more. |
+  | `$080`         | A four-byte link token stands in front of the type. |
+  | `$100`         | `out` parameter (tag `$22` only). The bit makes the field two bytes long: `AText CD 02 00 00 35 03 E8`. |
+  | `$002`, `$040` | Not decoded (§6.60). `$040` is set on the locals and the spilled register parameters of a routine and clear on a Win32 parameter the caller pushed; that difference is all the scanner uses of it. |
+
+  With neither `$010` nor `$020` the record declares no storage:
+  parameters of imported and assembler routines, locals the compiler
+  never materialised.
 * **n** — `00` for a declaration in the routine's `var` / parameter
-  list; `01` followed by `$04` for an inline-declared variable and for
-  the compiler's own temporaries (§4.4).
-* **type** — the per-unit type index (§2, §4.17 "Type index"), an
-  unsigned prefix varint.
+  list or at unit level; `01` followed by `$04` for a variable declared
+  in a nested block (inline `var`) and for the compiler's own
+  temporaries, which are named `.` (§4.4).
+* **token** — the link token of an exported unit-level variable: the
+  four bytes other units name it by in the `$67` entry of their import
+  segments (§4.17). Of the variables in DebugTarget.rsm (Win32) that
+  carry the field and are imported by some unit, 57 have the token of
+  that entry and one is imported by an entry without a token. Pinned by
+  `Test.DPT.Rsm.SubRecords.TestExtraBytesAreTheLinkToken32/64`. The
+  scanner skips the field. `$2A` type-registry entries have the same
+  field, with the token of the type's `$66` entry (§6.63).
+* **type** — the per-unit type index (§2, §4.17 "Type index"): an
+  unsigned prefix varint of at most four bytes, always in its shortest
+  form.
 * **location** — a signed prefix varint.
 
-The handlers below predate this reading and mostly work with fixed
-widths (§6.48); the stack-passed parameter and the inline-variable form
-are decoded exactly as written here
-([`TRsmScanner.ReadSubRecordBody`](DPT.Rsm.Scanner.pas)).
+Records of the fixture unit DebugTarget.SubRecords (Win32 unless
+stated; the type numbers are those of the build at the time of writing):
+
+| Record | Bytes behind the name | Reading |
+|---|---|---|
+| `Self` of `TSrShape.MoveBy` (`$21`) | `66 00 00 51 03 F8` | memory, type 212 (the unit's own class), frame offset −4 |
+| `ADelta: TSrPoint`, `const` (`$21`) | `62 00 00 49 03 F0` | not assignable, memory, −8 |
+| `ASteps: Integer` (`$21`) | `66 00 00 02 E8` | type 1, −12 |
+| `ARatio: Double`, `const` (`$21`) | `22 00 00 3D 03 10` | pushed by the caller, +8 (Win64: `62 00 00 3D 03 30`, home slot +24) |
+| `ACount`, `var` (`$22`) | `66 00 00 02 F8` | the slot holds the reference |
+| `AText`, `out` (`$22`) | `CD 02 00 00 35 03 E8` | form `$166` |
+| `ASeed` of `SrOptimized` (`$21`) | `16 00 00 02 06` | register 3 = EBX |
+| `LSrCount: TSrCount` (`$20`) | `16 00 00 29 03 08` | register 4 = ESI, 2-byte type |
+| `LSrInline`, inline `var` (`$20`) | `16 00 01 04 02 0A` | `n = 1`, register 5 = EDI |
+| `LSrBoxA` of `SrOptimized` (`$20`) | `66 00 00 49 03 00` | offset 0 from ESP (frameless routine) |
+| `GSrSink: Integer`, unit level (`$20`) | `66 00 00 02 87 8C F2 04` | static address `$4F28C8` |
+| `GSrOrigin: TSrPoint = (…)` (`$27`) | `66 00 00 49 03 47 E1 EA 04` | static address `$4EAE14` |
+
+[`TRsmScanner.ReadSubRecord`](DPT.Rsm.Scanner.pas) reads the body for
+all four handlers (`HandleParamRecord`, `HandleLocalRecord`,
+`HandleModuleGlobalLocalTagRecord`, `HandleGlobalPrimRecord`). There is
+no length field to tell a record from a byte run that merely starts
+like one, so the reader rejects what the emitter never writes: a type
+varint that is not in its shortest form, and a register form whose
+location is not a register number (0..63). A rejected candidate falls
+back to the dispatcher's single-byte advance.
+
+The grammar is checked against every record, not only the fixture's:
+`Test.DPT.Rsm.SubRecords.TestEveryLocalMatchesItsRecord32/64` re-reads
+each parameter and local of DebugTarget.rsm (the RTL included, more than
+20,000 records) with a varint reader of its own and compares form, type
+and location with what the scanner stored;
+`Test.DPT.Rsm.Taifun.TRsmTfwTests.TestTfwEveryLocalMatchesItsRecord`
+does the same for TFW — 972,981 records in the Win32 file, 958,350 in
+the Win64 file, no difference.
+
+#### Register numbers
+
+The location of a register form:
+
+| Number  | Win32 | Win64 |
+|---------|-------|-------|
+| 0       | EAX   | RAX   |
+| 1       | EDX   | RCX   |
+| 2       | ECX   | RDX   |
+| 3       | EBX   | RBX   |
+| 4       | ESI   | (RSP — not seen) |
+| 5       | EDI   | (RBP — not seen) |
+| 6       | seen, not identified (§6.61) | RSI |
+| 7       |       | RDI   |
+| 8 .. 15 |       | R8 .. R15 |
+| 16 ..   | 16 .. 21 seen, not identified (§6.61) | XMM0 .. (16 + n) |
+
+Win32 numbers the three parameter registers in the order the `register`
+convention fills them; Win64 uses the processor's encoding. The table
+was not taken from anywhere but derived from the calling convention: a
+parameter that is still in a parameter register is in the one of its
+position, so position 0 / 1 / 2 must read 0 / 1 / 2 on Win32 and
+1 / 2 / 8 / 9 (or 16 .. 19 for a floating-point parameter) on Win64 —
+`Test.DPT.Rsm.SubRecords.TestDeclaredRegisterFollowsPosition32/64`
+counts that over every routine of the fixture file whose parameters are
+all in registers. Live: `…TestScratchRegisterLocalsLive32/64` (locals
+of the leaf `SrLeaf` in EDX / EBX, RDX / R8) and
+`…TestOptimizedRoutineLive32/64` (EBX / ESI / EDI, RBX / RSI / RDI). An
+earlier table (§6.35) had 1 = ECX and 2 = EDX; nothing read those two
+numbers then. [`TDebugger.TryGetRecordRegister`](DPT.Debugger.pas) maps
+the integer registers; a variable in any other register has no value.
 
 #### Stack-passed parameters (`lkStackParam`)
 
 A parameter the **caller** put on the stack says so in its record: a
-memory form with a **non-negative** offset. The scanner used to treat
+memory form with a **positive** offset. The scanner used to treat
 every `$21` / `$22` record as a register parameter numbered by position,
 so such a parameter had no value at all (issue #21 follow-up: the third
 parameter of a method showed `bp_offset 0`, an empty value and "Unknown
 variable" in `evaluate`).
 
-* **Win32** — form `$26` (`$22` for a `const` parameter) with a positive
-  offset from EBP of a routine with a stack frame. Delphi's `register`
+* **Win32** — a memory form **without** bit `$040` (`$026`, or `$022`
+  for a `const` parameter) with a positive offset from EBP of a routine
+  with a stack frame. Delphi's `register`
   convention pushes left to right, so the last parameter is at `+8`, the
   one before it at `+12`. A register parameter the prologue spilled has
-  form `$66` / `$62` and a negative offset instead.
+  form `$066` / `$062` and a negative offset instead. (A few `$06x`
+  records with a positive offset exist; they are not understood, §6.61.)
   `TI21Derived.SetBounds(ALeft, ATop, AWidth, AHeight)`:
   `Self 66 00 00 <T> F8`, `ALeft 66 00 00 04 F0`, `ATop 66 00 00 04 E8`,
   `AWidth 26 00 00 04 18` (+12), `AHeight 26 00 00 04 10` (+8). A
@@ -581,8 +677,9 @@ variable" in `evaluate`).
   parameters own the home slots `+16` .. `+40`, the fifth parameter
   onwards sits at `+48` and above. `SetBounds` again: `Self 66 00 00
   <T> 20` (+16), `ALeft` +24, `ATop` +32, `AWidth` +40, `AHeight 66 00 00 04
-  60` (+48). Registers are assigned by position, so a stack parameter
-  still counts.
+  60` (+48). Every argument has a slot, so a stack parameter still
+  counts for the positions behind it ("Win64: the record names the
+  argument slot" below).
   [`TRsmScanner.IsStackPassedParam`](DPT.Rsm.Scanner.pas) therefore
   takes every memory form at `+48` or above as a stack parameter and
   leaves the home slots to the register-parameter logic.
@@ -610,7 +707,7 @@ Stored as `TRsmLocal` with `Kind = lkStackParam`, the offset in
 > `…TestStackParamsOfMethodLive32/64` and
 > `…TestRegisterParamBehindStackParamLive32/64`.
 
-#### Register-declared parameters (form `$16` / `$12`)
+#### Register-declared parameters (form `$016` / `$012`)
 
 Under `{$O+}` a parameter the optimiser keeps in a register is written
 with the register form. `I21OptimizedSum(AOne .. AFive)`, Win32:
@@ -618,22 +715,76 @@ with the register form. `I21OptimizedSum(AOne .. AFive)`, Win32:
 F0` (both spilled), `AFour 16 00 00 04 08` (ESI) and `AFive 16 00 00 04
 06` (EBX) — the two **stack-passed** parameters are loaded into
 callee-saved registers by the prologue (`mov ebx,[ebp+8]`, `mov
-esi,[ebp+$C]`), and their records give no stack offset. Register
-numbers on x86 are Delphi's own (0 = EAX, 3 = EBX, 4 = ESI, 5 = EDI —
-the §6.35 table); Win64 uses the processor's numbering (`AOne 16 00 00
-04 02` = RCX, `ATwo` `04` = RDX, `AThree` `10` = R8, `AFour` `06` = RBX,
-`Result` `0C` = RSI).
+esi,[ebp+$C]`), and their records give no stack offset. Win64: `AOne 16
+00 00 04 02` = RCX, `ATwo` `04` = RDX, `AThree` `10` = R8, `AFour` `06` =
+RBX, `Result` `0C` = RSI.
 
-The scanner records the number in `TRsmLocal.CpuRegIndex` and still
-numbers the parameter by position.
+The scanner records the number in `TRsmLocal.CpuRegIndex` and numbers
+the parameter by position (`RegParamIdx`).
 [`TDebugger.GetLocals`](DPT.Debugger.pas) looks for a spill slot or a
-register-to-register spill first and then, on a 32-bit target, reads a
-declared **callee-saved** register (EBX / ESI / EDI) — the only way to
-`AFour` and `AFive` above — before it falls back to the inbound
-register. Pinned by
+register-to-register spill first, then reads a declared **callee-saved**
+register — EBX / ESI / EDI, or RBX / RSI / RDI / R12..R15
+([`TryReadDeclaredParamRegister`](DPT.Debugger.pas)) — which is the only
+way to `AFour` and `AFive` above, and falls back to the inbound register
+of the position. Pinned by
 `Test.DPT.Issue21.TestStackParamsOfOptimizedRoutineLive32/64` (Win64
-covers the three-push anchor of the stack parameter). Not covered:
-§6.55.
+covers the three-push anchor of the stack parameter) and
+`Test.DPT.Rsm.SubRecords.TestOptimizedRoutineLive32/64` (`ASeed` in EBX
+/ RBX). A parameter declared in a scratch register that is not the one
+it arrived in is still read from the inbound register (§6.61).
+
+#### Win64: the record names the argument slot
+
+Win64 gives every argument one slot: position N arrives in RCX / RDX /
+R8 / R9 (XMM0..XMM3 for a floating-point value) and owns the home slot
+at `+16 + 8 * N`; from position 4 on that slot is where the caller put
+the argument. A memory-form record holds exactly that offset, and a
+register form that is still in a parameter register names the position
+through the register.
+
+The position in the **declaration** is not the same thing. Two hidden
+arguments take a slot in front of the declared parameters (behind
+`Self`): the pointer a string / record / interface result is returned
+through, and the parent frame of a nested routine. The result pointer
+has a `$23` record, but behind the declared parameters; the parent frame
+has none. Fixture DebugTarget.SubRecords, Win64:
+
+| Routine | Records | Slots |
+|---|---|---|
+| `SrLabel(ACount, AScale): string` | `ACount 66 00 00 02 30`, `AScale … 40`, `$23 Result 66 00 00 35 03 20` | result pointer +16, `ACount` +24, `AScale` +32 |
+| `TSrShape.LabelOf(AScale): string` | `Self … 20`, `AScale … 40`, `$23 Result … 30` | `Self` +16, result pointer +24, `AScale` +32 |
+| nested `SrInner(AStep)` | `AStep 66 00 00 02 30` | parent frame +16, `AStep` +24 |
+
+A count of the records in stream order is therefore one short for these
+parameters: `get_locals` read `ACount` of `SrLabel` from the spill slot
+of RCX and showed the result pointer (`-969935048` instead of 12).
+[`TRsmScanner.Win64DeclaredParamPosition`](DPT.Rsm.Scanner.pas) takes
+the position from the record instead — a home slot is exact; a register
+only moves the count forward, because the optimiser may have moved a
+parameter into a scratch register that happens to be an earlier
+parameter register (`A`, `B`, `Epsilon` of an RTL comparison: XMM6,
+XMM7, XMM0) — and `HandleParamRecord` counts on from there for a record
+that names neither. In the Win64 fixture file about 92 % of the
+parameters that are still in a parameter register sit in the one of
+their declaration order (3,747 of 4,061 integer-register parameters
+when measured); the others are one further on.
+
+On Win32 nothing shifts: the result pointer is passed behind the
+declared parameters (`Result 66 00 00 35 03 E8` of `SrLabel`, spilled
+from ECX to −12) and the parent frame on the stack.
+
+A **floating-point** parameter among the first four arrives in an XMM
+register and is stored to its home with `movss` / `movsd`, which the
+spill search for the integer register of the position does not find.
+`GetLocals` then reads the home slot the record names, from the anchor
+of the stack-passed parameters (`ARatio 62 00 00 3D 03 30` of
+`SrConstParams`: +24).
+
+Pinned by `Test.DPT.Rsm.SubRecords.TestParamsBehindHiddenParameterLive32/64`
+(the three routines above and an optimised string function),
+`…TestDeclaredRegisterFollowsPosition64` (every parameter behind a
+hidden one has the `RegParamIdx` of its register) and
+`…TestConstAndVarParamsLive32/64` (the `Double`).
 
 #### `$9A` items — default parameter values
 
@@ -649,57 +800,61 @@ consumed (§6.56). They matter because they follow the last local: a
 decoder that expects a record tag behind a local's offset finds `$9A`
 instead (§4.4 inline-variable form).
 
-#### Classic `$22` handler
+#### Parameter handler
 
-```
-$22  <NL: u8>  <Name>  $62 $00 $00  <typeId-lo: u8>  [<typeId-hi: u8>]  <pad>  <next-record-tag> ...
-```
+[`TRsmScanner.HandleParamRecord`](DPT.Rsm.Scanner.pas) reads `$21` and
+`$22` alike and stores a `TRsmLocal` with the record's `Form` and
+`TypeIdx`:
 
-`NL` ∈ `[1, 64]`. The 3-byte anchor `$62 $00 $00` confirms the shape;
-without it the record is rejected.
+* stack-passed ("Stack-passed parameters" above) — `Kind =
+  lkStackParam`, the offset in `BpOffset`;
+* otherwise — `Kind = lkRegister`, `RegParamIdx` = its position among
+  the routine's register parameters (on Win64: its argument slot); a
+  register form adds the number in `CpuRegIndex`, a memory form the home
+  slot the prologue spills it to in `BpOffset`; a record without a
+  location (imported and assembler routines) adds neither.
 
-Type id decode (post-§6.15 structural disambiguator,
-[Scanner.pas:DecodeTypeIdByStructuralLookahead](DPT.Rsm.Scanner.pas)):
+An open array takes two positions. Its hidden high index is a parameter
+record of its own, named `.` (`AItems 62 00 00 59 03 F8`, then `21 01
+'.' 62 00 00 5D 03 F0` in `SrSum`), so it takes its position like any
+other record.
 
-* **Fast path** — if `Hi (byte +4) ∈ {$2E, $2F}` (the well-known
-  structured-type markers), read as a 2-byte LE id at +3..+4.
-* **Otherwise** — distinguish 1-byte vs 2-byte form by the position
-  of the next record's tag byte:
-  * Byte +5 ∈ `{$20, $21, $22, $25, $28, $63, $03}` → **1-byte**
-    typeId at +3, byte +4 is padding, next record starts at +5.
-  * Byte +6 in that set → **2-byte** typeId at +3..+4 (full LE
-    read), byte +5 is padding, next record starts at +6.
-  * Neither — fall back to a 1-byte read (preserves the
-    open-array hidden sub-record `$20 $21` detection that the
-    caller's post-advance heuristic uses).
+> **What the earlier handlers did.** Until the grammar was read as
+> written, `$22` records were recognised by the anchor `62 00 00` and
+> `$21` records by `66 00 00`, the type was taken as one or two bytes
+> depending on the second byte (`$2E` / `$2F`) or on where the next tag
+> byte stood, and nothing behind the type was read. An open array was
+> detected by peeking for `$20 $21` behind the record. Consequences,
+> all gone with the varint reading:
+> * a 2-byte type number outside `$2Exx` / `$2Fxx` was cut to its first
+>   byte wherever the lookahead failed — `Self` of TFW's
+>   `TFormAd.Create` was stored as the single byte `$49` in the Win64
+>   file, the first byte of a two-byte number;
+> * records with a form no special case knew (low nibble `4` / `0`, the
+>   two-byte `out` forms, the forms with a link token) were not read;
+> * on Win64 the `.` record of an open array was counted **and** the
+>   peek counted it again, so `AFactor` of `SrSum(const AItems: array of
+>   TSrPoint; AFactor: Integer)` was looked up one register too far;
+> * byte runs that only resembled a record became locals: 396 in the
+>   Win32 TFW file.
+>
+> On TFW the share of parameters and locals whose type number resolves
+> through the unit's import list (§4.17) went from 600,527 of 969,765
+> (62 %) to 970,043 of 970,045 in the Win32 file, and to 954,702 of
+> 954,705 in the Win64 file. Pinned by
+> `Test.DPT.Rsm.SubRecords.TestFixtureTypeNumbers32/64`,
+> `…TestFixtureLocations32/64`, `…TestParamFormBits32/64`,
+> `…TestParamBehindOpenArrayLive32/64` and
+> `Test.DPT.Rsm.Taifun.TRsmTfwTests.TestTfwLocalTypeIndexResolvesViaUnitImports`
+> (lower bound 99 %).
 
-The fallback structural read is necessary for cross-unit RTL types
-whose linker-minted per-binary alias id has a Hi byte outside the
-$2E/$2F gate (TThreadPriority `$0671`, TEncoding `$06xx`, etc.).
-Without the disambiguator the 1-byte truncation collided with
-whatever foreign type was registered at the truncated id — `TSatz33`
-in TFW for `KonsCommonLoad(AKonsCommonTyp: TKonsCommonTyp)`.
-
-The per-binary alias the linker emits in the typeId slot has no
-direct entry in the `$2A` type registry (e.g. `$0671` resolves to
-the unrelated TWordArray in DebugTarget.rsm's registry, not to
-TThreadPriority's `$3370` primary). The alias is bridged to its
-enum's element list via the F-prefix / A-prefix naming bridge
-documented in §4.15.
-
-Open-array parameters use **two register slots** (pointer + high-index).
-After consuming the param body the scanner peeks the next 2 bytes; if
-they start with `$20 $21` (a hidden high-index sub-record), it
-increments `FScanRegParam` once more so subsequent parameters retain
-correct register indices. See
-[`TRsmScanner.HandleParamRecord`](DPT.Rsm.Scanner.pas).
-
-Stored as `TRsmLocal` with `Kind = lkRegister`, `RegParamIdx =
-FScanRegParam` (unless it is a stack-passed parameter, see above).
-
-> **Consumer note — register params carry no frame offset.** A `$22` /
-> `$21` record records only *which* register slot carries the value, not
-> a stack home (`BpOffset` stays 0). Delphi receives `Self` and the
+> **Consumer note — the debugger finds a register parameter's home in
+> the prologue.** The record of a spilled register parameter names its
+> home (`Self 66 00 00 51 03 F8`: −4), and the scanner keeps it in
+> `TRsmLocal.BpOffset`; `GetLocals` does not use it except on Win64 for
+> a parameter without an integer-register store (above), because the
+> prologue also tells it the width of the store (below) and the code
+> predates the decoded offset (§6.61). Delphi receives `Self` and the
 > leading scalar params in EAX/EDX/ECX (Win32) or RCX/RDX/R8/R9 (Win64),
 > but a method *with a stack frame* immediately spills each to a frame
 > home in the prologue and reloads it from there for every later access.
@@ -834,23 +989,26 @@ FScanRegParam` (unless it is a stack-passed parameter, see above).
 > `Test.DPT.Issue21.TestStackTraceThroughRoutineSavingSecondRegister64`.
 >
 > **A LOCAL the optimiser keeps wholly in a register** (no stack home at
-> all) is emitted with a distinct `LOCAL_TAG` (`$20`) form: the payload
-> begins `16 00 00 <type> <2*regindex>` where a frame local has
-> `66 00 00 <type> <2*offset>` — the `$16`/`$66` byte at +0 is the
-> residency discriminator (independent of the `<type>` byte at +3:
-> `LExtra` and `LScratch` are both Integer `$02` yet differ). `byte+4` is
-> the register: `2*index` over the allocatable GP set
-> `[EAX,ECX,EDX,EBX,ESI,EDI]` (verified EBX=`$06`, ESI=`$08`, EDI=`$0A`).
+> all) has the register form of the grammar: `16 00 00 <type> <register>`
+> where a frame local has `66 00 00 <type> <offset>` (`LExtra` and
+> `LScratch` are both Integer `02` yet differ in the form). The location
+> is the register number of the table above, written as a varint, hence
+> `06` / `08` / `0A` for EBX / ESI / EDI.
 > The scanner ([DPT.Rsm.Scanner.pas HandleLocalRecord](DPT.Rsm.Scanner.pas))
-> decodes the `$16` form to `Kind = lkRegisterResident` + `CpuRegIndex`;
-> `GetLocals` reads the live register (x86 only — the map was RE'd on x86;
-> x64 leaves the value as "unknown" rather than read a wrong register).
-> Before this, the `$16` byte+4 (`$0A`) was misread as `2*offset` →
+> stores `Kind = lkRegisterResident` + `CpuRegIndex`, also for a 2-byte
+> type and for the inline form `16 00 01 04`, which the first version of
+> this decode (§6.35: one type byte, x86 only) did not cover; `GetLocals`
+> reads the live register on both platforms
+> ([`TryGetRecordRegister`](DPT.Debugger.pas)).
+> Before §6.35, the register byte (`$0A`) was misread as `2*offset` →
 > bogus `BpOffset=5` and an `[ebp+5]` garbage read. Pinned by
 > `Test.DPT.Rsm.Scanner.TestRegisterResidentLocalUsesDistinctForm32` (the
 > `$16`-vs-`$66` discriminator) and
 > `Test.DPT.MCP.Server.TestMcpEvaluateRegisterResidentLocal` (RR1→EBX,
-> RR2→ESI, RR3→EDI read back their sentinels).
+> RR2→ESI, RR3→EDI read back their sentinels) and
+> `Test.DPT.Rsm.SubRecords.TestOptimizedRoutineLive32/64` /
+> `…TestScratchRegisterLocalsLive32/64` (2-byte type, inline variable,
+> scratch registers, Win64).
 
 > **Consumer note — VMT trumps RSM TypeIdx for class-instance dotted
 > walks.** The dotted-walk evaluator (`DPT.Debugger.EvaluateVariable`)
@@ -885,218 +1043,153 @@ FScanRegParam` (unless it is a stack-passed parameter, see above).
 > correctly. With the skip in place the class-hop branch resolves
 > `V → CJwksValidator → FindClassMember` and
 > `evaluate V.FExpectedTenantId` (`type=string`) returns `tenant-1`
-> live. The small-binary clean regime (§6.27) cannot reproduce the
-> alias collision, so this is verified against the live large-binary MCP
+> live. A single-unit program such as DebugTarget.dpr cannot reproduce the
+> alias collision (type numbers are per unit, §4.17), so this is verified against the live large-binary MCP
 > session rather than a DebugTarget unit pin. (Bare `evaluate` without an
 > explicit `type=` now *auto*-types these String fields too: §6.33's
 > three defects — the `$2C` guard, the body=9 offset-baked id, and the
 > unit-local-colliding parent-id attribution — are all closed; see §4.9.)
 
-> **The local/param `TypeIdx` is a per-proc ref, NOT statically
-> resolvable to a type name on large binaries (decided — design limit).**
-> The `<typeId-lo>` the structural lookahead reads is a per-(unit,type)
-> *reference number* into a per-proc local type table the format does
-> not expose, NOT the `$2A` registry primary. Verified by four
-> hypotheses against `C:\MSE\TFW\TFW.rsm` (proc `TFormMain.Create`,
-> `Self` lo `$84`):
-> - **(A) refuted** — not a hi-truncated 2-byte registry id (`$F884`
->   isn't registered by any T/P `$2A` entry).
-> - **(B) refuted** — not the type's registry primary (`TFormMain`'s
->   primary is `$DBD0` on this build, not `$84`).
-> - **(C) confirmed** — type-stable within a class (`TFormMain.Create`
->   and `TFormMain.AfterMenuRebuild` both carry `Self` lo `$84`), so it
->   indexes a per-(unit,type) table, but one not in the `.rsm`.
-> - **(D) refuted** — NOT an index into the §4.17 `$64`/`$66` unit-use
->   (import) table. `AOwner: TComponent` carries lo `$10` in
->   `TFormMain.Create` but `$66` in `TFormVBh.Create` (same type,
->   different ref); `TComponent`'s actual unit-use index in
->   `Tfw.Main.Form` is neither; and `TFormMain` (Self's type) is absent
->   from its own unit's import table entirely yet `Self` still has a ref.
->   Pinned by
->   [Test.DPT.Rsm.Taifun.TestTfwPerProcRefIsNotUnitUseTableIndex](../Test/Test.DPT.Rsm.Taifun.pas).
+> **The type number of a parameter or local is the per-unit type index
+> — the earlier "per-proc reference, design limit" reading is refuted.**
+> This document used to say (§6.27, closed as a design limit) that the
+> type slot of a `$21` / `$22` record holds a reference into a per-proc
+> table the format does not expose, so that a class-typed parameter
+> could never be resolved statically. The four observations behind it
+> on TFW's `TFormMain.Create`, and what they really were:
+> - *"`Self` is `$84`, not a registry id"* — `$84` was the first byte of
+>   a number the width guessing had cut; and the "registry primary" it
+>   was compared with was itself a misread (next point).
+> - *"`TFormMain`'s `$2A` primary is a wholly different id"* — the `$2A`
+>   entry of an exported class has a four-byte link token in front of
+>   its number (`2A 09 'TFormMain' A8 00 00 74 58 78 32 96 …`: token,
+>   then the number `96`), and the registry reader takes the first two
+>   token bytes for the id (§6.63). The number behind the token is the
+>   one `Self` has (`Self 66 00 00 96 F8`).
+> - *"type-stable within a class"* — true, it is the class's number in
+>   its unit.
+> - *"not an index into the unit's import table: `AOwner: TComponent` is
+>   `$10` in one unit and `$66` in another, and `TFormMain` is not in
+>   its unit's table at all"* — a different number per unit is what a
+>   per-unit index looks like; the comparison was made against a list
+>   that left out part of the imports; and a unit's own types are
+>   numbered behind its imports.
 >
-> Consequence for any consumer (live debugger AND static viewer):
-> - **`Self`** — derive the class from the **VMT** (live) or the
->   **qualified proc name** split at the last `.` outside `<>` (static).
->   Never `FindClassIdxByRsmTypeId` on a local/param `TypeIdx`.
-> - **a class-typed param** (`AOwner: TComponent`) — **no reliable
->   static source exists**; the VMT of the live instance is authoritative
->   (the note above). A no-process viewer can only show the raw id,
->   labelled un-resolved.
-> - **compiler temps** (the unnamed `.` local) — no static type.
+> Pinned by
+> [Test.DPT.Rsm.Taifun.TestTfwSelfTypeIdxIsUnitTypeIndexOfItsClass](../Test/Test.DPT.Rsm.Taifun.pas)
+> (`Self` is a unit-own type with one number per class, and the class's
+> `$2A` entry carries that number behind the token) and
+> [TestTfwParamTypeNumberIsUnitImportIndex](../Test/Test.DPT.Rsm.Taifun.pas)
+> (`AOwner`'s number is the position of `TComponent` in each unit's
+> import list; `Self`'s number lies behind the last import). They
+> replace `TestTfwSelfTypeIdxIsPerProcRefNotRegistryId` and
+> `TestTfwPerProcRefIsNotUnitUseTableIndex`, which asserted the
+> observations above.
 >
-> The three id namespaces must never be cross-looked-up: the `$2A`
-> registry primary, this `$21`/`$22` per-proc ref, and the
-> `FindStructByTypeIdx` file-offset key (`TRsmClassInfo.TypeIdx`, the
-> only globally-unique and trustworthy one for member-type resolution).
-> Small-binary regime contrast: on `DebugTarget` the slot carries the
-> owning class's real 2-byte registry primary (hi `$2E`/`$2F`) and
-> resolves correctly — pinned by
-> [TestSelfTypeIdxResolvesInCleanRegime32/64](../Test/Test.DPT.Rsm.LocalsReader.pas).
-> The large-binary per-proc collapse is pinned by
-> [TestTfwSelfTypeIdxIsPerProcRefNotRegistryId](../Test/Test.DPT.Rsm.Taifun.pas).
-> (Was tracked as §6.27; closed as a design limit once Hyp D — the last
-> decode lead — was refuted, since no reader change can recover a name
-> the format does not carry and the consumer doesn't need it.)
+> What follows for a consumer:
+> - A type the unit **imports** is known by name
+>   (`TRsmReader.ResolveProcTypeIndex` → `tioImported`, §4.17).
+> - A type the unit **declares** (`tioUnitOwn`) has the number of its
+>   `$2A` entry, but the reader does not join the two per unit yet
+>   (§6.58), and its registry ids are wrong for exported types (§6.63).
+>   Until then `FindClassIdxByRsmTypeId` on a parameter's `TypeIdx` is
+>   only right inside a single-unit program such as DebugTarget.dpr
+>   ([TestSelfTypeIdxResolvesInCleanRegime32/64](../Test/Test.DPT.Rsm.LocalsReader.pas)),
+>   and the consumers keep deriving the class of `Self` from the live
+>   VMT or the qualified routine name.
+> - The compiler's temporaries (the unnamed `.` locals) carry a type
+>   number like any other record.
 
-### 4.3 `$21` REGVAR_TAG — register-passed variable
-
-```
-$21  <NL: u8>  <Name>  $66 $00 $00  <typeId-lo>  [<typeId-hi>]  <pad>  <next-record-tag>
-```
-
-Identical layout to `$22` except the anchor is `$66 $00 $00`. Used for
-method-call `Self` / `AOwner` / etc. that ride EAX/EDX/ECX (x86) or
-RCX/RDX/R8/R9 (Win64). Type id decode uses the same structural
-disambiguator as §4.2. The tag says "value parameter", not "register":
-a `$21` record with a stack offset is a stack-passed parameter and one
-with form `$16` names its register (§4.2 "Sub-record grammar",
-"Stack-passed parameters", "Register-declared parameters").
-
-### 4.4 `$20` LOCAL_TAG — stack local OR module-level global
-
-Two forms sharing the same tag byte:
-
-#### Stack-local form (when `FScanInProc` is True)
+### 4.3 `$21` REGVAR_TAG — value parameter
 
 ```
-$20  <NL: u8>  <Name>  <typeinfo + BPRel-offset payload>
+$21  <NL: u8>  <Name>  <body of §4.2>
 ```
 
-Decoded by [`HandleLocalRecord`](DPT.Rsm.Scanner.pas). The
-payload starts at `P + 2 + NL`. Three shapes:
+Same body and same handler as `$22` (§4.2). The tag says "value
+parameter", not "register": a `$21` record with a positive stack offset
+is a stack-passed parameter, one with the register form names its
+register, and `Self` and the other spilled register parameters have a
+memory form with their home slot. The constant keeps its historical
+name `REGVAR_TAG`.
 
-**Shape A — 2-byte type id with BPRel offset:**
+### 4.4 `$20` LOCAL_TAG — local of a routine OR unit-level variable
 
-```
-... <typeId-lo at +3> <Hi at +4 in {$2E, $2F, $1E}> <ofs0 at +5> [<ofs1 at +6>]
-```
+One tag, one body (§4.2 "Sub-record grammar"); what the record is
+follows from its location.
 
-If the LSB of `byte5` is 0, BPRel offset is `ShortInt(byte5) div 2`
-(single-byte form). If the LSB is 1, the offset is
-`(SmallInt(byte5 or (byte6 shl 8)) - 1) div 4` (wide form).
-
-Type id is `byte3 | (byte4 shl 8)`.
-
-The Hi byte at `+4` is the 2-byte-id marker (matching the §4.4 width
-rule: `+4 ∈ {$2E, $2F, $1E}` ⇒ 2 bytes). `$2E`/`$2F` are the
-same-compilation 2-byte type refs; **`$1E` is the per-(unit,type)
-CROSS-UNIT alias** — both for records imported from another unit
-(§4.2/§4.15) and for scope-local enums (§4.4 hi-byte note). `$1E` was
-admitted to this gate to fix a pointer-to-cross-unit-record local
-(`CxPtr: PComplexRec`, payload `66 00 00 B1 1E F8 63`): its alias Hi
-byte `$1E` was otherwise read by Shape B as the low byte of a wide
-offset (`$F81E` → BPRel **−504**, an out-of-frame slot below ESP)
-because the `SCOPE_END` (`$63`) terminator at `+6` made the malformed
-wide shape validate. Under Shape A the offset is read at `+5` (`$F8` →
-`ShortInt(−8) div 2` = **−4**, the pointer slot just below EBP). `$1E`
-can never be a 1-byte-type local's offset-low byte: a single offset is
-negative (byte `$80..$FE`) and a wide offset's low byte is odd, but
-`$1E` = 30 is even and positive. Pinned by
-[`Test.DPT.Rsm.Reader.TestComplexRecLayoutAndPointerLocalOffset32`](../Test/Test.DPT.Rsm.Reader.pas).
-
-**Shape B — primitive-type id (single byte) with BPRel offset:**
-
-The decoder looks at what follows the candidate offset byte:
-
-* If `byte5 ∈ {LOCAL_TAG, PROC_TAG, SCOPE_END}` → byte 4 is the offset
-  (single-byte form, `ShortInt(byte4) div 2`), type id is `byte3`.
-* Otherwise if `byte6 ∈ {LOCAL_TAG, PROC_TAG, SCOPE_END}` **AND `byte4`
-  is odd** → bytes 4..5 form the wide offset, type id is `byte3`.
-
-**The wide path requires an ODD `byte4` (§6.40 closure).** A genuine
-wide offset's low byte carries the LSB-continuation marker, so `byte4`
-is always odd; `(SmallInt(byte4 | byte5 shl 8) − 1) div 4` only
-reconstructs the value when that bit is set. An **even** `byte4` here is
-not a wide offset at all — it is the Hi byte of a 2-byte cross-unit type
-alias whose marker is **none of** `$2E`/`$2F`/`$1E`, with the real
-single-byte offset sitting one byte later at `+5`. TFW's
-`CKonsMisDict.DataLoad` has `KonsMis: PKonsMis` (pointer to a cross-unit
-record) with payload `66 00 00 E5 02 E8 <20>`: alias `$02E5` at `+3..+4`
-(Hi byte `$02`), single-byte offset `$E8` at `+5` =
-`ShortInt(−24) div 2` = **−12** (`[ebp-0x0C]`, verified live under the
-MCP debugger). Before the odd-`byte4` gate, the wide path swallowed it —
-reading `byte4=$02`,`byte5=$E8` as `$E802` → `(SmallInt($E802)−1) div 4`
-= **−1535**, an out-of-frame slot that made `evaluate KonsMis.Name`
-dereference a nil pointer. With the gate, the even `byte4` is rejected
-and the record falls through to **Shape C** below, which reads the
-offset at `+5`. Pinned by
-[`Test.DPT.Rsm.Scanner.TestCrossUnitPtrLocalNonMarkerHiByteOffset`](../Test/Test.DPT.Rsm.Scanner.pas)
-(synthetic CSH7 buffer; leakage guards: a genuine wide local with an odd
-low byte still decodes, and a single-byte-offset local is unaffected).
-
-The cross-unit record/enum alias's Hi byte is `$1E`, so it now decodes
-through Shape A above. `DebugTarget.RecordLocalNestedProbe`'s
-`AdrLoc: DebugTarget.RecTypes.TXAdresse` (a 153-byte cross-unit record)
-is the canonical example: payload `66 00 00 A5 1E 9D FD 63` → alias
-`$1EA5` at `+3..+4`, wide offset `$FD9D` at `+5..+6` =
-`(SmallInt($FD9D) − 1) div 4` = **−153** (= −$99, the record at the
-frame bottom), `SCOPE_END` (`$63`) at `+7`. Pinned by
-[`Test.DPT.Rsm.Reader.TestCrossUnitRecordLocalOffsetAndLayout32`](../Test/Test.DPT.Rsm.Reader.pas).
-
-**Shape C — 2-byte alias fallback with BPRel offset at +5 (§6.36
-closure):**
+#### Local of a routine (when `FScanInProc` is True)
 
 ```
-$66 $00 $00  <aliasLo at +3>  <aliasHi at +4, NOT $2E/$2F/$1E>  <ofs at +5> [<+6>]  <terminator>
+$20  <NL: u8>  <Name>  <body of §4.2>
 ```
 
-A safety net for any future cross-unit alias whose Hi byte is **not**
-the documented `$2E`/`$2F`/`$1E` (so Shape A's gate misses and Shape B
-would read the alias-Hi byte at `+4` as the offset): the real BPRel
-offset sits **one byte later, at `+5`** (single or wide sub-form). It is
-tried **only** when Shapes A/B left the synthesized fallback, and
-accepted only when the decoded offset is **non-positive** (locals live
-below EBP) AND `IsLocalOffsetTerminatorAt` confirms the post-offset byte
-opens a real record (`$20`/`$28`/`$63`/`$22`/`$21`/`$25`/`$03`/`$2A`, or
-`$9C $17`). Type id is `aliasLo | (aliasHi shl 8)`. The `+5` offset
-itself comes in **both** sub-forms: a single even byte
-(`ShortInt(ofs) div 2`) or the wide odd-low-byte pair
-(`(SmallInt(W) − 1) div 4`).
+Decoded by [`HandleLocalRecord`](DPT.Rsm.Scanner.pas):
 
-This fallback fires for two distinct §6.36/§6.40 shapes that Shape A's
-`$2E`/`$2F`/`$1E` gate doesn't cover:
+| Record | `TRsmLocal.Kind` | Stored |
+|---|---|---|
+| memory form, location of one to three bytes | `lkBpRel` | `BpOffset` = the signed frame offset |
+| register form | `lkRegisterResident` | `CpuRegIndex` = the register number (§4.2 "Register numbers") |
+| neither | `lkNoLocation` | nothing — the local was never materialised; `get_locals` lists it without a value |
+| memory form, location of four bytes or more | — (no local) | a unit-level variable, see "Unit-level variable" below |
 
-* **wide offset** — `DebugTarget`'s `AdrLoc: TXAdresse`,
-  `66 00 00 A5 1E 9D FD 63`: alias `$1EA5`, **wide** offset `$FD9D` at
-  `+5..+6` = −153 (§6.36). (Now also reachable via Shape A since `$1E`
-  joined its gate, but the fallback still backstops any non-`$1E` wide
-  alias.)
-* **single-byte offset** — TFW's `KonsMis: PKonsMis`,
-  `66 00 00 E5 02 E8 <20>`: alias `$02E5` (Hi byte `$02`, not a marker),
-  **single** offset `$E8` at `+5` = −12 (§6.40). This is the case the
-  odd-`byte4` Shape-B gate above hands down: without that gate Shape B
-  consumed the record with a garbage wide offset (−1535) and this
-  fallback never ran.
+The frame offset is negative in a routine with a frame and **not
+negative** in a frameless x86 routine, whose locals count from ESP
+(`LSrBoxA 66 00 00 49 03 00` in `SrOptimized`: offset 0; §4.2 consumer
+note on frameless procedures). On Win64 the offsets count from the
+anchor of `Win64LocalsAnchorOffset` (§4.2 consumer notes).
 
-When none of A/B/C recognises, `Loc.BpOffset` keeps its synthesized
-fallback `-10000 - (FScanLocalIdx * 4)`. The
-`TestEdgeCaseLocalsAllDecoded` and `TestLocalsHaveDistinctOffsets`
-tests assert that **no synthesized fallback survives** on
-`DebugTarget.LocalsProcedure` / `EdgeCaseLocalsProcedure` — i.e. all
-encodings exercised there must round-trip.
+`Form`, `TypeIdx` (the raw bytes of the type varint) and `StreamOffset`
+(the record's position) are stored with every local.
 
-**UNCERTAIN / GAP**: BPRel encodings outside the cases above (some less
-common Delphi types) may still hit the fallback on unfamiliar binaries.
-`TestEdgeCaseLocalsAllDecoded` is the canary.
+> **What the earlier "Shape A / B / C" rules were.** The handler used to
+> look for the anchor `66 00 00` and then guess the widths: a second
+> type byte was assumed when it was `$2E` / `$2F` / `$1E` (Shape A),
+> otherwise the type was one byte and the offset one or two bytes
+> depending on where the next tag stood (Shape B, with the §6.40 rule
+> that a wide offset starts with an odd byte), and a fallback tried the
+> offset one byte later (Shape C, §6.36). A local none of them matched
+> got the placeholder offset `-10000 - 4 * index`. Each rule is a
+> special case of "type varint, then signed offset varint":
+>
+> | Sample | Bytes | Varint reading |
+> |---|---|---|
+> | `CxPtr: PComplexRec` (the Shape A `$1E` case) | `66 00 00 B1 1E F8` | type `B1 1E`, offset −4 |
+> | `AdrLoc: TXAdresse` (§6.36) | `66 00 00 A5 1E 9D FD` | type `A5 1E`, offset `9D FD` = −153 |
+> | TFW `KonsMis: PKonsMis` (§6.40) | `66 00 00 E5 02 E8` | type `E5 02`, offset −12 |
+> | `LSrFrom: TSrPoint` | `66 00 00 49 03 D8` | type `49 03`, offset −20 |
+>
+> The last one is the case the rules got wrong: a 2-byte type number
+> whose second byte is odd and not a marker. Shape B took `03` for the
+> start of a wide offset and stored `bp_offset −2559` (Win64: −1023), so
+> a record-typed local of a unit with more than 127 types was read from
+> far outside the frame. The pins of the individual rules still hold
+> under the one reader:
+> [`Test.DPT.Rsm.Reader.TestComplexRecLayoutAndPointerLocalOffset32`](../Test/Test.DPT.Rsm.Reader.pas),
+> [`…TestCrossUnitRecordLocalOffsetAndLayout32`](../Test/Test.DPT.Rsm.Reader.pas),
+> [`Test.DPT.Rsm.Scanner.TestCrossUnitPtrLocalNonMarkerHiByteOffset`](../Test/Test.DPT.Rsm.Scanner.pas),
+> `TestEdgeCaseLocalsAllDecoded`, `TestLocalsHaveDistinctOffsets`. The
+> new case is pinned by
+> `Test.DPT.Rsm.SubRecords.TestFixtureLocations32/64` and, live,
+> `…TestLocalsOfTwoByteTypesLive32/64`.
 
 #### Inline-declared var form (`var X := expr;` in a proc body) — §6.30 closure
 
-Delphi inline variable declarations emit a **different `$20` body anchor**
-than a classic `var` block. Where the classic stack-local opens with
-`$66 $00 $00`, the inline form opens with the 4-byte anchor
-`$66 $00 $01 $04`, which shifts the type ref and BPRel offset one byte to
-the right:
+Delphi inline variable declarations set `n = 1` in the body (§4.2
+"Sub-record grammar"). Where a `var`-block local opens with
+`$66 $00 $00`, the inline form opens with `$66 $00 $01 $04`, which
+shifts the type and the offset one byte to the right:
 
 ```
 $20  <NL>  <Name>   $66 $00 $01 $04   <type: varint>   <offset: varint>
                     └── anchor ──┘
 ```
 
-This is the §4.2 sub-record grammar with `n = 1`: the type index and the
-frame offset are prefix varints (§2), so the record's extent is known
-without looking at what follows it. The compiler's unnamed temporaries
-(name `.`) use the same form.
+The type index and the frame offset are prefix varints (§2), so the
+record's extent is known without looking at what follows it. The
+compiler's unnamed temporaries (name `.`) use the same form, and so does
+an inline variable the optimiser keeps in a register (`LSrInline 16 00
+01 04 02 0A`: EDI).
 
 * **type** — the per-unit type index (§4.17 "Type index"); one byte for
   an index below 128, two for a larger one.
@@ -1104,9 +1197,8 @@ without looking at what follows it. The compiler's unnamed temporaries
   in a frameless x86 routine, whose locals count from ESP (§6.35).
 
 The decoder ([Scanner.pas `HandleLocalRecord`](DPT.Rsm.Scanner.pas) via
-`ReadSubRecordBody`) reads the two varints and advances `P` behind the
-record. The anchor `$66 $00 $01 $04` is read as one LE DWORD `$04010066`
-on the hot path.
+`ReadSubRecord`) is the one of every other local; the inline form was
+the first to be read this way.
 
 > **What the earlier rule got wrong (issue #21 follow-up).** It probed
 > "type is 1 byte, then 2 bytes" and accepted the first reading whose
@@ -1153,82 +1245,114 @@ Concrete Win32 evidence (`DebugTarget.InlineVarLocalsProcedure`):
 > pointer. The fix restores `V` to −36 and the four expected fields
 > resolve (verified live).
 
-Also: every `$20` record additionally publishes the `(name → 2-byte id)`
-pair into the global maps `FGlobalByName` / `FGlobalFileOffset`
-([`HandleLocalRecord`](DPT.Rsm.Scanner.pas)), because the
-`FScanInProc` gate cannot reliably distinguish a stack local from a
-module-level variable in every code path.
+Also: every `$20` record of a proc scope is additionally published
+into the by-name maps of unit-level variables (`FGlobalByName`,
+`FGlobalFileOffset`, `FGlobalSourceFileIdx`;
+[`PublishUnitVariable`](DPT.Rsm.Scanner.pas)), frame locals included.
+That is deliberate, not a leftover of the days when a local could not
+be told from a unit-level variable: the evaluator's recoveries for
+record-typed locals (§6.41 / §6.42) look the local up there.
 
-#### Module-global form (when `FScanInProc` is False)
-
-```
-$20  <NL: u8>  <Name>  $66 $00 $00  <id-lo>  <id-hi>  <VA: 4 bytes>
-```
-
-Decoded by [`HandleModuleGlobalLocalTagRecord`](DPT.Rsm.Scanner.pas).
-`NL` ∈ `[1, 40]`.
-The `$66 $00 $00` at +0..+2 (after the name) is the validation anchor;
-the 2-byte type id is read at +3, +4. The 4-byte VA slot at +5..+8
-shares the encoding with the `$27 GLOBAL_PRIM` and `$28 PROC_TAG` Win32
-forms — see §4.5 for the decode and platform semantics. Stored in
-`FGlobalVa[lower(name)]` when the `$07` low-nibble tag is present.
-
-Side effects: writes `FGlobalByName[lower(name)] := id`,
-`FGlobalFileOffset[lower(name)] := P`, and (when the VA slot tag
-matches) `FGlobalVa[lower(name)] := decoded value`.
-
-**Dispatcher routing caveat**: `HandleModuleGlobalLocalTagRecord` is
-only reached when `FScanInProc` is False. In practice, module-global
-records often appear inside what the scanner still believes is a proc
-scope (because the previous `$63 SCOPE_END` was suppressed by the
-`FScanSeenLocalSinceProc` guard). `HandleLocalRecord` then runs over
-the bytes; it detects the `$66 $00 $00` anchor at body+0..+2 (which no
-stack-local record ever carries) and publishes both the type id and
-the decoded VA into the global maps as a fallback. See
-[`HandleModuleGlobalLocalTagRecord`](DPT.Rsm.Scanner.pas).
-
-### 4.5 `$27` GLOBAL_PRIM_TAG — top-level primitive global
+#### Unit-level variable
 
 ```
-$27  <NL: u8>  <Name>  $66 $00 $00  <id-lo>  [<id-hi>]  <VA: 4 bytes>
+$20  <NL: u8>  <Name>  <body of §4.2, the location being a static address>
 ```
 
-Decoded by [`HandleGlobalPrimRecord`](DPT.Rsm.Scanner.pas).
-`NL` ∈ `[1, 40]`.
-Anchor `$66 $00 $00` immediately after the name.
+An uninitialised unit-level variable (`var GSrSink: Integer;`) is a
+`$20` record whose location is its address: `GSrSink 66 00 00 02 87 8C
+F2 04`, `GSrText 66 00 00 35 03 C7 8C F2 04`. An address needs the
+4-byte varint form (28 bits, low nibble `7` — the `(Value shl 4) or
+$07` of §4.5 "VA slot encoding") or the 5-byte form (`$0F` and four raw
+bytes) above that; no frame offset is that long, which is how
+`TRsmSubRecord.HasStaticAddress` tells the two apart. A variable the
+linker removed has a record without a location.
 
-Type-id decode is **the most general** of all the tag handlers: if the
-hi byte at +4 is one of `$2E`, `$2F`, `$1E`, the id is 2 bytes; else it
-is the single byte at +3. The VA slot's start position depends:
+Outside a proc scope the record goes to
+[`HandleModuleGlobalLocalTagRecord`](DPT.Rsm.Scanner.pas). Inside one
+it goes to `HandleLocalRecord`, which happens often: the scope of a
+routine without locals is not closed by its `$63` (the
+`FScanSeenLocalSinceProc` guard), so the unit's variables behind it
+arrive there. `HandleLocalRecord` publishes them the same way and
+attaches no local to the routine.
 
-* 1-byte primitive id → VA at +4..+7
-* 2-byte structured id → VA at +5..+8
+Published per variable ([`PublishUnitVariable`](DPT.Rsm.Scanner.pas)),
+keyed by the lower-case name:
 
-The `$1E` case is the **scope-local enum alias**: same-compilation
-cross-unit enums (e.g. `TStatus` declared in three sibling units) get a
-shared secondary id at compile time, and Delphi additionally allocates
-a per-consumer-unit alias id with hi-byte `$1E`. All variables of the
-same `(unit, type)` pair share the SAME alias id — that's the property
-the `TRsmScopeLocalEnumBridge` post-pass exploits to bind every variable
-of that id to the correct `EnumDef` via a single anchor variable.
+| Map | Value |
+|---|---|
+| `FGlobalByName` | the raw bytes of the type varint — a type index of the unit the record stands in |
+| `FGlobalFileOffset` | position of the record |
+| `FGlobalSourceFileIdx` | the unit (index into `SourceFiles`) whose numbering the type index uses |
+| `FGlobalVa` | the address, when the record has one (§4.5 for what the value is per platform) |
 
-Important: this branch does **not** gate on `not FScanInProc`. The
-comment in [`HandleGlobalPrimRecord`](DPT.Rsm.Scanner.pas) explains
-why — early-region globals (`GGlobalInt`, `GGlobalString`) get silently
-skipped when an earlier proc opened `InProc` but emitted no
-local/param/regvar record to flip `FScanSeenLocalSinceProc`.
+[`TRsmReader.ResolveGlobalTypeIndex`](DPT.Rsm.Reader.pas) resolves the
+type of a variable through its unit's import list (§4.17 "Type index").
+The names are not qualified, so two units that each declare a variable
+of the same name overwrite each other's entries, and so does a frame
+local of that name (§6.58).
+
+Before the common reader, this handler read `66 00 00`, two type bytes
+and a 4-byte address; a variable with a 1-byte type number was shifted
+by one byte, and one with another form (not assignable, with a link
+token) was not read.
+
+Pinned by `Test.DPT.Rsm.SubRecords.TestUnitLevelVariableAddresses32/64`
+(addresses against the `.map`, 1-byte and 2-byte type numbers) and
+`…TestUnitLevelVariablesLive32/64`.
+
+### 4.5 `$27` GLOBAL_PRIM_TAG — initialised unit-level variable / typed constant
+
+```
+$27  <NL: u8>  <Name>  <body of §4.2, the location being a static address>
+```
+
+The same body once more. The tag is written for a unit-level variable
+with an initial value and for a typed constant, of any type — not only
+"primitive" ones, as the constant's name suggests: `GSrOrigin: TSrPoint
+= (SrX: 1; SrY: 2)` is `27 09 'GSrOrigin' 66 00 00 49 03 47 E1 EA 04`,
+`GSrSmall: ShortInt = -5` is `27 08 'GSrSmall' 66 00 00 39 03 C7 E1 EA
+04`. Their addresses lie in the initialised data, those of the `$20`
+variables of the same unit in the zero-initialised part (`$4EAExx`
+against `$4F28xx` in the Win32 fixture).
+
+Decoded by [`HandleGlobalPrimRecord`](DPT.Rsm.Scanner.pas), which
+publishes the variable exactly as the `$20` form does (§4.4
+"Unit-level variable").
+
+Important: this branch does **not** gate on `not FScanInProc`. The tag
+never stands for a frame local, and early-region globals (`GGlobalInt`,
+`GGlobalString`) would be skipped when an earlier proc opened `InProc`
+but emitted no local/param record to flip `FScanSeenLocalSinceProc`.
+
+> **About "the `$1E` hi byte marks a scope-local enum alias".** The
+> earlier text explained a 2-byte type id with hi byte `$1E` as an alias
+> the compiler allocates per consuming unit for an enum declared in a
+> sibling unit. It is the unit's type index like every other one: an
+> imported type has a number in every unit that imports it, and in
+> DebugTarget.dpr the numbers `$780..$7BF` are written with `$1E` as
+> the second byte — `CxPtr`'s `B1 1E` is number 1964, the program's
+> import `PComplexRec` from DebugTarget.ComplexRec, and `AdrLoc`'s
+> `A5 1E` is 1961, `TXAdresse` from DebugTarget.RecTypes (of 2,958
+> imports; the program's own types follow, `GGlobalLight`'s `AD 2E` is
+> 2987). What the `TRsmScopeLocalEnumBridge` post-pass relies
+> on stays true for that reason — all variables of one `(unit, type)`
+> pair carry the same number — but its `$1E` gate is the same kind of
+> range coincidence as `$2E` (§6.62).
 
 #### VA slot encoding
 
-The 4-byte VA slot is encoded as a single LE DWORD:
+The location of a unit-level variable is a prefix varint (§2). An
+address of up to 28 bits is the 4-byte form, which read as one LE DWORD
+is
 
 ```
 DWORD = (Value shl 4) or $07
 ```
 
-The `$07` low nibble is the same validation tag the Win32
-`$28 PROC_TAG` form uses (see §4.1). The decoded `Value` (`DWORD shr 4`)
-is platform-specific:
+— the form the Win32 `$28 PROC_TAG` address slot has as well (§4.1). A
+larger value is written in the 5-byte form (`$0F` followed by the four
+raw bytes). The decoded `Value` is platform-specific:
 
 | Platform | `Value` is                                          | Recover absolute VA via |
 |----------|-----------------------------------------------------|-------------------------|
@@ -1237,12 +1361,11 @@ is platform-specific:
 
 Pinned by
 [Test.DPT.Rsm.Scanner.TestGlobalVADecodedFromGlobalRecord32/64](../Test/Test.DPT.Rsm.Scanner.pas)
-against `DebugTarget.map` ground truth (`GGlobalInt` 1-byte id,
-`GGlobalLight` 2-byte id, `GFieldHost` $20 module-global form). The
+against `DebugTarget.map` ground truth (`GGlobalInt` 1-byte type number,
+`GGlobalLight` 2-byte, `GFieldHost` `$20` form) and
+`Test.DPT.Rsm.SubRecords.TestUnitLevelVariableAddresses32/64`. The
 decoded value is published via `FGlobalVa[lower(name)]` on the scanner
-and surfaced through `TRsmReader.TryGetGlobalVa`. The 4 bytes are
-stored only when the `$07` tag is present; coincidental matches whose
-low nibble differs are skipped silently.
+and surfaced through `TRsmReader.TryGetGlobalVa`.
 
 ### 4.6 `$25` ENUM_CONST_TAG — single enum element
 
@@ -1278,7 +1401,7 @@ the record **as a whole** and, for kind `$00`, records an enum element
 through `RecordProgramLocalConstant(typeId, ordinal, name)` when the
 type is a 2-byte id with hi byte `$2E` (the pre-existing gate, kept so
 that plain integer constants are not offered as enum element names;
-§6.48). The earlier description of this form — fixed 8-byte body
+§6.62). The earlier description of this form — fixed 8-byte body
 `$0A $00 $00 <typeId-lo> $2E $00 $00 <2*ordinal>` — is that special
 case: a 2-byte type, kind `$00`, and a value small enough for one byte.
 
@@ -1465,6 +1588,14 @@ one).
 ```
 $2A  <NL: u8>  <Name>  <BodyFlag: u8>  $00 $00  <primary-lo>  <primary-hi>  <payload? (variable)>
 ```
+
+> **Read this section with §6.63.** The entry has the head of a variable
+> record (§4.2 "Sub-record grammar"): `BodyFlag` is the form field, a
+> form with bit `$80` carries a 4-byte link token in front of the type
+> number, and the type number and the "RTTI pointer" behind it are
+> varints. What follows describes what the reader does today — a fixed
+> 2-byte id directly behind `$00 $00` — which is the type number only for
+> the forms without `$80` and a 2-byte number.
 
 `NL` ∈ `[2, 40]`. The `$00 $00` at +1, +2 after the name is the only
 hard anchor; the **`BodyFlag` byte at +0 is a body-shape selector**,
@@ -1867,7 +1998,10 @@ class-typed fields (`CJwksValidator.FCache`), window handles, `Boolean`s,
 plain integers — are left unstamped because their field-type `FieldId`
 (`After+3..+4`, with the 2× instance offset at `+5`) is a **per-unit
 local reference, not a `$2A` registry primary** — the field-side analogue
-of the §6.27 / §4.2 local/param per-proc-ref design limit. Three
+of the §6.27 / §4.2 local/param per-proc-ref design limit (which has
+since been refuted for parameters and locals: the number is the unit's
+type index, §4.2; whether that holds for these fields is the open
+question of §6.58). Three
 resolution leads were refuted on Test.Lib (diagnostics removed after the
 finding):
 
@@ -2396,7 +2530,8 @@ confirmed (see §4.9 and
 >    context needs priming.
 >
 > Note the controlled DebugTarget fixture also surfaced the §6.36
-> offset-side decode (Shape C in §4.4): `AdrLoc`'s frame offset itself
+> offset-side decode (the then "Shape C", §4.4 history note): `AdrLoc`'s
+> frame offset itself
 > failed to decode before that fix, so the address was wrong on top of
 > the context-priming gap — both had to land for the dotted walk to
 > reach `TXAnschrift.Str`. Pinned end-to-end by
@@ -3009,10 +3144,11 @@ Named probes in TFW, identical in both files: `TFormAd.Create` —
 `CKonsMisDict.DataLoad` — `Table` → `ITableAccess`, `KonsMis` →
 `PKonsMis`, `UserGroup` → `TUserGroup`; `CComputerDict.DataLoad` —
 `Computer` → `PComputer`. `TComponent` is number 56 in `Tfw.Ad.Form` and
-8 in `Tfw.Main.Form` (Win32 build). Of the locals and parameters that
-carry a type number and belong to a unit, 600,527 of 634,706 resolve
-(94 %) in the Win32 file and 482,617 of 588,629 (81 %) in the Win64
-file; the remainder is §6.48.
+8 in `Tfw.Main.Form` (Win32 build at the time). Of the parameters and
+locals that belong to a unit, 970,043 of 970,045 resolve in the Win32
+file and 954,702 of 954,705 in the Win64 file. (While the classic
+handlers guessed the width of the number it was 600,527 of 969,765 in
+the Win32 file, §4.2 "Parameter handler".)
 
 The scanner stores the stream offsets of the counting entries per source
 file (`TRsmSourceFile.TypeImportOffsets`, `TypeImportsComplete`); names
@@ -3022,8 +3158,17 @@ routine's `TRsmLocal.TypeIdx` through the routine's source file to
 `tioImported` + name, `tioUnitOwn` (index above a completely read import
 list) or `tioUnknown` (no unit — import thunks and the System unit,
 whose introducer is not recorded —, a block that could not be read that
-far, or bytes that are not a shortest-form varint, i.e. a width the
-classic handlers mis-judged).
+far, or bytes that are not a shortest-form varint).
+[`TRsmReader.ResolveGlobalTypeIndex`](DPT.Rsm.Reader.pas) does the same
+for a unit-level variable, through the unit its record stands in
+(`GlobalSourceFileIdx`, §4.4 "Unit-level variable"); both go through
+`ResolveUnitTypeIndex`.
+
+A type declared as `T = type Integer` is not a type of its own in this
+numbering: it takes a `$6E` entry named after its base type in the
+unit's own import list (the 200 padding types of DebugTarget.SubRecords
+are 200 entries `'Integer'`, and a variable of the alias type
+`TSrCount` resolves to `Integer`).
 
 > **Consumer note.** [`TDebugger.GetLocals`](DPT.Debugger.pas) attaches
 > the result to every local (`TLocalVar.TypeOrigin` / `TypeName`).
@@ -3034,7 +3179,11 @@ classic handlers mis-judged).
 > read to the type's width (the 8 bytes read from the slot reach into
 > the neighbour for a `Byte` / `Word` / `Boolean`) and sign-extends a
 > `ShortInt` / `SmallInt`. The fixed table is consulted only while the
-> index is `tioUnknown`. Before this, `evaluate` of an `Integer` local in
+> index is `tioUnknown`. A **unit-level variable** is typed the same way
+> ([DPT.Debugger.Evaluate.pas `AutoDetectFormatterName`](DPT.Debugger.Evaluate.pas),
+> the path of a non-local whole name): before, `evaluate GSrCount` in
+> DebugTarget.SubRecords failed with "could not be auto-typed", because
+> the number 202 means nothing in the program's table. Before this, `evaluate` of an `Integer` local in
 > DebugTarget.Issue21 chose the string formatter (index 2 is the
 > program's `UnicodeString`) — it returned an empty string for the value
 > 0 and failed for every other one. The width and sign handling also
@@ -3051,7 +3200,11 @@ corpus by
 (every import block read to its end, the probes above by name,
 `TComponent` under two numbers with the cross-unit guard, `Self` of
 `TFormMain.Create` as a unit-own type, and the resolved share as a lower
-bound). Open ends: §6.56, §6.58.
+bound of 99 %), `…TestTfwParamTypeNumberIsUnitImportIndex` (the number
+decoded and looked up in the import list by the test itself) and
+`Test.DPT.Rsm.SubRecords.TestUnitLevelVariablesLive32/64` (unit-level
+variables: string, an `Integer` alias with a 2-byte number, `ShortInt`
+−5). Open ends: §6.56, §6.58.
 
 Decoders live in
 [`TRsmScanner.HandleUnitUseIntroRecord`](DPT.Rsm.Scanner.pas) (the
@@ -3669,7 +3822,11 @@ leakage/non-vacuity: a cross-unit homonym still survives).
 > `$64`/`$66` unit-use table; see the §4.2 consumer note and
 > `Test.DPT.Rsm.Taifun.TestTfwPerProcRefIsNotUnitUseTableIndex`), leaving
 > a verified **design limit** (the per-proc local type table is not in
-> the `.rsm` and the consumer doesn't need it). The per-proc-ref facts
+> the `.rsm` and the consumer doesn't need it). **That closure was
+> wrong:** the number is the type index of the routine's unit, and both
+> "refutations" were measured on misread bytes — see the §4.2 note "The
+> type number of a parameter or local is the per-unit type index"; the
+> test named here was replaced. The per-proc-ref facts
 > and the four-hypothesis history are folded into the §4.2 consumer
 > note; nothing open remains. §6.26 was the `$25`
 > const-vs-enum-element decode signal — **closed as a refuted
@@ -3715,7 +3872,8 @@ leakage/non-vacuity: a cross-unit homonym still survives).
 > or 5–79 MB away): the field-type id in these `marker@+6/+7`,
 > `byte+5 != $0C` records is a per-unit local reference, not a `$2A`
 > registry primary — the field-side analogue of the §6.27 / §4.2 design
-> limit. Folded into **§4.9** (the `§6.34 (closed — design limit)`
+> limit (refuted since for parameters and locals; for fields see §6.58).
+> Folded into **§4.9** (the `§6.34 (closed — design limit)`
 > subsection). §6.33 — the large-binary `string`-field
 > auto-typing stack — is **closed** (all three defects fixed, folded into
 > §4.9). **§6.35** (frameless x86 procs) is now **fully closed** — all
@@ -3734,7 +3892,7 @@ leakage/non-vacuity: a cross-unit homonym still survives).
 > later extended to a cross-unit **pointer-to-record** local
 > (`CxPtr: PComplexRec`) and a deeper aggregate with alignment padding
 > (`TComplexRec` embedding three records): three more decode fixes landed
-> together — (a) §4.4 Shape A now admits the `$1E` 2-byte-alias Hi byte
+> together — (a) the then §4.4 "Shape A" admitted the `$1E` 2-byte-alias Hi byte
 > (a pointer local's offset was decoding to a bogus out-of-frame `-504`);
 > (b) the §4.14 nested-record bridge tolerates alignment-padding slack
 > (`slotSize - nestedExtent < 8`, not exact equality); (c) the first-hop
@@ -3757,9 +3915,12 @@ leakage/non-vacuity: a cross-unit homonym still survives).
 > that is now a *confident negative* (four rounds: the Athens `-VR` linker
 > appears not to emit the table at all; lines live only in the `.map`), with
 > its residual closure items explicitly parked as cost/payoff-unfavourable.
-> (That status line predates the later entries: §6.25 and §6.48 – §6.59
-> are open as well.) The highest §6 number ever used is **§6.59**; the next
-> gap discovered MUST be numbered **§6.60**. Numbers are never reused or recycled — commit
+> (That status line predates the later entries: §6.25, §6.49 – §6.54 and
+> §6.56 – §6.63 are open as well. §6.48 — the width heuristics of the
+> classic parameter / local forms — and §6.55 — register forms — are
+> closed and removed; their content is in §4.2, §4.4 and §4.5.) The
+> highest §6 number ever used is **§6.63**; the next
+> gap discovered MUST be numbered **§6.64**. Numbers are never reused or recycled — commit
 > messages, code comments, and pin docstrings reference closed §6.N entries
 > by their original number long after the §6 entry itself is gone, and
 > renumbering would silently invalidate those references.
@@ -4383,9 +4544,10 @@ the problem — `FindClassByName('TKonsMis')` resolves a **unique**
 `skRecord` with the full layout (`Typ` at `0x44` size 1, `Name` at `0x49`
 size 41, 29 members). The break is purely the local→record **binding**:
 
-* The scanner records `KonsMis.TypeIdx = $02E5` — the per-proc 2-byte
-  alias (§4.4 Shape C), **not** the registry primary (the §4.2 design
-  limit). `FindClassIdxByRsmTypeId($02E5)` resolves to the **unrelated**
+* The scanner records `KonsMis.TypeIdx = $02E5` — read at the time as a
+  "per-proc 2-byte alias"; it is the unit's type index of the imported
+  `PKonsMis` (§4.17, and the §4.2 note on the refuted design limit),
+  **not** a registry primary. `FindClassIdxByRsmTypeId($02E5)` resolves to the **unrelated**
   record `TLogSharing` (a §6.18-style alias collision), and
   `FindStructByTypeIdx($02E5)` / `IsRecordTypeIdx($02E5)` find nothing.
   So the dotted-walk first-hop priming
@@ -4826,41 +4988,6 @@ auto-detect. Pinned by `TestMcpEvaluateGuidLocalAutoDetectedViaTd32`
 present the value-corroboration guard above still removes the bogus enum and the
 hint fallback fires.
 
-### 6.48 The classic `$20` / `$21` / `$22` forms still read type and offset with width heuristics (`UNCERTAIN`)
-
-[DPT.Rsm.Scanner.pas `HandleRegVarRecord`, `HandleParamRecord`, `HandleLocalRecord`, `DecodeTypeIdByStructuralLookahead`, `HandleEnumConstantRecord`](DPT.Rsm.Scanner.pas)
-— what the fields are is decoded: the type is the per-unit type index
-(§4.17 "Type index") and the location a signed varint (§4.2 "Sub-record
-grammar"). The stack-passed parameter and the inline-variable form are
-read that way. The **classic** forms (`66 00 00` / `62 00 00` with
-`n = 0`) are not: they decide "1-byte or 2-byte type" by the hi byte
-(`$2E` / `$2F` / `$1E`, §2 table) or by where the next tag byte sits,
-and the §4.4 "Shape A / B" and §6.40 rules are the 1- and 2-byte cases
-of the offset varint. That works where a unit's own types fall into
-`$B80..$BFF` (DebugTarget.dpr, the TFW probes); a 2-byte index outside
-that range depends on the lookahead, and when it is read with the wrong
-width `TRsmReader.ResolveProcTypeIndex` rejects the bytes (not a
-shortest-form varint) instead of resolving a wrong type. They were left
-as they are to keep the issue #21 follow-up contained: each rule is
-pinned by tests of its own, and the comparison below has not been run
-for them. The inline form's measurement (§4.4: 3,076 of 56,467 records
-in Test.Lib.rsm differ) suggests the classic forms have the same class
-of misreads. TFW gives a size for it: the stored type bytes of 34,179
-of 634,706 locals and parameters (Win32 file) and of 106,012 of 588,629
-(Win64 file) are not a shortest-form varint, so the type was read with
-the wrong width — on Win64 mostly register parameters (78,263), e.g.
-`Self` of `TFormAd.Create`, stored as the single byte `$49`, which is
-the first byte of a 2-byte index (the Win32 file has `3D 07` there). A
-further 335,059 (Win32) and 365,762 (Win64) entries carry no type number
-at all, 256,633 and 279,264 of them register parameters. Next step: the
-same varint-vs-heuristic comparison for `66 00 00` records over
-DebugTarget, Test.Lib and TFW, then switch the handlers to
-`ReadSubRecordBody`. The
-`$25` true-constant record (§4.6.1) keeps the `TypeLen = 2 and hi = $2E`
-gate for recording enum elements: an enum declared in a small unit, or
-locally in a routine (type `5D 1C` in the constant capture), is consumed
-but **not** recorded.
-
 ### 6.49 Proc code size is in the record but extents are still estimated (`unused`)
 
 [DPT.Rsm.Scanner.pas `DecodeProcAddrPayload` / `RecomputeProcSizes`](DPT.Rsm.Scanner.pas)
@@ -4948,33 +5075,19 @@ decoded prologue, take the return address from `[SP + 8 * pushes done
 [DPT.Rsm.Scanner.pas `ScanSymbolStream`](DPT.Rsm.Scanner.pas) dispatches
 `$20`, `$21` and `$22`; a function that returns its result through a
 hidden pointer (records, strings, …) describes it with a fourth
-sub-record tag, `$23` (`23 06 'Result' 66 00 00 10 F0`, same body as the
-others — §4.2 "Sub-record grammar"). The bytes are walked singly, so
-`Result` is missing from `get_locals` for such a function, and a `$23`
-record is also not what the `FScanSeenLocalSinceProc` guard waits for.
-A handler needs the consumer side as well: the slot holds a pointer to
-the result, not the value.
-
-### 6.55 Register forms beyond the two handled cases (`GAP`)
-
-[DPT.Rsm.Scanner.pas `HandleLocalRecord`, `DeclaredParamRegister`](DPT.Rsm.Scanner.pas),
-[DPT.Debugger.pas `TryReadDeclaredParamRegister`](DPT.Debugger.pas) —
-three open ends around form `$16` / `$12` (§4.2 "Register-declared
-parameters", §6.35):
-
-* The `$20` register-resident handler reads the type as **one byte** and
-  the register one byte behind it. A local with a 2-byte type index
-  (`Result 16 00 00 2D 03 08`) gets the index's second byte as its
-  register, and the inline-declared register form `16 00 01 04` is not
-  recognised at all.
-* A register-declared **parameter** is still located by position first.
-  Only x86 callee-saved registers are read from the declaration. The x86
-  numbers 1 and 2 (ECX / EDX — the §6.35 table says 1 = ECX) are not
-  verified against generated code, so the scratch registers are left to
-  the position logic.
-* Win64 declarations are recorded (`CpuRegIndex`, processor numbering)
-  but not consumed: `AFour` of `I21OptimizedSum` arrives in R9, is kept
-  in RBX (`16 00 00 04 06`) and is read from R9.
+sub-record tag, `$23`, with the common body (§4.2 "Sub-record grammar")
+and standing behind the declared parameters. Its location is where the
+hidden pointer is: on Win64 its argument slot (`Result 66 00 00 35 03
+20`, +16 in `SrLabel`; +24 behind `Self` in `TSrShape.LabelOf`) or the
+register the optimiser keeps it in (`Result 16 00 00 35 03 06`, RBX, in
+`SrOptLabel`), on Win32 the slot the prologue spills it to (−12 in
+`SrLabel`). The bytes are walked singly, so `Result` is missing from
+`get_locals` for such a function, and a `$23` record is also not what
+the `FScanSeenLocalSinceProc` guard waits for. The positions of the
+declared parameters no longer depend on it (§4.2 "Win64: the record
+names the argument slot"). A handler is one call of `ReadSubRecord`;
+what it needs is the consumer side: the slot holds a pointer to the
+result, not the value.
 
 ### 6.56 Undecoded items around parameter records and in import blocks (`GAP`)
 
@@ -5003,24 +5116,22 @@ Walked or skipped, never interpreted:
   compiled Pascal routine of that kind was found — `{$STACKFRAMES OFF}
   {$OPTIMIZATION ON}` still produced a frame for `I21OptimizedSum`;
   assembler routines are the likely case.
-* **Win64 floating-point parameters** among the first four arrive in
-  XMM0..XMM3. Their record gives the home slot (`ARatio 66 00 00 14 20`,
-  +16), but they are treated as integer-register parameters, so the
-  value is looked for in RCX and its spill. The home slot named by the
-  record is what should be read once the prologue has stored the value
-  there. (`TestRegisterParamBehindStackParamLive64` checks only the
-  Integer parameter for this reason.)
-* **Win64 routine without `push rbp`** (leaf routines): no anchor.
-* Not examined: how a hidden result pointer (§6.54) shifts the Win64
-  register positions the scanner counts.
+* **Win64 routine without `push rbp`** (leaf routines): no anchor, so
+  neither a stack-passed parameter nor a floating-point parameter's home
+  slot is read.
+
+(Closed here: the Win64 floating-point parameter is read from the home
+slot its record names, and a hidden result pointer or parent frame no
+longer shifts the positions of the declared parameters — §4.2 "Win64:
+the record names the argument slot".)
 
 ### 6.58 Type index: what the consumers do not use yet (`UNCERTAIN`)
 
 [DPT.Rsm.Reader.pas `ResolveProcTypeIndex`](DPT.Rsm.Reader.pas),
 [DPT.Debugger.Evaluate.pas `AutoDetectFormatterName`](DPT.Debugger.Evaluate.pas)
 — the per-unit index (§4.17 "Type index") is used for one thing so far,
-the formatter of a whole-name local with an imported built-in type.
-Still on the old footing:
+the formatter of a whole-name local or unit-level variable with an
+imported built-in type. Still on the old footing:
 
 * A **unit-own** index (`tioUnitOwn`) is not joined with the unit's
   `$2A` entries, although those carry the same number
@@ -5030,7 +5141,16 @@ Still on the old footing:
   which is very likely the root of the §6.36 / §6.41 / §6.42 / §6.47
   collisions.
   Joining per unit should replace those guards; it needs the `$2A`
-  entries attributed to their unit and the number read as a varint.
+  entries attributed to their unit and the number read as a varint
+  behind the link token (§6.63).
+* The **by-name maps of unit-level variables** (`GlobalByName` and its
+  siblings, §4.4) are keyed by the bare name. A second unit's variable
+  of the same name, or a frame local of that name (they are republished
+  there for the §6.41 / §6.42 recoveries), replaces the entry, type
+  number, unit and address together — so `evaluate` of such a name can
+  show another unit's variable. Keying by unit needs the evaluator to
+  know the unit of the paused routine, which `TRsmProc.SourceFileIdx`
+  provides.
 * An **imported class / record / enum** is known by name now
   (`TypeName`) but only the built-in types are mapped to a formatter;
   resolving the name through `FindClassByName` / the enum registry is
@@ -5061,6 +5181,157 @@ formatter table does not know was not looked at. Separately, the TD32
 path chooses `int` for `ShortInt` / `Word` / `Byte` without a width; the
 evaluator now corrects that by the imported type's name when the `.rsm`
 resolves it (§4.17 consumer note), and not otherwise.
+
+### 6.60 Form bits `$002` and `$040` of the variable records (`UNCERTAIN`)
+
+[DPT.Rsm.Model.pas `TRsmLocalForm`](DPT.Rsm.Model.pas),
+[DPT.Rsm.Scanner.pas `IsStackPassedParam`](DPT.Rsm.Scanner.pas) — two
+flags of the form field (§4.2 "Sub-record grammar") are not decoded:
+
+* `$002` is set on nearly every record and clear on variables of a
+  procedural type (`ThreadFunc`, `IOProc`, `ACallback`, `AEquals` — the
+  forms with low nibble `4` / `0`). Nothing reads it.
+* `$040` is set on the locals and the spilled register parameters of a
+  routine (`$066` / `$062`) and clear on a Win32 parameter the caller
+  pushed (`$026` / `$022`); `IsStackPassedParam` uses exactly that. But
+  Win64 writes `$066` for a caller-pushed parameter too (`AHeight 66 00
+  00 04 60`, +48), and a few Win32 parameters have `$062` with a
+  **positive** offset (§6.61), so "the callee allocated the slot" is
+  not the whole meaning.
+
+Next step: tabulate both bits against the declaration (calling
+convention, type kind, `const` / `var`) over the RTL records of
+DebugTarget.rsm, where the source is at hand.
+
+### 6.61 Variable locations the debugger does not reach or use (`GAP`)
+
+[DPT.Rsm.Scanner.pas `HandleParamRecord`, `IsStackPassedParam`](DPT.Rsm.Scanner.pas),
+[DPT.Debugger.pas `GetLocals`, `TryGetRecordRegister`](DPT.Debugger.pas)
+— the records are read completely now; these are the places where the
+location they give is not, or not correctly, turned into a value:
+
+* **Win32 `$06x` parameter with a positive offset.** `Int(const X:
+  Extended)` has `X` with form `$062` and offset +8 — an `Extended` is
+  passed on the stack, yet the record has bit `$040`, so the scanner
+  takes it for a register parameter (position 0) and every parameter
+  behind it is one position late. `TGUID.&op_Inequality` has `Left` /
+  `Right` with `$062` and offsets 0 / 4: homes of a frameless routine,
+  counted from ESP. Telling the two apart needs the routine's frame
+  kind, or the meaning of `$040` (§6.60).
+* **Parameters without a location** (declarations of imported `stdcall`
+  routines, assembler routines) are stored as register parameters and
+  numbered by position, although the convention of an import puts them
+  on the stack. The calling convention is not read from the proc record
+  (§6.50).
+* **The declared home of a spilled register parameter is not used on
+  Win32**, and on Win64 only when the prologue scan finds no store
+  (§4.2 consumer note). The prologue scan stays the primary source
+  because it also yields the store width; using the record would remove
+  the dependence on recognised prologue shapes.
+* **A parameter declared in a scratch register that is not its inbound
+  one** (the RTL has routines with `Dest` in RCX, `Source` in RDX and
+  `MaxLen` moved to RAX) is read from the inbound register of its
+  position. Only callee-saved registers are read from the declaration
+  (`TryReadDeclaredParamRegister`), because at the routine's first
+  instructions the parameter is not there yet (§6.53). No fixture
+  routine could be made to produce the shape.
+* **Registers without a mapping.** Win32 numbers 6 and 16 .. 21 occur
+  and are not identified (the floating-point stack and EBP are the
+  candidates); Win64 16 and above are XMM registers, which `TRegisters`
+  does not carry. A local or parameter kept there has no value.
+
+### 6.62 `$2E` / `$2F` / `$1E` second-byte gates outside the variable records (`UNCERTAIN`)
+
+[DPT.Rsm.Scanner.pas `HandleEnumConstantRecord`](DPT.Rsm.Scanner.pas),
+[DPT.Rsm.ScopeLocalEnumBridge.pas `Run`](DPT.Rsm.ScopeLocalEnumBridge.pas)
+and a number of pin tests still pick out "the program's own types" by
+the second byte of a 2-byte type number. That byte is `$2E` for the
+numbers 2944 .. 3007, `$2F` for 3008 .. 3071 and `$1E` for 1920 .. 1983
+(§2, §4.5), and a unit's own types are numbered behind its imports — so
+the gates fit DebugTarget.dpr because it imports 2,958 types, and for no
+other reason:
+
+* The `$25` true-constant record (§4.6.1) records an enum element only
+  for `TypeLen = 2` and second byte `$2E`. The element of an enum whose
+  type number lies outside 2944 .. 3007 is consumed but **not**
+  recorded.
+* Demonstrated on the fixture itself: while DebugTarget.SubRecords
+  declared its 200 padding types in the **interface** section, the
+  program imported them, its own types moved from `$2Exx` to `$31xx`
+  (`TInner`: `45 2E` → `71 31`), and 14 tests of the Win32 suite failed:
+  * the enum elements were gone — `lsGreen` not registered
+    (`TestProgramLocalEnumConstantsRegistered32`), `IsEnumTypeId` false
+    for `TLightStatus` (`TestEnumOracleResolvesLightStatus`,
+    `TestRecordFieldEnumNameConventionDoesNotPhantomBind32`), `seAlpha`
+    missing (`TestSparseEnumResolvesViaEnumConstNames32`), and five
+    `TestMcpEvaluate…Enum…` tests showed `int` instead of the element
+    name;
+  * pins that look for a `$2A` entry or a proc marker "with hi byte
+    `$2E`" found none (`Test2ATypeRegistryFlagIsBodyShapeNotKind32`,
+    `TestRecordRttiFlagDiscriminator32`,
+    `TestTypeRegistryWideBodyHoldsRttiVA32`,
+    `TestProcMarkerOwnerRefDecodes32`);
+  * `TestPropertyGetterNameRecovered32` resolved `InternalNotify`
+    instead of `GetCalcInt` as the getter of `CalcProp` — the 2-byte id
+    the property linker compares matched another method after the
+    shift. Not examined further.
+
+  The fixture unit keeps its types in the implementation section since,
+  which hides the problem again; moving them back is the reproduction
+  recipe.
+
+So a program whose import count is not near 2,950 loses the names of its
+own enums' elements through this path. What that means for TFW was not
+measured (its enum pins pass; `$03` definitions and the `$2A` flush are
+other sources). The replacement for the gate is at hand: "the type
+number lies behind the unit's import list" (`tioUnitOwn`, §4.17), which
+needs the constant record attributed to its unit.
+
+### 6.63 `$2A` registry entries have the variable-record head — the reader reads the link token as the id (`GAP`)
+
+[DPT.Rsm.Scanner.pas `HandleTypeRegistryRecord`](DPT.Rsm.Scanner.pas),
+[DPT.Rsm.FormatALinker.pas `ScanTypeRegistry`](DPT.Rsm.FormatALinker.pas)
+— §4.8 describes the entry as `<BodyFlag> 00 00 <primary-lo>
+<primary-hi> <payload>` with a fixed 2-byte id. The head is the one of
+§4.2 "Sub-record grammar":
+
+```
+$2A  <NL>  <Name>  <form>  $00  $00  [<token: 4 bytes> when form has $80]  <type number: varint>  <location: varint>  …
+```
+
+* `TInner 20 00 00 45 2E 07 96 DD 04` — form `$20`, number `45 2E`,
+  location `07 96 DD 04` = `$4DD960`, the RTTI address §4.8 found behind
+  the "wide body" (a 4-byte varint; the Win64 "21-bit packed form" is
+  the 3-byte one). The "narrow body" `$00` is a record without a
+  location.
+* `Boolean A8 00 00 38 81 BC 62 02 07 00 01 04` — form `$A8`, **token
+  `$62BC8138`**, number `02`, location `$401000`. The token is the one
+  of `$66 'Boolean'` in every import segment (pinned by
+  `TestUnitUseSegmentSystemIsDecoded`).
+* TFW: `TFormMain A8 00 00 74 58 78 32 96 …` and `TFormAd A8 00 00 17 8B
+  9F 0B 69 07 …` — the numbers `96` and `69 07` behind the tokens are
+  the type numbers of `Self` in `TFormMain.Create` and `TFormAd.Create`.
+
+The bit `$80` is set on 4,786 of 5,676 entries with a readable head in
+DebugTarget.rsm (Win32; forms `88`, `80`, `A8`, `98`, `B8`) and on
+about 62,600 of 106,800 in TFW (the "cross-unit RTL body shapes" of
+§4.8). For all of them the reader's "primary id" is the first two bytes
+of the token. That is why those ids work as file-wide identities at all
+— a token is the same wherever the type is referenced — with 16 of its
+32 bits, and why they never matched the type number of a parameter (the
+"large-binary regime" of the refuted §6.27, §4.2). For a type of a
+small unit the number has one byte, and the reader takes the first
+location byte with it.
+
+Not changed here: the registry ids feed the class, enum and field
+linkage (§4.8, §4.9, §5), which compares them across units, so reading
+the head correctly has to come together with the per-unit join of
+§6.58. The format fact is pinned by
+`Test.DPT.Rsm.Taifun.TRsmTfwTests.TestTfwSelfTypeIdxIsUnitTypeIndexOfItsClass`
+(the `$2A` entries of `TFormMain` and `TFormAd` carry the numbers of
+`Self` behind the token, and not each other's). Open besides: what the
+other form bits mean on a `$2A` entry (`$08`, `$10` — `18` is the form
+of the `type Integer` aliases), and what follows the location.
 
 ---
 
@@ -5108,13 +5379,14 @@ uniformly without nil checks.
 
 | Field on `TRsmReader` / `TRsmScanner` | Source pass                       | Key                                     | Value                          |
 |--------------------------------------|-----------------------------------|-----------------------------------------|--------------------------------|
-| `Procs: IList<TRsmProc>`             | `HandleProcRecord`                | (index)                                 | `TRsmProc { Name, SegmentOffset, Size, Locals }` |
+| `Procs: IList<TRsmProc>`             | `HandleProcRecord`; `Locals` by `HandleParamRecord` / `HandleLocalRecord` | (index)       | `TRsmProc { Name, SegmentOffset, Size, Locals }`; a local is `TRsmLocal { Name, Kind, Form, TypeIdx, BpOffset, RegParamIdx, CpuRegIndex, StreamOffset }` |
 | `Classes: IList<TRsmClassInfo>`      | `TRsmStructDiscoverer.Run`        | (index)                                 | `TRsmClassInfo { Name, TypeIdx, Kind, Members, ParentName, ParentRawId }` |
 | `ProcByName`                         | `HandleProcRecord`                | lower(name) + lower(stripped `@`)       | `Procs` index                  |
 | `ClassByName`                        | `TRsmStructDiscoverer.Run`        | lower(name)                             | `Classes` index                |
-| `GlobalByName`                       | `$20` outside proc + `$27`        | lower(name)                             | 2-byte RSM type id             |
+| `GlobalByName`                       | `$20` + `$27` (`PublishUnitVariable`; frame locals of proc scopes included, §4.4) | lower(name)   | raw bytes of the type-index varint (per unit) |
 | `GlobalFileOffset`                   | same as above                     | lower(name)                             | byte offset of the `$20`/`$27` record |
-| `GlobalVa`                           | `$20`/`$27` VA-slot decoder       | lower(name)                             | absolute VA (Win32) or RVA-from-image-base (Win64) |
+| `GlobalSourceFileIdx`                | same as above                     | lower(name)                             | `SourceFiles` index of the unit whose numbering the type index uses |
+| `GlobalVa`                           | same as above, records with a static address | lower(name)                  | absolute VA (Win32) or RVA-from-image-base (Win64) |
 | `EnumConstNames`                     | `$25` handlers + `$2A` flush      | `"<typeId>:<ordinal>"`                  | enum-constant identifier name  |
 | `EnumTypeIds`                        | `$25` handlers + `$2A` flush      | 2-byte type id                          | True                           |
 | `CrossUnitEnumIds`                   | cross-unit `$25` forms            | 2-byte secondary id                     | True                           |
