@@ -21,6 +21,7 @@ uses
   Test.DPT.Rsm.Model,
   Test.DPT.Rsm.Scanner,
   Test.DPT.Rsm.SubRecords,
+  Test.DPT.Rsm.TypeIndex,
   Test.DPT.Rsm.UnitEnums,
   Test.DPT.Rsm.Reader,
   Test.DPT.Rsm.Taifun,

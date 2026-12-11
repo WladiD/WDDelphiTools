@@ -75,8 +75,14 @@ type
     /// procs * map-entries linear scans, which on TFW (36k procs,
     /// 36k map entries) costs ~8 minutes.
     FSimpleNameIndex : IKeyValue<String, Integer>;
+    /// Lower-case qualified name -> FProcNames index of its first entry
+    /// in address order, and for every entry the index of the next one
+    /// with the same name (-1: none). Built on first use.
+    FQualifiedNameIndex: IKeyValue<String, Integer>;
+    FQualifiedNameNext : TArray<Integer>;
     FSegmentClasses  : IList<TMapSegmentClass>;
     FSegments        : IList<TMapSegment>;
+    procedure BuildQualifiedNameIndex;
     procedure BuildSimpleNameIndex;
     function GetLineNumberByIndex(Index: Integer): TMapLineNumber;
     function GetLineNumbersCnt: Integer;
@@ -99,6 +105,7 @@ type
     function ProcNameFromAddr(Addr: UInt64): string; overload;
     function ProcNameFromAddr(Addr: UInt64; out Offset: Integer): string; overload;
     function VAFromUnitAndProcName(const AUnitName, AProcName: string): UInt64;
+    function VAsFromUnitAndProcName(const AUnitName, AProcName: string): TArray<UInt64>;
     /// <summary>
     ///   Returns the VA of the first procedure/global whose qualified
     ///   map-file name ends in '.<AProcName>' (case-insensitive). Used
@@ -761,15 +768,70 @@ begin
   end;
 end;
 
+/// <summary>
+///   Builds the index over the qualified names of the public symbols:
+///   the first entry of each name and, entry by entry, the next one of the
+///   same name. A .map lists a name more than once -- typed constants of
+///   one name local to different routines, a routine and a constant of the
+///   same name, the compiler's nameless symbols.
+/// </summary>
+procedure TMapFileParser.BuildQualifiedNameIndex;
+var
+  I   : Integer;
+  Key : String;
+  Last: IKeyValue<String, Integer>;
+  Prev: Integer;
+begin
+  FQualifiedNameIndex := Collections.NewPlainKeyValue<String, Integer>;
+  Last := Collections.NewPlainKeyValue<String, Integer>;
+  SetLength(FQualifiedNameNext, FProcNames.Count);
+  for I := 0 to FProcNames.Count - 1 do
+  begin
+    FQualifiedNameNext[I] := -1;
+    Key := LowerCase(FProcNames[I].Name);
+    if Last.TryGetValue(Key, Prev) then
+      FQualifiedNameNext[Prev] := I
+    else
+      FQualifiedNameIndex.Add(Key, I);
+    Last[Key] := I;
+  end;
+end;
+
+/// <summary>
+///   The address of the public symbol AUnitName.AProcName (compared
+///   without case), 0 when the .map has none. Of several entries with the
+///   same qualified name the first in address order answers; see
+///   VAsFromUnitAndProcName for all of them.
+/// </summary>
 function TMapFileParser.VAFromUnitAndProcName(const AUnitName, AProcName: string): UInt64;
 var
-  QualifiedName: string;
+  Idx: Integer;
 begin
   Result := 0;
-  QualifiedName := AUnitName + '.' + AProcName;
-  for var I := 0 to FProcNames.Count - 1 do
-    if SameText(FProcNames[I].Name, QualifiedName) then
-      Exit(FProcNames[I].VA);
+  if FQualifiedNameIndex = nil then
+    BuildQualifiedNameIndex;
+  if FQualifiedNameIndex.TryGetValue(LowerCase(AUnitName + '.' + AProcName), Idx) then
+    Result := FProcNames[Idx].VA;
+end;
+
+/// <summary>
+///   The addresses of all public symbols named AUnitName.AProcName
+///   (compared without case), in address order; empty when the .map has
+///   none.
+/// </summary>
+function TMapFileParser.VAsFromUnitAndProcName(const AUnitName, AProcName: string): TArray<UInt64>;
+var
+  Idx: Integer;
+begin
+  Result := nil;
+  if FQualifiedNameIndex = nil then
+    BuildQualifiedNameIndex;
+  if not FQualifiedNameIndex.TryGetValue(LowerCase(AUnitName + '.' + AProcName), Idx) then Exit;
+  while Idx >= 0 do
+  begin
+    Result := Result + [FProcNames[Idx].VA];
+    Idx := FQualifiedNameNext[Idx];
+  end;
 end;
 
 procedure TMapFileParser.BuildSimpleNameIndex;

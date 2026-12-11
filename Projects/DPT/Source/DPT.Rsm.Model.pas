@@ -446,6 +446,10 @@ type
     /// unit's own types. False when the walk met an item it does not
     /// know; the entries collected up to there are still valid.
     TypeImportsComplete: Boolean;
+    /// Stream offset of the unit's import block: the first segment header
+    /// behind the source-file record. The block lists, per unit the
+    /// importer takes anything from, the imported types and symbols.
+    ImportBlockOffset  : NativeUInt;
   end;
 
   /// <summary>
@@ -466,6 +470,79 @@ type
   ///   file-wide id lookups.
   /// </summary>
   TRsmEnumAnswer = (eaUnknown, eaNotEnum, eaEnum);
+
+  /// <summary>
+  ///   A variable with static storage: one declared at unit level
+  ///   (interface or implementation section, or a typed constant there),
+  ///   or a typed constant declared inside a routine. The record of the
+  ///   unit that declares it. What tells such a record from the local of a
+  ///   routine is the static address it carries; a variable the linker
+  ///   removed has none and is not listed -- its record cannot be told
+  ///   from the locals of a routine that was removed as well, which stand
+  ///   outside any routine scope too.
+  /// </summary>
+  TRsmUnitVariable = record
+    Name         : String;
+    /// Index into <c>SourceFiles</c> of the unit the record stands in, the
+    /// unit that declares the variable; -1 when the record precedes every
+    /// source-file record. <c>TypeIdx</c> counts in this unit's numbering.
+    SourceFileIdx: Integer;
+    /// Raw bytes of the type index varint, as in <c>TRsmLocal.TypeIdx</c>.
+    TypeIdx      : UInt32;
+    /// Stream offset of the record's body (behind its name).
+    RecordPos    : NativeUInt;
+    /// The static address of the record: the virtual address at the
+    /// preferred image base on Win32, the address relative to the image
+    /// base on Win64.
+    Address      : UInt32;
+    /// Index of the previous variable of the same name (compared without
+    /// case) in the list, -1 for the first one. Several units can declare
+    /// a variable of one name.
+    PrevSameName : Integer;
+    /// 0 for a variable declared at unit level. Otherwise the record is
+    /// followed by a "declared inside" trailer and this is the number the
+    /// trailer gives for the enclosing declaration -- a typed constant
+    /// local to a routine (DPT.Rsm.Format.md §4.4).
+    OwnerNumber  : UInt32;
+    /// <c>TRsmProc.StreamOffset</c> of the routine a typed constant is
+    /// local to; 0 for a unit-level variable and for a local constant
+    /// whose routine the stream did not identify.
+    ScopeProcOffset: NativeUInt;
+  end;
+
+  /// <summary>
+  ///   Result of looking a variable name up from a place in the program
+  ///   (<c>TRsmReader.FindUnitVariable</c>): no unit declares it, exactly
+  ///   one declaration is meant, or several units declare it and nothing
+  ///   says which one is meant.
+  /// </summary>
+  TRsmUnitVariableMatch = (uvmNone, uvmFound, uvmAmbiguous);
+
+  /// <summary>
+  ///   What a type index of a unit stands for, as far as the tables of the
+  ///   file say (<c>TRsmReader.DescribeUnitType</c>).
+  /// </summary>
+  TRsmTypeDescription = record
+    /// Import, own type of the unit, or not resolvable.
+    Origin        : TRsmTypeIndexOrigin;
+    /// Name of the type: of the declaration when it was located, else the
+    /// name the unit imports it under; empty for a type without a name.
+    TypeName      : String;
+    /// True when the index was followed to the unit that declares the
+    /// type. Only then do <c>StructIdx</c> and <c>PointerTargetIdx</c>
+    /// say something when they are -1: the type is not a discovered class
+    /// or record there.
+    Located       : Boolean;
+    /// The unit that declares the type, -1 when not located.
+    DefSourceFileIdx: Integer;
+    /// Index into <c>Classes</c> when the type is a discovered class,
+    /// record or interface of its declaring unit, else -1.
+    StructIdx     : Integer;
+    /// Index into <c>Classes</c> of the record a pointer type points to,
+    /// else -1. Known for a pointer type that is named after its record
+    /// (<c>PX = ^TX</c>, both declared in one unit).
+    PointerTargetIdx: Integer;
+  end;
 
   /// <summary>
   ///   Tag-byte constants used by the RSM symbol-stream scanner. Kept

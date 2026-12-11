@@ -155,6 +155,10 @@ type
     /// of the file-wide tables. See IEvalProcessAccess.
     FLastEnumSourceFileIdx   : Integer;
     FBaseAddress             : UIntPtr;
+    /// The image base the executable was linked for (its PE header), 0
+    /// when it could not be read. The symbol file states the address of a
+    /// Win32 unit-level variable at this base.
+    FPreferredImageBase      : UInt64;
     FBreakpointHitEvent      : TEvent;
     FBreakpointLock          : TCriticalSection;
     FBreakpoints             : IList<TBreakpoint>;
@@ -331,13 +335,20 @@ type
     procedure LoadTd32IfAvailable(const AExePath: string;
       AOnPhase: TProc<String>);
     function  ReadTargetPointer(AAddress: Pointer): UIntPtr;
-    /// Returns True (with the record's type name) when <c>AName</c>
-    /// is a record-typed local or global. Used by EvaluateVariable's
-    /// record-terminal fallback so a whole-name evaluate of an inline
-    /// record surfaces a navigable hint instead of an opaque failure.
-    function  TryGetRecordTerminalName(const AName: String; AIsLocal: Boolean;
-      AMatchedLocalTypeIdx: UInt32; out ARecTypeName: String;
-      out AClsIdx: Integer): Boolean;
+    /// Returns True (with the record's type name) when the type index of
+    /// a local or unit-level variable is a record. Used by
+    /// EvaluateVariable's record-terminal fallback so a whole-name
+    /// evaluate of an inline record surfaces a navigable hint instead of
+    /// an opaque failure.
+    function  TryGetRecordTerminalName(ASourceFileIdx: Integer; ATypeIdx: UInt32;
+      out ARecTypeName: String; out AClsIdx: Integer; out AConfirmed: Boolean): Boolean;
+    function  GetPausedSourceFileIdx(AThreadHandle: THandle): Integer;
+    procedure GetPausedRoutine(AThreadHandle: THandle; out ASourceFileIdx: Integer;
+      out AProcOffset: NativeUInt);
+    function  ResolveUnitVariable(AThreadHandle: THandle; const AName: String;
+      out AVariable: TRsmUnitVariable; out AAddress: Pointer;
+      out AHint: String): TRsmUnitVariableMatch;
+    function  UnitVariableAddress(const AVariable: TRsmUnitVariable): Pointer;
     /// §6.36 recovery support. Validates <paramref name="ACandBase"/> as a
     /// genuine live object base: <c>[ACandBase]</c> is a Delphi VMT whose
     /// self-pointer anchor (<c>[VMT-88]==VMT</c> Win32 / <c>-176</c> Win64)
@@ -2126,6 +2137,56 @@ begin
   PatchRsmProcAddressesFromMap;
 end;
 
+/// <summary>
+///   The preferred image base from the PE header of the executable
+///   AExePath (OptionalHeader.ImageBase, 32- or 64-bit form); 0 when the
+///   file is not a readable PE image.
+/// </summary>
+function ReadPreferredImageBase(const AExePath: String): UInt64;
+const
+  PeSignature    = $00004550;
+  MagicPe32      = $010B;
+  MagicPe32Plus  = $020B;
+  FileHeaderSize = 20;
+var
+  Base32 : UInt32;
+  LfaNew : UInt32;
+  Magic  : Word;
+  Sig    : UInt32;
+  Stream : TFileStream;
+begin
+  Result := 0;
+  try
+    Stream := TFileStream.Create(AExePath, fmOpenRead or fmShareDenyNone);
+    try
+      if Stream.Size < $40 then Exit;
+      Stream.Position := $3C;
+      if Stream.Read(LfaNew, 4) <> 4 then Exit;
+      if Int64(LfaNew) + 4 + FileHeaderSize + 32 > Stream.Size then Exit;
+      Stream.Position := LfaNew;
+      if (Stream.Read(Sig, 4) <> 4) or (Sig <> PeSignature) then Exit;
+      Stream.Position := Int64(LfaNew) + 4 + FileHeaderSize;
+      if Stream.Read(Magic, 2) <> 2 then Exit;
+      if Magic = MagicPe32 then
+      begin
+        Stream.Position := Int64(LfaNew) + 4 + FileHeaderSize + 28;
+        if Stream.Read(Base32, 4) = 4 then
+          Result := Base32;
+      end
+      else if Magic = MagicPe32Plus then
+      begin
+        Stream.Position := Int64(LfaNew) + 4 + FileHeaderSize + 24;
+        if Stream.Read(Result, 8) <> 8 then
+          Result := 0;
+      end;
+    finally
+      Stream.Free;
+    end;
+  except
+    Result := 0;
+  end;
+end;
+
 procedure TDebugger.LoadDebugInfoFromExe(const AExePath: string;
   AOnPhase: TProc<String>);
 begin
@@ -2142,6 +2203,7 @@ begin
     raise;
   end;
   PatchRsmProcAddressesFromMap;
+  FPreferredImageBase := ReadPreferredImageBase(AExePath);
   // Additively load the authoritative TD32 member->type graph when a
   // .tds / embedded TD32 is present; never let its absence or a parse
   // failure break the (RSM-backed) session.
@@ -2384,6 +2446,116 @@ begin
   ProcIdx := MapCorrectedProcIdx(SegmentOff, ProcIdx, ProcStartOff);   // §6.39: .map-authoritative PC->proc
   if ProcIdx >= 0 then
     Result := FLocalsReader.Procs[ProcIdx].Name;
+end;
+
+/// <summary>
+///   The unit of the routine the thread is paused in, as an index into the
+///   reader's SourceFiles; -1 when the routine or its unit is not known.
+///   The names of that unit are the ones a bare variable name is looked
+///   up in first.
+/// </summary>
+function TDebugger.GetPausedSourceFileIdx(AThreadHandle: THandle): Integer;
+var
+  ProcOffset: NativeUInt;
+begin
+  GetPausedRoutine(AThreadHandle, Result, ProcOffset);
+end;
+
+/// <summary>
+///   The routine the thread is paused in: the unit it belongs to (index
+///   into the reader's SourceFiles, -1 when unknown) and the stream offset
+///   of its proc record (TRsmProc.StreamOffset, 0 when unknown), which is
+///   what a typed constant local to a routine names its routine by.
+/// </summary>
+procedure TDebugger.GetPausedRoutine(AThreadHandle: THandle; out ASourceFileIdx: Integer;
+  out AProcOffset: NativeUInt);
+const
+  CodeSectionRVA = $1000;
+var
+  ProcIdx     : Integer;
+  ProcStartOff: NativeUInt;
+  Regs        : TRegisters;
+  SegmentOff  : NativeUInt;
+begin
+  ASourceFileIdx := -1;
+  AProcOffset := 0;
+  if not Assigned(FLocalsReader) then Exit;
+  Regs := GetRegisters(AThreadHandle);
+  if (Regs.Eip = 0) or (Regs.Eip < FBaseAddress + CodeSectionRVA) then Exit;
+  SegmentOff := NativeUInt(Regs.Eip - FBaseAddress - CodeSectionRVA);
+  ProcIdx := FLocalsReader.FindProcContaining(SegmentOff);
+  ProcIdx := MapCorrectedProcIdx(SegmentOff, ProcIdx, ProcStartOff);
+  if ProcIdx >= 0 then
+  begin
+    ASourceFileIdx := FLocalsReader.Procs[ProcIdx].SourceFileIdx;
+    AProcOffset := FLocalsReader.Procs[ProcIdx].StreamOffset;
+  end;
+end;
+
+/// <summary>
+///   The live address of a unit-level variable. The variable's own record
+///   states it (TRsmUnitVariable.Address): at the preferred image base on
+///   Win32, relative to the image base on Win64. Taking it from there
+///   keeps the address with the type index of the same record. Only where
+///   the image base of a Win32 executable could not be read is the
+///   variable looked up in the .map under its qualified name instead.
+/// </summary>
+function TDebugger.UnitVariableAddress(const AVariable: TRsmUnitVariable): Pointer;
+var
+  UnitName: String;
+  VA      : UInt64;
+begin
+  Result := nil;
+  if not FTargetIs32Bit then
+    Exit(Pointer(FBaseAddress + AVariable.Address));
+  if (FPreferredImageBase <> 0) and (AVariable.Address >= FPreferredImageBase) then
+    Exit(Pointer(FBaseAddress + UIntPtr(AVariable.Address - FPreferredImageBase)));
+  if (not Assigned(FMapScanner)) or (not Assigned(FLocalsReader)) or
+     (AVariable.SourceFileIdx < 0) or
+     (AVariable.SourceFileIdx >= FLocalsReader.SourceFiles.Count) then Exit;
+  UnitName := FLocalsReader.SourceFiles[AVariable.SourceFileIdx].UnitName;
+  VA := FMapScanner.VAFromUnitAndProcName(UnitName, AVariable.Name);
+  if VA <> 0 then
+    Result := Pointer(FBaseAddress + $1000 + VA);
+end;
+
+/// <summary>
+///   Which variable with static storage AName means in the routine the
+///   thread is paused in (TRsmReader.FindUnitVariable: a typed constant
+///   local to that routine, then the routine's own unit, then what that
+///   unit imports, then a name only one unit declares; a name qualified
+///   with its unit is taken as written), and the variable's live address.
+///   For an ambiguous name AHint lists the qualified names to choose from.
+/// </summary>
+function TDebugger.ResolveUnitVariable(AThreadHandle: THandle; const AName: String;
+  out AVariable: TRsmUnitVariable; out AAddress: Pointer;
+  out AHint: String): TRsmUnitVariableMatch;
+var
+  Candidates   : TArray<String>;
+  ProcOffset   : NativeUInt;
+  SourceFileIdx: Integer;
+begin
+  Result := uvmNone;
+  AAddress := nil;
+  AHint := '';
+  AVariable := Default(TRsmUnitVariable);
+  if not Assigned(FLocalsReader) then Exit;
+  GetPausedRoutine(AThreadHandle, SourceFileIdx, ProcOffset);
+  Result := FLocalsReader.FindUnitVariable(AName, SourceFileIdx, AVariable, Candidates,
+    ProcOffset);
+  case Result of
+    uvmAmbiguous:
+      AHint := Format('"%s" is declared by more than one unit and the paused routine''s ' +
+        'unit refers to none of them. Qualify the name: %s.',
+        [AName, String.Join(', ', Candidates)]);
+    uvmFound:
+    begin
+      AAddress := UnitVariableAddress(AVariable);
+      if AAddress = nil then
+        AHint := Format('The address of "%s" could not be worked out (image base of the ' +
+          'executable not readable and no .map entry).', [AName]);
+    end;
+  end;
 end;
 
 function TDebugger.GetLocalAddress(AThreadHandle: THandle; const AName: String;
@@ -4231,29 +4403,45 @@ begin
   end;
 end;
 
-function TDebugger.TryGetRecordTerminalName(const AName: String; AIsLocal: Boolean;
-  AMatchedLocalTypeIdx: UInt32; out ARecTypeName: String;
-  out AClsIdx: Integer): Boolean;
-// Returns True (with the record's type name) when AName refers to a
-// record-typed local or global. Used by EvaluateVariable's
-// record-terminal fallback so a whole-name evaluate of a record
-// surfaces a navigable hint instead of "Failed to evaluate".
-// AClsIdx returns the resolved FClasses index (>=0) so the caller can
-// inspect the record's member layout for the §6.36 collision guard.
+/// <summary>
+///   Returns True (with the record's type name) when the type index
+///   ATypeIdx of the unit ASourceFileIdx -- that of a local in the
+///   numbering of its routine's unit, or of a unit-level variable in the
+///   numbering of the unit that declares it -- is a record. Used by
+///   EvaluateVariable's record-terminal fallback so a whole-name evaluate
+///   of a record surfaces a navigable hint instead of "Failed to
+///   evaluate". AClsIdx returns the index in the reader's Classes.
+///
+///   The index is followed to the declaration of the type
+///   (TRsmReader.DescribeUnitType); that answer is final, and AConfirmed
+///   tells the caller so. Only an index that cannot be followed there is
+///   looked up as a raw number in the file-wide type registry, where the
+///   same number can be another unit's type: the caller treats such a hit
+///   as unconfirmed (the §6.36 collision guard).
+/// </summary>
+function TDebugger.TryGetRecordTerminalName(ASourceFileIdx: Integer; ATypeIdx: UInt32;
+  out ARecTypeName: String; out AClsIdx: Integer; out AConfirmed: Boolean): Boolean;
 var
-  TypeId: UInt32;
+  Desc: TRsmTypeDescription;
 begin
   Result := False;
   ARecTypeName := '';
   AClsIdx := -1;
-  if not Assigned(FLocalsReader) then Exit;
-  if AIsLocal then
-    TypeId := AMatchedLocalTypeIdx
+  AConfirmed := False;
+  if (not Assigned(FLocalsReader)) or (ATypeIdx = 0) then Exit;
+  Desc := FLocalsReader.DescribeUnitType(ASourceFileIdx, ATypeIdx);
+  if Desc.Located then
+  begin
+    AClsIdx := Desc.StructIdx;
+    AConfirmed := True;
+  end
   else
-    TypeId := FLocalsReader.FindGlobalTypeIdx(AName);
-  if TypeId = 0 then Exit;
-  AClsIdx := FLocalsReader.FindClassIdxByRsmTypeId(TypeId);
-  if (AClsIdx < 0) or (FLocalsReader.Classes[AClsIdx].Kind <> skRecord) then Exit;
+    AClsIdx := FLocalsReader.FindClassIdxByRsmTypeId(ATypeIdx);
+  if (AClsIdx < 0) or (FLocalsReader.Classes[AClsIdx].Kind <> skRecord) then
+  begin
+    AClsIdx := -1;
+    Exit;
+  end;
   ARecTypeName := FLocalsReader.Classes[AClsIdx].Name;
   Result := True;
 end;
@@ -4324,6 +4512,10 @@ begin
   AClassName := '';
   if AVMTPtr = 0 then Exit;
   if FTargetIs32Bit then VMTClassNameOfs := 56 else VMTClassNameOfs := 136;
+  // The callers probe arbitrary slot contents for a VMT; a small integer
+  // (the first field of a record a pointer leads to) lies below the
+  // class-name slot and is none.
+  if AVMTPtr <= UIntPtr(VMTClassNameOfs) then Exit;
   ClassNamePtr := ReadTargetPointer(Pointer(AVMTPtr - UIntPtr(VMTClassNameOfs)));
   if ClassNamePtr = 0 then Exit;
   Buf := ReadProcessMemory(Pointer(ClassNamePtr), 256);

@@ -1325,7 +1325,12 @@ end;
 ///   first entry of a kind it does not know (§6.56). An entry without a
 ///   token (0) says nothing and is left out, and so is a name that occurs
 ///   with two different tokens (two units declaring a variable of that
-///   name).
+///   name, both imported). The records come from the list of variables
+///   with static storage, which keeps every unit's record of a name: of
+///   two units that declare a variable of one name, only one may be
+///   imported (GTiPicked of DebugTarget.TypeIndex.Other and of
+///   DebugTarget.TypeIndex.Third), and then one of the records must carry
+///   the token.
 /// </summary>
 procedure TRsmSubRecordTests.DoTestExtraBytesAreTheLinkToken(AUse64Bit: Boolean);
 const
@@ -1340,20 +1345,23 @@ const
 
 var
   Ambiguous: IKeyValue<String, Boolean>;
+  Carried  : IKeyValue<String, Boolean>;
   Compared : Integer;
   Equal    : Integer;
   Examples : String;
+  Hit      : Boolean;
   IsName   : Boolean;
   Key      : String;
   Known    : UInt32;
   NameLen  : Integer;
   P        : NativeInt;
-  Pair     : TPair<String, NativeInt>;
+  Pair     : TPair<String, Boolean>;
   Reader   : TRsmReader;
   Reading  : TSubRecordReading;
   Sc       : TRsmScanner;
   Token    : UInt32;
   Tokens   : IKeyValue<String, UInt32>;
+  UnitVar  : TRsmUnitVariable;
   WithExtra: Integer;
 begin
   Reader := TRsmReader.Create;
@@ -1362,6 +1370,7 @@ begin
     Sc := Reader.Scanner;
     Tokens := Collections.NewPlainKeyValue<String, UInt32>;
     Ambiguous := Collections.NewPlainKeyValue<String, Boolean>;
+    Carried := Collections.NewPlainKeyValue<String, Boolean>;
     P := 0;
     while P + 2 + MaxNameLen + 4 < Sc.Sz do
     begin
@@ -1394,22 +1403,30 @@ begin
     Compared := 0;
     Equal := 0;
     Examples := '';
-    for Pair in Sc.GlobalFileOffset do
+    for var I := 0 to Sc.UnitVariables.Count - 1 do
     begin
-      if not ReadSubRecordAt(Sc, Pair.Value, Reading) then Continue;
+      UnitVar := Sc.UnitVariables[I];
+      if not ReadSubRecordAt(Sc, NativeInt(UnitVar.RecordPos), Reading) then Continue;
       if (Reading.Form and FormHasExtra) = 0 then Continue;
       Inc(WithExtra);
-      if Ambiguous.ContainsKey(Pair.Key) or not Tokens.TryGetValue(Pair.Key, Known) then Continue;
+      Key := LowerCase(UnitVar.Name);
+      if Ambiguous.ContainsKey(Key) or not Tokens.TryGetValue(Key, Known) then Continue;
+      if not Carried.TryGetValue(Key, Hit) then
+        Hit := False;
+      Carried[Key] := Hit or (Known = Reading.Extra);
+    end;
+    for Pair in Carried do
+    begin
       Inc(Compared);
-      if Known = Reading.Extra then
+      if Pair.Value then
         Inc(Equal)
       else if Length(Examples) < 600 then
-        Examples := Examples + Format(' %s(record $%.8x, import $%.8x)', [Pair.Key, Reading.Extra, Known]);
+        Examples := Examples + Format(' %s(import $%.8x)', [Pair.Key, Tokens[Pair.Key]]);
     end;
     Assert.IsTrue(Compared > 20,
-      Format('only %d of %d variables with a token are imported by some unit', [Compared, WithExtra]));
+      Format('only %d imported names among %d variables with a token', [Compared, WithExtra]));
     Assert.AreEqual(Compared, Equal,
-      Format('%d of %d imported variables do not carry the token of their import entry:%s',
+      Format('%d of %d imported variable names have no record that carries the token of the import entry:%s',
         [Compared - Equal, Compared, Examples]));
   finally
     Reader.Free;

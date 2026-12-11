@@ -121,6 +121,19 @@ type
     /// whose numbering the variable's type index uses (the unit the
     /// record stands in), or -1. See <c>TRsmReader.ResolveGlobalTypeIndex</c>.
     FGlobalSourceFileIdx: IKeyValue<String, Integer>;
+    /// The variables declared at unit level, in stream order, and for each
+    /// lower-case name the index of the last one of that name (the earlier
+    /// ones follow through <c>TRsmUnitVariable.PrevSameName</c>). Unlike
+    /// the by-name maps above, no local of a routine is in here and no
+    /// declaration replaces another.
+    FUnitVariables     : IList<TRsmUnitVariable>;
+    FUnitVariableByName: IKeyValue<String, Integer>;
+    /// The typed constants local to a routine whose proc record has not
+    /// been read yet (the constants stand in front of it): the number
+    /// their trailer gives for the routine -> index into FUnitVariables of
+    /// the first constant that names it. The numbers count within a unit,
+    /// so the map is emptied at every unit.
+    FPendingRoutineConsts: IKeyValue<UInt32, Integer>;
     /// §6.21 cross-unit symbol-import segments, in scan order.
     /// Populated by HandleUnitUseIntroRecord on each $64-prefixed
     /// segment that matches the structural anchor (`$64 NL UnitName
@@ -217,7 +230,9 @@ type
     function  IsStackPassedParam(const ARecord: TRsmSubRecord): Boolean;
     function  Win64DeclaredParamPosition(const ARecord: TRsmSubRecord): Integer;
     procedure PublishUnitVariable(const AName: String; ARecordPos: NativeInt;
-      const ARecord: TRsmSubRecord);
+      const ARecord: TRsmSubRecord; AOwnerNumber: UInt32 = 0);
+    function  ReadDeclaredInsideTrailer(APos: NativeInt; out AOwnerNumber: UInt32): Boolean;
+    procedure ClaimRoutineConstants(AProcRecordPos: NativeInt; AProcIdx: Integer);
     function  HandleParamRecord(var P: NativeInt): Boolean;
     function  HandleLocalRecord(var P: NativeInt): Boolean;
     function  HandleModuleGlobalLocalTagRecord(var P: NativeInt): Boolean;
@@ -232,6 +247,8 @@ type
     function  HandleSourceFileIntroRecord(var P: NativeInt): Boolean;
     procedure CollectTypeImports(ABlockPos: NativeInt;
       out AOffsets, ASegments: TArray<NativeUInt>; out AComplete: Boolean);
+    function  WalkImportBlock(ABlockPos: NativeInt; const AFindSymbol: RawByteString;
+      out AOffsets, ASegments: TArray<NativeUInt>; out AComplete: Boolean): NativeInt;
     function  SkipMemberTrailer(APos: NativeInt): NativeInt;
     procedure ScanSymbolStream;
   public
@@ -332,6 +349,10 @@ type
     property GlobalFileOffset   : IKeyValue<String, NativeInt> read FGlobalFileOffset;
     property GlobalVa           : IKeyValue<String, UInt32> read FGlobalVa;
     property GlobalSourceFileIdx: IKeyValue<String, Integer> read FGlobalSourceFileIdx;
+    /// The variables declared at unit level, in stream order.
+    property UnitVariables      : IList<TRsmUnitVariable> read FUnitVariables;
+    function LastUnitVariableNamed(const AName: String): Integer;
+    function SymbolImportUnit(ASourceFileIdx: Integer; const ASymbolName: String): String;
     /// §6.21 cross-unit symbol-import segments. See
     /// <c>FUnitUseSegments</c> for the per-segment shape.
     property UnitUseSegments    : IList<TRsmUnitUseSegment> read FUnitUseSegments;
@@ -387,6 +408,9 @@ begin
   FGlobalFileOffset := Collections.NewPlainKeyValue<String, NativeInt>;
   FGlobalVa         := Collections.NewPlainKeyValue<String, UInt32>;
   FGlobalSourceFileIdx := Collections.NewPlainKeyValue<String, Integer>;
+  FUnitVariables    := Collections.NewPlainList<TRsmUnitVariable>;
+  FUnitVariableByName := Collections.NewPlainKeyValue<String, Integer>;
+  FPendingRoutineConsts := Collections.NewPlainKeyValue<UInt32, Integer>;
   FUnitUseSegments  := Collections.NewPlainList<TRsmUnitUseSegment>;
   FSourceFiles      := Collections.NewPlainList<TRsmSourceFile>;
   FSourceFileByName := Collections.NewPlainKeyValue<String, Integer>;
@@ -574,6 +598,9 @@ begin
   FGlobalFileOffset.Clear;
   FGlobalVa.Clear;
   FGlobalSourceFileIdx.Clear;
+  FUnitVariables.Clear;
+  FUnitVariableByName.Clear;
+  FPendingRoutineConsts.Clear;
   FUnitUseSegments.Clear;
   FSourceFiles.Clear;
   FSourceFileByName.Clear;
@@ -852,6 +879,7 @@ begin
       BeginProcScope(NewIdx);
     end;
   end;
+  ClaimRoutineConstants(P, FScanProcIdx);
   P := PayloadOff;
   Result := True;
 end;
@@ -1046,15 +1074,25 @@ begin
 end;
 
 /// <summary>
-///   Enters a variable into the by-name maps of unit-level variables: its
-///   type index, the record's position, the unit the record stands in
-///   (whose numbering the type index uses) and, when the record carries a
-///   static address, that address.
+///   Enters a variable record into the by-name maps: its type index, the
+///   record's position, the unit the record stands in (whose numbering the
+///   type index uses) and, when the record carries a static address, that
+///   address. Those maps hold one entry per name; the latest record of a
+///   name replaces the earlier one, and the locals of routines are entered
+///   as well (HandleLocalRecord).
+///
+///   A record with a static address is a variable declared at unit level
+///   and is in addition appended to the list of unit variables, where
+///   every declaration keeps its own entry. A record without one is the
+///   local of a routine -- also outside a proc scope, where the locals of
+///   routines the linker removed stand -- or a variable that was removed.
 /// </summary>
 procedure TRsmScanner.PublishUnitVariable(const AName: String; ARecordPos: NativeInt;
-  const ARecord: TRsmSubRecord);
+  const ARecord: TRsmSubRecord; AOwnerNumber: UInt32);
 var
-  Key: String;
+  Key : String;
+  Prev: Integer;
+  Uv  : TRsmUnitVariable;
 begin
   Key := LowerCase(AName);
   FGlobalByName[Key] := ARecord.TypeIdx;
@@ -1062,6 +1100,158 @@ begin
   FGlobalSourceFileIdx[Key] := FCurrentSourceFileIdx;
   if ARecord.HasStaticAddress then
     FGlobalVa[Key] := UInt32(ARecord.Location and $FFFFFFFF);
+  if not ARecord.HasStaticAddress then Exit;
+
+  Uv.Name          := AName;
+  Uv.SourceFileIdx := FCurrentSourceFileIdx;
+  Uv.TypeIdx       := ARecord.TypeIdx;
+  Uv.RecordPos     := NativeUInt(ARecordPos);
+  Uv.Address       := UInt32(ARecord.Location and $FFFFFFFF);
+  if not FUnitVariableByName.TryGetValue(Key, Prev) then
+    Prev := -1;
+  Uv.PrevSameName := Prev;
+  Uv.OwnerNumber := AOwnerNumber;
+  Uv.ScopeProcOffset := 0;
+  FUnitVariables.Add(Uv);
+  FUnitVariableByName[Key] := FUnitVariables.Count - 1;
+  if (AOwnerNumber <> 0) and (not FPendingRoutineConsts.ContainsKey(AOwnerNumber)) then
+    FPendingRoutineConsts.Add(AOwnerNumber, FUnitVariables.Count - 1);
+end;
+
+/// <summary>
+///   The trailer that follows the record of a declaration made inside
+///   another one -- a typed constant (or a type) local to a routine. It is
+///   an attribute record: $9C, items, $FF. The item that says where the
+///   declaration belongs is
+///
+///     $11 <number of the declaration> <number of the enclosing one>
+///
+///   both numbers being unsigned prefix varints. It is the only item, or
+///   it follows one item of kind $01 for the same declaration:
+///
+///     $01 <number of the declaration> <varint> [<varint>]
+///
+///   whose meaning is not decoded (DPT.Rsm.Format.md §6.73); that the $11
+///   item repeats the declaration's number is what places it. A
+///   unit-level variable has no such trailer; its record is followed by
+///   the next record. Returns the enclosing declaration's number. See
+///   DPT.Rsm.Format.md §4.4.
+/// </summary>
+function TRsmScanner.ReadDeclaredInsideTrailer(APos: NativeInt; out AOwnerNumber: UInt32): Boolean;
+const
+  TrailerTag     = $9C;
+  ItemOther      = $01;
+  ItemDeclaredIn = $11;
+  TrailerEnd     = $FF;
+
+  // The $11 item at APos, closing the record. ANumber <> 0: the
+  // declaration's number the item has to repeat.
+  function ReadDeclaredIn(APos: NativeInt; ANumber: UInt64): Boolean;
+  var
+    Len   : Integer;
+    Number: UInt64;
+    Owner : UInt64;
+  begin
+    Result := False;
+    if (APos + 3 >= FSz) or (ByteAt(APos) <> ItemDeclaredIn) then Exit;
+    Inc(APos);
+    if not RsmReadVarUInt(FBuf, FSz, APos, Number, Len) then Exit;
+    if (ANumber <> 0) and (Number <> ANumber) then Exit;
+    Inc(APos, Len);
+    if not RsmReadVarUInt(FBuf, FSz, APos, Owner, Len) then Exit;
+    Inc(APos, Len);
+    if (APos >= FSz) or (ByteAt(APos) <> TrailerEnd) then Exit;
+    if (Owner = 0) or (Owner > High(UInt32)) then Exit;
+    AOwnerNumber := UInt32(Owner);
+    Result := True;
+  end;
+
+var
+  Len   : Integer;
+  Number: UInt64;
+  P     : NativeInt;
+  Skip  : UInt64;
+begin
+  Result := False;
+  AOwnerNumber := 0;
+  if (APos < 0) or (APos + 4 >= FSz) or (ByteAt(APos) <> TrailerTag) then Exit;
+  P := APos + 1;
+  if ByteAt(P) = ItemDeclaredIn then
+    Exit(ReadDeclaredIn(P, 0));
+  if ByteAt(P) <> ItemOther then Exit;
+  Inc(P);
+  if (not RsmReadVarUInt(FBuf, FSz, P, Number, Len)) or (Number = 0) then Exit;
+  Inc(P, Len);
+  if not RsmReadVarUInt(FBuf, FSz, P, Skip, Len) then Exit;
+  Inc(P, Len);
+  if ReadDeclaredIn(P, Number) then Exit(True);
+  if not RsmReadVarUInt(FBuf, FSz, P, Skip, Len) then Exit;
+  Inc(P, Len);
+  Result := ReadDeclaredIn(P, Number);
+end;
+
+/// <summary>
+///   Gives the typed constants that are waiting for the routine whose proc
+///   record starts at AProcRecordPos to that routine. The declarations
+///   made inside a routine stand in front of its proc record, each
+///   followed by a trailer that names the routine by its number in the
+///   unit (ReadDeclaredInsideTrailer), and the proc record is announced
+///   with that number:
+///
+///     $6A { $27 <constant> <trailer> | <nested routine> <trailer> | .. } $6B
+///     $9E <number of the routine>  $28 <routine>
+///
+///   The $9E record's operand is a signed prefix varint. Nested routines
+///   stand between the constants and the routine, so the next proc record
+///   behind a constant is not the constant's routine; only the number
+///   says which one is. A proc record without a $9E record in front of
+///   it, and one that opens no routine (AProcIdx = -1), claims nothing.
+///   See DPT.Rsm.Format.md §4.4.
+/// </summary>
+procedure TRsmScanner.ClaimRoutineConstants(AProcRecordPos: NativeInt; AProcIdx: Integer);
+const
+  NumberTag       = $9E;
+  MaxVarIntLength = 4;
+var
+  Announced: Int64;
+  First    : Integer;
+  HasNumber: Boolean;
+  I        : Integer;
+  L        : Integer;
+  Len      : Integer;
+  Uv       : TRsmUnitVariable;
+begin
+  if (FPendingRoutineConsts.Count = 0) or (AProcIdx < 0) or (AProcIdx >= FProcs.Count) then Exit;
+  HasNumber := False;
+  Announced := 0;
+  for L := 1 to MaxVarIntLength do
+    if (AProcRecordPos - L - 1 >= 0) and (ByteAt(AProcRecordPos - L - 1) = NumberTag) and
+       RsmReadVarInt(FBuf, FSz, AProcRecordPos - L, Announced, Len) and (Len = L) then
+    begin
+      HasNumber := True;
+      Break;
+    end;
+  if (not HasNumber) or (Announced <= 0) or (Announced > High(UInt32)) then Exit;
+  if not FPendingRoutineConsts.TryGetValue(UInt32(Announced), First) then Exit;
+  FPendingRoutineConsts.Remove(UInt32(Announced));
+  for I := First to FUnitVariables.Count - 1 do
+  begin
+    Uv := FUnitVariables[I];
+    if Int64(Uv.OwnerNumber) <> Announced then Continue;
+    Uv.ScopeProcOffset := FProcs[AProcIdx].StreamOffset;
+    FUnitVariables[I] := Uv;
+  end;
+end;
+
+/// <summary>
+///   Index into UnitVariables of the last variable named AName (compared
+///   without case), -1 when no unit declares one. The earlier ones of the
+///   name follow through TRsmUnitVariable.PrevSameName.
+/// </summary>
+function TRsmScanner.LastUnitVariableNamed(const AName: String): Integer;
+begin
+  if not FUnitVariableByName.TryGetValue(LowerCase(AName), Result) then
+    Result := -1;
 end;
 
 /// <summary>
@@ -1214,7 +1404,11 @@ end;
 
 /// <summary>
 ///   Initialised unit-level variable or typed constant ($27), the same
-///   body again.
+///   body again. A typed constant declared inside a routine is written
+///   with this tag too, in front of its routine's proc record and
+///   followed by a "declared inside" trailer (ReadDeclaredInsideTrailer);
+///   the routine claims it when its proc record is read
+///   (ClaimRoutineConstants).
 ///
 ///   Not gated on "outside a proc scope": the tag never stands for a
 ///   frame local, and an earlier routine without locals leaves its scope
@@ -1223,12 +1417,15 @@ end;
 /// </summary>
 function TRsmScanner.HandleGlobalPrimRecord(var P: NativeInt): Boolean;
 var
-  Name: String;
-  Rec : TRsmSubRecord;
+  Name : String;
+  Owner: UInt32;
+  Rec  : TRsmSubRecord;
 begin
   Result := False;
   if not ReadNamedSubRecord(P, Name, Rec) then Exit;
-  PublishUnitVariable(Name, P, Rec);
+  if not (Rec.HasStaticAddress and ReadDeclaredInsideTrailer(Rec.EndPos, Owner)) then
+    Owner := 0;
+  PublishUnitVariable(Name, P, Rec, Owner);
   P := Rec.EndPos;
   Result := True;
 end;
@@ -2123,6 +2320,7 @@ begin
     SF.LinkToken   := LinkToken;
     // The import block opens right behind the introducer; its type
     // entries are what this unit's type indices count through.
+    SF.ImportBlockOffset := NativeUInt(PayloadOff + 5);
     CollectTypeImports(PayloadOff + 5, SF.TypeImportOffsets, SF.TypeImportSegments,
       SF.TypeImportsComplete);
     FSourceFiles.Add(SF);
@@ -2134,6 +2332,9 @@ begin
   else
     SF := FSourceFiles[Idx];
   FCurrentSourceFileIdx := Idx;
+  // The numbers count within a unit: constants of the previous unit that
+  // no routine claimed stay unclaimed.
+  FPendingRoutineConsts.Clear;
   FCurImportCount := UInt32(Length(SF.TypeImportOffsets));
   FCurImportsComplete := SF.TypeImportsComplete;
   // Advance to the introducing $64; the dispatcher handles it next
@@ -2168,6 +2369,42 @@ end;
 /// </summary>
 procedure TRsmScanner.CollectTypeImports(ABlockPos: NativeInt;
   out AOffsets, ASegments: TArray<NativeUInt>; out AComplete: Boolean);
+begin
+  WalkImportBlock(ABlockPos, '', AOffsets, ASegments, AComplete);
+end;
+
+/// <summary>
+///   The unit from which the unit ASourceFileIdx imports the symbol
+///   ASymbolName (a variable, constant or routine; the name as declared):
+///   the name in the header of the segment whose $67 entry names the
+///   symbol. Empty when the unit's import block has no such entry -- the
+///   unit does not refer to a symbol of that name in another unit.
+/// </summary>
+function TRsmScanner.SymbolImportUnit(ASourceFileIdx: Integer; const ASymbolName: String): String;
+var
+  Complete: Boolean;
+  Offsets : TArray<NativeUInt>;
+  SegPos  : NativeInt;
+  Segments: TArray<NativeUInt>;
+begin
+  Result := '';
+  if (FBuf = nil) or (ASourceFileIdx < 0) or (ASourceFileIdx >= FSourceFiles.Count) or
+     (ASymbolName = '') then Exit;
+  SegPos := WalkImportBlock(NativeInt(FSourceFiles[ASourceFileIdx].ImportBlockOffset),
+    UTF8Encode(ASymbolName), Offsets, Segments, Complete);
+  if SegPos >= 0 then
+    Result := TypeImportName(NativeUInt(SegPos));
+end;
+
+/// <summary>
+///   The walk behind CollectTypeImports and SymbolImportUnit. With an
+///   empty AFindSymbol it collects the type-import entries as described
+///   there and returns -1. With a symbol name it collects nothing and
+///   returns the offset of the header of the first segment that has a $67
+///   entry of exactly that name, -1 when the block has none.
+/// </summary>
+function TRsmScanner.WalkImportBlock(ABlockPos: NativeInt; const AFindSymbol: RawByteString;
+  out AOffsets, ASegments: TArray<NativeUInt>; out AComplete: Boolean): NativeInt;
 const
   SEG_UNIT      = TRsmTag.UNIT_USE_INTRO;   // $64
   SEG_USED_UNIT = TRsmTag.USED_UNIT_LIST;   // $65
@@ -2181,10 +2418,11 @@ const
   OWN_RECORDS   = $35;
   MaxNameLen    = 4096;
 var
-  Count : Integer;
-  Q     : NativeInt;
-  SegPos: NativeInt;
-  Tag   : Byte;
+  Count    : Integer;
+  Q        : NativeInt;
+  Searching: Boolean;
+  SegPos   : NativeInt;
+  Tag      : Byte;
 
   // Skips a length-prefixed name; APos is left behind it.
   function SkipName(var APos: NativeInt): Boolean;
@@ -2257,13 +2495,27 @@ var
     Inc(Count);
   end;
 
+  // Whether the name of the entry whose tag is at APos is AFindSymbol.
+  function IsWantedSymbol(APos: NativeInt): Boolean;
+  var
+    Len: NativeInt;
+  begin
+    Result := False;
+    if APos + 2 > FSz then Exit;
+    Len := ByteAt(APos + 1);
+    if (Len <> Length(AFindSymbol)) or (APos + 2 + Len > FSz) then Exit;
+    Result := CompareMem(FBuf + APos + 2, Pointer(AFindSymbol), Len);
+  end;
+
 begin
+  Result := -1;
   AOffsets := nil;
   ASegments := nil;
   AComplete := False;
   Count := 0;
   Q := ABlockPos;
   SegPos := ABlockPos;
+  Searching := AFindSymbol <> '';
   try
     while Q + 1 < FSz do
     begin
@@ -2300,7 +2552,12 @@ begin
             if (Tag = ENT_ALIAS) and not SkipVarInt(Q) then Exit;
             if Q + 4 > FSz then Exit;
             Inc(Q, 4);
-            if Tag <> ENT_SYMBOL then
+            if Searching then
+            begin
+              if (Tag = ENT_SYMBOL) and IsWantedSymbol(EntryPos) then
+                Exit(SegPos);
+            end
+            else if Tag <> ENT_SYMBOL then
               AddEntry(EntryPos);
           end;
           ENT_UNNAMED:
@@ -2458,6 +2715,7 @@ begin
   FScanSeenLocalSinceProc := False;
   FScanRegParam := 0;
   FScanProcIdx := -1;
+  FPendingRoutineConsts.Clear;
   FCurrentSourceFileIdx := -1;
   FCurImportCount := 0;
   FCurImportsComplete := False;

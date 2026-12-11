@@ -852,10 +852,10 @@ Per-tag handlers (all in [DPT.Rsm.Scanner.pas](../../../Projects/DPT/Source/DPT.
 
 | Tag    | Handler                                                                       |
 |--------|-------------------------------------------------------------------------------|
-| `$28`  | `HandleProcRecord` + `DecodeProcAddrPayload`                                  |
+| `$28`  | `HandleProcRecord` + `DecodeProcAddrPayload`; `ClaimRoutineConstants` hands the routine its typed constants (number from `$9E` in front of the record, §4.5) |
 | `$21` / `$22` | `HandleParamRecord` (body via `ReadSubRecord`)                         |
 | `$20`  | `HandleLocalRecord` / `HandleModuleGlobalLocalTagRecord`                      |
-| `$27`  | `HandleGlobalPrimRecord`                                                      |
+| `$27`  | `HandleGlobalPrimRecord`; `PublishUnitVariable` lists every record with a static address (`UnitVariables`, §4.4); `ReadDeclaredInsideTrailer` reads the `$9C` record behind a routine-local constant |
 | `$25`  | `HandleEnumConstantRecord`                                                    |
 | `$03`  | `HandleEnumDefRecord`                                                         |
 | `$2A`  | `HandleTypeRegistryRecord` (file-wide ids) + `HandleUnitTypeEntry` (per-unit type table, §4.20) + `ScanTypeRegistry` in [DPT.Rsm.FormatALinker.pas](../../../Projects/DPT/Source/DPT.Rsm.FormatALinker.pas) |
@@ -897,6 +897,23 @@ auto-resolve in `evaluate`" work, e.g. §6.24):
   resolves (§4.9) — and not a reason for another bridge.
 - `Member.PrimitiveTypeId` and the fixed formatter table are consulted
   only for a field whose type index could not be resolved to a name.
+- **Which variable a name means** is `TRsmReader.FindUnitVariable`
+  (§4.4): `Unit.Name`, else the constant of the paused routine, the
+  unit's own variable, the one it imports (`$67` entry,
+  `TRsmScanner.SymbolImportUnit`), the only declaration there is — and
+  `uvmAmbiguous` otherwise. The by-name maps (`GlobalByName` …) hold one
+  record per name and decide nothing any more; do not add a consumer to
+  them.
+- **The first segment of a chain** (`X.Y`) asks
+  `TRsmReader.DescribeUnitType(unit, type index)` *before* the VMT probe:
+  a declared record (or pointer to one, `PX`/`TX` in the declaring unit)
+  that has the next segment is walked as that record. The file-wide
+  routes (`FindClassIdxByRsmTypeId` on the raw number, the by-name map,
+  `T<localName>`, the unique field name; §6.36/§6.41/§6.42) run only
+  while `Located` is false or the declaration names no discovered
+  struct (§6.58). A wrong first hop is therefore first a question to
+  `DescribeUnitType` — is the type's declaring unit found, is the struct
+  discovered in that unit's range.
 
 Test fixtures:
 - `DebugTarget.dpr` — small, fully controlled. Extend this when you

@@ -51,9 +51,8 @@ type
     function TryRecoverReferenceType(ASlotPtr: UIntPtr; out ADesc: String): Boolean; inline;
     function CallTargetFunction(AGetterAddr, ASelf: UIntPtr;
       AStringResult: Boolean; out AOrdinal: UInt64): Boolean; inline;
-    function TryGetRecordTerminalName(const AName: String; AIsLocal: Boolean;
-      AMatchedLocalTypeIdx: UInt32; out ARecTypeName: String;
-      out AClsIdx: Integer): Boolean; inline;
+    function TryGetRecordTerminalName(ASourceFileIdx: Integer; ATypeIdx: UInt32;
+      out ARecTypeName: String; out AClsIdx: Integer; out AConfirmed: Boolean): Boolean; inline;
     // --- moved cluster: live-VMT helpers ------------------------------
     function ReadRuntimeClassName(APtrVal: UIntPtr; out AClassName: String): Boolean;
     function TryReadParentVMT(AVMT: UIntPtr; out AParentVMT: UIntPtr;
@@ -70,9 +69,10 @@ type
     function BuildUnresolvedHint(const AName: String): String;
     function TryProbeClassPointer(const ARawBytes: TBytes;
       out AFormatted: String): Boolean;
-    function AutoDetectFormatterName(const AName: String; AIsLocal: Boolean;
+    function AutoDetectFormatterName(AIsLocal: Boolean;
       AMatchedLocalTypeIdx: UInt32; AMatchedLocalOrigin: TRsmTypeIndexOrigin;
       const AMatchedLocalTypeName: String; AMatchedLocalSourceFileIdx: Integer;
+      AUnitVarKnown: Boolean; const AUnitVar: TRsmUnitVariable;
       const AMember: TRsmClassMember): String;
     function FormatterForImportedType(const ATypeName: String;
       out AWidth: Integer; out ASigned: Boolean): String;
@@ -239,11 +239,11 @@ begin
   Result := FHost.CallTargetFunction(AGetterAddr, ASelf, AStringResult, AOrdinal); 
 end;
 
-function TVariableEvaluator.TryGetRecordTerminalName(const AName: String; AIsLocal: Boolean;
-  AMatchedLocalTypeIdx: UInt32; out ARecTypeName: String; out AClsIdx: Integer): Boolean;
-begin 
-  Result := FHost.TryGetRecordTerminalName(AName, AIsLocal, AMatchedLocalTypeIdx,
-  ARecTypeName, AClsIdx); 
+function TVariableEvaluator.TryGetRecordTerminalName(ASourceFileIdx: Integer; ATypeIdx: UInt32;
+  out ARecTypeName: String; out AClsIdx: Integer; out AConfirmed: Boolean): Boolean;
+begin
+  Result := FHost.TryGetRecordTerminalName(ASourceFileIdx, ATypeIdx, ARecTypeName, AClsIdx,
+    AConfirmed);
 end;
 
 // VMT walk: given a pointer that's expected to point at a class
@@ -673,6 +673,14 @@ var
   MatchedLocalTypeOrigin: TRsmTypeIndexOrigin;
   MatchedLocalTypeName  : String;
   MatchedLocalSourceFileIdx: Integer;
+  /// The unit-level variable the WHOLE name stands for, as the unit of
+  /// the paused routine binds it (IEvalProcessAccess.ResolveUnitVariable):
+  /// its type index counts in the numbering of UnitVar.SourceFileIdx.
+  /// UnitVarKnown stays False for a local, a dotted field chain and a
+  /// name only the .map knows.
+  UnitVar        : TRsmUnitVariable;
+  UnitVarKnown   : Boolean;
+  UnitVarHint    : String;
   RawBytes       : TBytes;
   ObjPtr         : UIntPtr;
   ClsName        : String;
@@ -718,6 +726,8 @@ begin
   MatchedLocalTypeOrigin := tioUnknown;
   MatchedLocalTypeName := '';
   MatchedLocalSourceFileIdx := -1;
+  UnitVar := Default(TRsmUnitVariable);
+  UnitVarKnown := False;
   // Stack-allocated record fields aren't zero-initialised in Delphi
   // (especially on Win64) -- a leftover PrimitiveTypeId / TypeIdx
   // from a prior call would trip the auto-detection's Path 1 / 2
@@ -753,7 +763,39 @@ begin
 
   if not IsLocal then
   begin
-    Addr := GetAddressFromSymbol(AName);
+    // A name that starts with a local ("Local.Field") is a field chain,
+    // even where a unit of the local's name declares a variable called
+    // like the field.
+    var StartsWithLocal: Boolean := False;
+    var FirstDot: Integer := AName.IndexOf('.');
+    if FirstDot > 0 then
+      for I := 0 to High(Locals) do
+        if SameText(Locals[I].Name, AName.Substring(0, FirstDot)) then
+          StartsWithLocal := True;
+    if not StartsWithLocal then
+      case FHost.ResolveUnitVariable(LastThreadHit, AName, UnitVar, Addr, UnitVarHint) of
+        uvmFound:
+        begin
+          UnitVarKnown := True;
+          if not Assigned(Addr) then
+          begin
+            AHint := UnitVarHint;
+            Exit;
+          end;
+        end;
+        uvmAmbiguous:
+        begin
+          // Several units declare the name and nothing says which one
+          // the paused routine means: reading any of them would be a
+          // guess.
+          AHint := UnitVarHint;
+          Exit;
+        end;
+      else
+        // Not a variable the symbol file knows; the .map may still have
+        // the name.
+        Addr := GetAddressFromSymbol(AName);
+      end;
     Phase('after GetAddressFromSymbol');
     if Assigned(Addr) then
       RawBytes := ReadProcessMemory(Addr, 8);
@@ -778,6 +820,22 @@ begin
     // address. The final segment's address is then read with the
     // user-specified type. Requires RSM class layout (LoadDebugInfoFromExe).
     Segments := AName.Split(['.']);
+    // The chain may start with a variable qualified by its unit
+    // ("Unit.Name.Field"; the unit name can have dots of its own): the
+    // qualified variable is then the first segment.
+    var FirstSegVar     : TRsmUnitVariable := Default(TRsmUnitVariable);
+    var FirstSegVarKnown: Boolean := False;
+    if Assigned(LocalsReader) then
+    begin
+      var ChainStartsWithLocal: Boolean := False;
+      for I := 0 to High(Locals) do
+        if SameText(Locals[I].Name, Segments[0]) then
+          ChainStartsWithLocal := True;
+      var QualifiedVar, ChainRest: String;
+      if (not ChainStartsWithLocal) and LocalsReader.SplitUnitVariablePrefix(AName,
+           FHost.GetPausedSourceFileIdx(LastThreadHit), QualifiedVar, ChainRest) then
+        Segments := [QualifiedVar] + ChainRest.Split(['.']);
+    end;
     // §6.45 follow-up: try the AUTHORITATIVE TD32 walk FIRST when a .tds /
     // embedded TD32 is loaded. It resolves cross-unit nested-record
     // member->type edges convention-free (the .rsm structurally cannot --
@@ -870,9 +928,28 @@ begin
           end;
           Break;
         end;
-      if not Assigned(Addr) then
-        if not GetLocalAddress(LastThreadHit, Segments[0], Addr) then
+      if (not Assigned(Addr)) and
+         (not GetLocalAddress(LastThreadHit, Segments[0], Addr)) and
+         (not FirstSegIsLocal) then
+        // A local without an address (kept in a register the debugger
+        // cannot take the address of) is not looked up as a variable: a
+        // unit-level variable of the same name is another variable.
+        case FHost.ResolveUnitVariable(LastThreadHit, Segments[0], FirstSegVar, Addr,
+               UnitVarHint) of
+          uvmFound:
+          begin
+            FirstSegVarKnown := True;
+            if not Assigned(Addr) then
+              AHint := UnitVarHint;
+          end;
+          uvmAmbiguous:
+          begin
+            AHint := UnitVarHint;
+            Exit;
+          end;
+        else
           Addr := GetAddressFromSymbol(Segments[0]);
+        end;
       if not Assigned(Addr) then Exit;
 
       // Step 2: walk the dotted segments. The state we carry between
@@ -952,13 +1029,46 @@ begin
       // instance -> skip record priming and let the class-hop branch use
       // the VMT-derived class name. A record-typed local/global derefs to
       // inline data whose VMT walk fails, so priming still runs for it.
+      //
+      // The declared type is asked first. A variable's type number is an
+      // index into the types of its own unit (Format.md §4.20), so it
+      // names the declared type without the collisions the override was
+      // built against. Where it names a record of that unit (or a pointer
+      // to one) that declares the next segment, the variable is that
+      // record and the VMT is not probed: a record whose first field is an
+      // object reference starts with a valid instance pointer, and a
+      // pointer to a record whose first field is a small integer makes
+      // that integer the "VMT".
+      var FirstDesc: TRsmTypeDescription := Default(TRsmTypeDescription);
+      FirstDesc.StructIdx := -1;
+      FirstDesc.PointerTargetIdx := -1;
+      if FirstSegIsLocal then
+      begin
+        if (FirstLocalSourceFileIdx >= 0) and (FirstLocalTypeIdx <> 0) then
+          FirstDesc := LocalsReader.DescribeUnitType(FirstLocalSourceFileIdx, FirstLocalTypeIdx);
+      end
+      else if FirstSegVarKnown and (FirstSegVar.TypeIdx <> 0) then
+        FirstDesc := LocalsReader.DescribeUnitType(FirstSegVar.SourceFileIdx, FirstSegVar.TypeIdx);
+      var FirstDeclaredRecordIdx: Integer := -1;
+      if (FirstDesc.StructIdx >= 0) and
+         (LocalsReader.Classes[FirstDesc.StructIdx].Kind = skRecord) then
+        FirstDeclaredRecordIdx := FirstDesc.StructIdx
+      else if (FirstDesc.StructIdx < 0) and (FirstDesc.PointerTargetIdx >= 0) then
+        FirstDeclaredRecordIdx := FirstDesc.PointerTargetIdx;
+      if (FirstDeclaredRecordIdx >= 0) and (High(Segments) >= 1) then
+      begin
+        var DeclM: TRsmClassMember;
+        if not LocalsReader.FindClassMember(
+             LocalsReader.Classes[FirstDeclaredRecordIdx].Name, Segments[1], DeclM) then
+          FirstDeclaredRecordIdx := -1;
+      end;
       var SkipRecordPriming: Boolean := False;
       var ProbeInstancePtr : UIntPtr := 0;
       if FirstHopHasInstancePtr then
         ProbeInstancePtr := FirstHopInstancePtr        // register: value IS the ptr
       else if Assigned(Addr) then
         ProbeInstancePtr := ReadTargetPointer(Addr);   // BP-rel/global: slot holds the ptr
-      if ProbeInstancePtr <> 0 then
+      if (ProbeInstancePtr <> 0) and (FirstDeclaredRecordIdx < 0) then
       begin
         var VmtClsName: String;
         if ReadRuntimeClassName(ProbeInstancePtr, VmtClsName) and
@@ -967,31 +1077,17 @@ begin
       end;
       var GStructIdx: Integer := -1;
       var GStructConfirmedInlineRecord: Boolean := False;
+      var GStructConfirmedPointer: Boolean := False;
       if not SkipRecordPriming then
       begin
-        // Per-unit type lookup first: the variable's type number is an
-        // index into the types of its own unit (Format.md §4.20), so it
-        // names the declared type without the collisions of the file-wide
-        // id routes below. It also tells an inline record variable (whose
+        // Per-unit type lookup first (FirstDesc, taken above): it names
+        // the declared type without the collisions of the file-wide id
+        // routes below. It also tells an inline record variable (whose
         // type IS the record, so its stack bytes must never be probed as
         // a pointer) from a pointer alias (PComplexRec does not resolve
         // to an skRecord). The routes below remain for variables whose
         // type number does not resolve to a discovered struct.
-        var UnitStructIdx: Integer := -1;
-        if FirstSegIsLocal then
-        begin
-          if (FirstLocalSourceFileIdx >= 0) and (FirstLocalTypeIdx <> 0) then
-            UnitStructIdx := LocalsReader.FindStructByUnitTypeIndex(
-              FirstLocalSourceFileIdx, FirstLocalTypeIdx);
-        end
-        else
-        begin
-          var GUnitIdx: Integer := LocalsReader.FindGlobalSourceFileIdx(Segments[0]);
-          var GUnitTypeIdx: UInt32 := LocalsReader.FindGlobalTypeIdx(Segments[0]);
-          if (GUnitIdx >= 0) and (GUnitTypeIdx <> 0) then
-            UnitStructIdx := LocalsReader.FindStructByUnitTypeIndex(
-              GUnitIdx, GUnitTypeIdx);
-        end;
+        var UnitStructIdx: Integer := FirstDesc.StructIdx;
         var FirstSegConfirmedClass: Boolean := False;
         if UnitStructIdx >= 0 then
         begin
@@ -1008,11 +1104,30 @@ begin
           end
           else if LocalsReader.Classes[UnitStructIdx].Kind = skClass then
             FirstSegConfirmedClass := True;
+        end
+        else if FirstDesc.PointerTargetIdx >= 0 then
+        begin
+          // The declared type is a pointer to a record of its unit: the
+          // slot holds the record's address, and the record is the
+          // context of the next segment.
+          var PtrM: TRsmClassMember;
+          if (High(Segments) < 1) or
+             LocalsReader.FindClassMember(
+               LocalsReader.Classes[FirstDesc.PointerTargetIdx].Name, Segments[1], PtrM) then
+          begin
+            GStructIdx := FirstDesc.PointerTargetIdx;
+            GStructConfirmedPointer := True;
+          end;
         end;
 
+        // The file-wide routes below take the type index as a raw number.
+        // That number counts within one unit, so it is only tried while
+        // the index could not be followed to the type's declaration --
+        // once it was, the number is known to mean that type and a hit in
+        // the registry of the whole file would be another unit's type.
         if (GStructIdx < 0) and (not FirstSegConfirmedClass) then
         begin
-          if FirstLocalTypeIdx <> 0 then
+          if (FirstLocalTypeIdx <> 0) and (not FirstDesc.Located) then
             // Fallback by raw number through the registry-backed map --
             // same encoding FindGlobalTypeIdx uses below. FindStructByTypeIdx
             // would mismatch because Classes[].TypeIdx is the file-offset
@@ -1038,7 +1153,18 @@ begin
           end;
           if GStructIdx < 0 then
           begin
-            var GTypeIdx: UInt32 := LocalsReader.FindGlobalTypeIdx(Segments[0]);
+            // The bare name the by-name maps are keyed by.
+            var FirstBareName: String := Segments[0];
+            if FirstSegVarKnown then
+              FirstBareName := FirstSegVar.Name;
+            var GTypeIdx: UInt32 := 0;
+            if not FirstDesc.Located then
+            begin
+              if FirstSegVarKnown then
+                GTypeIdx := FirstSegVar.TypeIdx
+              else
+                GTypeIdx := LocalsReader.FindGlobalTypeIdx(FirstBareName);
+            end;
             if GTypeIdx <> 0 then
               GStructIdx := LocalsReader.FindClassIdxByRsmTypeId(GTypeIdx);
             // §6.42: re-apply the §6.41 discard to the GLOBAL-resolved alias.
@@ -1065,7 +1191,7 @@ begin
             end;
             if GStructIdx < 0 then
               GStructIdx := LocalsReader.FindBestRecordForGlobalAndField(
-                Segments[0], Segments[1]);
+                FirstBareName, Segments[1]);
             if (GStructIdx < 0) and FirstSegIsLocal and (High(Segments) >= 1) then
             begin
               // §6.41 first hop: a pointer-to-record var-local whose
@@ -1136,7 +1262,23 @@ begin
           // an AnsiString) whose readable target would otherwise trip the
           // probe. Register-passed first hops already hold the instance
           // pointer, so skip them.
-          if FirstSegIsLocal and (not GStructConfirmedInlineRecord) and
+          //
+          // Not probed either when the declared type is a pointer to the
+          // record: the slot's content is the record's address, whatever
+          // it points at, for a local and for a unit-level variable.
+          if GStructConfirmedPointer then
+          begin
+            if not FirstHopHasInstancePtr then
+            begin
+              if ProbeInstancePtr = 0 then
+              begin
+                AHint := Format('"%s" is nil.', [Segments[0]]);
+                Exit;
+              end;
+              FieldAddr := Pointer(ProbeInstancePtr);
+            end;
+          end
+          else if FirstSegIsLocal and (not GStructConfirmedInlineRecord) and
              (not FirstHopHasInstancePtr) and (ProbeInstancePtr <> 0) then
           begin
             var RecExtent: NativeUInt := 0;
@@ -1603,8 +1745,9 @@ begin
       end;
     end;
     if AType = '' then
-      AType := AutoDetectFormatterName(AName, IsLocal, MatchedLocalTypeIdx,
-        MatchedLocalTypeOrigin, MatchedLocalTypeName, MatchedLocalSourceFileIdx, Member);
+      AType := AutoDetectFormatterName(IsLocal, MatchedLocalTypeIdx,
+        MatchedLocalTypeOrigin, MatchedLocalTypeName, MatchedLocalSourceFileIdx,
+        UnitVarKnown, UnitVar, Member);
     // A whole-name local or unit-level variable whose type is known by
     // its imported name: the name also says how wide the value is,
     // whichever source picked the formatter above. The 8 bytes read from
@@ -1614,12 +1757,9 @@ begin
     // 65531 for -5.
     var WholeNameOrigin  : TRsmTypeIndexOrigin := MatchedLocalTypeOrigin;
     var WholeNameTypeName: String := MatchedLocalTypeName;
-    if (not IsLocal) and Assigned(LocalsReader) and (Length(RawBytes) > 0) and
-       (not AName.Contains('.')) then
-    begin
-      var GlobalTypeIdx: UInt32;
-      WholeNameOrigin := LocalsReader.ResolveGlobalTypeIndex(AName, GlobalTypeIdx, WholeNameTypeName);
-    end;
+    if UnitVarKnown and Assigned(LocalsReader) and (Length(RawBytes) > 0) then
+      WholeNameOrigin := LocalsReader.ResolveUnitTypeIndex(UnitVar.SourceFileIdx,
+        UnitVar.TypeIdx, WholeNameTypeName);
     // A terminal field with a type index of its own: the name of its
     // declared type says the same. Member.Size is only the gap to the next
     // field's offset and overstates a Byte / Word / Boolean field in front
@@ -1659,6 +1799,33 @@ begin
     Exit;
   end;
 
+  // Record terminal: the whole name is a local or a unit-level variable
+  // whose declared type is a record. Surface the record's type name and
+  // hint at sub-navigation instead of "Failed to evaluate". The type
+  // index is followed to its declaration in the numbering of its own
+  // unit; when that confirms a record, the answer stands before the
+  // probes below get to read the record's first bytes as a pointer.
+  var RecTypeName : String := '';
+  var RecClsIdx   : Integer := -1;
+  var RecConfirmed: Boolean := False;
+  var RecFound    : Boolean := False;
+  if (AType = '') and Assigned(LocalsReader) and (Member.Name = '') then
+  begin
+    if IsLocal then
+      RecFound := TryGetRecordTerminalName(MatchedLocalSourceFileIdx, MatchedLocalTypeIdx,
+        RecTypeName, RecClsIdx, RecConfirmed)
+    else if UnitVarKnown then
+      RecFound := TryGetRecordTerminalName(UnitVar.SourceFileIdx, UnitVar.TypeIdx,
+        RecTypeName, RecClsIdx, RecConfirmed);
+    if RecFound and RecConfirmed then
+    begin
+      AValue := Format('record %s (use .FieldName to inspect fields)', [RecTypeName]);
+      AType  := 'record';
+      Result := True;
+      Exit;
+    end;
+  end;
+
   // Class-pointer probe fallback: when the dotted walk resolved a
   // terminal Member but Format-A linking didn't populate its
   // TypeIdx (common for cross-unit / RTL-defined class types --
@@ -1682,18 +1849,13 @@ begin
     end;
   end;
 
-  // Record-terminal fallback: when auto-detection finds no scalar
-  // formatter but the whole name resolves to a record-typed global
-  // (or a record-typed local), surface the record's type name and
-  // hint at sub-navigation. Without this, evaluate would just bail
-  // with "Failed to evaluate" -- which hides the fact that the user
-  // simply needs to add ".FieldName" to drill in.
+  // Record terminal by raw number: the type index could not be followed
+  // to its declaration, and the registry of the whole file has a record
+  // under the same number. That can be another unit's type, hence the
+  // guard below.
   if (AType = '') and Assigned(LocalsReader) then
   begin
-    var RecTypeName: String := '';
-    var RecClsIdx  : Integer := -1;
-    if TryGetRecordTerminalName(AName, IsLocal, MatchedLocalTypeIdx, RecTypeName,
-         RecClsIdx) then
+    if RecFound then
     begin
       // §6.36 layout-gated collision guard. The compact stack-local form
       // stores only the LOW byte of a 2-byte type id, so a cross-unit
@@ -1850,8 +2012,9 @@ begin
   PtrVal := 0;
   Move(ARawBytes[0], PtrVal, TargetPointerSize);
   if PtrVal = 0 then
-    // Keep the literal substrings 'nil pointer' and 'type=object' -- the
-    // auto-detect nil-global pin asserts on them.
+    // Keep the literal substrings 'nil pointer' and 'type=object' --
+    // Test.DPT.Rsm.TypeIndex.TestVariablesOfForeignTypesLive asserts on
+    // them (a nil variable of a procedural type).
     Result := Format(
       '%s holds 0 (nil pointer or zero-valued primitive); auto-detection ' +
       'cannot pick a formatter for nil. Resolved bytes (LE): %s%s. ' +
@@ -2036,15 +2199,20 @@ end;
 ///       -> <c>"object"</c>.</item>
 ///     <item>Whole-name local: by the name of its imported type when
 ///       the type index resolved to one (FormatterForImportedType),
-///       otherwise its TypeIdx as a primitive id, an enum or a class.</item>
-///     <item>Whole-name global whose registry type id is a primitive
-///       id or resolves to a class.</item>
+///       otherwise its TypeIdx as a primitive id; then an enum or a class
+///       of the routine's unit.</item>
+///     <item>Whole-name unit-level variable (AUnitVar, the declaration the
+///       paused routine's unit binds the name to): the same, in the
+///       numbering of the unit that declares the variable.</item>
 ///   </list>
-///   Returns an empty string when nothing matches.
+///   A type index is followed to the declaration of its type; the type
+///   registry of the whole file is asked with the raw number only while
+///   that fails. Returns an empty string when nothing matches.
 /// </summary>
-function TVariableEvaluator.AutoDetectFormatterName(const AName: String; AIsLocal: Boolean;
+function TVariableEvaluator.AutoDetectFormatterName(AIsLocal: Boolean;
   AMatchedLocalTypeIdx: UInt32; AMatchedLocalOrigin: TRsmTypeIndexOrigin;
   const AMatchedLocalTypeName: String; AMatchedLocalSourceFileIdx: Integer;
+  AUnitVarKnown: Boolean; const AUnitVar: TRsmUnitVariable;
   const AMember: TRsmClassMember): String;
 
   function ClassLookup(ATypeIdx: UInt32; AUseRegistry: Boolean): String;
@@ -2062,6 +2230,25 @@ function TVariableEvaluator.AutoDetectFormatterName(const AName: String; AIsLoca
     else
       ClsIdx := LocalsReader.FindStructByTypeIdx(ATypeIdx);
     if (ClsIdx >= 0) and (LocalsReader.Classes[ClsIdx].Kind = skClass) then
+      Result := 'object';
+  end;
+
+  function DeclaredClassLookup(ASourceFileIdx: Integer; ATypeIdx: UInt32): String;
+  // Returns 'object' when the type index ATypeIdx of the unit
+  // ASourceFileIdx is a class. The index is followed to the declaration
+  // of the type (TRsmReader.DescribeUnitType), and that answer is final.
+  // Only an index that cannot be followed there is looked up as a raw
+  // number in the registry of the whole file (ClassLookup), where it can
+  // meet another unit's type.
+  var
+    Desc: TRsmTypeDescription;
+  begin
+    Result := '';
+    if (ATypeIdx = 0) or (not Assigned(LocalsReader)) then Exit;
+    Desc := LocalsReader.DescribeUnitType(ASourceFileIdx, ATypeIdx);
+    if not Desc.Located then
+      Exit(ClassLookup(ATypeIdx, True));
+    if (Desc.StructIdx >= 0) and (LocalsReader.Classes[Desc.StructIdx].Kind = skClass) then
       Result := 'object';
   end;
 
@@ -2155,17 +2342,20 @@ begin
     // Enum: by the tables of the routine's unit.
     Result := UnitEnumLookup(AMatchedLocalSourceFileIdx, AMatchedLocalTypeIdx, Decided);
     if Result <> '' then Exit;
-    Result := ClassLookup(AMatchedLocalTypeIdx, True);
+    Result := DeclaredClassLookup(AMatchedLocalSourceFileIdx, AMatchedLocalTypeIdx);
     if Result <> '' then Exit;
   end;
-  // Path 4: whole-name global. Its type index is as local to its unit
-  // as a local's is to the routine's (TRsmReader.ResolveGlobalTypeIndex),
-  // so the same order applies: the imported type's name first, the fixed
-  // table only while the index could not be resolved, then the enum and
-  // class lookups.
-  if (not AIsLocal) and Assigned(LocalsReader) then
+  // Path 4: whole-name unit-level variable. Its type index is as local to
+  // the unit that declares it as a local's is to the routine's, so the
+  // same order applies: the imported type's name first, the fixed table
+  // only while the index could not be resolved, then the enum and class
+  // lookups. Which declaration the name means was settled by the caller
+  // (ResolveUnitVariable); a name only the .map knows has no type here.
+  if (not AIsLocal) and AUnitVarKnown and Assigned(LocalsReader) then
   begin
-    GlobOrigin := LocalsReader.ResolveGlobalTypeIndex(AName, GlobTypeIdx, GlobTypeName);
+    GlobTypeIdx := AUnitVar.TypeIdx;
+    GlobOrigin := LocalsReader.ResolveUnitTypeIndex(AUnitVar.SourceFileIdx, GlobTypeIdx,
+      GlobTypeName);
     if GlobTypeIdx <> 0 then
     begin
       if GlobOrigin = tioImported then
@@ -2180,10 +2370,10 @@ begin
       end;
       if GlobOrigin <> tioUnknown then
       begin
-        Result := UnitEnumLookup(LocalsReader.FindGlobalSourceFileIdx(AName), GlobTypeIdx, Decided);
+        Result := UnitEnumLookup(AUnitVar.SourceFileIdx, GlobTypeIdx, Decided);
         if Result <> '' then Exit;
       end;
-      Result := ClassLookup(GlobTypeIdx, True);
+      Result := DeclaredClassLookup(AUnitVar.SourceFileIdx, GlobTypeIdx);
     end;
   end;
 end;

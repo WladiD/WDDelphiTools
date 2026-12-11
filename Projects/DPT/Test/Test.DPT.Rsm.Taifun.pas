@@ -44,6 +44,7 @@ uses
   DPT.Td32.Reader,
 
   Test.DPT.Rsm.SubRecords,
+  Test.DPT.Rsm.TypeIndex,
   Test.DPT.Rsm.UnitEnums,
   Test.DPT.Td32.Reader;
 
@@ -354,6 +355,20 @@ type
     procedure TestTfwEnumVariablesResolveByUnit;
 
     /// <summary>
+    ///   What the consumers of the type index and of the variables with
+    ///   static storage can rely on, on the large corpus
+    ///   (Test.DPT.Rsm.TypeIndex.AuditTypeIndexConsumers): how many names
+    ///   more than one unit declares, that a variable's own address is the
+    ///   one the .map lists, that every typed constant local to a routine
+    ///   finds its routine, and what the type indices of variables and
+    ///   locals resolve to. The two locals of the old first-hop recoveries
+    ///   (KonsMis, Computer) are pointers whose declared type names their
+    ///   record.
+    /// </summary>
+    [Test]
+    procedure TestTfwTypeIndexConsumers;
+
+    /// <summary>
     ///   §4.9 pin on the large corpus: the type of a field comes from the
     ///   type number of its <c>$2C</c> record, followed from the unit of
     ///   the record to the declaring unit of the type. Checked against
@@ -413,16 +428,21 @@ type
     procedure TestTfwEnumDefNoSameUnitSynthDuplicate;
 
     /// <summary>
-    ///   §6.41 CLOSURE PRECONDITIONS (large binary). §6.41 is closed by a
+    ///   §6.41 CLOSURE PRECONDITIONS (large binary). §6.41 was closed by a
     ///   consumer-side T&lt;localName&gt; record bridge in the dotted walk
-    ///   (DPT.Debugger.EvaluateVariable); the reader side is unchanged
-    ///   (the per-proc alias stays a §4.2 ref). This pins the reader-side
+    ///   (DPT.Debugger.EvaluateVariable). Since the walk asks the declared
+    ///   type of the local first (TRsmReader.DescribeUnitType: PKonsMis,
+    ///   a pointer to TKonsMis -- pinned by TestTfwTypeIndexConsumers), the
+    ///   bridge is only reached for a local whose type declaration cannot
+    ///   be located. This pins the reader-side
     ///   facts the bridge relies on, via relationships (not raw offsets/ids,
     ///   which drift per build): TKonsMis is a UNIQUE discovered record
     ///   carrying Name + Typ (the bridge's target); the KonsMis local has a
     ///   real in-frame offset (§6.40 holds, not the fallback); the local's
-    ///   per-proc alias does NOT resolve to TKonsMis (the §6.18 collision
-    ///   that makes the bridge necessary); and Name is ambiguous across
+    ///   type number, taken as a file-wide id, does NOT resolve to TKonsMis
+    ///   (it counts within its unit -- which is why the raw-number routes
+    ///   are no longer tried once the declaration is located); and Name is
+    ///   ambiguous across
     ///   many records (so the §6.36 field-name fallback alone can't bind).
     ///   The end-to-end dotted walk (KonsMis.Name -&gt; 'Volltextsuche')
     ///   is verified live, not here -- DebugTarget's field names are
@@ -431,7 +451,12 @@ type
     [Test]
     procedure TestKonsMisLocalRecordBridgePreconditions;
     /// <summary>
-    ///   §6.42 + §6.43 pin. The live realtest hit evaluate Computer.OS.Name
+    ///   §6.42 + §6.43 pin. (The first hop no longer depends on §6.42:
+    ///   the walk asks the declared type of the local first -- PComputer,
+    ///   a pointer to TComputer, pinned by TestTfwTypeIndexConsumers --
+    ///   and tries the by-name map of §6.42 only for a local whose type
+    ///   declaration cannot be located.) The live realtest hit evaluate
+    ///   Computer.OS.Name
     ///   -> "Could not navigate" on CComputerDict.DataLoad. Two stacked
     ///   defects: (§6.42) the $20 stack-local Computer is republished into
     ///   the global map (§4.4) with a per-proc id that COLLIDES with an
@@ -939,16 +964,16 @@ begin
   Assert.IsTrue(FReader.Procs[Pi].Locals[KmLocalIdx].BpOffset > -1000,
     '§6.40: KonsMis must decode to a real in-frame slot, not the fallback');
 
-  // 3. WHY THE BRIDGE IS NEEDED: the local''s per-proc alias does NOT
-  //    bind to TKonsMis at the reader level -- it resolves to an unrelated
-  //    struct (the §6.18 alias collision) or nowhere (a §4.2 design limit,
-  //    not fixed). The §6.41 closure works around this consumer-side via
-  //    the T<localName> bridge; this asserts the reader-level mis-binding
-  //    that makes the bridge necessary stays as analysed.
+  // 3. WHY THE RAW NUMBER MUST NOT BE USED: the local''s type number
+  //    counts within its unit; taken as a file-wide registry id it
+  //    resolves to an unrelated struct or nowhere. The dotted walk asks
+  //    the declared type first (PKonsMis -> TKonsMis, pinned by
+  //    TestTfwTypeIndexConsumers); the T<localName> bridge of §6.41 is
+  //    what remains for a local whose declaration cannot be located.
   AliasIdx := FReader.FindClassIdxByRsmTypeId(KmTypeIdx);
   Assert.AreNotEqual(KmCls, AliasIdx,
-    '§6.41: the per-proc alias must not resolve to TKonsMis at the reader ' +
-    'level (the §4.2 limit the consumer T<localName> bridge compensates for)');
+    '§6.41: the type number of KonsMis, taken as a file-wide id, must not ' +
+    'resolve to TKonsMis (it is an index of its unit)');
 
   // 4. The §6.36 field-name fallback cannot disambiguate: Name is shared
   //    by many records, so its unique-match guard can never fire.
@@ -2267,6 +2292,89 @@ begin
   {$IFDEF CPUX64}
   if not ShouldSkipWin64 then
     Check(FReaderWin64, 'TFW Win64');
+  {$ENDIF}
+end;
+
+procedure TRsmTfwTests.TestTfwTypeIndexConsumers;
+
+  procedure ExpectPointerLocal(AReader: TRsmReader; const ATag, AProc, ALocal, APointerType,
+    ARecord: String);
+  var
+    Desc   : TRsmTypeDescription;
+    Locals : IList<TRsmLocal>;
+    ProcIdx: Integer;
+    RecIdx : Integer;
+  begin
+    ProcIdx := AReader.FindProcByName(AProc);
+    Assert.IsTrue(ProcIdx >= 0, Format('%s: routine %s not found', [ATag, AProc]));
+    RecIdx := AReader.FindClassByName(ARecord);
+    Assert.IsTrue(RecIdx >= 0, Format('%s: record %s not found', [ATag, ARecord]));
+    Locals := AReader.Procs[ProcIdx].Locals;
+    for var L := 0 to Locals.Count - 1 do
+      if SameText(Locals[L].Name, ALocal) then
+      begin
+        Desc := AReader.DescribeUnitType(AReader.Procs[ProcIdx].SourceFileIdx, Locals[L].TypeIdx);
+        Assert.AreEqual(APointerType, Desc.TypeName, Format('%s: declared type of %s.%s', [ATag, AProc, ALocal]));
+        Assert.IsTrue(Desc.Located, Format('%s: declaration of %s not located', [ATag, APointerType]));
+        Assert.AreEqual(-1, Desc.StructIdx, Format('%s: %s is a pointer type, no struct', [ATag, APointerType]));
+        Assert.AreEqual(RecIdx, Desc.PointerTargetIdx,
+          Format('%s: the record %s.%s (%s) points to', [ATag, AProc, ALocal, APointerType]));
+        Exit;
+      end;
+    Assert.Fail(Format('%s: %s has no local %s', [ATag, AProc, ALocal]));
+  end;
+
+  procedure Check(AReader: TRsmReader; AMap: TMapFileParser; const ATag: String);
+  var
+    Audit: TTypeIndexAudit;
+  begin
+    Audit := AuditTypeIndexConsumers(AReader, AMap);
+    Writeln(Format('  [%s] %s', [ATag, Audit.Summary]));
+    if Audit.FirstDisagreement <> '' then
+      Writeln(Format('  [%s] not at the .map address: %s', [ATag, Audit.FirstDisagreement]));
+    if Audit.FirstUnclaimed <> '' then
+      Writeln(Format('  [%s] local constants without a routine: %s', [ATag, Audit.FirstUnclaimed]));
+    Assert.IsTrue(Audit.UnitVars > 10000, Format('%s: only %d variables with static storage', [ATag, Audit.UnitVars]));
+    Assert.IsTrue(Audit.NamesInSeveralUnits > 100,
+      Format('%s: only %d names declared by several units', [ATag, Audit.NamesInSeveralUnits]));
+    Assert.IsTrue(Audit.RoutineConsts > 100,
+      Format('%s: only %d typed constants local to a routine', [ATag, Audit.RoutineConsts]));
+    // Not all of them: a constant of a routine the reader holds no proc
+    // for stays without one -- operator routines, whose names the
+    // identifier alphabet rejects, and routines the linker removed
+    // (Format.md §6.73, §6.74). 4 of 824 (Win32) and 4 of 874 (Win64).
+    Assert.IsTrue(Audit.RoutineKnown * 100 >= Audit.RoutineConsts * 99,
+      Format('%s: the routine of only %d of %d local constants was identified',
+        [ATag, Audit.RoutineKnown, Audit.RoutineConsts]));
+    if AMap <> nil then
+    begin
+      Assert.IsTrue(Audit.MapKnown > 10000,
+        Format('%s: only %d unit-level variables found in the .map', [ATag, Audit.MapKnown]));
+      Assert.AreEqual(Audit.MapKnown, Audit.MapAgree,
+        ATag + ': a unit-level variable''s own address differs from the .map: ' + Audit.FirstDisagreement);
+      Assert.AreEqual(Audit.ConstMapKnown, Audit.ConstMapAgree,
+        ATag + ': a routine constant sits at none of the addresses the .map lists for its name');
+    end;
+    // The type index of every unit-level variable leads to its type's
+    // declaration; of the parameters and locals a handful do not.
+    Assert.AreEqual(0, Audit.UnitVarTypes.Unresolved + Audit.UnitVarTypes.NotLocated,
+      Format('%s: unit-level variables whose type is not resolved (%d) or not located (%d)',
+        [ATag, Audit.UnitVarTypes.Unresolved, Audit.UnitVarTypes.NotLocated]));
+    Assert.AreEqual(0, Audit.LocalTypes.Unresolved,
+      Format('%s: %d parameters and locals whose type index is not resolved', [ATag, Audit.LocalTypes.Unresolved]));
+    Assert.IsTrue(Int64(Audit.LocalTypes.NotLocated) * 10000 <= Audit.LocalTypes.Total,
+      Format('%s: the type declaration of %d of %d parameters and locals is not located',
+        [ATag, Audit.LocalTypes.NotLocated, Audit.LocalTypes.Total]));
+    ExpectPointerLocal(AReader, ATag, 'CKonsMisDict.DataLoad', 'KonsMis', 'PKonsMis', 'TKonsMis');
+    ExpectPointerLocal(AReader, ATag, 'CComputerDict.DataLoad', 'Computer', 'PComputer', 'TComputer');
+  end;
+
+begin
+  if ShouldSkip then Exit;
+  Check(FReader, FMap, 'TFW Win32');
+  {$IFDEF CPUX64}
+  if not ShouldSkipWin64 then
+    Check(FReaderWin64, FMapWin64, 'TFW Win64');
   {$ENDIF}
 end;
 

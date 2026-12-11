@@ -884,7 +884,8 @@ begin
 
   var ToolLocals := TJSONObject.Create;
   ToolLocals.AddPair('name', 'get_locals');
-  ToolLocals.AddPair('description', 'Returns the named local variables of the procedure that contains the current PC, as a JSON object with "procedure" and a "locals" array. Each local has "name", "bp_offset" (signed, EBP/RBP-relative) and "hex" (8 raw little-endian bytes read from the live process). Interpret the hex per the variable''s Delphi type: first 4 bytes for Integer/Cardinal, all 8 bytes for Int64/Pointer/Double. Requires the .rsm Remote Debug Symbols sidecar next to the EXE - emitted by linker options -V -VR but absent from -release- binaries. The tool returns a clear error message when no debug info is available, when the current PC is not inside a covered procedure (e.g. inside an RTL routine), or when the procedure has no recorded locals. Prefer this over get_stack_slots whenever possible: it gives source-level names and skips heuristic guessing. Only callable when state is "paused".');
+  ToolLocals.AddPair('description', 'Returns the named local variables of the procedure that contains the current PC, as a JSON object with "procedure" and a "locals" array. Each local has "name", "bp_offset" (signed, EBP/RBP-relative), "hex" (8 raw little-endian bytes read from the live process) and "type" (the name of the declared Delphi type; absent when the symbol file does not name it, e.g. for an anonymous type). ' +
+    'Interpret the hex per that type: first 4 bytes for Integer/Cardinal, all 8 bytes for Int64/Pointer/Double; for a record or a string the bytes are only the start of the value or a pointer to it - use evaluate for the value. Requires the .rsm Remote Debug Symbols sidecar next to the EXE - emitted by linker options -V -VR but absent from -release- binaries. The tool returns a clear error message when no debug info is available, when the current PC is not inside a covered procedure (e.g. inside an RTL routine), or when the procedure has no recorded locals. Prefer this over get_stack_slots whenever possible: it gives source-level names and skips heuristic guessing. Only callable when state is "paused".');
   ToolLocals.AddPair('inputSchema', TJSONObject.Create.AddPair('type', 'object').AddPair('properties', TJSONObject.Create));
   ToolsArr.Add(ToolLocals);
 
@@ -2500,6 +2501,9 @@ begin
       LocObj.AddPair('name', Loc.Name);
       LocObj.AddPair('bp_offset', TJSONNumber.Create(Loc.BpOffset));
       LocObj.AddPair('hex', Hex);
+      // The declared type, where the routine's unit names it.
+      if Loc.TypeName <> '' then
+        LocObj.AddPair('type', Loc.TypeName);
       LocalsArr.Add(LocObj);
     end;
     ResultObj.AddPair('locals', LocalsArr);
