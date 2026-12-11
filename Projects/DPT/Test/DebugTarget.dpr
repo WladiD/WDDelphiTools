@@ -3,7 +3,7 @@ program DebugTarget;
 {$O-}
 {$D+}
 {$STACKFRAMES ON}
-uses System.SysUtils, System.Classes, Winapi.Windows, DebugTarget.EnumAlpha, DebugTarget.EnumBeta, DebugTarget.EnumGamma, DebugTarget.RecTypes, DebugTarget.IfaceProbe, DebugTarget.ComplexRec, DebugTarget.SharedHdr, DebugTarget.Issue21, DebugTarget.SubRecords;
+uses System.SysUtils, System.Classes, Winapi.Windows, DebugTarget.EnumAlpha, DebugTarget.EnumBeta, DebugTarget.EnumGamma, DebugTarget.RecTypes, DebugTarget.IfaceProbe, DebugTarget.ComplexRec, DebugTarget.SharedHdr, DebugTarget.Issue21, DebugTarget.SubRecords, DebugTarget.UnitEnums;
 var
   GGlobalInt: Integer = Integer($87654321);
   GGlobalString: string = 'Hello Global';
@@ -1340,6 +1340,10 @@ begin
     // numbers (separate unit, marker-based breakpoint lines -- see
     // DebugTarget.SubRecords.pas).
     SubRecordsProbe;
+    // Variables of enumerated types in a small unit, own and imported
+    // (separate units, marker-based breakpoint lines -- see
+    // DebugTarget.UnitEnums.pas).
+    UnitEnumsProbe;
   finally
     GGlobalOuter.FOuterInner.Free;
     GGlobalOuter.Free;

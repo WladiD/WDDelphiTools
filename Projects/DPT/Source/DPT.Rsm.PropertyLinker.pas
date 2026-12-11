@@ -56,6 +56,7 @@ type
     FRsmTypeIdToClassIdx : IKeyValue<UInt32, Integer>;
     FBuf                 : PByte;
     FSz                  : NativeInt;
+    FUnitStarts          : TArray<NativeUInt>;
     function ByteAt(AOffset: NativeInt): Byte; inline;
     /// True when the 4 bytes at AOffset equal AB0..AB3 in stream order
     /// (one 32-bit load; the call spells out the anchor — see
@@ -69,6 +70,14 @@ type
       AClassByName         : IKeyValue<String, Integer>;
       ARsmTypeIdToClassIdx : IKeyValue<UInt32, Integer>);
     procedure Run(ABuf: PByte; ASz: NativeInt);
+    /// The stream offsets at which the units of the file begin, ascending
+    /// (the $70 source-file introducers). The ids that tie a property to
+    /// its field or getter are symbol numbers of one unit; Run forgets the
+    /// fields and methods it has seen whenever it passes one of these
+    /// offsets, so that a property never resolves to a symbol of another
+    /// unit that happens to have the same number. Empty: nothing is
+    /// forgotten (the file is treated as one unit).
+    property UnitStarts: TArray<NativeUInt> read FUnitStarts write FUnitStarts;
   end;
 
 implementation
@@ -148,6 +157,8 @@ var
   AliasId        : UInt32;
   ParentTypeId   : UInt32;
   LastClsIdx     : Integer;
+  NextUnit       : Integer;
+  NextUnitStart  : NativeInt;
   Cls            : TRsmClassInfo;
   Prop           : TRsmClassProperty;
 
@@ -200,9 +211,30 @@ begin
   MethodIdToName := Collections.NewPlainKeyValue<UInt32, String>;
   TypeIdToName   := Collections.NewPlainKeyValue<UInt32, String>;
   LastClsIdx     := -1;
+  NextUnit       := 0;
+  // The walk visits every byte of the stream, so the unit boundary is
+  // kept in a local: one compare per byte instead of an array access.
+  if Length(FUnitStarts) > 0 then
+    NextUnitStart := NativeInt(FUnitStarts[0])
+  else
+    NextUnitStart := High(NativeInt);
   P              := 1;
   while P + 24 < FSz do
   begin
+    // A new unit: its symbol numbers start over, so the fields and
+    // methods seen so far no longer mean anything.
+    if P >= NextUnitStart then
+    begin
+      AliasIdToField.Clear;
+      MethodIdToName.Clear;
+      repeat
+        Inc(NextUnit);
+      until (NextUnit >= Length(FUnitStarts)) or (NativeUInt(P) < FUnitStarts[NextUnit]);
+      if NextUnit < Length(FUnitStarts) then
+        NextUnitStart := NativeInt(FUnitStarts[NextUnit])
+      else
+        NextUnitStart := High(NativeInt);
+    end;
     var B: Byte := ByteAt(P);
     // ---- $2A type-registry record --------------------------
     // Build local (TypeId -> Name) so we can synthesize record

@@ -68,6 +68,7 @@ begin
   Assert.AreEqual<Byte>($2A, TRsmTag.TYPE_REGISTRY_TAG,'TYPE_REGISTRY_TAG');
   Assert.AreEqual<Byte>($0E, TRsmTag.RECORD_SENTINEL,  'RECORD_SENTINEL');
   Assert.AreEqual<Byte>($63, TRsmTag.SCOPE_END,        'SCOPE_END');
+  Assert.AreEqual<Byte>($43, TRsmTag.ENUM_TYPE_DEF_TAG,'ENUM_TYPE_DEF_TAG');
   Assert.AreEqual<Byte>($64, TRsmTag.UNIT_USE_INTRO,   'UNIT_USE_INTRO');
   Assert.AreEqual<Byte>($65, TRsmTag.USED_UNIT_LIST,   'USED_UNIT_LIST');
   Assert.AreEqual<Byte>($66, TRsmTag.UNIT_USE_TYPE,    'UNIT_USE_TYPE');

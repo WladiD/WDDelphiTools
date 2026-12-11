@@ -36,6 +36,8 @@ type
     function GetPrimitiveTypeFormatters: IKeyValue<UInt16, String>; inline;
     function GetLastEnumTypeId: UInt32; inline;
     procedure SetLastEnumTypeId(AValue: UInt32); inline;
+    function GetLastEnumSourceFileIdx: Integer; inline;
+    procedure SetLastEnumSourceFileIdx(AValue: Integer); inline;
     function ReadProcessMemory(AAddress: Pointer; ASize: NativeUInt): TBytes; inline;
     function ReadTargetPointer(AAddress: Pointer): UIntPtr; inline;
     function ReadClassNameFromVMT(AVMTPtr: UIntPtr; out AClassName: String): Boolean; inline;
@@ -73,7 +75,8 @@ type
       out AFormatted: String): Boolean;
     function AutoDetectFormatterName(const AName: String; AIsLocal: Boolean;
       AMatchedLocalTypeIdx: UInt32; AMatchedLocalOrigin: TRsmTypeIndexOrigin;
-      const AMatchedLocalTypeName: String; const AMember: TRsmClassMember): String;
+      const AMatchedLocalTypeName: String; AMatchedLocalSourceFileIdx: Integer;
+      const AMember: TRsmClassMember): String;
     function FormatterForImportedType(const ATypeName: String;
       out AWidth: Integer; out ASigned: Boolean): String;
     // --- TD32-preferred dotted walk (§6.45 follow-up) -----------------
@@ -105,6 +108,7 @@ type
     property Formatters: IKeyValue<String, TEvaluateFormatter> read GetFormatters;
     property PrimitiveTypeFormatters: IKeyValue<UInt16, String> read GetPrimitiveTypeFormatters;
     property LastEnumTypeId: UInt32 read GetLastEnumTypeId write SetLastEnumTypeId;
+    property LastEnumSourceFileIdx: Integer read GetLastEnumSourceFileIdx write SetLastEnumSourceFileIdx;
   public
     constructor Create(const AHost: IEvalProcessAccess);
     /// The whole evaluate operation (formerly TDebugger.EvaluateVariable):
@@ -176,6 +180,16 @@ end;
 procedure TVariableEvaluator.SetLastEnumTypeId(AValue: UInt32);
 begin 
   FHost.LastEnumTypeId := AValue; 
+end;
+
+function TVariableEvaluator.GetLastEnumSourceFileIdx: Integer;
+begin
+  Result := FHost.LastEnumSourceFileIdx;
+end;
+
+procedure TVariableEvaluator.SetLastEnumSourceFileIdx(AValue: Integer);
+begin
+  FHost.LastEnumSourceFileIdx := AValue;
 end;
 
 function TVariableEvaluator.ReadProcessMemory(AAddress: Pointer; ASize: NativeUInt): TBytes;
@@ -660,6 +674,7 @@ var
   /// type's name when it is an import (TLocalVar.TypeOrigin / TypeName).
   MatchedLocalTypeOrigin: TRsmTypeIndexOrigin;
   MatchedLocalTypeName  : String;
+  MatchedLocalSourceFileIdx: Integer;
   RawBytes       : TBytes;
   ObjPtr         : UIntPtr;
   ClsName        : String;
@@ -693,6 +708,7 @@ begin
   FieldKnownSize := 0;
   DottedTerminalIsRecordField := False;
   LastEnumTypeId := 0;
+  LastEnumSourceFileIdx := -1;
   Phase('begin');
 
   if LastThreadHit = 0 then Exit;
@@ -703,6 +719,7 @@ begin
   MatchedLocalTypeIdx := 0;
   MatchedLocalTypeOrigin := tioUnknown;
   MatchedLocalTypeName := '';
+  MatchedLocalSourceFileIdx := -1;
   // Stack-allocated record fields aren't zero-initialised in Delphi
   // (especially on Win64) -- a leftover PrimitiveTypeId / TypeIdx
   // from a prior call would trip the auto-detection's Path 1 / 2
@@ -729,6 +746,8 @@ begin
       MatchedLocalTypeIdx := Locals[I].TypeIdx;
       MatchedLocalTypeOrigin := Locals[I].TypeOrigin;
       MatchedLocalTypeName := Locals[I].TypeName;
+      if MatchedLocalTypeOrigin <> tioUnknown then
+        MatchedLocalSourceFileIdx := Locals[I].TypeSourceFileIdx;
       Break;
     end;
   end;
@@ -1538,7 +1557,7 @@ begin
     end;
     if AType = '' then
       AType := AutoDetectFormatterName(AName, IsLocal, MatchedLocalTypeIdx,
-        MatchedLocalTypeOrigin, MatchedLocalTypeName, Member);
+        MatchedLocalTypeOrigin, MatchedLocalTypeName, MatchedLocalSourceFileIdx, Member);
     // A whole-name local or unit-level variable whose type is known by
     // its imported name: the name also says how wide the value is,
     // whichever source picked the formatter above. The 8 bytes read from
@@ -1588,7 +1607,10 @@ begin
   // same width-probe FormatEnum uses); otherwise it is a collision
   // artefact, so drop it and let the record-terminal / hint fallbacks
   // below run instead of emitting a confidently-wrong "enum: <unknown>".
+  // An enum the unit's own enumeration definition confirmed
+  // (LastEnumSourceFileIdx >= 0) is not suspect and is left alone.
   if SameText(AType, 'enum') and IsLocal and (MatchedLocalTypeIdx <> 0) and
+     (LastEnumSourceFileIdx < 0) and
      (MatchedLocalTypeIdx < $100) and Assigned(LocalsReader) and
      (LocalsReader.FindClassIdxByRsmTypeId(MatchedLocalTypeIdx) < 0) then
   begin
@@ -1609,6 +1631,7 @@ begin
     begin
       AType := '';
       LastEnumTypeId := 0;
+      LastEnumSourceFileIdx := -1;
     end;
   end;
 
@@ -2181,7 +2204,8 @@ end;
 /// </summary>
 function TVariableEvaluator.AutoDetectFormatterName(const AName: String; AIsLocal: Boolean;
   AMatchedLocalTypeIdx: UInt32; AMatchedLocalOrigin: TRsmTypeIndexOrigin;
-  const AMatchedLocalTypeName: String; const AMember: TRsmClassMember): String;
+  const AMatchedLocalTypeName: String; AMatchedLocalSourceFileIdx: Integer;
+  const AMember: TRsmClassMember): String;
 
   function ClassLookup(ATypeIdx: UInt32; AUseRegistry: Boolean): String;
   // Returns 'object' when ATypeIdx resolves to a class in FClasses,
@@ -2213,11 +2237,38 @@ function TVariableEvaluator.AutoDetectFormatterName(const AName: String; AIsLoca
     if LocalsReader.IsEnumTypeId(ATypeId) then
     begin
       LastEnumTypeId := ATypeId;
+      LastEnumSourceFileIdx := -1;
       Result := 'enum';
     end;
   end;
 
+  function UnitEnumLookup(ASourceFileIdx: Integer; ATypeIdx: UInt32; out ADecided: Boolean): String;
+  // Returns 'enum' when the type index ATypeIdx of the unit
+  // ASourceFileIdx is an enumerated type by that unit's own tables
+  // (TRsmReader.ClassifyEnumTypeIndex), and stashes unit and index for
+  // the 'enum' formatter. ADecided tells whether those tables could
+  // answer at all: when they say the type is no enum, the file-wide
+  // lookup (EnumLookup) must not be asked -- it would take the index
+  // for an id of the whole file and answer for some other type.
+  begin
+    Result := '';
+    ADecided := False;
+    if (ASourceFileIdx < 0) or (ATypeIdx = 0) or (not Assigned(LocalsReader)) then Exit;
+    case LocalsReader.ClassifyEnumTypeIndex(ASourceFileIdx, ATypeIdx) of
+      eaEnum:
+      begin
+        LastEnumTypeId := ATypeIdx;
+        LastEnumSourceFileIdx := ASourceFileIdx;
+        Result := 'enum';
+        ADecided := True;
+      end;
+      eaNotEnum:
+        ADecided := True;
+    end;
+  end;
+
 var
+  Decided     : Boolean;
   DummySigned : Boolean;
   DummyWidth  : Integer;
   GlobOrigin  : TRsmTypeIndexOrigin;
@@ -2225,13 +2276,25 @@ var
   GlobTypeName: String;
 begin
   Result := '';
-  // Path 1: terminal primitive field captured during the field-scan.
+  // Path 1: terminal field. The type index its field record carries, in
+  // the numbering of the unit the record stands in, decides first: when
+  // that unit's tables know the type as an enum, it is one.
+  Decided := False;
+  if AMember.UnitTypeIdx <> 0 then
+  begin
+    Result := UnitEnumLookup(AMember.SourceFileIdx, AMember.UnitTypeIdx, Decided);
+    if Result <> '' then Exit;
+  end;
+  // Then the primitive type id captured during the field-scan.
   if AMember.PrimitiveTypeId <> 0 then
   begin
     if PrimitiveTypeFormatters.TryGetValue(AMember.PrimitiveTypeId, Result) then
       Exit;
-    Result := EnumLookup(AMember.PrimitiveTypeId);
-    if Result <> '' then Exit;
+    if not Decided then
+    begin
+      Result := EnumLookup(AMember.PrimitiveTypeId);
+      if Result <> '' then Exit;
+    end;
   end;
   // Path 2: terminal class-typed field.
   Result := ClassLookup(AMember.TypeIdx, False);
@@ -2257,8 +2320,15 @@ begin
       if PrimitiveTypeFormatters.TryGetValue(UInt16(AMatchedLocalTypeIdx), Result) then
         Exit;
     end;
-    Result := EnumLookup(AMatchedLocalTypeIdx);
+    // Enum: by the tables of the routine's unit where they can answer,
+    // by the file-wide tables only where they cannot.
+    Result := UnitEnumLookup(AMatchedLocalSourceFileIdx, AMatchedLocalTypeIdx, Decided);
     if Result <> '' then Exit;
+    if not Decided then
+    begin
+      Result := EnumLookup(AMatchedLocalTypeIdx);
+      if Result <> '' then Exit;
+    end;
     Result := ClassLookup(AMatchedLocalTypeIdx, True);
     if Result <> '' then Exit;
   end;
@@ -2282,8 +2352,17 @@ begin
         if PrimitiveTypeFormatters.TryGetValue(UInt16(GlobTypeIdx), Result) then
           Exit;
       end;
-      Result := EnumLookup(GlobTypeIdx);
-      if Result <> '' then Exit;
+      Decided := False;
+      if GlobOrigin <> tioUnknown then
+      begin
+        Result := UnitEnumLookup(LocalsReader.FindGlobalSourceFileIdx(AName), GlobTypeIdx, Decided);
+        if Result <> '' then Exit;
+      end;
+      if not Decided then
+      begin
+        Result := EnumLookup(GlobTypeIdx);
+        if Result <> '' then Exit;
+      end;
       Result := ClassLookup(GlobTypeIdx, True);
     end;
   end;

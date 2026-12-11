@@ -120,9 +120,10 @@ type
     ///   (b) the `uses` relationship `Winapi.ImageHlp -> Winapi.Windows`
     ///   is attributable (a segment imported by Winapi.ImageHlp that
     ///   declares Winapi.Windows), with FK integrity;
-    ///   (c) leakage: the lone `System.pas` (System imports nothing, no
-    ///   `$64` follows) is NOT recorded as a SourceFile, and no segment
-    ///   is orphaned (SourceFileIdx >= 0);
+    ///   (c) `System.pas` -- the one unit whose introducer is followed by
+    ///   `$65` instead of `$64`, because it imports no type -- IS recorded,
+    ///   as the first SourceFile and with a complete, empty import list;
+    ///   and no segment is orphaned (SourceFileIdx >= 0);
     ///   (d) UnitsImporting is the exact inverse of UnitsDeclaringType --
     ///   `Boolean` has one declaring unit (System) but many importers.
     ///   Offset-free / name-based, so it holds on Win32 and Win64 alike.
@@ -540,8 +541,7 @@ begin
     Assert.IsTrue(R.UnitUseSegments.Count > 0,
       'No $64 segments decoded (' + Plat + ').');
 
-    // (a) SourceFiles deduped (stored once) + StripDirAndExt applied +
-    //     leakage guard: no lone 'System' introducer.
+    // (a) SourceFiles deduped (stored once) + StripDirAndExt applied.
     Seen := Collections.NewPlainKeyValue<String, Boolean>;
     ImageHlpIdx := -1;
     for I := 0 to R.SourceFiles.Count - 1 do
@@ -552,9 +552,6 @@ begin
         'SourceFiles must be deduped -- duplicate ' + SF.UnitName +
         ' (' + Plat + ').');
       Seen[LowerName] := True;
-      Assert.IsFalse(SameText(SF.UnitName, 'System'),
-        'The lone System.pas (no $64 follows) must NOT be recorded as a ' +
-        'SourceFile introducer (' + Plat + ').');
       // UnitName must have the .pas/.inc stripped; SourceFile retains it.
       Assert.IsFalse(SF.UnitName.ToLower.EndsWith('.pas'),
         'UnitName must not keep the .pas extension: ' + SF.UnitName);
@@ -569,6 +566,13 @@ begin
     Assert.IsTrue(ImageHlpIdx >= 0,
       'Winapi.ImageHlp $70 introducer must be decoded into SourceFiles (' +
       Plat + ').');
+
+    // (c) System: the first unit of the stream. It imports no type, so its
+    //     own types start at number 1.
+    SF := R.SourceFiles[0];
+    Assert.AreEqual('System', SF.UnitName, 'the first SourceFile (' + Plat + ')');
+    Assert.IsTrue(SF.TypeImportsComplete, 'System: import block not read to its end (' + Plat + ')');
+    Assert.AreEqual(0, Integer(Length(SF.TypeImportOffsets)), 'System: type imports (' + Plat + ')');
 
     // (b) the uses-relationship Winapi.ImageHlp -> Winapi.Windows must be
     //     attributable, with FK integrity; AND (c) no orphan segments.

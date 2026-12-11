@@ -163,9 +163,9 @@ acts as a kind discriminator:
 
 The parameter, local and unit-variable handlers of the scanner used to
 decide between a 1-byte and a 2-byte id by this byte; they read the id
-as the varint it is now (§4.2 "Sub-record grammar"). The gate is still
-in the `$25` constant record and in the pin tests and consumers that
-look for "the program's own types" by it (§6.62).
+as the varint it is now (§4.2 "Sub-record grammar"), and so does the
+`$25` constant handler (§4.6.1). Two consumers still test for `$1E`
+(§6.62).
 
 > **The width is the varint's, not a kind marker, and the number is a
 > per-unit type index.** A 2-byte id `Lo Hi` with an odd `Lo` is the
@@ -185,7 +185,8 @@ look for "the program's own types" by it (§6.62).
 > nothing but how many types the program imports: while the fixture unit
 > DebugTarget.SubRecords declared its 200 padding types in its
 > interface, the program imported them, `TInner` moved from `$2Exx` to
-> `71 31`, and every gate and pin test keyed on `$2E` failed (§6.62).
+> `71 31`, and every gate and pin test then keyed on `$2E` failed
+> (§6.62).
 
 The well-known compiler-built-in primitive ids — `Integer = $03FD`,
 `Word = $0415`, `Double = $041D`, etc. — are documented as a comment on
@@ -221,12 +222,13 @@ Tag constants live in [`TRsmTag`](DPT.Rsm.Model.pas).
 | `$20`  | `LOCAL_TAG`         | Local of a routine (inside a proc scope) **or** uninitialised unit-level variable — told apart by the record's location, §4.4 |
 | `$21`  | `REGVAR_TAG`        | Value parameter, wherever it is passed (register, home slot, stack); the constant's name is historical — §4.2 |
 | `$22`  | `PARAM_TAG`         | `var` / `out` / open-array parameter — same body, same handler as `$21` (§4.2)                           |
-| `$25`  | `ENUM_CONST_TAG`    | One enum element (`(typeId, ordinal, name)`) or any other true constant (§4.6.1); 4 body variants         |
+| `$25`  | `ENUM_CONST_TAG`    | One true constant of a unit; an enum element is an ordinal constant whose type is an enumeration. Forms `$0A` and `$8A` (with link token) — §4.6 |
 | `$27`  | `GLOBAL_PRIM_TAG`   | Initialised unit-level variable or typed constant, of any type — same body as `$20` (§4.5)              |
 | `$28`  | `PROC_TAG`          | Procedure / method: definition (address, code size, signature) or reference; validated by its payload header |
-| `$2A`  | `TYPE_REGISTRY_TAG` | Type-registry entry — joins a type name to its 2-byte primary id                                        |
+| `$2A`  | `TYPE_REGISTRY_TAG` | Type-registry entry — a type's name, link token and number in its unit (per-unit table, §4.20); the file-wide readers still take a 2-byte "primary id" from it (§4.8, §6.63) |
 | `$2C`  | (Format-A field)    | Named field record carrying the field's type and parent record id                                       |
 | `$31`  | `PROPERTY_TAG`      | Property declaration (read-source target); sits in the same Format-A block as the class's $2C records  |
+| `$43`  | `ENUM_TYPE_DEF_TAG` | Enumeration definition among a unit's type definitions: value range, storage size, scoped flag. No name of its own; collected as a candidate and confirmed by the unit's constants — §4.20 |
 | `$63`  | `SCOPE_END`         | Closes the current proc scope (only effective after at least one local-shaped record has been seen)     |
 | `$64`  | `UNIT_USE_INTRO`    | Opens a cross-unit symbol-import segment (`$64 NL UnitName $00 $00 $00`); see §4.17                     |
 | `$65`  | `USED_UNIT_LIST`    | Opens a used-unit list. Follows the program/package main file's `$70` `.dpr`/`.dpk` introducer in place of `$64`; accepting it anchors the program module's procs to the program unit — see §4.18 |
@@ -234,7 +236,7 @@ Tag constants live in [`TRsmTag`](DPT.Rsm.Model.pas).
 | `$67`  | `UNIT_USE_SYMBOL`   | Imported symbol reference inside a `$64` segment (`$67 NL SymbolName <token: u32 LE>` — the §4.6.2 linker-token family; see §4.17)         |
 | `$70`  | `UNIT_USE_FILE`     | Source-file record (`$70 NL FileName <token: u32 LE>`); the **introducer** of a unit's uses block (`$64` for an imported `.pas`/`.inc`, `$65` for the program's full-path `.dpr`/`.dpk`), decoded into the `SourceFiles` table and used as the proc → declaring-unit anchor — see §4.17 / §4.18 |
 
-`$28 PROC_TAG`, `$25`, `$03`, `$2A`, `$2C`, `$31` and the `$64`
+`$28 PROC_TAG`, `$25`, `$03`, `$2A`, `$2C`, `$31`, `$43` and the `$64`
 unit-use family are valid both inside and outside a proc scope —
 the structural anchors on each handler are tight enough that the
 scope state isn't needed to disambiguate. `$21` and `$22` are only read
@@ -428,8 +430,8 @@ observation, not a decoded contract (§6.50).
 
 **The "`$04` marker" of §6.22, re-read.** §6.22 described the same bytes
 as a variable-length marker `$04 <middle> <platform-anchor> $2E
-<owner-ref>`. The table it was built on, pinned by
-`Test.DPT.Rsm.Scanner.TestProcMarkerOwnerRefDecodes32`:
+<owner-ref>`. The table it was built on (bytes of the build in which
+the program's own types had the numbers 2944 .. 3007):
 
 | Proc | bytes from `$04` onward | owner-ref |
 |---|---|---|
@@ -450,8 +452,16 @@ form" simply because `TPropHost.GetCalcInt` is a function: its
 attributes are `$9C` and its result type is the 1-byte `02` (Integer).
 On Win64 the same block reads `<3-byte address> <size> 04 <attributes>
 3D 2E <owner>`, where `04` is the lead byte. The owner values (`21 2E` =
-`TDerived`, …) are unchanged; they are the class's type index as the
-`$2A` registry gives it (`Reader.FindTypeIdByName`).
+`TDerived`, …) are the class's type number in the table of the routine's
+unit (§4.20).
+
+`Test.DPT.Rsm.Scanner.TestProcMarkerOwnerRefDecodes32/64` pins the block
+in these terms: it reads header, address, code size, lead byte,
+attributes and result type by their grammar and compares the owner
+varint with the number of the class's `$2A` entry in the program's
+table — for a plain procedure (owner 0), two methods, a constructor and
+a function. No byte value is asserted, so the pin holds whatever the
+program imports (it searched for the byte `$2E` before; §6.62).
 
 Two cautions follow. The byte patterns `… 11 2E <owner>` / `… 3D 2E
 <owner>` are properties of **DebugTarget.dpr's own index range**, not of
@@ -1367,19 +1377,48 @@ against `DebugTarget.map` ground truth (`GGlobalInt` 1-byte type number,
 decoded value is published via `FGlobalVa[lower(name)]` on the scanner
 and surfaced through `TRsmReader.TryGetGlobalVa`.
 
-### 4.6 `$25` ENUM_CONST_TAG — single enum element
+### 4.6 `$25` ENUM_CONST_TAG — true constant (an enum element is one)
 
-Four body shapes, discriminated by content. The first is not specific
-to enums at all:
+One grammar covers every `$25` record. §4.6.1 describes it; §4.6.2 to
+§4.6.4 are the three byte patterns the file-wide enum tables were built
+on — special cases of the `$8A` form, kept because those tables are
+still fed from them.
 
-#### 4.6.1 `$0A` form — a true constant declared in this unit
+#### 4.6.1 The record — a true constant declared in this unit
 
 ```
-$25  <NL>  <Name>  $0A $00 $00  <type: varint>  <kind: u8>  <value>
+$25  <NL>  <Name>  <form: $0A | $8A>  <flags>  $00  [<token: 4 bytes> when $8A]
+     <type: varint>  <kind: u8>  <value>  [<item list>]
 
-kind $00            :  $00  <value: varint>                 ordinal
+kind $00            :  $00  <value: signed varint>          ordinal
 kind $06, $08, $0A  :  <size: varint>  <size bytes>          blob
 ```
+
+* **form** `$8A` is a constant of the interface section. It carries the
+  link token under which other units import it (their `$67` entries,
+  §4.17). `$0A` is a constant other units cannot see: declared in an
+  implementation section, in the program file, or local to a routine. No
+  other form occurs (DebugTarget.rsm and both TFW files; unlike `$2A`
+  entries, Win64 adds no bit here).
+* **flags** is `$00` for a constant at unit level. A constant declared
+  inside a type — a class constant, the element of an enumeration nested
+  in a class — has `$02`, `$04`, `$20`, `$22` or `$30` (the reader accepts
+  the mask `$36`); it is the byte the field records have in the same
+  place (§4.9). Which bit says what is not decoded (visibility is the
+  candidate).
+* **type** is a type number of the unit the record stands in (§4.17
+  "Type index"). The element of an enumeration carries the enumeration's
+  number.
+* **name**: up to 254 bytes, and it may hold UTF-8 sequences — an
+  identifier with letters beyond ASCII is written as the compiler got it
+  (`ueuGrün` is `75 65 75 47 72 C3 BC 6E`).
+* **item list**: most records end here, the rest continue with a `$9C`
+  list up to `$FF`. A constant with flags ≠ 0 has the member trailer
+  `$9C $01 <symbol: varint> $07 $00 $00 $08 <owner type: varint> $FF`
+  (all 495 such constants of DebugTarget.rsm), which the handler skips.
+  The other lists (the `$13` item of some 8,700 Winapi constants, texts
+  of `deprecated` and of conditional directives) are left to the
+  single-byte fallback — §6.65.
 
 Every true constant of the unit — at unit level or **local to a
 routine** — is written this way, an enum element being just the case
@@ -1392,20 +1431,40 @@ routine** — is written this way, an enum element being just the case
 | `$08` | Int64, set                                  | size + raw bytes (`10` + 8 bytes for an Int64, `02 05` for a one-byte set)  |
 | `$0A` | string                                      | size + the 12-byte StrRec header (code page, element size, refcount −1, length) + UTF-16 text + terminator |
 
-`<type>` is the constant's type index, 1 or 2 bytes in the samples
-(`69 1C`, `6D 1C`, … for the integer subranges, the single byte `06`
-for a string).
+A fifth kind, `$02`, was seen once (`sLineBreak` in System, `… 02 1E E4
+04 01 00 FF FF FF FF 02 00`) and is not read — §6.65.
 
 [`TRsmScanner.HandleEnumConstantRecord`](DPT.Rsm.Scanner.pas) consumes
-the record **as a whole** and, for kind `$00`, records an enum element
-through `RecordProgramLocalConstant(typeId, ordinal, name)` when the
-type is a 2-byte id with hi byte `$2E` (the pre-existing gate, kept so
-that plain integer constants are not offered as enum element names;
-§6.62). The earlier description of this form — fixed 8-byte body
-`$0A $00 $00 <typeId-lo> $2E $00 $00 <2*ordinal>` — is that special
-case: a 2-byte type, kind `$00`, and a value small enough for one byte.
+the record **as a whole**. What it keeps of an ordinal constant:
 
-Anything the old rule did not match was left to the single-byte
+* **Per unit** (§4.20): when the type number lies behind the unit's
+  completely read import list — a type the unit declares itself — the
+  constant goes to `TRsmUnitTypes` under (unit, type number), whatever
+  its form, flags, value or name length. These are the elements of the
+  unit's enumerations, together with the ordinal constants of its other
+  types; which numbers are enumerations is decided by the `$43`
+  definitions.
+* **File-wide, form `$8A` only** — the tables of `TRsmEnumDecoder`
+  (§5.1), under the conditions they always had: no flags, a name of at
+  most 64 ASCII characters, a value of 0 or above, and a 1- or 2-byte
+  type number (§4.6.2 to §4.6.4).
+* **File-wide, the program's enumerations**: after the scan,
+  [`TRsmScanner.PublishProgramEnums`](DPT.Rsm.Scanner.pas) enters the
+  elements of every enumeration the program file declares through
+  `RecordProgramLocalConstant(rawId, ordinal, name)`, `rawId` being the
+  bytes of the number's varint read as one integer — the key those tables
+  have always used for the program's types.
+
+Until this was written, the third path was a rule inside the handler: a
+`$0A` constant was recorded "when the type is a 2-byte id with hi byte
+`$2E`", i.e. for the type numbers 2944 .. 3007. That is where the types
+of DebugTarget.dpr lie because it imports 2,958 types, and nowhere else
+(§2). The earlier description of the form — fixed 8-byte body `$0A $00
+$00 <typeId-lo> $2E $00 $00 <2*ordinal>` — is that special case: a
+2-byte type, kind `$00`, and a value small enough for one byte. Pinned
+by `Test.DPT.Rsm.UnitEnums` (§4.20).
+
+Anything the first rule did not match was left to the single-byte
 fallback, and its bytes were tag-dispatched one by one. That is the
 cause of issue #21's "locals after a constant are missing": in
 
@@ -1437,6 +1496,11 @@ $25  <NL>  <Name>
 $8A $00 $00  <linker-token: u32>  <typeId-lo>  <typeId-hi != $00>  $00 $00  <2*ordinal: u8>
 ```
 
+In the terms of §4.6.1: form `$8A`, no flags, a **2-byte type number**
+(`41 04` is number 272 of the unit), kind `$00` and a value that fits
+one byte. "Cross-unit RTL" is what the pattern was taken for; it is any
+exported constant of a type whose number in its unit is 128 or above.
+
 Anchor: `$8A $00 $00` opens the body, `typeId-hi` is non-zero (real
 cross-unit primary, e.g. `$04` for `TThreadPriority` → id `$0441`).
 
@@ -1466,6 +1530,11 @@ $8A $00 $00  <linker-token: u32>  <secId-lo>  $00 $00 $00  <2*ordinal: u8>
 (Same opaque linker token as §4.6.2; see that section for its
 observed `base + ord * 3` behaviour.)
 
+In the terms of §4.6.1: form `$8A`, no flags, a **1-byte type number**
+(below 128), kind `$00`, a 1-byte value. The "secondary id" is that
+number as its varint byte, and it "collides across sibling-unit enums"
+because every unit counts its types from 1.
+
 `typeId-hi == 0` AND `body[10]` LSB == 0. Ordinal = `body[10] >> 1`.
 
 The secondary id is `body[7]` (single byte); the `$00`s at +8, +9, +10
@@ -1485,7 +1554,9 @@ $8A $00 $00  <linker-token: u32>  <secId-lo>  $00 $00 $00  <ord-byte-lo>  <ord-b
 `typeId-hi == 0` AND `body[10]` LSB == 1.
 
 The ordinal uses Delphi's LSB-as-continuation form:
-`W = body[10] | (body[11] << 8); ordinal = (W - 1) >> 2`.
+`W = body[10] | (body[11] << 8); ordinal = (W - 1) >> 2` — the 2-byte
+case of the value varint of §4.6.1; the handler reads the varint in any
+width.
 
 Also reaches `RecordCrossUnitSameCompConstant`. Used for enums with
 explicit ordinal values like `(a = 1, b = 100)` or sparse `(a = 128, ...)`.
@@ -1589,13 +1660,15 @@ one).
 $2A  <NL: u8>  <Name>  <BodyFlag: u8>  $00 $00  <primary-lo>  <primary-hi>  <payload? (variable)>
 ```
 
-> **Read this section with §6.63.** The entry has the head of a variable
-> record (§4.2 "Sub-record grammar"): `BodyFlag` is the form field, a
-> form with bit `$80` carries a 4-byte link token in front of the type
-> number, and the type number and the "RTTI pointer" behind it are
-> varints. What follows describes what the reader does today — a fixed
-> 2-byte id directly behind `$00 $00` — which is the type number only for
-> the forms without `$80` and a 2-byte number.
+> **Read this section with §4.20 and §6.63.** The entry has the head of a
+> variable record (§4.2 "Sub-record grammar"): `BodyFlag` is the form
+> field, a form with bit `$80` carries a 4-byte link token in front of
+> the type number, and the type number and the "RTTI pointer" behind it
+> are varints. `HandleUnitTypeEntry` reads the head that way for the
+> per-unit type table (§4.20). What follows describes the **file-wide**
+> reader, `HandleTypeRegistryRecord` — a fixed 2-byte id directly behind
+> `$00 $00` — which is the type number only for the forms without `$80`
+> and a 2-byte number.
 
 `NL` ∈ `[2, 40]`. The `$00 $00` at +1, +2 after the name is the only
 hard anchor; the **`BodyFlag` byte at +0 is a body-shape selector**,
@@ -1855,6 +1928,36 @@ $07 $00 $00 $08  <parent-id-lo>  <parent-id-hi>
   window `[After+5, After+30]`.
 * The 2 bytes following the terminator are the **parent record id**
   (encoding-specific, see below).
+
+**The same record by its grammar.** Read with varints, the record is
+(both platforms, every field record of the fixture units looked at):
+
+```
+$2C  <NL>  <Name>  $00 <flags> $00  <type: varint>  <offset: varint>
+     $9C  ( $01 <symbol: varint>  |  $09 <symbol: varint> … )  $07 $00 $00 $08  <owner: varint>  $FF
+```
+
+`type` and `owner` are type numbers of the unit the record stands in
+(§4.17 "Type index"): the field's type and the class or record it
+belongs to. The "field id" above is the first two bytes of the type
+number, the "2 × offset" of the body shapes below is the offset varint,
+the "parent record id" is the owner number, and the optional `$FF`
+"prefix" is the byte that closes the previous record's `$9C` list.
+`flags` is the member byte also found on constants declared inside a
+type (§4.6.1).
+
+The linker's passes still work on the 2-byte readings described below.
+Next to them, [`TRsmFormatALinker.StampUnitTypeIndex`](DPT.Rsm.FormatALinker.pas)
+stores what the grammar gives: the raw bytes of the type number in
+`TRsmClassMember.UnitTypeIdx` and the record's unit in
+`SourceFileIdx`. The class is found through the **owner number**, not
+through the parent-id heuristics:
+[`TRsmReader.FieldRecordOwner`](DPT.Rsm.Reader.pas) takes the name of
+the `$2A` entry with that number in the record's unit and looks the
+class up by it (for a nested type also by the part behind the last
+dot). A member that already has an index keeps it. The enum lookup of
+§4.20 is the consumer; pinned by
+`Test.DPT.Rsm.UnitEnums.TestEnumFieldsResolve32/64`.
 
 #### Parent id encoding
 
@@ -2790,6 +2893,21 @@ to the getter's proc name `TPropHost.GetCalcInt`, which
 (with a leakage guard that field-backed `PlainProp` keeps an EMPTY
 `GetterName`).
 
+**The ids are symbol numbers of one unit.** A `$31` TargetId, the alias
+id of a `$2C` record and the id of a `$2E` record are numbers the unit
+counts for itself (the same numbers the `$9C $01 <symbol>` items of
+§4.9 carry); in the next unit they mean other fields and methods. The
+linker therefore keeps its `(alias id → field)` and `(method id →
+name)` maps for one unit at a time:
+[`TRsmPropertyLinker.UnitStarts`](DPT.Rsm.PropertyLinker.pas), which the
+reader fills with the offsets of the `$70` introducers, tells the walk
+where to drop them. While the maps were file-wide and first-wins, a
+property could take the getter of another unit that happened to have
+the same number: when the fixture gained two units, `CalcProp` resolved
+to `InternalClearByteString` instead of `GetCalcInt`, and with 200 more
+type imports to `InternalNotify`. `TestPropertyGetterNameRecovered32`
+caught both.
+
 > **Consumer note — the dotted walk resolves properties two ways.** When
 > a dotted segment (`Obj.Caption`) is neither an own field nor an inherited
 > field on the runtime class chain, the class-hop branch of
@@ -3046,19 +3164,20 @@ inverse of `UnitsDeclaringType`, resolving each matching segment to
 [Test.DPT.Rsm.Reader.TestSourceFileAttribution32/64](../Test/Test.DPT.Rsm.Reader.pas)
 (Win32 + Win64): SourceFiles deduped, `Winapi.ImageHlp.pas` →
 `Winapi.ImageHlp` with the uses-edge to `Winapi.Windows`
-attributable via the FK, no orphan segments, the lone `System.pas`
-not recorded, and `UnitsImporting('Boolean')` returning many
-importers vs. `UnitsDeclaringType('Boolean')`'s single declarer.
+attributable via the FK, no orphan segments, `System.pas` recorded as
+the first source file with no type imports, and
+`UnitsImporting('Boolean')` returning many importers vs.
+`UnitsDeclaringType('Boolean')`'s single declarer.
 
 **Introducer vs. inner `$70`**. Although the inner-entry grammar
 above lists `$70` as a within-segment source-file ref, in practice
 **every** `$70 <…pas>` record is a segment-block introducer: it is
 followed by `<token:4> $00 $64` and opens the next unit's import
 block. Measured: 30/31 such records in DebugTarget.rsm and 362/363
-in DPT.rsm are introducers (the lone exception in each is the very
-first `System.pas`, after which no `$64` follows because the System
-unit imports nothing); **zero** `$70 …pas` records occur as an
-inner entry of an open `$64` segment. `HandleUnitUseIntroRecord`
+in DPT.rsm are introducers of that shape (the lone exception in each
+is the very first `System.pas`: the System unit imports nothing, and
+its introducer is followed by `$65` — §4.18); **zero** `$70 …pas`
+records occur as an inner entry of an open `$64` segment. `HandleUnitUseIntroRecord`
 never mis-decodes a standalone `$70` because there is no open `$64`
 before it — the dispatcher walks the introducer's bytes singly.
 
@@ -3156,9 +3275,12 @@ are read on demand ([`TRsmScanner.TypeImportName`](DPT.Rsm.Scanner.pas)).
 [`TRsmReader.ResolveProcTypeIndex`](DPT.Rsm.Reader.pas) resolves a
 routine's `TRsmLocal.TypeIdx` through the routine's source file to
 `tioImported` + name, `tioUnitOwn` (index above a completely read import
-list) or `tioUnknown` (no unit — import thunks and the System unit,
-whose introducer is not recorded —, a block that could not be read that
-far, or bytes that are not a shortest-form varint).
+list; the name is the one of the unit's `$2A` entry with that number,
+§4.20) or `tioUnknown` (no unit — import thunks —, a block that could
+not be read that far, or bytes that are not a shortest-form varint).
+The System unit has a source-file record like every other unit (§4.18);
+its import list is empty, so every number in it is one of its own
+types.
 [`TRsmReader.ResolveGlobalTypeIndex`](DPT.Rsm.Reader.pas) does the same
 for a unit-level variable, through the unit its record stands in
 (`GlobalSourceFileIdx`, §4.4 "Unit-level variable"); both go through
@@ -3288,6 +3410,7 @@ trailing opener byte:
 |---|---|---|---|
 | an imported unit | `.pas` / `.inc` (basename) | `$00 $64` (`UNIT_USE_INTRO`) | §4.17 (already) |
 | the **program / package main file** | `.dpr` / `.dpk` (**full path**) | `$00 $65` (`USED_UNIT_LIST`) | §4.18 (new) |
+| the **System unit** | `System.pas` (basename) | `$00 $65` — it imports no unit, the list that follows is the one of the units it is used with | §4.20: source file 0, with a complete and empty type-import list |
 
 The program's own main file is the case the prior round missed: it is
 carried as a **full path** (e.g.
@@ -3300,11 +3423,13 @@ characters (`\` `:` ` `) that the global identifier validator forbids
 `DebugTarget.EnumGamma`. The fixes
 ([`HandleSourceFileIntroRecord`](DPT.Rsm.Scanner.pas)):
 
-* a **per-extension trailer gate** — `.pas`/`.inc` still require
-  `$64` (so the lone `System.pas`, which is followed by `$65` because
-  System imports nothing, stays UN-recorded exactly as §4.17 needs),
-  while `.dpr`/`.dpk` require `$65`. The widening is surgical: it
-  admits only the program/package main file, nothing else.
+* a **per-extension trailer gate** — `.dpr`/`.dpk` require `$65`;
+  `.pas`/`.inc` take `$64` or `$65`. The second was added for the
+  System unit, the only `.pas` introducer followed by `$65`: as long as
+  it was left out, the unit had no source-file record, its routines and
+  types belonged to no unit, and an import from System (`Boolean`, the
+  enumerations of System itself) could not be followed to its
+  declaration (§4.20).
 * a **local path-aware name reader** that accepts `\ / : space ( ) -`
   in addition to the identifier alphabet, kept local to this handler
   so the global `RsmIsPrintableAscii` charset (used by every other
@@ -3360,9 +3485,8 @@ Pinned by
 `DebugTarget.EnumGamma`; leakage guard: any `SourceFileIdx < 0` proc
 and out-of-range indices resolve to `''`). The former §6.28 negative
 pin `TestProcSourceFileCursorIsNotDeclaringUnit32` was replaced by
-this positive pin; the §4.17 `System.pas`-not-recorded invariant is
-still pinned by `TestSourceFileAttribution32/64` and is unaffected by
-the per-extension `$65` gate.
+this positive pin. `TestSourceFileAttribution32/64` pins that
+`System.pas` is the first source file and has no type imports.
 
 > **What is still NOT decoded (§6.29).** The per-statement
 > address → line table (the `.map`'s `Line numbers` arrays) is present
@@ -3374,7 +3498,7 @@ the per-extension `$65` gate.
 > address), not the per-statement RVAs — confirming the line table is
 > delta/RLE-encoded in a dedicated section. The file is a TDS-style
 > container with a fully-decoded 32-byte header (`+4` dir offset `$420`,
-> `+8` header size `$20`, `+C` version 1, `+10` link timestamp, `+18`
+> `+8` unit count, `+C` version 1, `+10` link timestamp, `+18`
 > 8-byte image base) → a typed source-search-path table at `$426` → a
 > large HEAD of per-module debug sections (each opened by a `$70
 > <SourceFile.pas>` introducer, holding `$67`/`$68` import-symbol refs,
@@ -3433,11 +3557,255 @@ inner `$70`/`$35`/`$2A`/`$28`/`$25` records directly and ignores the
 `61 4D` framing. Documented here because it is the structural context
 §6.29's line-table search runs inside.
 
+### 4.20 `$43` ENUM_TYPE_DEF_TAG — enumeration definition, and enums by unit
+
+Which type is an enumeration, how wide it is stored and what its
+elements are called is answered **per unit**, from three records that
+all carry the type's number in the unit they stand in (§4.17 "Type
+index"):
+
+| Record | Gives |
+|---|---|
+| `$2A` type-registry entry | number → name, and the link token an importing unit's `$66` entry carries |
+| `$25` ordinal constant (§4.6.1) | (number, value) → name of the element |
+| `$43` enumeration definition | number → lowest and highest value, storage size, scoped flag |
+
+#### The `$2A` head, as read for this
+
+```
+$2A  <NL>  <Name>  <form>  <flags>  $00  [<token: 4 bytes> when form has $80]  <type number: varint>  …
+```
+
+[`TRsmScanner.HandleUnitTypeEntry`](DPT.Rsm.Scanner.pas) reads exactly
+this much of every entry and stores it under (unit, number) in
+[`TRsmUnitTypes`](DPT.Rsm.UnitTypes.pas); `HandleTypeRegistryRecord`
+goes on reading the same record for the file-wide tables (§4.8). What
+the entries show:
+
+* **A plain alias is a second entry with the number of the type it
+  stands for.** `TUeAlias = TUeColor` (TUeColor imported as number 7):
+  `2A 08 'TUeAlias' 00 00 00 0E` — number 7, an *import* number. An
+  alias of a type of the same unit carries that type's own number. So
+  one number can have several names, and the number of an entry need
+  not lie behind the import list.
+* **A distinct type (`type T = type X`) has form `$18` and the number of
+  a `$6E` import entry named after its base** (§4.17): `TUeDistinct =
+  type TUeColor` is `18 00 00 10 …`, number 8. The import leads to the
+  same declaration as the base type, so the distinct type resolves like
+  it.
+* **A type declared inside a routine** has the member trailer in the
+  variant `$9C $11 <varint> $FF` behind the number.
+* **An entry inside another type** (`TUeHost.TMode`) appears twice: with
+  the qualified name and flags `$00`, and with the short name and flags
+  ≠ 0. A lookup by number prefers the entry without flags.
+* **Form bits.** `$80` = link token. `$20` goes with a location behind
+  the number (the type has run-time type information: `TUeColor A8 … 0A
+  C7 5E DD 04`, while `TUeLevel 88 … 0C 00`, an enumeration with explicit
+  values and therefore without RTTI, has `00` there). `$40` occurs **in
+  Win64 files only** — 49 entries of DebugTarget.rsm, 1,491 of TFW's;
+  in the fixture program four records with managed fields (`TMixedRec`,
+  `TWithHeader`, `TPrimitives`, `TPropRec` — but not every such record:
+  `TPair` has a string field and no `$40`), in TFW also enumerations
+  and classes. None of the bits changes the head. The low three bits
+  are never set in a real entry and serve as the filter against chance
+  hits. Meaning of `$40`, `$10`, `$08`: §6.63.
+
+  The `$40` bit is why this needed a Win64 pin: while the reader took it
+  for noise, 75 of 6,242 enumerated types of the Win64 TFW file had no
+  element names (`TRttiParserType E8 00 00 16 83 05 D6 7D 05` is one) —
+  an entry that is not recorded cannot be the target of an import. All
+  75 resolve since the bit is accepted. Pinned by
+  `Test.DPT.Rsm.UnitEnums.TestWin64FormBitKeepsEntryHead32/64`.
+
+#### From an import to the declaration
+
+A number up to the unit's import count is an import; the type's
+enumeration definition and constants stand in the unit that declares
+it. [`TRsmReader.FollowTypeNumber`](DPT.Rsm.Reader.pas) follows it:
+
+1. The import's segment header (`$64` / `$65`, §4.17) names the
+   declaring unit.
+2. In that unit, the `$2A` entry with the **same link token** as the
+   import's `$66` entry is the type. Its number is the answer when it
+   is one of that unit's own types.
+3. When the entry's number is itself an import of that unit (the alias
+   case above), or no entry has the token, the walk continues from
+   there — in the second case by the imported **name**: a `$66 'DWORD'`
+   entry carries the token of the type `DWORD` stands for, which the
+   unit that only re-exports the name does not have an entry for. At
+   most 8 hops.
+
+The **System unit** takes part like any other: its introducer is the
+only `.pas` one followed by `$65` instead of `$64`, and it is recorded
+as source file 0 with a complete, empty import list (§4.18).
+
+#### The definition record
+
+```
+$43  <rtti: varint>  <size: varint>  <symbol: varint>  <owner type: varint>
+     <first element symbol: varint>  <scoped: $00 | $02>  <base type: varint>
+     <lowest: signed varint>  <highest: signed varint>  <varint>
+```
+
+| Type | Bytes | Fields |
+|---|---|---|
+| `TUeColor = (ueRed, ueGreen, ueBlue)` | `43 39 01 02 5A 00 42 00 0A 00 04 FD 03` | rtti 78, 1 byte, symbol 45, no owner, first element 33, base 5, 0 .. 2 |
+| `TUeLevel = (uelLow = 3, uelMid = 40, uelHigh = 300)` | `43 00 04 5C 00 48 00 0C 06 B1 04 F1 03` | rtti 0, 2 bytes, base 6, 3 .. 300 |
+| `TUeSign = (uesMinus = -1, uesZero, uesPlus)` | `43 00 02 5E 00 4E 00 0E FE 02 AA` | rtti 0, 1 byte, base 7, −1 .. 1 |
+| `TUeHost.TMode` (nested in a class) | `43 41 01 02 60 12 54 00 10 00 04 FD 03` | owner 9 = `TUeHost`, base 8, 0 .. 2 |
+| `TUeScoped = (uescFirst, uescSecond)` under `{$SCOPEDENUMS ON}` | `43 25 01 02 86 00 72 02 22 00 02 FD 03` | scoped `$02`, base 17, 0 .. 1 |
+| `TUeSub = ueGreen..ueBlue` | `43 62 02 7C 00 00 00 0E 02 04 FD 03` | first element **0**, base 7 = the import of `TUeColor`, 1 .. 2 |
+
+* **size** is the storage size in bytes: 1, 2 or 4.
+* **rtti** is 0 for an enumeration without run-time type information
+  (explicit element values) and another number otherwise; what the
+  number is was not looked at.
+* **owner type** is the number of the type the enumeration is nested
+  in, 0 for none.
+* **scoped** is `$02` for a type declared under `{$SCOPEDENUMS ON}`
+  (`TUeScoped`; 38 enumerations of the RTL units in DebugTarget.rsm,
+  `TUnicodeCategory` and `TStringSplitOptions` among them) and `$00`
+  otherwise.
+* **base type** is the number of the enumeration the values belong to.
+  For an enumeration that is its own number, and *first element symbol*
+  is set.
+* The same record with **first element symbol 0** defines a
+  **subrange** of the enumeration *base type*. The subrange's own
+  number is not in the record. The reader skips these — §6.64.
+* The trailing varint is 255 for every enumeration starting at 0 in the
+  samples, 252 for `TUeLevel` and 85 for `TUeSign`; not decoded.
+
+The record has no name. It stands among the unit's **type definitions**,
+a run of records near the end of the unit's block (behind a `$6B`
+byte), one per type the unit declares and in the order of the type
+numbers; the other definition tags seen there (`$44` for integer
+subranges, `$4D` for records, `$47` for classes, `$40`, `$45`, `$46`,
+`$54`) are not decoded — §6.66. The Boolean types, which a `$03` record
+lists like an enumeration (`False`, `True`), have **no** `$43`: to the
+compiler they are no enumerations.
+
+Because nothing but the field layout marks the record and the tag byte
+is the letter `C`, [`TRsmScanner.HandleEnumTypeDefRecord`](DPT.Rsm.Scanner.pas)
+only collects **candidates**: the layout must parse, the base type must
+be one of the unit's own types (which requires the import list to have
+been read to its end), the size must hold the value range, and the
+first element symbol must be set. [`TRsmUnitTypes.Seal`](DPT.Rsm.UnitTypes.pas)
+keeps a candidate when the unit has a constant of that type with the
+lowest value and one with the highest — the first and the last element.
+A script that applies the same rules counted 176 definitions in
+DebugTarget.rsm and 5,408 in the Win32 TFW file. The record is not
+consumed.
+
+#### What the reader offers
+
+All take a unit (an index into `SourceFiles`) and a type index in that
+unit's numbering, as the records carry it:
+
+* [`TRsmReader.ResolveTypeDefinition`](DPT.Rsm.Reader.pas) — declaring
+  unit, number there, and name.
+* [`TRsmReader.ClassifyEnumTypeIndex`](DPT.Rsm.Reader.pas) — `eaEnum`,
+  `eaNotEnum`, or `eaUnknown` when the declaration cannot be located.
+  Only for `eaUnknown` may a caller fall back to the file-wide tables.
+* [`TRsmReader.TryGetEnumTypeDef`](DPT.Rsm.Reader.pas) — size and value
+  range.
+* [`TRsmReader.TryGetEnumElementName`](DPT.Rsm.Reader.pas) — the
+  constant of the declaring unit with that type and value; of several
+  the one declared first, which is the element (`const X = ueRed` comes
+  later). A name of any length, with its non-ASCII letters.
+* [`TRsmReader.ResolveUnitTypeIndex`](DPT.Rsm.Reader.pas) names a
+  unit-own type from its `$2A` entry now (it returned `tioUnitOwn`
+  without a name before).
+
+Where the units and numbers come from: a parameter or local through
+its routine (`TRsmProc.SourceFileIdx`, `TRsmLocal.TypeIdx`), a
+unit-level variable through `FindGlobalSourceFileIdx`, a **field**
+through `TRsmClassMember.SourceFileIdx` / `UnitTypeIdx`, which the
+Format-A linker stamps from the field record (§4.9).
+
+> **Consumer note.** [DPT.Debugger.Evaluate.pas `AutoDetectFormatterName`](DPT.Debugger.Evaluate.pas)
+> asks the unit's tables first for a field, a whole-name local and a
+> unit-level variable (`UnitEnumLookup`). `eaEnum` selects the `enum`
+> formatter; `eaNotEnum` also **decides** — the file-wide `EnumLookup`
+> is then not asked, because it would take the index for an id of the
+> whole file and answer for some other type (the collision the §6.47
+> guard was written against; that guard now only runs for an answer
+> from the file-wide tables). [`TDebugger.FormatEnum`](DPT.Debugger.pas)
+> reads exactly the definition's size, sign-extends when the lowest
+> value is negative, and prints `Name (ordinal)`, or `<unknown>
+> (ordinal)` for a value without a constant. Without a unit it probes
+> the widths against the file-wide tables as before.
+
+#### The file-wide tables that remain
+
+`TRsmEnumDecoder`, `IsEnumTypeId`, `TryGetEnumConstantName`, the
+scope-local and field-alias bridges (§4.15, §5.1, §5.3) still key a
+type by the raw bytes of a number, as if it were one id for the file.
+They are the fallback for `eaUnknown` and the source of
+`TRsmReader.EnumDefs`. Two things changed for them:
+
+* The enumerations of the **program file** are entered after the scan
+  by [`TRsmScanner.PublishProgramEnums`](DPT.Rsm.Scanner.pas), from the
+  program's `$43` definitions. Before, the constant handler entered a
+  `$0A` constant whose 2-byte type number had the second byte `$2E`
+  (§4.6.1) — a rule that held the element names of DebugTarget.dpr and
+  of no program with another import count.
+* Which constants of form `$8A` reach them is unchanged (§4.6.2 to
+  §4.6.4).
+
+#### Pins
+
+[Test.DPT.Rsm.UnitEnums](../Test/Test.DPT.Rsm.UnitEnums.pas), on the
+fixture units DebugTarget.UnitEnums and DebugTarget.UnitEnums.Types
+(the units are small, so every type number has one byte and none lies
+near 2944):
+
+* `TestOwnEnumVariablesResolve32/64`, `TestImportedEnumVariablesResolve32/64`
+  — locals of enumerations the unit declares (also one declared inside
+  the routine) and of imported ones; two units' `TStatus` under their
+  own elements; values up to 300 and a negative one.
+* `TestNonEnumsAreNotEnums32/64` — leakage guard: an `Integer`
+  parameter, a local of the unit's own record type and object references
+  answer `eaNotEnum` and get no element name, although the unit has a
+  plain constant (`UeLimit = 2`) whose value is an element's ordinal.
+* `TestTypeNamesAndDefinitions32/64`, `TestUnitVariablesResolve32/64`,
+  `TestEnumFieldsResolve32/64` — names and declaring units; unit-level
+  variables; fields, including one of an enumeration nested in the
+  class.
+* `TestDerivedEnumTypes32/64` — alias, alias of an own type, distinct
+  type; the subrange answers `eaNotEnum` (§6.64).
+* `TestElementNamesUnshortened32/64` — a 71-character element name and
+  `ueuGrün`.
+* `TestScopedEnumFlag32/64` — the scoped flag, set for `TUeScoped` and
+  clear for two other enumerations.
+* `TestEnumDefinitionRecordsAgree32/64` — every `$03` definition of the
+  file is compared with what the per-unit path gives for the variables
+  of that type.
+* `TestEnumVariablesLive32/64`, `TestDerivedEnumVariablesLive32/64` —
+  `evaluate` and `get_locals` in a running fixture.
+* `TestWin64FormBitKeepsEntryHead32/64` — see above.
+
+On the large corpus
+`Test.DPT.Rsm.Taifun.TRsmTfwTests.TestTfwEnumVariablesResolveByUnit`
+runs the same comparison: in the Win32 file 15,482 parameters and
+locals of 6,297 (unit, type index) pairs, in the Win64 file 15,467 of
+6,287, all with the elements of their `$03` record. Left out are 128
+pairs whose type shares its name with another type (the `$03` record
+cannot be assigned), and the Boolean types (3,261 / 3,198 pairs).
+Before the change the comparison found the elements of 40 pairs in the
+Win32 file.
+
 ---
 
 ## 5. Cross-record state machines
 
 ### 5.1 Enum constant flow (`$25` → `$2A` flush)
+
+> This section is about the **file-wide** tables. A lookup that knows
+> the unit of its type index does not go through them (§4.20); they
+> remain the answer for the readers without a unit and the source of
+> `EnumDefs`. The "program-local" row below is no longer written by the
+> constant handler: `PublishProgramEnums` enters the program's
+> enumerations after the scan (§4.6.1).
 
 Three pipelines, depending on the `$25` form:
 
@@ -3916,11 +4284,11 @@ leakage/non-vacuity: a cross-unit homonym still survives).
 > appears not to emit the table at all; lines live only in the `.map`), with
 > its residual closure items explicitly parked as cost/payoff-unfavourable.
 > (That status line predates the later entries: §6.25, §6.49 – §6.54 and
-> §6.56 – §6.63 are open as well. §6.48 — the width heuristics of the
+> §6.56 – §6.67 are open as well. §6.48 — the width heuristics of the
 > classic parameter / local forms — and §6.55 — register forms — are
 > closed and removed; their content is in §4.2, §4.4 and §4.5.) The
-> highest §6 number ever used is **§6.63**; the next
-> gap discovered MUST be numbered **§6.64**. Numbers are never reused or recycled — commit
+> highest §6 number ever used is **§6.67**; the next
+> gap discovered MUST be numbered **§6.68**. Numbers are never reused or recycled — commit
 > messages, code comments, and pin docstrings reference closed §6.N entries
 > by their original number long after the §6 entry itself is gone, and
 > renumbering would silently invalidate those references.
@@ -3941,7 +4309,9 @@ The 32-byte header is fixed-field:
 ```
 +0  (4) magic 'CSH7'
 +4  (4) directory offset   = $420
-+8  (4) header size        = $20
++8  (4) unit count         -- the number of $70 source-file introducers,
+        System included. (Read as "header size $20" while the fixture
+        had 32 units; it grows with every unit added.)
 +C  (4) version            = 1
 +10 (4) link timestamp     -- Unix-epoch link stamp; CHANGES every
         rebuild (observed $5CC3424A then $5CC372B0), so non-zero only
@@ -4004,16 +4374,18 @@ found at `$7560ED`). For the `.dpr` offsets line 18 @ `$DA004` (entry),
 |---|---|---|
 | proc-addr token `(O+$401000) shl 4 or 7` | **present** (its `$28` slot) | absent |
 | plain absolute VA `O+$401000` | absent | absent |
-| raw u32 segment offset `O` | absent | absent |
+| raw u32 segment offset `O` | no neighbouring pair † | no neighbouring pair † |
 | raw 3-byte offset `O` | no neighbouring pair † | no neighbouring pair † |
 
 † A single 3-byte needle occurs in a 7.7 MB file by chance with
 p = 1 − e^(−Sz/2²⁴) ≈ 37 %, so "absent" was never a sound claim for this
 form: after a fixture rebuild moved `TargetProcedure` to `$DB420`, the
-bytes `20 B4 0D` turned up once, inside an unrelated proc record. What a
-raw 3-byte line *table* would show — the offsets of two neighbouring
-source lines within a few bytes of each other — does not occur, and that
-is what the pin asserts now (64-byte window).
+bytes `20 B4 0D` turned up once, inside an unrelated proc record. The
+u32 form is no safer once the offset has a zero byte: with a statement
+at `$DCD00` the needle is `00 CD 0D 00`, and that occurred as well. What
+a raw line *table* would show — the offsets of two neighbouring source
+lines within a few bytes of each other — does not occur in either width,
+and that is what the pin asserts now (64-byte window).
 
 Plus: NOT a plain `lines[]` array in source order — neither `0D 00 0E 00
 0F 00 10 00` (lines 13–16 u16) nor `E2 02 E3 02 E4 02` (`.itext` lines
@@ -5127,22 +5499,23 @@ the record names the argument slot".)
 
 ### 6.58 Type index: what the consumers do not use yet (`UNCERTAIN`)
 
-[DPT.Rsm.Reader.pas `ResolveProcTypeIndex`](DPT.Rsm.Reader.pas),
+[DPT.Rsm.Reader.pas `ResolveProcTypeIndex`, `ClassifyEnumTypeIndex`](DPT.Rsm.Reader.pas),
 [DPT.Debugger.Evaluate.pas `AutoDetectFormatterName`](DPT.Debugger.Evaluate.pas)
-— the per-unit index (§4.17 "Type index") is used for one thing so far,
-the formatter of a whole-name local or unit-level variable with an
-imported built-in type. Still on the old footing:
+— the per-unit index (§4.17 "Type index", §4.20) now decides three
+things: the formatter of a whole-name local or unit-level variable with
+an imported built-in type, the name of a unit's own type, and "is it an
+enumeration, and what is the element called" for locals, parameters,
+unit-level variables and the fields of classes and records. Still on the
+old footing:
 
-* A **unit-own** index (`tioUnitOwn`) is not joined with the unit's
-  `$2A` entries, although those carry the same number
-  (`2A … 20 00 00 <index>`). The enum / class lookups of a whole-name
-  local (`EnumLookup`, `ClassLookup` → `FindClassIdxByRsmTypeId`) and the
-  dotted walk's priming still compare the raw number across all units,
-  which is very likely the root of the §6.36 / §6.41 / §6.42 / §6.47
-  collisions.
-  Joining per unit should replace those guards; it needs the `$2A`
-  entries attributed to their unit and the number read as a varint
-  behind the link token (§6.63).
+* **Class lookup and the dotted walk's priming.** `ClassLookup` →
+  `FindClassIdxByRsmTypeId` and the priming of the first hop still
+  compare the raw number across all units, which is very likely the root
+  of the §6.36 / §6.41 / §6.42 / §6.47 collisions. What the join needs is
+  there: `ResolveUnitTypeIndex` names a unit's own type,
+  `ResolveTypeDefinition` follows an import to the declaring unit.
+  Looking the class up by that name (and unit) should replace the
+  guards.
 * The **by-name maps of unit-level variables** (`GlobalByName` and its
   siblings, §4.4) are keyed by the bare name. A second unit's variable
   of the same name, or a frame local of that name (they are republished
@@ -5151,20 +5524,23 @@ imported built-in type. Still on the old footing:
   show another unit's variable. Keying by unit needs the evaluator to
   know the unit of the paused routine, which `TRsmProc.SourceFileIdx`
   provides.
-* An **imported class / record / enum** is known by name now
-  (`TypeName`) but only the built-in types are mapped to a formatter;
-  resolving the name through `FindClassByName` / the enum registry is
-  the obvious next consumer. TFW shows what it would replace: the
-  locals `KonsMis` of `CKonsMisDict.DataLoad` and `Computer` of
-  `CComputerDict.DataLoad`, which the §6.41 / §6.42 recovery binds to
-  their records by field names, are declared as `PKonsMis` and
-  `PComputer` — the import list names the pointer type directly.
-* Routines of the **System unit** resolve nothing: its introducer is not
-  recorded as a source file (§4.17).
-* The **fields** of classes and records (Format-A / Format-B, §4.9,
-  §4.13, §4.14) carry type numbers too; whether they are the same
-  per-unit indices was not checked. The "single-byte primitive ids" of
-  §6.33 suggest they are.
+* An **imported class or record** is known by name (`TypeName`) but only
+  the built-in types and the enumerations are acted on; resolving the
+  name through `FindClassByName` is the obvious next consumer. TFW shows
+  what it would replace: the locals `KonsMis` of `CKonsMisDict.DataLoad`
+  and `Computer` of `CComputerDict.DataLoad`, which the §6.41 / §6.42
+  recovery binds to their records by field names, are declared as
+  `PKonsMis` and `PComputer` — the import list names the pointer type
+  directly.
+* **Fields: everything but the enum decision.** A field's
+  `UnitTypeIdx` (§4.9) is asked only whether the type is an enumeration.
+  Its formatter for a built-in type still comes from `PrimitiveTypeId`
+  through the fixed table `FPrimitiveTypeFormatters`, which is keyed by
+  raw numbers and therefore right for a unit only as far as its import
+  list starts like the program's; resolving the index to the type name,
+  as for locals (§4.17 consumer note), is the replacement. A member no
+  `$2C` record was matched to has no `UnitTypeIdx` and keeps the
+  file-wide tables.
 * `get_locals` over MCP does not report the type name it now has.
 
 ### 6.59 TD32 does not type every whole-name local (`UNCERTAIN`)
@@ -5240,63 +5616,95 @@ location they give is not, or not correctly, turned into a value:
   candidates); Win64 16 and above are XMM registers, which `TRegisters`
   does not carry. A local or parameter kept there has no value.
 
-### 6.62 `$2E` / `$2F` / `$1E` second-byte gates outside the variable records (`UNCERTAIN`)
+### 6.62 `$1E` second-byte gates, and the file-wide enum lookup as a fallback nothing reaches (`UNCERTAIN`)
 
-[DPT.Rsm.Scanner.pas `HandleEnumConstantRecord`](DPT.Rsm.Scanner.pas),
-[DPT.Rsm.ScopeLocalEnumBridge.pas `Run`](DPT.Rsm.ScopeLocalEnumBridge.pas)
-and a number of pin tests still pick out "the program's own types" by
-the second byte of a 2-byte type number. That byte is `$2E` for the
-numbers 2944 .. 3007, `$2F` for 3008 .. 3071 and `$1E` for 1920 .. 1983
-(§2, §4.5), and a unit's own types are numbered behind its imports — so
-the gates fit DebugTarget.dpr because it imports 2,958 types, and for no
-other reason:
+[DPT.Rsm.ScopeLocalEnumBridge.pas `Run`](DPT.Rsm.ScopeLocalEnumBridge.pas),
+[DPT.Debugger.Evaluate.pas `TVariableEvaluator.Evaluate`](DPT.Debugger.Evaluate.pas)
+— this entry was about readers that pick out "the program's own types"
+by the second byte of a 2-byte type number (`$2E` for the numbers 2944
+.. 3007, `$2F` for 3008 .. 3071, `$1E` for 1920 .. 1983; §2, §4.5). A
+unit's own types are numbered behind its imports, so such a gate fits
+one import count and no other.
 
-* The `$25` true-constant record (§4.6.1) records an enum element only
-  for `TypeLen = 2` and second byte `$2E`. The element of an enum whose
-  type number lies outside 2944 .. 3007 is consumed but **not**
-  recorded.
-* Demonstrated on the fixture itself: while DebugTarget.SubRecords
-  declared its 200 padding types in the **interface** section, the
-  program imported them, its own types moved from `$2Exx` to `$31xx`
-  (`TInner`: `45 2E` → `71 31`), and 14 tests of the Win32 suite failed:
-  * the enum elements were gone — `lsGreen` not registered
-    (`TestProgramLocalEnumConstantsRegistered32`), `IsEnumTypeId` false
-    for `TLightStatus` (`TestEnumOracleResolvesLightStatus`,
-    `TestRecordFieldEnumNameConventionDoesNotPhantomBind32`), `seAlpha`
-    missing (`TestSparseEnumResolvesViaEnumConstNames32`), and five
-    `TestMcpEvaluate…Enum…` tests showed `int` instead of the element
-    name;
-  * pins that look for a `$2A` entry or a proc marker "with hi byte
-    `$2E`" found none (`Test2ATypeRegistryFlagIsBodyShapeNotKind32`,
-    `TestRecordRttiFlagDiscriminator32`,
-    `TestTypeRegistryWideBodyHoldsRttiVA32`,
-    `TestProcMarkerOwnerRefDecodes32`);
-  * `TestPropertyGetterNameRecovered32` resolved `InternalNotify`
-    instead of `GetCalcInt` as the getter of `CalcProp` — the 2-byte id
-    the property linker compares matched another method after the
-    shift. Not examined further.
+**Closed part.** The `$2E` gate of the `$25` constant handler is gone:
+enum elements are kept per unit and type number (§4.6.1, §4.20). The
+reproduction recipe — move the 200 padding types of
+DebugTarget.SubRecords into its **interface** section, so that the
+program imports them and its own types move from `$2Exx` to `$31xx` —
+failed 14 tests of the Win32 suite before (element names missing,
+`evaluate` showing `int`, a property with the getter of another unit;
+that last one is §4.16). After the change four still failed, all of them
+pins that searched for the byte `$2E` themselves
+(`Test2ATypeRegistryFlagIsBodyShapeNotKind32`,
+`TestRecordRttiFlagDiscriminator32`,
+`TestTypeRegistryWideBodyHoldsRttiVA32`,
+`TestProcMarkerOwnerRefDecodes32`); they find their entries by name in
+the program's type table now. With the recipe applied the complete suite
+passes on both platforms. The fixture unit keeps its types in the
+implementation section; the recipe stays the way to check a gate of this
+kind.
 
-  The fixture unit keeps its types in the implementation section since,
-  which hides the problem again; moving them back is the reproduction
-  recipe.
+**Still open** — two places test for `$1E`:
 
-So a program whose import count is not near 2,950 loses the names of its
-own enums' elements through this path. What that means for TFW was not
-measured (its enum pins pass; `$03` definitions and the `$2A` flush are
-other sources). The replacement for the gate is at hand: "the type
-number lies behind the unit's import list" (`tioUnitOwn`, §4.17), which
-needs the constant record attributed to its unit.
+* `TRsmScopeLocalEnumBridge.Run` looks only at unit-level variables whose
+  type number has two bytes with `$1E` second, and binds such a number
+  to the `$03` definition of the unit whose short name the variable's
+  name ends with (§5.3).
+* `TVariableEvaluator.Evaluate` enters the scope-local resolver
+  (`TryResolveByScopeLocalTypeId`, then the name-suffix match) under the
+  same test.
 
-### 6.63 `$2A` registry entries have the variable-record head — the reader reads the link token as the id (`GAP`)
+They are part of a larger question: the evaluator still has three
+fallbacks into the **file-wide** enum tables — `EnumLookup`
+(`IsEnumTypeId` on a raw number), `TryNameBasedEnumLookup` (the
+`F<X>` → `T<X>` convention) and the scope-local resolver — behind the
+per-unit lookup. Measured with a temporary log at the three sites and a
+control line in `UnitEnumLookup`:
 
-[DPT.Rsm.Scanner.pas `HandleTypeRegistryRecord`](DPT.Rsm.Scanner.pas),
+* **Fixture.** In the complete debugger suite no lookup reaches any of
+  the three (0 log lines; the control line fired 64 times on Win32 and
+  97 times on Win64). With the three sites
+  switched off the suite passes unchanged on both platforms. For every
+  local, parameter and unit-level variable of DebugTarget.rsm the
+  per-unit lookup decides (0 `eaUnknown`).
+* **TFW (Win32).** Undecided are 68 of 972,980 typed locals and
+  parameters and 7 of 58,358 unit-level variables; the ones looked at
+  are arrays and procedural types (`TFile.WriteAllLines`' `Contents`,
+  `TBindingExpression.SetOutputs`' `ValueFunc`) — the file-wide table
+  calls them enums, wrongly.
+* **Why the tables must not be asked when the unit lookup answers.** Fed
+  with a unit's type number, `IsEnumTypeId` says "enum" for 935,786
+  locals of TFW; for 916,638 of them the unit's own tables say it is
+  none.
+* **Fields** are the exception: 29,233 of 166,274 members in TFW (568
+  of about 6,200 in the fixture) have no field record of their own
+  struct and so no per-unit index (§6.67). For those the file-wide
+  tables are the only source; they call 319 of them enums, and the ones
+  looked at are none (`TSingleRec.Module`, `_TResStringInitTable.Table`,
+  `TDWordFiller.Msg`).
+
+So the fallbacks do no measurable good and, where they fire, likely
+harm. What removing them takes: the three evaluator sites,
+`TRsmReader.IsEnumTypeId` / `TryGetEnumConstantName` /
+`TryResolveByScopeLocalTypeId`, `TRsmScopeLocalEnumBridge`,
+`TRsmFieldAliasEnumBridge`, the id tables of `TRsmEnumDecoder` and the
+§6.47 guard — with them three naming conventions and §6.25. The list of
+`$03` definitions (`EnumDefs`) stays: RsmDesk shows it and the audits
+compare against it. In the way are the pin tests of the old API (about
+70 references in five test units), which have to be rewritten against
+the per-unit lookup or dropped with the code they pin, and the fields of
+§6.67, which should get their index first.
+
+### 6.63 `$2A` registry entries have the variable-record head — the file-wide reader reads the link token as the id (`GAP`)
+
+[DPT.Rsm.Scanner.pas `HandleTypeRegistryRecord`, `HandleUnitTypeEntry`](DPT.Rsm.Scanner.pas),
 [DPT.Rsm.FormatALinker.pas `ScanTypeRegistry`](DPT.Rsm.FormatALinker.pas)
 — §4.8 describes the entry as `<BodyFlag> 00 00 <primary-lo>
 <primary-hi> <payload>` with a fixed 2-byte id. The head is the one of
 §4.2 "Sub-record grammar":
 
 ```
-$2A  <NL>  <Name>  <form>  $00  $00  [<token: 4 bytes> when form has $80]  <type number: varint>  <location: varint>  …
+$2A  <NL>  <Name>  <form>  <flags>  $00  [<token: 4 bytes> when form has $80]  <type number: varint>  [<location: varint>]  …
 ```
 
 * `TInner 20 00 00 45 2E 07 96 DD 04` — form `$20`, number `45 2E`,
@@ -5312,26 +5720,147 @@ $2A  <NL>  <Name>  <form>  $00  $00  [<token: 4 bytes> when form has $80]  <type
   9F 0B 69 07 …` — the numbers `96` and `69 07` behind the tokens are
   the type numbers of `Self` in `TFormMain.Create` and `TFormAd.Create`.
 
-The bit `$80` is set on 4,786 of 5,676 entries with a readable head in
-DebugTarget.rsm (Win32; forms `88`, `80`, `A8`, `98`, `B8`) and on
-about 62,600 of 106,800 in TFW (the "cross-unit RTL body shapes" of
-§4.8). For all of them the reader's "primary id" is the first two bytes
-of the token. That is why those ids work as file-wide identities at all
-— a token is the same wherever the type is referenced — with 16 of its
-32 bits, and why they never matched the type number of a parameter (the
-"large-binary regime" of the refuted §6.27, §4.2). For a type of a
-small unit the number has one byte, and the reader takes the first
-location byte with it.
+`HandleUnitTypeEntry` reads the head this way and files the entry under
+its unit (§4.20); every per-unit lookup goes through that table. The
+**file-wide** reader is unchanged. The bit `$80` is set on 4,786 of
+5,676 entries with a readable head in DebugTarget.rsm (Win32; forms
+`88`, `80`, `A8`, `98`, `B8`) and on about 62,600 of 106,800 in TFW (the
+"cross-unit RTL body shapes" of §4.8). For all of them the file-wide
+reader's "primary id" is the first two bytes of the token. That is why
+those ids work as file-wide identities at all — a token is the same
+wherever the type is referenced — with 16 of its 32 bits, and why they
+never matched the type number of a parameter (the "large-binary regime"
+of the refuted §6.27, §4.2). For a type of a small unit the number has
+one byte, and the reader takes the first location byte with it.
 
-Not changed here: the registry ids feed the class, enum and field
-linkage (§4.8, §4.9, §5), which compares them across units, so reading
-the head correctly has to come together with the per-unit join of
-§6.58. The format fact is pinned by
+Not changed here: the registry ids feed the class and field linkage and
+the file-wide enum tables (§4.8, §4.9, §5), which compare them across
+units. Replacing them means moving those consumers to (unit, number) or
+to the token — the class side of §6.58. The format fact is pinned by
 `Test.DPT.Rsm.Taifun.TRsmTfwTests.TestTfwSelfTypeIdxIsUnitTypeIndexOfItsClass`
 (the `$2A` entries of `TFormMain` and `TFormAd` carry the numbers of
-`Self` behind the token, and not each other's). Open besides: what the
-other form bits mean on a `$2A` entry (`$08`, `$10` — `18` is the form
-of the `type Integer` aliases), and what follows the location.
+`Self` behind the token, and not each other's).
+
+Open in the head itself:
+
+* **Form bit `$40`** occurs only in Win64 files: 49 entries of
+  DebugTarget.rsm (forms `E8`, `C8`, `60`, `40`) and 1,491 of TFW
+  (`E8` 1,147, `C8` 179, `60` 132, `D8` 15, `40` 11, `F8` 4, `78` 3),
+  none in the Win32 builds of either. In the fixture program it is on
+  `TMixedRec`, `TWithHeader`, `TPrimitives` and `TPropRec` — records
+  with managed fields, but `TPair` has a string field and not the bit —
+  and in TFW also on enumerations (`TRttiParserType E8 00 00 16 83 05 D6
+  7D 05`) and classes. It does not move token or number
+  (`TestWin64FormBitKeepsEntryHead32/64`); what it says is unknown. The
+  candidates to test are "the type has a Win64-only companion record"
+  (unwind or exception data) and "the location is of another kind".
+* Bits `$08` and `$10` — `18` is the form of a distinct type (`type
+  Integer`), whose number is a `$6E` import (§4.20); beyond that not
+  decoded. The low three bits are never set in a real entry, which
+  `HandleUnitTypeEntry` uses to reject chance hits.
+* What follows the location.
+
+### 6.64 A subrange of an enumeration has no number in its definition (`GAP`)
+
+[DPT.Rsm.Scanner.pas `HandleEnumTypeDefRecord`](DPT.Rsm.Scanner.pas),
+[DPT.Rsm.Reader.pas `ClassifyEnumTypeIndex`](DPT.Rsm.Reader.pas) — a
+`$43` record with first element symbol 0 defines a subrange of the
+enumeration named by its base type: `TUeSub = ueGreen..ueBlue` is
+`43 62 02 7C 00 00 00 0E 02 04 FD 03` (base 7 = the enumeration, values
+1 .. 2). The subrange's **own** number is not in the record — the
+enumeration's record does not carry its own either, but there base type
+= own number. The scanner skips these records, so a variable of the
+subrange type answers `eaNotEnum` and is shown as a number
+(`TestDerivedEnumTypes32/64` pins that for `LUeSub`, so that a fix has
+to touch the pin).
+
+The number must follow from the position: the definitions stand in the
+order of the type numbers (§4.20), so counting the definition records of
+a unit from its first own number would give it. That needs every
+definition tag to be recognised with its length (§6.66). The `$2A` entry
+of the subrange has the number, but nothing in it says "subrange of
+type 7".
+
+### 6.65 `$25` constants: kind `$02` and the item lists behind a constant (`GAP`)
+
+[DPT.Rsm.Scanner.pas `HandleEnumConstantRecord`, `SkipMemberTrailer`](DPT.Rsm.Scanner.pas)
+— the handler reads the constant up to its value (§4.6.1). Not read:
+
+* **Kind `$02`.** One record of DebugTarget.rsm has it: `sLineBreak`
+  (`… 02 1E E4 04 01 00 FF FF FF FF 02 00`). The kinds `$00` (ordinal) and
+  `$06` / `$08` / `$0A` (sized data) cover everything else; `$02` looks
+  like a string constant with a length and a reference count of -1, but
+  one sample is no grammar.
+* **`$9C` item lists behind an ordinal constant.** Only the member
+  trailer of a constant declared inside a type is consumed. In the Win32
+  fixture file the others are: `9C 13 CD 0D 08 08 00 00 00 FF` on 8,756
+  constants (item `$13`, a symbol number, a size and a 32-bit value —
+  the Winapi constants, so probably the record of a hint directive or of
+  `$EXTERNALSYM`); `9C 01 <symbol> 02 <length> <text>` on 24 (the text
+  of a `deprecated` directive); `9C 01 <symbol> 04 FF` on 21; `9C 08
+  <symbol> <length> <text>` on 11. The dispatcher walks over them byte
+  by byte, which costs time and is where a chance tag byte can start a
+  false record.
+
+The list grammar is the one of the field and method records (§4.9,
+§4.16): `$9C`, items of the form `<kind> <symbol: varint> …`, `$FF`.
+Next step: tabulate the item kinds with their lengths over all record
+types and consume the list in one place.
+
+### 6.66 The type-definition section of a unit is undecoded (`GAP`)
+
+[DPT.Rsm.Scanner.pas `HandleEnumTypeDefRecord`](DPT.Rsm.Scanner.pas) —
+near the end of a unit's block, behind a `$6B` byte, stands one record
+per type the unit declares, in the order of the type numbers (§4.20).
+Only the enumeration definition `$43` is read, and that one as a
+validated candidate, because the section itself is not walked. Seen
+there and not decoded: `$44` (integer subranges), `$4D` (records), `$47`
+(classes), `$40`, `$45`, `$46`, `$54`, the definition a Boolean type has
+in place of a `$43`, and what the `$6B` introduces. Inside the `$43` two
+fields are unexplained: the first varint (0 for enumerations with
+explicit values, which have no RTTI, so a reference to the RTTI is the
+guess) and the last (255 for every
+enumeration starting at 0, 252 for `TUeLevel` = 3 .. 300, 85 for
+`TUeSign` = -1 .. 1).
+
+Walking the section would give every own type its kind and definition
+without a guess: record and class layouts next to the field records,
+set and array element types, and the numbers §6.64 needs. Next step:
+dump the section of DebugTarget.UnitEnums.Types, whose types are all
+known, tag by tag.
+
+### 6.67 Members without a field record of their struct (`UNCERTAIN`)
+
+[DPT.Rsm.FormatALinker.pas `StampUnitTypeIndex`](DPT.Rsm.FormatALinker.pas),
+[DPT.Rsm.Reader.pas `FieldRecordOwner`](DPT.Rsm.Reader.pas),
+[DPT.Rsm.StructDiscoverer.pas `Run`](DPT.Rsm.StructDiscoverer.pas) — a
+`$2C` field record names its struct by the owner number (§4.9). A member
+gets its per-unit type index from the record whose owner resolves to the
+struct the member is listed in. Members left without one: 568 in 133 of
+1,166 structs of DebugTarget.rsm (Win32; 523 in 129 on Win64) and 29,233
+in 3,958 of 20,358 structs of TFW (25,726 in classes, 3,507 in records);
+in most of these structs **every** member lacks it (24,599 of the
+29,233).
+
+A sample says many of them are not members of that struct at all:
+`TSingleRec` is listed with `OuterContext`, `ExcFrame`, `InitTable`,
+`InitCount`, `Module`, `DLLSaveEBP` (the fields of `TInitContext`),
+`TMonitor` with `ElementCount`, `LowBound`, `_TP_WAIT` and its
+siblings with `StackReserve`, `StackCommit`, and every
+`TList<…>` instantiation with `FItems`, `FCount`, `FTypeInfo`,
+`FNotify`, `FCompare` (the fields of `TListHelper`). The discoverer
+attributed a neighbour's fields to them; the owner number would have
+said so. Others look real and still have no index (`TExecutable` of
+mormot.core.os, all 10 members; closure classes `…$ActRec`) — there the
+owner lookup by name may be what fails.
+
+Not examined further. Two things follow if the sample holds: the owner
+number is a check on the discoverer's attribution (a member whose record
+names another struct is wrong where it is), and it is the way to build
+the member lists in the first place, without the window scans of §4.13 /
+§4.14. Next step: for each struct compare the member list with the field
+records whose owner is its number, on the fixture, where the source is
+at hand.
 
 ---
 
@@ -5395,6 +5924,9 @@ uniformly without nil checks.
 | `FRsmTypeIdToClassIdx` (reader)      | `TRsmFormatALinker.ScanTypeRegistry` | 2-byte primary id                       | `Classes` index                |
 | `FTypeIdByName` (reader)             | same                              | lower(type name)                        | 2-byte primary id              |
 | `FScopeLocalTypeIdToEnumDef` (reader)| `TRsmScopeLocalEnumBridge.Run`    | scope-local 2-byte id (`$1E` hi byte)   | `EnumDefs` index               |
+| `UnitTypes` (scanner) — type entries | `HandleUnitTypeEntry` (§4.20)     | (source file, type number); also by link token and by name | `TRsmUnitTypeEntry { Number, Token, Form, Flags, RecordPos }` |
+| `UnitTypes` — ordinal constants      | `HandleEnumConstantRecord` (§4.6.1) | (source file, type number, value)     | position of the `$25` record (the name is read from there) |
+| `UnitTypes` — enumeration definitions| `HandleEnumTypeDefRecord`, kept by `TRsmUnitTypes.Seal` (§4.20) | (source file, type number) | `TRsmUnitEnumDef { OwnerNumber, MinValue, MaxValue, Size, Scoped }` |
 | `UnitUseSegments`                    | `HandleUnitUseIntroRecord` (§4.17)| (index)                                 | `TRsmUnitUseSegment { UnitName, StartOffset, SourceFileIdx, Refs }` |
 | `SourceFiles`                        | `HandleSourceFileIntroRecord` (§4.17)| (index, deduped by unit name)        | `TRsmSourceFile { SourceFile, UnitName, StartOffset, LinkToken, TypeImportOffsets, TypeImportsComplete }` — the importing unit a segment's `SourceFileIdx` points at; the type-import offsets are the unit's type-index space (`CollectTypeImports`, §4.17 "Type index") |
 
@@ -5407,7 +5939,8 @@ uniformly without nil checks.
 | Tag constants, records, model      | [DPT.Rsm.Model.pas](DPT.Rsm.Model.pas)  |
 | Byte-level helpers                 | [DPT.Rsm.BufferIO.pas](DPT.Rsm.BufferIO.pas) |
 | Symbol-stream walker (single pass) | [DPT.Rsm.Scanner.pas](DPT.Rsm.Scanner.pas) |
-| Enum state machine                 | [DPT.Rsm.EnumDecoder.pas](DPT.Rsm.EnumDecoder.pas) |
+| Enum state machine (file-wide)     | [DPT.Rsm.EnumDecoder.pas](DPT.Rsm.EnumDecoder.pas) |
+| Types, constants and enums by unit | [DPT.Rsm.UnitTypes.pas](DPT.Rsm.UnitTypes.pas) |
 | Class / record discovery (Format-B)| [DPT.Rsm.StructDiscoverer.pas](DPT.Rsm.StructDiscoverer.pas) |
 | `$2A` + `$2C` linker (Format-A)    | [DPT.Rsm.FormatALinker.pas](DPT.Rsm.FormatALinker.pas) |
 | Same-unit inheritance (layout)     | [DPT.Rsm.ClassParentDeriver.pas](DPT.Rsm.ClassParentDeriver.pas) |
@@ -5418,3 +5951,4 @@ uniformly without nil checks.
 | Reader facade contract tests       | [Test.DPT.Rsm.Reader.pas](../Test/Test.DPT.Rsm.Reader.pas) |
 | Wider behavioural tests + perf     | [Test.DPT.Rsm.LocalsReader.pas](../Test/Test.DPT.Rsm.LocalsReader.pas) |
 | Model smoke tests (tag constants)  | [Test.DPT.Rsm.Model.pas](../Test/Test.DPT.Rsm.Model.pas) |
+| Enums by unit (fixture units `DebugTarget.UnitEnums*`) | [Test.DPT.Rsm.UnitEnums.pas](../Test/Test.DPT.Rsm.UnitEnums.pas) |

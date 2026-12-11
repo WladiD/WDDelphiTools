@@ -211,6 +211,16 @@ type
     /// name-based fallback (whose unique-match guard would bail on
     /// member-name collisions like TFW's <c>Land</c>).
     PointerTargetTypeIdx: UInt32;
+    /// The type index the field's <c>$2C</c> record carries, as the raw
+    /// little-endian bytes of its varint (the convention of
+    /// <c>TRsmLocal.TypeIdx</c>). It counts through the types of the unit
+    /// the record stands in, <c>SourceFileIdx</c>; resolve it with
+    /// <c>TRsmReader.ResolveUnitTypeIndex</c>. 0 while no field record was
+    /// linked to the member -- then <c>SourceFileIdx</c> means nothing.
+    UnitTypeIdx  : UInt32;
+    /// Index into <c>TRsmScanner.SourceFiles</c> of the unit the field's
+    /// record stands in. Only valid with <c>UnitTypeIdx &lt;&gt; 0</c>.
+    SourceFileIdx: Integer;
   end;
 
   /// <summary>
@@ -420,6 +430,10 @@ type
     /// the imported types; the unit's own types follow. See
     /// DPT.Rsm.Format.md §4.17 "Type index".
     TypeImportOffsets  : TArray<NativeUInt>;
+    /// For each entry of <c>TypeImportOffsets</c> the stream offset of the
+    /// segment header (<c>$64</c> / <c>$65</c>) it stands under. The header
+    /// names the unit the type is imported from.
+    TypeImportSegments : TArray<NativeUInt>;
     /// True when the import block was read to its end, so that an index
     /// above <c>Length(TypeImportOffsets)</c> is known to be one of the
     /// unit's own types. False when the walk met an item it does not
@@ -435,6 +449,16 @@ type
   ///   could not be read that far, or an index the scanner mis-read).
   /// </summary>
   TRsmTypeIndexOrigin = (tioUnknown, tioImported, tioUnitOwn);
+
+  /// <summary>
+  ///   What the per-unit tables say about a type index
+  ///   (<c>TRsmReader.ClassifyEnumTypeIndex</c>): the type's declaration
+  ///   was found and it has named ordinal constants (<c>eaEnum</c>), it was
+  ///   found and has none (<c>eaNotEnum</c>), or its declaration could not
+  ///   be located (<c>eaUnknown</c>) -- only then is a caller left with the
+  ///   file-wide id lookups.
+  /// </summary>
+  TRsmEnumAnswer = (eaUnknown, eaNotEnum, eaEnum);
 
   /// <summary>
   ///   Tag-byte constants used by the RSM symbol-stream scanner. Kept
@@ -483,6 +507,10 @@ type
     ///   <unit-len> <unit-name>
     /// where <max-ord> = element-count - 1.
     ENUM_DEF_TAG     = $03;
+    /// Enumeration definition among a unit's type definitions: storage
+    /// size, type number in the unit, lowest and highest value. Has no
+    /// name; see <c>TRsmScanner.HandleEnumTypeDefRecord</c> for the layout.
+    ENUM_TYPE_DEF_TAG = $43;
     /// Property-declaration record tag (Format-A property). One per
     /// `property &lt;Name&gt;: &lt;Type&gt; read &lt;Field-or-Getter&gt;`
     /// clause. Layout:

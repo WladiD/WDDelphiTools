@@ -35,6 +35,17 @@ uses
 type
 
   /// <summary>
+  ///   Asked for each field record ($2C): the class or record the field
+  ///   belongs to, as an index into the class list, found through the
+  ///   record's own owner number -- the type <c>AOwnerNumber</c> of the
+  ///   unit the record at <c>ARecordPos</c> stands in. That unit is
+  ///   returned in <c>ASourceFileIdx</c> (an index into the scanner's
+  ///   SourceFiles). -1 when unit or type cannot be told.
+  /// </summary>
+  TRsmFieldOwnerFunc = function(ARecordPos: NativeUInt; AOwnerNumber: UInt32;
+    out ASourceFileIdx: Integer): Integer of object;
+
+  /// <summary>
   ///   Second-pass linker that walks the RSM byte stream for Format-A
   ///   records ($2A type-registry + $2C field) and joins the parsed
   ///   data against the already-discovered <c>Classes</c> / member
@@ -53,6 +64,7 @@ type
       FClassByName        : IKeyValue<String, Integer>;
       FRsmTypeIdToClassIdx: IKeyValue<UInt32, Integer>;
       FTypeIdByName       : IKeyValue<String, UInt32>;
+      FOnFieldOwner       : TRsmFieldOwnerFunc;
       /// Maps the raw 2-byte id of a Delphi pointer alias (e.g.
       /// <c>PMixedRec</c>, <c>PAd</c>) to the <c>TRsmClassInfo.TypeIdx</c>
       /// of the record it points at. Built by <see cref="ScanTypeRegistry"/>
@@ -170,6 +182,7 @@ type
     ///   already resolved.
     /// </summary>
     procedure BindUnresolvedWideBlocksByMemberNameSet;
+    procedure StampUnitTypeIndex(ATagOff, AAfter, AEndOff: Integer; const AFieldName: String);
   public
     constructor Create(
       AClasses             : IList<TRsmClassInfo>;
@@ -196,6 +209,9 @@ type
     ///   the same class as the surrounding $2C field block.
     /// </summary>
     function  FindBlockOwnerAt(AOffset: UInt32): Integer;
+    /// Names the owner of a field record; see TRsmFieldOwnerFunc. While
+    /// it is not assigned, no member gets a UnitTypeIdx.
+    property OnFieldOwner: TRsmFieldOwnerFunc read FOnFieldOwner write FOnFieldOwner;
   end;
 
 implementation
@@ -711,6 +727,59 @@ begin
   end;
 end;
 
+/// <summary>
+///   Stores on the member <paramref name="AFieldName"/> the type index its
+///   field record carries, together with the unit the record stands in:
+///   <code>
+///   $2C NL Name $00 &lt;flags&gt; $00 &lt;type: varint&gt; &lt;offset: varint&gt; $9C ...
+///     $07 $00 $00 $08 &lt;owner: varint&gt; $FF
+///   </code>
+///   Type and owner are numbers of that unit. The owner number names the
+///   class or record the field belongs to (<c>OnFieldOwner</c>); the
+///   member is looked up there by name. <paramref name="AAfter"/> is the
+///   offset behind the name, <paramref name="AEndOff"/> that of the $07 of
+///   the terminator.
+/// </summary>
+procedure TRsmFormatALinker.StampUnitTypeIndex(ATagOff, AAfter, AEndOff: Integer;
+  const AFieldName: String);
+var
+  ClsIdx  : Integer;
+  Len     : Integer;
+  Member  : TRsmClassMember;
+  Members : IList<TRsmClassMember>;
+  Owner   : UInt64;
+  OwnerLen: Integer;
+  Raw     : UInt32;
+  SrcIdx  : Integer;
+  Value   : UInt64;
+begin
+  if not Assigned(FOnFieldOwner) then Exit;
+  if not RsmReadVarUInt(FBuf, FSz, AAfter + 3, Value, Len) then Exit;
+  if (Value = 0) or (Len > 4) then Exit;
+  if not RsmReadVarUInt(FBuf, FSz, AEndOff + 4, Owner, OwnerLen) then Exit;
+  if (Owner = 0) or (Owner > High(UInt32)) then Exit;
+  ClsIdx := FOnFieldOwner(NativeUInt(ATagOff), UInt32(Owner), SrcIdx);
+  if (ClsIdx < 0) or (ClsIdx >= FClasses.Count) then Exit;
+  Members := FClasses[ClsIdx].Members;
+  if Members = nil then Exit;
+  for var M: Integer := 0 to Members.Count - 1 do
+  begin
+    Member := Members[M];
+    if not SameText(Member.Name, AFieldName) then Continue;
+    if Member.UnitTypeIdx = 0 then
+    begin
+      // The raw bytes of the varint, the convention of TRsmLocal.TypeIdx.
+      Raw := 0;
+      for var I: Integer := Len - 1 downto 0 do
+        Raw := (Raw shl 8) or ByteAt(AAfter + 3 + I);
+      Member.UnitTypeIdx := Raw;
+      Member.SourceFileIdx := SrcIdx;
+      Members[M] := Member;
+    end;
+    Break;
+  end;
+end;
+
 procedure TRsmFormatALinker.LinkFieldsFromFormatA;
 var
   P, NL    : Integer;
@@ -808,6 +877,10 @@ begin
       Inc(P);
       Continue;
     end;
+    // The type index of the field in the numbering of its unit. This
+    // goes by the record's own owner number and does not depend on the
+    // parent resolution below.
+    StampUnitTypeIndex(TagOff, After, EndOff, Name);
     // Resolve the owning class/record. Two paths, tried in
     // order:
     //   1. $2A registry id (Wide encoding only). This is the

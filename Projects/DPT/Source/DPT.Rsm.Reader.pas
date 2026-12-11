@@ -29,7 +29,8 @@ uses
   DPT.Rsm.CrossUnitParentResolver,
   DPT.Rsm.ScopeLocalEnumBridge,
   DPT.Rsm.FieldAliasEnumBridge,
-  DPT.Rsm.PropertyLinker;
+  DPT.Rsm.PropertyLinker,
+  DPT.Rsm.UnitTypes;
 
 type
 
@@ -101,6 +102,21 @@ type
     /// per class. Run as a post-process pass after the class list is
     /// populated; runs independently of the Format-A field linker.
     FPropertyLinker           : TRsmPropertyLinker;
+    /// FollowTypeNumber results: (unit shl 32) or number -> (declaring
+    /// unit + 1) shl 32 or number there; 0 for a type that was not found.
+    FTypeDefCache             : IKeyValue<UInt64, UInt64>;
+    /// FieldRecordOwner's memory of its last answer: field records of one
+    /// class follow each other, so unit and owner rarely change.
+    FFieldOwnerClass          : Integer;
+    FFieldOwnerNumber         : UInt32;
+    FFieldOwnerUnit           : Integer;
+    FFieldUnitEnd             : NativeUInt;
+    FFieldUnitStart           : NativeUInt;
+    function  DecodeTypeIndex(ATypeIdx: UInt32; out ANumber: UInt32): Boolean;
+    function  FieldRecordOwner(ARecordPos: NativeUInt; AOwnerNumber: UInt32;
+      out ASourceFileIdx: Integer): Integer;
+    function  FollowTypeNumber(ASourceFileIdx: Integer; ANumber: UInt32;
+      out ADefSourceFileIdx: Integer; out ADefNumber: UInt32): Boolean;
     function  GetOnPhase: TProc<String>;
     procedure SetOnPhase(const AValue: TProc<String>);
     function  GetProcs: IList<TRsmProc>;
@@ -258,8 +274,17 @@ type
       out ATypeName: String): TRsmTypeIndexOrigin;
     function  ResolveUnitTypeIndex(ASourceFileIdx: Integer; ATypeIdx: UInt32;
       out ATypeName: String): TRsmTypeIndexOrigin;
+    function  FindGlobalSourceFileIdx(const AName: String): Integer;
     function  ResolveGlobalTypeIndex(const AName: String; out ATypeIdx: UInt32;
       out ATypeName: String): TRsmTypeIndexOrigin;
+    function  ResolveTypeDefinition(ASourceFileIdx: Integer; ATypeIdx: UInt32;
+      out ADefSourceFileIdx: Integer; out ADefTypeNumber: UInt32;
+      out ATypeName: String): Boolean;
+    function  ClassifyEnumTypeIndex(ASourceFileIdx: Integer; ATypeIdx: UInt32): TRsmEnumAnswer;
+    function  TryGetEnumElementName(ASourceFileIdx: Integer; ATypeIdx: UInt32;
+      AOrdinal: Int64; out AName: String): Boolean;
+    function  TryGetEnumTypeDef(ASourceFileIdx: Integer; ATypeIdx: UInt32;
+      out ADef: TRsmUnitEnumDef): Boolean;
     /// <summary>
     ///   Convenience overload of <see cref="DeclaringUnitOfProc"/> that
     ///   resolves a proc by (case-insensitive) name first. Returns the
@@ -294,10 +319,12 @@ begin
   FRsmTypeIdToClassIdx       := Collections.NewPlainKeyValue<UInt32, Integer>;
   FTypeIdByName              := Collections.NewPlainKeyValue<String, UInt32>;
   FScopeLocalTypeIdToEnumDef := Collections.NewPlainKeyValue<UInt32, Integer>;
+  FTypeDefCache              := Collections.NewPlainKeyValue<UInt64, UInt64>;
   FFormatALinker             := TRsmFormatALinker.Create(
     FScanner.Classes, FScanner.ClassByName,
     FRsmTypeIdToClassIdx, FTypeIdByName,
     FScanner.EnumDecoder);
+  FFormatALinker.OnFieldOwner := FieldRecordOwner;
   FClassParentDeriver        := TRsmClassParentDeriver.Create(FScanner.Classes);
   FCrossUnitParentResolver   := TRsmCrossUnitParentResolver.Create(
     FScanner.Classes, FRsmTypeIdToClassIdx);
@@ -496,9 +523,11 @@ end;
 ///   returns <c>tioImported</c> and the imported name -- for an alias
 ///   import (<c>$6E</c>) that is the name of the type the alias is based
 ///   on. <c>tioUnitOwn</c> is only reported when the import block was read
-///   to its end. <c>tioUnknown</c>: the routine has no unit (import thunks,
-///   the System unit), the block could not be read that far, or the bytes
-///   are not a well-formed index (a width the scanner mis-judged).
+///   to its end; the name is then the one of the unit's type-registry
+///   entry with that number, empty for a type without one.
+///   <c>tioUnknown</c>: the routine has no unit (import thunks), the block
+///   could not be read that far, or the bytes are not a well-formed index
+///   (a width the scanner mis-judged).
 /// </summary>
 function TRsmReader.ResolveProcTypeIndex(AProcIdx: Integer; ATypeIdx: UInt32;
   out ATypeName: String): TRsmTypeIndexOrigin;
@@ -521,41 +550,212 @@ end;
 function TRsmReader.ResolveUnitTypeIndex(ASourceFileIdx: Integer; ATypeIdx: UInt32;
   out ATypeName: String): TRsmTypeIndexOrigin;
 var
-  ByteLen : Integer;
-  Raw     : array[0..4] of Byte;
+  Entry   : TRsmUnitTypeEntry;
+  Number  : UInt32;
   SrcFile : TRsmSourceFile;
   SrcFiles: IList<TRsmSourceFile>;
-  Value   : UInt64;
 begin
   Result := tioUnknown;
   ATypeName := '';
-  if ATypeIdx = 0 then Exit;
   SrcFiles := FScanner.SourceFiles;
   if (SrcFiles = nil) or (ASourceFileIdx < 0) or (ASourceFileIdx >= SrcFiles.Count) then Exit;
+  if not DecodeTypeIndex(ATypeIdx, Number) then Exit;
 
+  SrcFile := SrcFiles[ASourceFileIdx];
+  if Number <= UInt32(Length(SrcFile.TypeImportOffsets)) then
+  begin
+    ATypeName := FScanner.TypeImportName(SrcFile.TypeImportOffsets[Integer(Number) - 1]);
+    if ATypeName <> '' then
+      Result := tioImported;
+  end
+  else if SrcFile.TypeImportsComplete then
+  begin
+    Result := tioUnitOwn;
+    // The unit's registry entry for the number names the type; a type
+    // without a name of its own (an anonymous enumeration, the type of a
+    // literal constant) has none.
+    if FScanner.UnitTypes.FindType(ASourceFileIdx, Number, Entry) then
+      ATypeName := FScanner.UnitTypes.NameAt(Entry.RecordPos);
+  end;
+end;
+
+/// <summary>
+///   TRsmFieldOwnerFunc of the field linker: the class or record whose
+///   type number is <paramref name="AOwnerNumber"/> in the unit the field
+///   record at <paramref name="ARecordPos"/> stands in, as an index into
+///   Classes; -1 when the unit has no record, its numbering is not
+///   known, or no class of the type's name was discovered. The unit's
+///   type-registry entry gives the name; a nested type is entered with
+///   its qualified name, the class list may know it by the last part.
+/// </summary>
+function TRsmReader.FieldRecordOwner(ARecordPos: NativeUInt; AOwnerNumber: UInt32;
+  out ASourceFileIdx: Integer): Integer;
+var
+  Dot     : Integer;
+  Entry   : TRsmUnitTypeEntry;
+  Name    : String;
+  SrcFiles: IList<TRsmSourceFile>;
+begin
+  if (FFieldOwnerUnit < -1) or (ARecordPos < FFieldUnitStart) or (ARecordPos >= FFieldUnitEnd) then
+  begin
+    SrcFiles := FScanner.SourceFiles;
+    FFieldOwnerUnit := FScanner.FindSourceFileAt(ARecordPos);
+    FFieldOwnerNumber := 0;
+    if FFieldOwnerUnit < 0 then
+      FFieldUnitStart := 0
+    else
+      FFieldUnitStart := SrcFiles[FFieldOwnerUnit].StartOffset;
+    if FFieldOwnerUnit + 1 < SrcFiles.Count then
+      FFieldUnitEnd := SrcFiles[FFieldOwnerUnit + 1].StartOffset
+    else
+      FFieldUnitEnd := High(NativeUInt);
+    if (FFieldOwnerUnit >= 0) and not SrcFiles[FFieldOwnerUnit].TypeImportsComplete then
+      FFieldOwnerUnit := -1;
+  end;
+  ASourceFileIdx := FFieldOwnerUnit;
+  if FFieldOwnerUnit < 0 then Exit(-1);
+  if AOwnerNumber <> FFieldOwnerNumber then
+  begin
+    FFieldOwnerNumber := AOwnerNumber;
+    FFieldOwnerClass := -1;
+    if FScanner.UnitTypes.FindType(FFieldOwnerUnit, AOwnerNumber, Entry) then
+    begin
+      Name := FScanner.UnitTypes.NameAt(Entry.RecordPos);
+      FFieldOwnerClass := FindClassByName(Name);
+      if FFieldOwnerClass < 0 then
+      begin
+        Dot := Name.LastIndexOf('.');
+        if Dot >= 0 then
+          FFieldOwnerClass := FindClassByName(Name.Substring(Dot + 1));
+      end;
+    end;
+  end;
+  Result := FFieldOwnerClass;
+end;
+
+/// <summary>
+///   The number a type index stands for. <paramref name="ATypeIdx"/> holds
+///   the raw little-endian bytes of the index varint as the records carry
+///   it. False when the bytes are not a well-formed index: every stored
+///   byte must belong to the varint, and the varint must be the shortest
+///   one for its value (a 1-byte form holds 0..127, each further byte adds
+///   7 bits) -- otherwise a width was mis-judged where the bytes were read.
+/// </summary>
+function TRsmReader.DecodeTypeIndex(ATypeIdx: UInt32; out ANumber: UInt32): Boolean;
+var
+  ByteLen: Integer;
+  Raw    : array[0..4] of Byte;
+  Value  : UInt64;
+begin
+  Result := False;
+  ANumber := 0;
+  if ATypeIdx = 0 then Exit;
   Raw[0] := Byte(ATypeIdx);
   Raw[1] := Byte(ATypeIdx shr 8);
   Raw[2] := Byte(ATypeIdx shr 16);
   Raw[3] := Byte(ATypeIdx shr 24);
   Raw[4] := 0;
   if not RsmReadVarUInt(@Raw[0], SizeOf(Raw), 0, Value, ByteLen) then Exit;
-  // Every stored byte must belong to the varint, and the varint must be
-  // the shortest one for its value (a 1-byte form holds 0..127, each
-  // further byte adds 7 bits). Otherwise the bytes are no type index.
   if (ByteLen < 1) or (ByteLen > 4) then Exit;
   if (ByteLen < 4) and ((ATypeIdx shr (8 * ByteLen)) <> 0) then Exit;
   if (ByteLen > 1) and (Value < (UInt64(1) shl (7 * (ByteLen - 1)))) then Exit;
   if Value = 0 then Exit;
+  ANumber := UInt32(Value);
+  Result := True;
+end;
 
-  SrcFile := SrcFiles[ASourceFileIdx];
-  if Value <= UInt64(Length(SrcFile.TypeImportOffsets)) then
+/// <summary>
+///   Follows the type number <paramref name="ANumber"/> of the unit
+///   <paramref name="ASourceFileIdx"/> to the unit that declares the type
+///   and the number the type has there. A number above the unit's import
+///   count is one of its own types and already the answer. An import is
+///   followed through its segment header, which names the declaring unit,
+///   to that unit's registry entry with the import's link token (or, when
+///   no entry carries the token, with the imported name); the number of
+///   that entry is looked at the same way, because the entry can itself
+///   stand for a type the declaring unit imports (an alias). False when
+///   the chain cannot be followed: the declaring unit has no source-file
+///   record, its import list was not read to the end, or no registry entry
+///   matches.
+/// </summary>
+function TRsmReader.FollowTypeNumber(ASourceFileIdx: Integer; ANumber: UInt32;
+  out ADefSourceFileIdx: Integer; out ADefNumber: UInt32): Boolean;
+const
+  MaxHops = 8;
+var
+  Cached    : UInt64;
+  CacheKey  : UInt64;
+  DeclUnit  : Integer;
+  Entry     : TRsmUnitTypeEntry;
+  EntryPos  : NativeUInt;
+  Found     : Boolean;
+  ImportName: String;
+  Number    : UInt32;
+  SrcFile   : TRsmSourceFile;
+  SrcFiles  : IList<TRsmSourceFile>;
+  Token     : UInt32;
+  UnitIdx   : Integer;
+begin
+  Result := False;
+  ADefSourceFileIdx := -1;
+  ADefNumber := 0;
+  SrcFiles := FScanner.SourceFiles;
+  if (SrcFiles = nil) or (ASourceFileIdx < 0) or (ASourceFileIdx >= SrcFiles.Count) or (ANumber = 0) then Exit;
+  CacheKey := (UInt64(ASourceFileIdx) shl 32) or ANumber;
+  if FTypeDefCache.TryGetValue(CacheKey, Cached) then
   begin
-    ATypeName := FScanner.TypeImportName(SrcFile.TypeImportOffsets[Integer(Value) - 1]);
-    if ATypeName <> '' then
-      Result := tioImported;
-  end
-  else if SrcFile.TypeImportsComplete then
-    Result := tioUnitOwn;
+    if Cached = 0 then Exit;
+    ADefSourceFileIdx := Integer(Cached shr 32) - 1;
+    ADefNumber := UInt32(Cached);
+    Exit(True);
+  end;
+
+  UnitIdx := ASourceFileIdx;
+  Number := ANumber;
+  for var Hop: Integer := 0 to MaxHops do
+  begin
+    SrcFile := SrcFiles[UnitIdx];
+    if Number > UInt32(Length(SrcFile.TypeImportOffsets)) then
+    begin
+      if SrcFile.TypeImportsComplete then
+      begin
+        ADefSourceFileIdx := UnitIdx;
+        ADefNumber := Number;
+        Result := True;
+      end;
+      Break;
+    end;
+    if Length(SrcFile.TypeImportSegments) < Integer(Number) then Break;
+    EntryPos := SrcFile.TypeImportOffsets[Integer(Number) - 1];
+    DeclUnit := FScanner.FindSourceFileByUnitName(
+      FScanner.TypeImportName(SrcFile.TypeImportSegments[Integer(Number) - 1]));
+    if DeclUnit < 0 then Break;
+    ImportName := FScanner.TypeImportName(EntryPos);
+    Found := FScanner.TypeImportToken(EntryPos, Token) and
+      FScanner.UnitTypes.FindTypeByToken(DeclUnit, Token, ImportName, Entry);
+    if not Found then
+      Found := FScanner.UnitTypes.FindTypeByName(DeclUnit, ImportName, Entry);
+    if not Found then Break;
+    UnitIdx := DeclUnit;
+    Number := Entry.Number;
+  end;
+
+  if Result then
+    FTypeDefCache[CacheKey] := (UInt64(ADefSourceFileIdx + 1) shl 32) or ADefNumber
+  else
+    FTypeDefCache[CacheKey] := 0;
+end;
+
+/// <summary>
+///   The unit the record of the unit-level variable
+///   <paramref name="AName"/> stands in, as an index into SourceFiles;
+///   -1 when the name is unknown or its unit has no record. This is the
+///   unit in whose numbering the variable's type index counts.
+/// </summary>
+function TRsmReader.FindGlobalSourceFileIdx(const AName: String): Integer;
+begin
+  if not FScanner.GlobalSourceFileIdx.TryGetValue(LowerCase(AName), Result) then
+    Result := -1;
 end;
 
 /// <summary>
@@ -581,6 +781,99 @@ begin
   end;
   if not FScanner.GlobalSourceFileIdx.TryGetValue(Key, SrcFileIdx) then Exit;
   Result := ResolveUnitTypeIndex(SrcFileIdx, ATypeIdx, ATypeName);
+end;
+
+/// <summary>
+///   Follows a type index of the unit <paramref name="ASourceFileIdx"/> to
+///   the declaration of the type: the unit that declares it, its number in
+///   that unit and its name there (empty for a type without a name of its
+///   own). False when the declaration cannot be located; see
+///   <c>FollowTypeNumber</c>.
+/// </summary>
+function TRsmReader.ResolveTypeDefinition(ASourceFileIdx: Integer; ATypeIdx: UInt32;
+  out ADefSourceFileIdx: Integer; out ADefTypeNumber: UInt32; out ATypeName: String): Boolean;
+var
+  Entry : TRsmUnitTypeEntry;
+  Number: UInt32;
+begin
+  ADefSourceFileIdx := -1;
+  ADefTypeNumber := 0;
+  ATypeName := '';
+  Result := DecodeTypeIndex(ATypeIdx, Number) and
+    FollowTypeNumber(ASourceFileIdx, Number, ADefSourceFileIdx, ADefTypeNumber);
+  if Result and FScanner.UnitTypes.FindType(ADefSourceFileIdx, ADefTypeNumber, Entry) then
+    ATypeName := FScanner.UnitTypes.NameAt(Entry.RecordPos);
+end;
+
+/// <summary>
+///   Whether the type index <paramref name="ATypeIdx"/> of the unit
+///   <paramref name="ASourceFileIdx"/> is an enumerated type: the unit
+///   that declares the type has an enumeration definition for it
+///   (<c>TRsmUnitTypes.FindEnumDef</c>). <c>eaUnknown</c> when the
+///   declaration cannot be located -- then, and only then, a caller may
+///   fall back to the file-wide tables (<c>IsEnumTypeId</c>).
+/// </summary>
+function TRsmReader.ClassifyEnumTypeIndex(ASourceFileIdx: Integer; ATypeIdx: UInt32): TRsmEnumAnswer;
+var
+  Def: TRsmUnitEnumDef;
+begin
+  Result := eaUnknown;
+  if TryGetEnumTypeDef(ASourceFileIdx, ATypeIdx, Def) then
+    Result := eaEnum
+  else if Def.SourceFileIdx >= 0 then
+    Result := eaNotEnum;
+end;
+
+/// <summary>
+///   The enumeration definition of the type index
+///   <paramref name="ATypeIdx"/> of the unit
+///   <paramref name="ASourceFileIdx"/>: storage size, lowest and highest
+///   value. When the function returns False, <c>ADef.SourceFileIdx</c>
+///   still tells whether the declaration was located (0 or above: the type
+///   is no enumeration) or not (-1).
+/// </summary>
+function TRsmReader.TryGetEnumTypeDef(ASourceFileIdx: Integer; ATypeIdx: UInt32;
+  out ADef: TRsmUnitEnumDef): Boolean;
+var
+  DefNumber: UInt32;
+  DefUnit  : Integer;
+  Number   : UInt32;
+begin
+  Result := False;
+  ADef := Default(TRsmUnitEnumDef);
+  ADef.SourceFileIdx := -1;
+  if not DecodeTypeIndex(ATypeIdx, Number) or
+     not FollowTypeNumber(ASourceFileIdx, Number, DefUnit, DefNumber) then Exit;
+  Result := FScanner.UnitTypes.FindEnumDef(DefUnit, DefNumber, ADef);
+  if not Result then
+  begin
+    ADef.SourceFileIdx := DefUnit;
+    ADef.Number := DefNumber;
+  end;
+end;
+
+/// <summary>
+///   The name of the constant with the value <paramref name="AOrdinal"/>
+///   of the enumerated type <paramref name="ATypeIdx"/> of the unit
+///   <paramref name="ASourceFileIdx"/>. For a value inside the type's
+///   range that is the element; a value outside it has a name when the
+///   declaring unit gives it one (<c>const X = TMyEnum(100)</c>). False
+///   for a type that is no enumeration and for a value without a name.
+/// </summary>
+function TRsmReader.TryGetEnumElementName(ASourceFileIdx: Integer; ATypeIdx: UInt32;
+  AOrdinal: Int64; out AName: String): Boolean;
+var
+  Def      : TRsmUnitEnumDef;
+  RecordPos: NativeUInt;
+begin
+  AName := '';
+  Result := TryGetEnumTypeDef(ASourceFileIdx, ATypeIdx, Def) and
+    FScanner.UnitTypes.FindOrdConst(Def.SourceFileIdx, Def.Number, AOrdinal, RecordPos);
+  if Result then
+  begin
+    AName := FScanner.UnitTypes.NameAt(RecordPos);
+    Result := AName <> '';
+  end;
 end;
 
 function TRsmReader.DeclaringUnitOfProcNamed(const AProcName: String): String;
@@ -772,6 +1065,7 @@ begin
   FRsmTypeIdToClassIdx.Clear;
   FTypeIdByName.Clear;
   FScopeLocalTypeIdToEnumDef.Clear;
+  FTypeDefCache.Clear;
   if (FScanner.Buf = nil) or (FScanner.Sz < 8) then Exit;
   ReportPhase := FScanner.OnPhase;
   // §6.25 R1: drop phantom synthesised EnumDefs. MUST run FIRST -- the
@@ -783,6 +1077,7 @@ begin
   // post-process pass adds EnumDefs, so filtering here is complete.
   FilterPhantomEnumDefs;
   Report('FilterPhantomEnumDefs');
+  FFieldOwnerUnit := -2;   // FieldRecordOwner: nothing remembered yet
   FFormatALinker.Run(FScanner.Buf, FScanner.Sz);
   Report('LinkMemberTypeIdsFromFormatA');
   FClassParentDeriver.Run;
@@ -800,6 +1095,11 @@ begin
   // depends only on the FClasses list having been populated by the
   // scanner. Bridges field-backed properties to their underlying
   // $2C field via the body+7..+8 alias-id match.
+  var UnitStarts: TArray<NativeUInt>;
+  SetLength(UnitStarts, FScanner.SourceFiles.Count);
+  for var I: Integer := 0 to High(UnitStarts) do
+    UnitStarts[I] := FScanner.SourceFiles[I].StartOffset;
+  FPropertyLinker.UnitStarts := UnitStarts;
   FPropertyLinker.Run(FScanner.Buf, FScanner.Sz);
   Report('LinkPropertiesFromFormatA');
   Report('done');

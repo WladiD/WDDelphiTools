@@ -22,6 +22,7 @@ uses
   DPT.Rsm.BufferIO,
   DPT.Rsm.Model,
   DPT.Rsm.Reader,
+  DPT.Rsm.UnitTypes,
   DPT.Td32.Reader,
   DPT.Debugger.Types,
   DPT.Debugger.Evaluate;
@@ -150,6 +151,9 @@ type
     /// name (and stay within the uniform formatter contract that
     /// otherwise carries no type-id context).
     FLastEnumTypeId          : UInt32;
+    /// The unit FLastEnumTypeId is a type index of, -1 when it is an id
+    /// of the file-wide tables. See IEvalProcessAccess.
+    FLastEnumSourceFileIdx   : Integer;
     FBaseAddress             : UIntPtr;
     FBreakpointHitEvent      : TEvent;
     FBreakpointLock          : TCriticalSection;
@@ -372,6 +376,8 @@ type
     function GetCallResultSlot: UIntPtr;
     function GetLastEnumTypeId: UInt32;
     procedure SetLastEnumTypeId(AValue: UInt32);
+    function GetLastEnumSourceFileIdx: Integer;
+    procedure SetLastEnumSourceFileIdx(AValue: Integer);
     function GetLocalsReader: TRsmReader;
     function GetTd32Reader: TTd32Reader;
     function GetFormatters: IKeyValue<String, TEvaluateFormatter>;
@@ -2529,6 +2535,7 @@ begin
     // where the routine is known, so the evaluator can type a whole-name
     // local by the imported type's name.
     Loc.TypeOrigin := FLocalsReader.ResolveProcTypeIndex(ProcIdx, Loc.TypeIdx, Loc.TypeName);
+    Loc.TypeSourceFileIdx := Proc.SourceFileIdx;
     if Proc.Locals[I].Kind = lkRegister then
     begin
       // The record's own home slot (TRsmLocal.BpOffset of a memory form)
@@ -4089,6 +4096,16 @@ begin
   FLastEnumTypeId := AValue;
 end;
 
+function TDebugger.GetLastEnumSourceFileIdx: Integer;
+begin
+  Result := FLastEnumSourceFileIdx;
+end;
+
+procedure TDebugger.SetLastEnumSourceFileIdx(AValue: Integer);
+begin
+  FLastEnumSourceFileIdx := AValue;
+end;
+
 function TDebugger.GetLocalsReader: TRsmReader;
 begin
   Result := FLocalsReader;
@@ -4585,17 +4602,22 @@ end;
 ///   both the readable form and the underlying numeric value.
 /// </summary>
 /// <remarks>
-///   <c>FLastEnumTypeId</c> is the 2-byte enum type id the
-///   auto-detection layer matched. Without it, the formatter can't
-///   pick the right enum -- so callers must populate it before
-///   dispatching; the auto-detection path in <c>EvaluateVariable</c>
-///   takes care of that.
+///   <c>FLastEnumTypeId</c> is the enum type the auto-detection layer
+///   matched. Without it, the formatter can't pick the right enum -- so
+///   callers must populate it before dispatching; the auto-detection
+///   path in <c>EvaluateVariable</c> takes care of that. With
+///   <c>FLastEnumSourceFileIdx</c> at 0 or above it is a type index of
+///   that unit: the unit's enumeration definition then gives the storage
+///   size and tells whether the value is signed, and the value is read
+///   exactly. Otherwise it is an id of the file-wide tables, which know
+///   neither, and the widths are probed.
 /// </remarks>
 function TDebugger.FormatEnum(const ARawBytes: TBytes; AAddr: Pointer;
   AFieldKnownSize: Integer; out AValue: String): Boolean;
 const
   Widths: array [0..2] of Integer = (1, 2, 4);
 var
+  EnumDef : TRsmUnitEnumDef;
   Ordinal : Integer;
   EnumName: String;
   W       : Integer;
@@ -4603,6 +4625,22 @@ begin
   Result := False;
   AValue := '';
   if Length(ARawBytes) < 1 then Exit;
+  if (FLastEnumTypeId <> 0) and (FLastEnumSourceFileIdx >= 0) and Assigned(FLocalsReader) and
+     FLocalsReader.TryGetEnumTypeDef(FLastEnumSourceFileIdx, FLastEnumTypeId, EnumDef) and
+     (Length(ARawBytes) >= EnumDef.Size) then
+  begin
+    Ordinal := 0;
+    Move(ARawBytes[0], Ordinal, EnumDef.Size);
+    // An enumeration with a negative element is stored signed.
+    if (EnumDef.MinValue < 0) and (EnumDef.Size < SizeOf(Ordinal)) and
+       ((ARawBytes[EnumDef.Size - 1] and $80) <> 0) then
+      Ordinal := Ordinal or Integer(Cardinal($FFFFFFFF) shl (8 * EnumDef.Size));
+    if FLocalsReader.TryGetEnumElementName(FLastEnumSourceFileIdx, FLastEnumTypeId, Ordinal, EnumName) then
+      AValue := Format('%s (%d)', [EnumName, Ordinal])
+    else
+      AValue := Format('<unknown> (%d)', [Ordinal]);
+    Exit(True);
+  end;
   // Enums commonly fit in 1 byte (up to 256 elements) but the Delphi
   // compiler widens to 2 / 4 bytes when the declared element set
   // demands it. AFieldKnownSize comes from Member.Size, which is

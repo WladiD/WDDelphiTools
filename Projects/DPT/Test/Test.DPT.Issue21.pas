@@ -1838,10 +1838,11 @@ begin
     ExpectImport('I21InlineTypes', 'LI21Count', ['Cardinal']);
     ExpectImport('I21InlineTypes', 'LI21Big', ['Int64']);
     ExpectImport('I21InlineTypes', 'LI21Text', ['string', 'UnicodeString']);
-    // Self is a class of the unit itself: above the import list, no name.
+    // Self is a class of the unit itself: above the import list. Its name
+    // comes from the unit's own type-registry entry, not from an import.
     Assert.AreEqual(Ord(tioUnitOwn), Ord(TypeOf('TI21Window.Arrange', 'Self', UnitIntIdx, TypeName)),
       'Self of TI21Window.Arrange is a type the unit declares');
-    Assert.AreEqual('', TypeName, 'A unit-own type index must not be mapped onto an import');
+    Assert.AreEqual('TI21Window', TypeName, 'A unit-own type index is named by the unit''s own entry');
 
     // The program: same types, its own numbering.
     ExpectImport('LocalsProcedure', 'LocalA', ['Integer']);

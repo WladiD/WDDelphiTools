@@ -40,7 +40,8 @@ uses
   DPT.Rsm.Model,
   DPT.Rsm.BufferIO,
   DPT.Rsm.EnumDecoder,
-  DPT.Rsm.StructDiscoverer;
+  DPT.Rsm.StructDiscoverer,
+  DPT.Rsm.UnitTypes;
 
 type
 
@@ -133,6 +134,17 @@ type
     /// name is stored ONCE here rather than copied per segment.
     /// Populated by `HandleSourceFileIntroRecord`.
     FSourceFiles     : IList<TRsmSourceFile>;
+    /// The types, ordinal constants and enumeration definitions of each
+    /// unit under the unit's own type numbers; see DPT.Rsm.UnitTypes.
+    FUnitTypes       : TRsmUnitTypes;
+    /// Number of type imports of the unit the scan is in, and whether its
+    /// import block was read to the end -- a type number above the count
+    /// is then one of the unit's own types. Follows FCurrentSourceFileIdx.
+    FCurImportCount    : UInt32;
+    FCurImportsComplete: Boolean;
+    /// The source file of the program or package itself (the .dpr / .dpk
+    /// introducer), -1 when the stream has none.
+    FProgramSourceFileIdx: Integer;
     /// Dedup index (lower(UnitName) -> FSourceFiles index) so a `$70`
     /// introducer that recurs for the same unit reuses its entry
     /// instead of appending a duplicate.
@@ -213,11 +225,15 @@ type
     function  HandleGlobalPrimRecord(var P: NativeInt): Boolean;
     function  HandleEnumConstantRecord(var P: NativeInt): Boolean;
     procedure HandleEnumDefRecord(P: NativeInt);
+    procedure HandleEnumTypeDefRecord(P: NativeInt);
+    procedure PublishProgramEnums;
     procedure HandleTypeRegistryRecord(P: NativeInt);
+    procedure HandleUnitTypeEntry(P: NativeInt);
     function  HandleUnitUseIntroRecord(var P: NativeInt): Boolean;
     function  HandleSourceFileIntroRecord(var P: NativeInt): Boolean;
     procedure CollectTypeImports(ABlockPos: NativeInt;
-      out AOffsets: TArray<NativeUInt>; out AComplete: Boolean);
+      out AOffsets, ASegments: TArray<NativeUInt>; out AComplete: Boolean);
+    function  SkipMemberTrailer(APos: NativeInt): NativeInt;
     procedure ScanSymbolStream;
   public
     constructor Create;
@@ -330,6 +346,10 @@ type
     ///   does not hold a readable name.
     /// </summary>
     function TypeImportName(AEntryPos: NativeUInt): String;
+    function TypeImportToken(AEntryPos: NativeUInt; out AToken: UInt32): Boolean;
+    function FindSourceFileByUnitName(const AUnitName: String): Integer;
+    function FindSourceFileAt(AOffset: NativeUInt): Integer;
+    property UnitTypes          : TRsmUnitTypes read FUnitTypes;
     property EnumConstNames     : IKeyValue<String, String> read GetEnumConstNames;
     property EnumTypeIds        : IKeyValue<UInt32, Boolean> read GetEnumTypeIds;
     property CrossUnitEnumIds   : IKeyValue<UInt32, Boolean> read GetCrossUnitEnumIds;
@@ -378,6 +398,7 @@ begin
   FSourceFiles      := Collections.NewPlainList<TRsmSourceFile>;
   FSourceFileByName := Collections.NewPlainKeyValue<String, Integer>;
   FEnumDecoder      := TRsmEnumDecoder.Create;
+  FUnitTypes        := TRsmUnitTypes.Create;
   FStructDiscoverer := TRsmStructDiscoverer.Create(FClasses, FClassByName);
 end;
 
@@ -386,6 +407,7 @@ begin
   if FOwnsMapping then
     FMapping.UnMap;
   FStructDiscoverer.Free;
+  FUnitTypes.Free;
   FEnumDecoder.Free;
   inherited;
 end;
@@ -568,6 +590,7 @@ begin
   FSourceFiles.Clear;
   FSourceFileByName.Clear;
   FEnumDecoder.Reset;
+  FUnitTypes.Clear;
   FBuf := ABuf;
   FSz  := ASize;
   // FIs64Bit is set by LoadFromFile from the .exe's PE header. The
@@ -1222,16 +1245,46 @@ begin
   Result := True;
 end;
 
+/// <summary>
+///   Constant record ($25), inside or outside a routine:
+///   <code>
+///   $25 NL Name &lt;form&gt; &lt;flags&gt; $00 [&lt;token:4&gt;] &lt;type: varint&gt; &lt;kind&gt; ...
+///     kind $00            : $00 &lt;value: signed varint&gt;     ordinal
+///     kind $06 / $08 / $0A: &lt;size: varint&gt; &lt;size bytes&gt;    float / raw / string
+///   </code>
+///   form is $0A, or $8A for a constant of the interface section, which
+///   carries the link token other units import it by. flags is 0, or names
+///   the constant as a member of a type (an element of an enumeration
+///   nested in a class, a class constant); such a record is followed by a
+///   member trailer (SkipMemberTrailer). type is a type number of the unit
+///   the record stands in (Format.md "Type index"); the element of an
+///   enumeration carries the enumeration's number.
+///
+///   The record is consumed as a whole. Left to the single-byte fallback,
+///   its name and value bytes are tag-dispatched one by one -- a 'c' in the
+///   name is $63 SCOPE_END and closed the routine's scope, so every local
+///   declared after a routine-local constant was lost (issue #21), and a
+///   value byte of $28 posed as a PROC tag.
+///
+///   An ordinal constant of a type the unit declares itself goes to
+///   FUnitTypes under (unit, type number). The file-wide tables of
+///   FEnumDecoder, which key a constant by the raw bytes of that number as
+///   if it were one id for the whole file, are still fed for the readers
+///   that have no unit to ask with. A constant of form $8A feeds them
+///   here, under the conditions it always did: no flags, a name of at most
+///   64 ASCII characters, a value of 0 or above and a 1- or 2-byte type
+///   number. A constant of form $0A no longer does (it used to when its
+///   type number had two bytes, the second being $2E -- the numbers
+///   2944..3007, where the types of one particular program lie); the
+///   enumerations of the program are published by PublishProgramEnums.
+/// </summary>
 function TRsmScanner.HandleEnumConstantRecord(var P: NativeInt): Boolean;
-// Constant record ($25). Works inside or outside a proc scope.
-// Two top-level forms: the true-constant form anchored on $0A $00 $00
-// (enum elements AND every other true constant -- integer, Boolean,
-// Char, Int64, floating point, set, string) and the cross-unit enum
-// form anchored on $8A $00 $00, which further splits into three body
-// variants chosen by the payload's typeId-hi byte and the LSB of the
-// ordinal byte.
 const
-  // Kind byte behind the type id of the $0A form (Format.md §4.6.1).
+  FORM_PLAIN         = $0A;
+  FORM_LINKED        = $8A;
+  // Flag bits seen on member constants: $02 $04 $10 $20 and their sums.
+  MEMBER_FLAG_MASK   = $36;
+  // Kind byte behind the type number (Format.md §4.6.1).
   CONST_KIND_ORDINAL = $00;
   CONST_KIND_FLOAT   = $06;
   CONST_KIND_RAW     = $08;   // Int64 / set: raw bytes
@@ -1240,159 +1293,293 @@ const
   // UTF-16 text; cap the declared size so a corrupt size cannot skip
   // megabytes of stream.
   MaxConstBlobSize   = $100000;
+  LegacyMaxNameLen   = 64;
 var
-  NameLen: Byte;
-  Name   : String;
+  B        : Byte;
+  EndPos   : NativeInt;
+  Flags    : Byte;
+  Form     : Byte;
+  HeadOff  : NativeInt;
+  IsOrdinal: Boolean;
+  KindOff  : NativeInt;
+  Name     : String;
+  NameLen  : Byte;
+  TypeLen  : Integer;
+  TypeNum  : UInt64;
+  TypeOff  : NativeInt;
+  Value    : Int64;
+  ValueLen : Integer;
 begin
   Result := False;
   NameLen := ByteAt(P + 1);
-  // True-constant form:
-  //   $25 NL Name $0A $00 $00 <typeId: varint> <kind> ...
-  //     kind $00            : $00 <value: varint>       (ordinal)
-  //     kind $06 / $08 / $0A: <size: varint> <size bytes>
-  // The record must be consumed as a whole. Left to the single-byte
-  // fallback, its name and value bytes are tag-dispatched one by one --
-  // a 'c' in the name is $63 SCOPE_END and closed the proc scope, so
-  // every local declared after a proc-local constant was lost
-  // (issue #21), and a value byte of $28 posed as a PROC tag.
-  if (NameLen >= 1) and (NameLen <= 64) and
-     (P + 2 + Integer(NameLen) + 8 < FSz) and
-     (ByteAt(P + 2 + NameLen)     = $0A) and
-     (ByteAt(P + 2 + NameLen + 1) = $00) and
-     (ByteAt(P + 2 + NameLen + 2) = $00) and
-     ReadIdentifier(P + 1, Name) then
+  if (NameLen < 1) or (NameLen = $FF) then Exit;
+  HeadOff := P + 2 + NameLen;
+  if HeadOff + 8 >= FSz then Exit;
+  Form := ByteAt(HeadOff);
+  if (Form <> FORM_PLAIN) and (Form <> FORM_LINKED) then Exit;
+  Flags := ByteAt(HeadOff + 1);
+  if ((Flags and not MEMBER_FLAG_MASK) <> 0) or (ByteAt(HeadOff + 2) <> $00) then Exit;
+  // The name: identifier characters, or the bytes of a UTF-8 sequence
+  // (an identifier may hold letters beyond ASCII).
+  for var I: Integer := 0 to NameLen - 1 do
   begin
-    var TypeOff : NativeInt := P + 2 + NameLen + 3;
-    var TypeRaw : Int64;
-    var TypeLen : Integer;
-    var Value   : Int64;
-    var ValueLen: Integer;
-    if RsmReadVarInt(FBuf, FSz, TypeOff, TypeRaw, TypeLen) and
-       (TypeOff + TypeLen + 2 < FSz) then
+    B := ByteAt(P + 2 + I);
+    if (B < $80) and not RsmIsPrintableAscii(B) then Exit;
+  end;
+  TypeOff := HeadOff + 3;
+  if Form = FORM_LINKED then
+    Inc(TypeOff, 4);
+  if not RsmReadVarUInt(FBuf, FSz, TypeOff, TypeNum, TypeLen) then Exit;
+  KindOff := TypeOff + TypeLen;
+  if KindOff + 2 >= FSz then Exit;
+  IsOrdinal := False;
+  case ByteAt(KindOff) of
+    CONST_KIND_ORDINAL:
     begin
-      var KindOff: NativeInt := TypeOff + TypeLen;
-      case ByteAt(KindOff) of
-        CONST_KIND_ORDINAL:
-          if (ByteAt(KindOff + 1) = $00) and
-             RsmReadVarInt(FBuf, FSz, KindOff + 2, Value, ValueLen) then
-          begin
-            // Enum element: the type id is a 2-byte id whose raw high
-            // byte is $2E (§6.62 -- an index-range coincidence, kept as
-            // the gate so that plain integer constants are not recorded
-            // as enum element names).
-            if (TypeLen = 2) and (ByteAt(TypeOff + 1) = $2E) and
-               (Value >= 0) and (Value <= High(Integer)) then
-              FEnumDecoder.RecordProgramLocalConstant(
-                UInt32(ByteAt(TypeOff)) or (UInt32($2E) shl 8),
-                Integer(Value), Name);
-            P := KindOff + 2 + ValueLen;
-            Exit(True);
-          end;
-        CONST_KIND_FLOAT, CONST_KIND_RAW, CONST_KIND_STRING:
-          if RsmReadVarInt(FBuf, FSz, KindOff + 1, Value, ValueLen) and
-             (Value >= 0) and (Value <= MaxConstBlobSize) and
-             (KindOff + 1 + ValueLen + Value <= FSz) then
-          begin
-            P := KindOff + 1 + ValueLen + NativeInt(Value);
-            Exit(True);
-          end;
-      end;
+      if (ByteAt(KindOff + 1) <> $00) or
+         not RsmReadVarInt(FBuf, FSz, KindOff + 2, Value, ValueLen) then Exit;
+      EndPos := KindOff + 2 + ValueLen;
+      IsOrdinal := True;
+    end;
+    CONST_KIND_FLOAT, CONST_KIND_RAW, CONST_KIND_STRING:
+    begin
+      if not RsmReadVarInt(FBuf, FSz, KindOff + 1, Value, ValueLen) or
+         (Value < 0) or (Value > MaxConstBlobSize) or
+         (KindOff + 1 + ValueLen + Value > FSz) then Exit;
+      EndPos := KindOff + 1 + ValueLen + NativeInt(Value);
+    end;
+  else
+    Exit;
+  end;
+
+  if IsOrdinal then
+  begin
+    if (FCurrentSourceFileIdx >= 0) and FCurImportsComplete and
+       (TypeNum > FCurImportCount) and (TypeNum <= High(UInt32)) then
+      FUnitTypes.AddOrdConst(FCurrentSourceFileIdx, UInt32(TypeNum), Value, P);
+
+    // Form $0A is published after the scan (PublishProgramEnums).
+    if (Form = FORM_LINKED) and (Flags = 0) and (NameLen <= LegacyMaxNameLen) and
+       (Value >= 0) and (Value <= High(Integer)) then
+    begin
+      if (TypeLen = 2) and ReadIdentifier(P + 1, Name) then
+        FEnumDecoder.RecordCrossUnitRtlConstant(
+          UInt32(ByteAt(TypeOff)) or (UInt32(ByteAt(TypeOff + 1)) shl 8), Integer(Value), Name)
+      else if (TypeLen = 1) and (ByteAt(TypeOff) <> 0) and ReadIdentifier(P + 1, Name) then
+        FEnumDecoder.RecordCrossUnitSameCompConstant(ByteAt(TypeOff), Integer(Value), Name);
     end;
   end;
-  // Cross-unit form -- three body variants depending on whether
-  // the enum's primary id is "real cross-unit" (a separately-
-  // compiled RTL/VCL type like TThreadPriority with primary
-  // 0x0441) or "same-compilation cross-unit" (a user type
-  // declared in a sibling source file, e.g. TStatus from
-  // DebugTarget.EnumAlpha) -- and, within the latter family,
-  // whether the element's explicit ordinal value fits in a
-  // single byte or needs Delphi's LSB-discriminated 2-byte
-  // encoding (Delphi enums may carry arbitrary explicit ordinal
-  // assignments, e.g. <c>(a = 1, b = 100)</c>).
-  //
-  // RTL 12-byte body (e.g. TThreadPriority):
-  //   $25 NL Name $8A $00 $00 <4-token> <typeId-lo> <typeId-hi>
-  //                 $00 $00 <2*ord>
-  //   typeId-hi != $00 (real cross-unit id, e.g. $04 for TThreadPriority).
-  //   <4-token> is the §4.6.2 opaque linker token (NOT an RVA).
-  //
-  // Same-compilation 11-byte body (single-byte ord, ord <= 127):
-  //   $25 NL Name $8A $00 $00 <4-token> <typeId-lo> $00 $00 <2*ord>
-  //   typeId-hi = $00 (small shared secondary, e.g. 0x0002).
-  //
-  // Same-compilation 12-byte body (2-byte ord, sparse / ord >= 128):
-  //   $25 NL Name $8A $00 $00 <4-token> <typeId-lo> $00 $00 <ord-byte-lo> <ord-byte-hi>
-  //   typeId-hi = $00 AND ord-byte-lo's LSB = 1. The ordinal is
-  //   decoded as <c>(W - 1) / 4</c> where W is the LE word at
-  //   +10..+11 -- the same LSB-as-continuation encoding the
-  //   BPRel-offset decoder uses for stack offsets > +/-64.
-  //
-  // Discriminator order: typeId-hi first picks RTL vs same-comp;
-  // then byte[+10]'s LSB picks single- vs 2-byte ord within
-  // same-comp.
-  if (NameLen >= 1) and (NameLen <= 64) and
-     (P + 2 + Integer(NameLen) + 11 < FSz) and
-     (ByteAt(P + 2 + NameLen)     = $8A) and
-     (ByteAt(P + 2 + NameLen + 1) = $00) and
-     (ByteAt(P + 2 + NameLen + 2) = $00) and
-     (ByteAt(P + 2 + NameLen + 9) = $00) and
-     ReadIdentifier(P + 1, Name) then
+
+  if Flags <> 0 then
+    EndPos := SkipMemberTrailer(EndPos);
+  P := EndPos;
+  Result := True;
+end;
+
+/// <summary>
+///   Enters the enumerations the program (or package) file itself declares
+///   into the file-wide tables of FEnumDecoder, for the readers that have
+///   no unit to ask with (IsEnumTypeId, TryGetEnumConstantName and the
+///   bridges built on them). Those tables key a type by the raw bytes of
+///   its type number, which is a number of one unit only; the program is
+///   the unit whose numbers they were built for. What counts as an
+///   enumeration is decided by the unit's enumeration definitions ($43),
+///   not by the range the number falls in. Runs after FUnitTypes.Seal.
+/// </summary>
+procedure TRsmScanner.PublishProgramEnums;
+begin
+  if FProgramSourceFileIdx < 0 then Exit;
+  FUnitTypes.ForEachEnumConst(FProgramSourceFileIdx,
+    procedure(const ADef: TRsmUnitEnumDef; AValue: Int64; ARecordPos: NativeUInt)
+    var
+      Name : String;
+      RawId: UInt32;
+    begin
+      if (AValue < 0) or (AValue > High(Integer)) then Exit;
+      // The bytes of the number's prefix varint, read as one integer.
+      if ADef.Number < (1 shl 7) then
+        RawId := ADef.Number shl 1
+      else if ADef.Number < (1 shl 14) then
+        RawId := (ADef.Number shl 2) or 1
+      else if ADef.Number < (1 shl 21) then
+        RawId := (ADef.Number shl 3) or 3
+      else if ADef.Number < (1 shl 28) then
+        RawId := (ADef.Number shl 4) or 7
+      else
+        Exit;
+      Name := FUnitTypes.NameAt(ARecordPos);
+      if Name <> '' then
+        FEnumDecoder.RecordProgramLocalConstant(RawId, Integer(AValue), Name);
+    end);
+end;
+
+/// <summary>
+///   The trailer a record carries that is a member of a type:
+///   <code>
+///   $9C $01 &lt;symbol: varint&gt; $07 $00 $00 $08 &lt;owner type: varint&gt; $FF
+///   </code>
+///   Returns the position behind it, or APos unchanged when the bytes at
+///   APos are not such a trailer.
+/// </summary>
+function TRsmScanner.SkipMemberTrailer(APos: NativeInt): NativeInt;
+var
+  Len  : Integer;
+  Q    : NativeInt;
+  Value: UInt64;
+begin
+  Result := APos;
+  if (APos + 9 > FSz) or (ByteAt(APos) <> $9C) or (ByteAt(APos + 1) <> $01) then Exit;
+  Q := APos + 2;
+  if not RsmReadVarUInt(FBuf, FSz, Q, Value, Len) then Exit;
+  Inc(Q, Len);
+  if (Q + 5 >= FSz) or not DwordAtEquals(Q, $07, $00, $00, $08) then Exit;
+  Inc(Q, 4);
+  if not RsmReadVarUInt(FBuf, FSz, Q, Value, Len) then Exit;
+  Inc(Q, Len);
+  if (Q >= FSz) or (ByteAt(Q) <> $FF) then Exit;
+  Result := Q + 1;
+end;
+
+/// <summary>
+///   Type-registry entry ($2A), read for the per-unit type table:
+///   <code>
+///   $2A NL Name &lt;form&gt; &lt;flags&gt; $00 [&lt;token:4&gt;] &lt;type: varint&gt; ...
+///   </code>
+///   type is the number the unit the entry stands in gives the type. The
+///   form bit $80 says that a link token follows -- the token an importing
+///   unit's $66 entry for the type carries. The other form bits seen
+///   ($40, $20, $10, $08) do not change this head; $40 occurs in Win64
+///   files only. flags is not 0 for an entry that stands inside another
+///   type (the short-named second entry of a nested type). The bytes behind
+///   the number (a location for a type with run-time type information, a
+///   member trailer) are not read here.
+///   HandleTypeRegistryRecord reads the same record for the file-wide
+///   tables.
+/// </summary>
+procedure TRsmScanner.HandleUnitTypeEntry(P: NativeInt);
+const
+  FORM_HAS_TOKEN    = $80;
+  // Form bits seen: $80 $40 $20 $10 $08. The low three never occur in a
+  // real entry, which makes them the filter against chance hits.
+  FORM_UNKNOWN_BITS = $07;
+  MEMBER_FLAG_MASK  = $36;
+var
+  B      : Byte;
+  Entry  : TRsmUnitTypeEntry;
+  HeadOff: NativeInt;
+  NameLen: Byte;
+  Number : UInt64;
+  NumLen : Integer;
+  NumOff : NativeInt;
+begin
+  if FCurrentSourceFileIdx < 0 then Exit;
+  NameLen := ByteAt(P + 1);
+  if (NameLen < 1) or (NameLen = $FF) then Exit;
+  HeadOff := P + 2 + NameLen;
+  if HeadOff + 8 >= FSz then Exit;
+  Entry.Form := ByteAt(HeadOff);
+  if (Entry.Form and FORM_UNKNOWN_BITS) <> 0 then Exit;
+  Entry.Flags := ByteAt(HeadOff + 1);
+  if ((Entry.Flags and not MEMBER_FLAG_MASK) <> 0) or (ByteAt(HeadOff + 2) <> $00) then Exit;
+  for var I: Integer := 0 to NameLen - 1 do
   begin
-    var EnumTypeId: UInt32 :=
-      UInt32(ByteAt(P + 2 + NameLen + 7)) or
-      (UInt32(ByteAt(P + 2 + NameLen + 8)) shl 8);
-    var HiByte: Byte := ByteAt(P + 2 + NameLen + 8);
-    var Ordinal: Integer;
-    var BodyLen: Integer;
-    if HiByte <> 0 then
-    begin
-      // RTL 12-byte form: requires +10 = $00 (double-pad) and
-      // single-byte 2*ord at +11.
-      if (P + 2 + Integer(NameLen) + 12 >= FSz) or
-         (ByteAt(P + 2 + NameLen + 10) <> $00) then
-        Exit(False);
-      Ordinal := Integer(ByteAt(P + 2 + NameLen + 11)) shr 1;
-      BodyLen := 12;
-    end
-    else
-    begin
-      var OrdByte0: Byte := ByteAt(P + 2 + NameLen + 10);
-      if (OrdByte0 and 1) = 0 then
-      begin
-        // Same-comp 11-byte form: single-byte 2*ord at +10.
-        Ordinal := Integer(OrdByte0) shr 1;
-        BodyLen := 11;
-      end
-      else
-      begin
-        // Same-comp 12-byte sparse form: 2-byte LSB-extended ord
-        // at +10..+11. Decoded as (W - 1) >> 2 per Delphi's
-        // LSB-as-continuation scheme.
-        if P + 2 + Integer(NameLen) + 12 >= FSz then
-          Exit(False);
-        var W: Word := Word(OrdByte0) or
-                       (Word(ByteAt(P + 2 + NameLen + 11)) shl 8);
-        Ordinal := (Integer(W) - 1) shr 2;
-        BodyLen := 12;
-      end;
-    end;
-    if EnumTypeId <> 0 then
-    begin
-      // For the RTL 12-byte form, the typeId IS a unique primary
-      // -- register it directly. For the same-compilation forms,
-      // the typeId is the shared secondary (typically 0x0002
-      // across sibling-unit enums); BUFFER the constant rather
-      // than writing it under the secondary, so the upcoming
-      // $2A registry entry can flush it under its TRUE primary
-      // and avoid the last-wins collision on the secondary.
-      if HiByte <> 0 then
-        FEnumDecoder.RecordCrossUnitRtlConstant(EnumTypeId, Ordinal, Name)
-      else
-        FEnumDecoder.RecordCrossUnitSameCompConstant(EnumTypeId, Ordinal, Name);
-    end;
-    P := P + 2 + Length(Name) + BodyLen;
-    Exit(True);
+    B := ByteAt(P + 2 + I);
+    if (B < $80) and not RsmIsPrintableAscii(B) then Exit;
   end;
+  NumOff := HeadOff + 3;
+  Entry.HasToken := (Entry.Form and FORM_HAS_TOKEN) <> 0;
+  Entry.Token := 0;
+  if Entry.HasToken then
+  begin
+    Entry.Token := DwordAt(NumOff);
+    Inc(NumOff, 4);
+  end;
+  if not RsmReadVarUInt(FBuf, FSz, NumOff, Number, NumLen) or
+     (Number = 0) or (Number > High(UInt32)) then Exit;
+  Entry.SourceFileIdx := FCurrentSourceFileIdx;
+  Entry.Number := UInt32(Number);
+  Entry.RecordPos := UInt32(P);
+  FUnitTypes.AddType(Entry);
+end;
+
+/// <summary>
+///   Enumeration definition ($43), one per enumerated type a unit declares
+///   -- named or not, with or without run-time type information. It stands
+///   among the unit's type definitions, has no name of its own and is
+///   found through the type number:
+///   <code>
+///   $43 &lt;rtti: varint&gt; &lt;size: varint&gt; &lt;symbol: varint&gt; &lt;owner type: varint&gt;
+///       &lt;first element symbol: varint&gt; &lt;scoped: $00 | $02&gt; &lt;base type: varint&gt;
+///       &lt;lowest value: signed varint&gt; &lt;highest value: signed varint&gt; &lt;varint&gt;
+///   </code>
+///   size is the storage size in bytes (1, 2 or 4), owner the number of the
+///   type the enumeration is nested in (0 for none). base type is the
+///   number of the enumeration the values belong to. For an enumeration
+///   that is its own number, and first element symbol is set. The same
+///   record with first element symbol 0 defines a SUBRANGE of the
+///   enumeration base type (TLeftRight = taLeftJustify..taRightJustify);
+///   the subrange's own number is not in the record, and such a record is
+///   skipped here. The elements are the unit's constant records ($25) with
+///   the enumeration's type number.
+///
+///   The tag byte is the letter 'C' and nothing but the field layout marks
+///   the record, so this only collects candidates: the layout must parse,
+///   the number must be one of the unit's own types and the size must hold
+///   the value range. TRsmUnitTypes.Seal keeps the candidates the unit's
+///   constants confirm. The record is not consumed.
+/// </summary>
+procedure TRsmScanner.HandleEnumTypeDefRecord(P: NativeInt);
+var
+  Def    : TRsmUnitEnumDef;
+  Len    : Integer;
+  Need   : Integer;
+  Q      : NativeInt;
+  SizeRaw: Byte;
+  Value  : UInt64;
+begin
+  if P + 12 >= FSz then Exit;
+  Q := P + 1;
+  if not RsmReadVarUInt(FBuf, FSz, Q, Value, Len) then Exit;
+  Inc(Q, Len);
+  SizeRaw := ByteAt(Q);
+  if (SizeRaw <> $02) and (SizeRaw <> $04) and (SizeRaw <> $08) then Exit;
+  Def.Size := SizeRaw shr 1;
+  Inc(Q);
+  if not RsmReadVarUInt(FBuf, FSz, Q, Value, Len) then Exit;
+  Inc(Q, Len);
+  if not RsmReadVarUInt(FBuf, FSz, Q, Value, Len) or (Value > High(UInt32)) then Exit;
+  Def.OwnerNumber := UInt32(Value);
+  Inc(Q, Len);
+  // No first element: a subrange of the enumeration, not the enumeration.
+  if not RsmReadVarUInt(FBuf, FSz, Q, Value, Len) or (Value = 0) then Exit;
+  Inc(Q, Len);
+  if Q + 4 >= FSz then Exit;
+  case ByteAt(Q) of
+    $00: Def.Scoped := False;
+    $02: Def.Scoped := True;
+  else
+    Exit;
+  end;
+  Inc(Q);
+  if not RsmReadVarUInt(FBuf, FSz, Q, Value, Len) or
+     (Value <= FCurImportCount) or (Value > High(UInt32)) then Exit;
+  Def.Number := UInt32(Value);
+  Inc(Q, Len);
+  if not RsmReadVarInt(FBuf, FSz, Q, Def.MinValue, Len) then Exit;
+  Inc(Q, Len);
+  if not RsmReadVarInt(FBuf, FSz, Q, Def.MaxValue, Len) or (Def.MinValue > Def.MaxValue) then Exit;
+  Inc(Q, Len);
+  if not RsmReadVarUInt(FBuf, FSz, Q, Value, Len) then Exit;
+  if (Def.MinValue >= -128) and (Def.MaxValue <= 255) then
+    Need := 1
+  else if (Def.MinValue >= -32768) and (Def.MaxValue <= 65535) then
+    Need := 2
+  else
+    Need := 4;
+  if Def.Size < Need then Exit;
+  Def.SourceFileIdx := FCurrentSourceFileIdx;
+  Def.RecordPos := UInt32(P);
+  FUnitTypes.AddEnumDef(Def);
 end;
 
 procedure TRsmScanner.HandleEnumDefRecord(P: NativeInt);
@@ -1802,13 +1989,12 @@ function TRsmScanner.HandleSourceFileIntroRecord(var P: NativeInt): Boolean;
 //     every program proc.)
 //
 // The trailing $00 then a $64/$65 byte is what distinguishes an
-// introducer from (a) an incidental $70 byte and (b) the lone
-// System.pas record (System imports nothing, so neither follows --
-// left to the single-byte fallback; it needs no attribution). On a
-// hit we record/dedup the source file, set FCurrentSourceFileIdx, and
-// advance
-// P to the $64 so the dispatcher hands it to HandleUnitUseIntroRecord,
-// which stamps the segment's SourceFileIdx.
+// introducer from an incidental $70 byte. System.pas is the one
+// .pas introducer followed by $65 (it imports no type, see below).
+// On a hit we record/dedup the source file, set
+// FCurrentSourceFileIdx, and advance P to the $64 so the dispatcher
+// hands it to HandleUnitUseIntroRecord, which stamps the segment's
+// SourceFileIdx (a $65 has no handler and is stepped over).
 var
   NameLen   : Byte;
   FileName  : String;
@@ -1866,9 +2052,12 @@ begin
   // two flavours and is gated PER EXTENSION so the widening is
   // surgical:
   //   * an IMPORTED unit's .pas/.inc uses-block is followed by a $64
-  //     import-segment opener (UNIT_USE_INTRO) -- the §4.17 case. The
-  //     lone System.pas (System imports nothing) is followed by $65,
-  //     NOT $64, so it stays UN-recorded exactly as §4.17 documents.
+  //     import-segment opener (UNIT_USE_INTRO) -- the §4.17 case.
+  //     System.pas alone is followed by $65: it imports no type, only
+  //     symbols of SysInit, and those stand in a $65 segment. It is
+  //     recorded like every other unit -- the types every unit imports
+  //     from System (Integer, Boolean, the System enums) are declared
+  //     in its block and can only be followed there.
   //   * the PROGRAM / package main file (.dpr/.dpk, full path) is
   //     followed by a $65 used-unit list -- the §4.18 case that anchors
   //     the program module's procs to the program unit. (The former
@@ -1876,7 +2065,8 @@ begin
   //     imported .pas.)
   if (ExtLower = '.pas') or (ExtLower = '.inc') then
   begin
-    if ByteAt(PayloadOff + 5) <> TRsmTag.UNIT_USE_INTRO then Exit;
+    if (ByteAt(PayloadOff + 5) <> TRsmTag.UNIT_USE_INTRO) and
+       (ByteAt(PayloadOff + 5) <> TRsmTag.USED_UNIT_LIST) then Exit;
   end
   else if (ExtLower = '.dpr') or (ExtLower = '.dpk') then
   begin
@@ -1899,12 +2089,19 @@ begin
     SF.LinkToken   := LinkToken;
     // The import block opens right behind the introducer; its type
     // entries are what this unit's type indices count through.
-    CollectTypeImports(PayloadOff + 5, SF.TypeImportOffsets, SF.TypeImportsComplete);
+    CollectTypeImports(PayloadOff + 5, SF.TypeImportOffsets, SF.TypeImportSegments,
+      SF.TypeImportsComplete);
     FSourceFiles.Add(SF);
     Idx := FSourceFiles.Count - 1;
     FSourceFileByName[LowerKey] := Idx;
-  end;
+    if (FProgramSourceFileIdx < 0) and ((ExtLower = '.dpr') or (ExtLower = '.dpk')) then
+      FProgramSourceFileIdx := Idx;
+  end
+  else
+    SF := FSourceFiles[Idx];
   FCurrentSourceFileIdx := Idx;
+  FCurImportCount := UInt32(Length(SF.TypeImportOffsets));
+  FCurImportsComplete := SF.TypeImportsComplete;
   // Advance to the introducing $64; the dispatcher handles it next
   // (Continue, no Inc) and stamps the segment's SourceFileIdx.
   P := PayloadOff + 5;
@@ -1930,11 +2127,13 @@ end;
 ///   DLL-import segments ($68 / $6F, which list no types) begin; then
 ///   AComplete is True. Any other byte ends the walk with AComplete False
 ///   and the entries collected so far, which stay valid because nothing
-///   behind them can change their numbers. This walk only reads: the
-///   dispatcher still hands the segments to HandleUnitUseIntroRecord.
+///   behind them can change their numbers. ASegments holds, for each
+///   entry, the offset of the segment header it stands under -- the unit
+///   that declares the type. This walk only reads: the dispatcher still
+///   hands the segments to HandleUnitUseIntroRecord.
 /// </summary>
 procedure TRsmScanner.CollectTypeImports(ABlockPos: NativeInt;
-  out AOffsets: TArray<NativeUInt>; out AComplete: Boolean);
+  out AOffsets, ASegments: TArray<NativeUInt>; out AComplete: Boolean);
 const
   SEG_UNIT      = TRsmTag.UNIT_USE_INTRO;   // $64
   SEG_USED_UNIT = TRsmTag.USED_UNIT_LIST;   // $65
@@ -1948,9 +2147,10 @@ const
   OWN_RECORDS   = $35;
   MaxNameLen    = 4096;
 var
-  Count: Integer;
-  Q    : NativeInt;
-  Tag  : Byte;
+  Count : Integer;
+  Q     : NativeInt;
+  SegPos: NativeInt;
+  Tag   : Byte;
 
   // Skips a length-prefixed name; APos is left behind it.
   function SkipName(var APos: NativeInt): Boolean;
@@ -2014,16 +2214,22 @@ var
   procedure AddEntry(APos: NativeInt);
   begin
     if Count = Length(AOffsets) then
+    begin
       SetLength(AOffsets, Count * 2 + 16);
+      SetLength(ASegments, Length(AOffsets));
+    end;
     AOffsets[Count] := NativeUInt(APos);
+    ASegments[Count] := NativeUInt(SegPos);
     Inc(Count);
   end;
 
 begin
   AOffsets := nil;
+  ASegments := nil;
   AComplete := False;
   Count := 0;
   Q := ABlockPos;
+  SegPos := ABlockPos;
   try
     while Q + 1 < FSz do
     begin
@@ -2035,6 +2241,7 @@ begin
       end;
       if (Tag <> SEG_UNIT) and (Tag <> SEG_USED_UNIT) then Exit;
       // Segment header: unit name, a varint, two zero bytes.
+      SegPos := Q;
       Inc(Q);
       if not SkipName(Q) then Exit;
       if not SkipVarInt(Q) then Exit;
@@ -2076,6 +2283,7 @@ begin
     end;
   finally
     SetLength(AOffsets, Count);
+    SetLength(ASegments, Count);
   end;
 end;
 
@@ -2099,6 +2307,81 @@ begin
   if (Len < 1) or (Len > 4096) or (P + Len > FSz) then Exit;
   SetString(Raw, PAnsiChar(FBuf + P), Len);
   Result := UTF8ToString(Raw);
+end;
+
+/// <summary>
+///   The link token of the type-import entry at AEntryPos: the four bytes
+///   behind the name of a $66 entry, behind the name and one varint of a
+///   $6E entry. The registry entry ($2A) of the type in the unit that
+///   declares it carries the same token.
+/// </summary>
+function TRsmScanner.TypeImportToken(AEntryPos: NativeUInt; out AToken: UInt32): Boolean;
+var
+  Len   : NativeInt;
+  P     : NativeInt;
+  Value : UInt64;
+  VarLen: Integer;
+begin
+  Result := False;
+  AToken := 0;
+  P := NativeInt(AEntryPos);
+  if (FBuf = nil) or (P < 0) or (P + 2 >= FSz) then Exit;
+  var Tag: Byte := ByteAt(P);
+  Inc(P);
+  Len := ByteAt(P);
+  Inc(P);
+  if Len = $FF then
+  begin
+    if P + 4 > FSz then Exit;
+    Len := NativeInt(DwordAt(P));
+    Inc(P, 4);
+  end;
+  if (Len < 1) or (Len > 4096) or (P + Len > FSz) then Exit;
+  Inc(P, Len);
+  if Tag = $6E then
+  begin
+    if not RsmReadVarUInt(FBuf, FSz, P, Value, VarLen) then Exit;
+    Inc(P, VarLen);
+  end
+  else if Tag <> TRsmTag.UNIT_USE_TYPE then
+    Exit;
+  if P + 4 > FSz then Exit;
+  AToken := DwordAt(P);
+  Result := True;
+end;
+
+/// <summary>
+///   Index of the source-file record of the unit AUnitName, -1 when the
+///   file has none (the System unit, a unit without debug information).
+/// </summary>
+function TRsmScanner.FindSourceFileByUnitName(const AUnitName: String): Integer;
+begin
+  if not FSourceFileByName.TryGetValue(LowerCase(AUnitName), Result) then
+    Result := -1;
+end;
+
+/// <summary>
+///   Index of the source-file record whose unit block the stream offset
+///   AOffset lies in: the last record that starts at or before it. A unit's
+///   records form one block that runs to the next unit's introducer, and
+///   the introducers are recorded in stream order. -1 for an offset before
+///   the first introducer.
+/// </summary>
+function TRsmScanner.FindSourceFileAt(AOffset: NativeUInt): Integer;
+var
+  Hi, Lo, Mid: Integer;
+begin
+  Lo := 0;
+  Hi := FSourceFiles.Count;
+  while Lo < Hi do
+  begin
+    Mid := Lo + (Hi - Lo) shr 1;
+    if FSourceFiles[Mid].StartOffset <= AOffset then
+      Lo := Mid + 1
+    else
+      Hi := Mid;
+  end;
+  Result := Lo - 1;
 end;
 
 procedure TRsmScanner.ScanSymbolStream;
@@ -2129,6 +2412,7 @@ const
   ENUM_CONST_TAG    = TRsmTag.ENUM_CONST_TAG;
   TYPE_REGISTRY_TAG = TRsmTag.TYPE_REGISTRY_TAG;
   ENUM_DEF_TAG      = TRsmTag.ENUM_DEF_TAG;
+  ENUM_TYPE_DEF_TAG = TRsmTag.ENUM_TYPE_DEF_TAG;
   UNIT_USE_INTRO    = TRsmTag.UNIT_USE_INTRO;
   UNIT_USE_FILE     = TRsmTag.UNIT_USE_FILE;
   SCOPE_END         = TRsmTag.SCOPE_END;
@@ -2141,6 +2425,9 @@ begin
   FScanRegParam := 0;
   FScanProcIdx := -1;
   FCurrentSourceFileIdx := -1;
+  FCurImportCount := 0;
+  FCurImportsComplete := False;
+  FProgramSourceFileIdx := -1;
   P := 0;
   while P + 2 < FSz do
   begin
@@ -2167,7 +2454,13 @@ begin
       ENUM_DEF_TAG:
         HandleEnumDefRecord(P);
       TYPE_REGISTRY_TAG:
+      begin
+        HandleUnitTypeEntry(P);
         HandleTypeRegistryRecord(P);
+      end;
+      ENUM_TYPE_DEF_TAG:
+        if FCurImportsComplete then
+          HandleEnumTypeDefRecord(P);
       UNIT_USE_INTRO:
         if HandleUnitUseIntroRecord(P) then Continue;
       UNIT_USE_FILE:
@@ -2181,6 +2474,8 @@ begin
     end;
     Inc(P);
   end;
+  FUnitTypes.Seal(FBuf, FSz, FSourceFiles.Count);
+  PublishProgramEnums;
 end;
 
 procedure TRsmScanner.RecomputeProcSizes;

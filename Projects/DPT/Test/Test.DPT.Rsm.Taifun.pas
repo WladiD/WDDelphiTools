@@ -42,7 +42,8 @@ uses
   DPT.Rsm.Reader,
   DPT.Rsm.Scanner,
 
-  Test.DPT.Rsm.SubRecords;
+  Test.DPT.Rsm.SubRecords,
+  Test.DPT.Rsm.UnitEnums;
 
 type
 
@@ -368,6 +369,9 @@ type
     /// </summary>
     [Test]
     procedure TestTfwParamTypeNumberIsUnitImportIndex;
+
+    [Test]
+    procedure TestTfwEnumVariablesResolveByUnit;
 
     /// <summary>
     ///   §6.25 CLOSURE PIN (naming-convention phantom drop). The
@@ -1125,15 +1129,15 @@ procedure TRsmTfwTests.TestTfwLocalTypeIndexResolvesViaUnitImports;
       Format('%s: the Tfw.Main.Form number of TComponent also names ' +
              'TComponent in Tfw.Ad.Form', [ATag]));
 
-    // 4. A type the unit declares itself lies behind the imports and has
-    //    no import name.
+    // 4. A type the unit declares itself lies behind the imports; its name
+    //    is the one of the unit's own type-registry entry.
     Assert.IsTrue(FindLocal(AReader, MainProc, 'Self', Loc),
       Format('%s: TFormMain.Create has no Self', [ATag]));
     Assert.AreEqual(Ord(tioUnitOwn),
       Ord(AReader.ResolveProcTypeIndex(MainProc, Loc.TypeIdx, TypeName)),
       Format('%s: Self of TFormMain.Create is not a type of its own unit', [ATag]));
-    Assert.AreEqual('', TypeName,
-      Format('%s: a unit-own type came back with an import name', [ATag]));
+    Assert.AreEqual('TFormMain', TypeName,
+      Format('%s: name of the unit-own type of Self in TFormMain.Create', [ATag]));
 
     // 4b. A class whose number needs two bytes outside the $2E / $2F
     //     marker range: Self of TFormAd.Create. The Win64 file stored only
@@ -2264,6 +2268,47 @@ procedure TRsmTfwTests.TestTfwParamTypeNumberIsUnitImportIndex;
     Assert.IsTrue(TypeNumber(MainSelf.TypeIdx) > ImportCount,
       Format('%s: Self of TFormMain.Create has type number %d, not behind the %d imports of its unit',
         [ATag, TypeNumber(MainSelf.TypeIdx), ImportCount]));
+  end;
+
+begin
+  if ShouldSkip then Exit;
+  Check(FReader, 'TFW Win32');
+  {$IFDEF CPUX64}
+  if not ShouldSkipWin64 then
+    Check(FReaderWin64, 'TFW Win64');
+  {$ENDIF}
+end;
+
+/// <summary>
+///   Enumerated types by unit on TFW: every parameter and local whose type
+///   name has one enum definition record ($03) resolves each ordinal of
+///   that record to its element name, through the type index of the
+///   variable and the unit of its routine
+///   (Test.DPT.Rsm.UnitEnums.AuditEnumVariables). TFW has some 4,800 units
+///   that each number their types on their own; a lookup that takes the
+///   number as an id for the whole file answers for most of them with
+///   nothing or with the element of another unit's enum.
+/// </summary>
+procedure TRsmTfwTests.TestTfwEnumVariablesResolveByUnit;
+
+  procedure Check(AReader: TRsmReader; const ATag: String);
+  var
+    Audit: TEnumVariableAudit;
+  begin
+    Audit := AuditEnumVariables(AReader);
+    Writeln(Format('  [%s] enum variables: %d parameters and locals of %d (unit, type index) pairs; ' +
+      '%d resolve, %d with another name, %d without a name; %d definition records without a unit, ' +
+      '%d types declared in another unit than the record of their name, %d without an enumeration ' +
+      'definition (other than Boolean types: %s)',
+      [ATag, Audit.Variables, Audit.Types, Audit.Resolved, Audit.Wrong, Audit.Missing, Audit.DefsWithoutUnit,
+       Audit.Elsewhere, Audit.NoDefinition, Audit.NoDefinitionOther]));
+    Assert.IsTrue(Audit.Types > 5000,
+      Format('%s: only %d enum types met in parameters and locals', [ATag, Audit.Types]));
+    Assert.AreEqual(0, Audit.Wrong + Audit.Missing,
+      Format('%s: %d of %d enum types (%d variables) do not resolve to the elements of their definition ' +
+        'record: %d with another name, %d without one; e.g.%s',
+        [ATag, Audit.Wrong + Audit.Missing, Audit.Types, Audit.Variables, Audit.Wrong, Audit.Missing,
+         Audit.Examples]));
   end;
 
 begin

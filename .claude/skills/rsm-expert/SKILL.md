@@ -855,7 +855,8 @@ Per-tag handlers (all in [DPT.Rsm.Scanner.pas](../../../Projects/DPT/Source/DPT.
 | `$27`  | `HandleGlobalPrimRecord`                                                      |
 | `$25`  | `HandleEnumConstantRecord`                                                    |
 | `$03`  | `HandleEnumDefRecord`                                                         |
-| `$2A`  | `HandleTypeRegistryRecord` + `ScanTypeRegistry` in [DPT.Rsm.FormatALinker.pas](../../../Projects/DPT/Source/DPT.Rsm.FormatALinker.pas) |
+| `$2A`  | `HandleTypeRegistryRecord` (file-wide ids) + `HandleUnitTypeEntry` (per-unit type table, §4.20) + `ScanTypeRegistry` in [DPT.Rsm.FormatALinker.pas](../../../Projects/DPT/Source/DPT.Rsm.FormatALinker.pas) |
+| `$43`  | `HandleEnumTypeDefRecord` (enumeration definition; candidates validated by `TRsmUnitTypes.Seal` in [DPT.Rsm.UnitTypes.pas](../../../Projects/DPT/Source/DPT.Rsm.UnitTypes.pas)) |
 | `$2C`  | `LinkFieldsFromFormatA` in [DPT.Rsm.FormatALinker.pas](../../../Projects/DPT/Source/DPT.Rsm.FormatALinker.pas) (plus the §6.19 `BindPointerAliasMembersByNameConvention` post-process pass in the same unit) |
 
 Class trailer / record sentinel discovery:
@@ -886,6 +887,15 @@ auto-resolve in `evaluate`" work, e.g. §6.24):
   set `Member.PrimitiveTypeId` to the enum's `$2A` id AND register that
   id → EnumDef index in `FScopeLocalTypeIdToEnumDef`** — Path 1 picks it
   up before the §6.20 Pfad-2 raw-`int` fallback fires.
+- **Ahead of all of that sits the per-unit lookup (§4.20):**
+  `UnitEnumLookup` asks `TRsmReader.ClassifyEnumTypeIndex(unit, type
+  index)` for a field (`Member.SourceFileIdx` / `UnitTypeIdx`), a local
+  or parameter (the routine's unit) and a unit-level variable. `eaEnum`
+  and `eaNotEnum` are final; only `eaUnknown` falls through to the
+  file-wide tables above. An enum that does not resolve is first a
+  question to that path — is the unit known, is the type's `$2A` entry in
+  the unit's table, did its `$43` definition survive `Seal` — and not a
+  reason for another bridge.
 
 Test fixtures:
 - `DebugTarget.dpr` — small, fully controlled. Extend this when you
