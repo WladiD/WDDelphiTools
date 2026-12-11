@@ -21,8 +21,8 @@ unit DebugTarget.SubRecords;
 //     program imports the interface types of the units it uses, and its own
 //     types are numbered behind its imports. 200 more imports moved the
 //     program's types out of the number range ($B80..$BFF, second byte $2E /
-//     $2F) that the constant-record gate and a number of older pin tests
-//     rely on (DPT.Rsm.Format.md §6.62).
+//     $2F) that a gate of the constant records and older pin tests relied
+//     on; the gate is gone (DPT.Rsm.Format.md §4.6.1, §4.20).
 //   * TSrShape.MoveBy -- Self, a const record (by reference), a scalar and
 //     three "var"-block locals of the unit's own types.
 //   * SrConstParams -- const value parameters (form $62 / $22).

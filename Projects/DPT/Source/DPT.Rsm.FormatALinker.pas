@@ -29,10 +29,51 @@ uses
   mormot.core.base,
   mormot.core.collections,
 
-  DPT.Rsm.EnumDecoder,
   DPT.Rsm.Model;
 
 type
+
+  /// <summary>
+  ///   Outcome of resolving a field record's ($2C) owner type number in the
+  ///   unit the record stands in.
+  /// </summary>
+  TRsmFieldOwnerKind = (
+    /// Unit unknown or its type-import table is incomplete.
+    fokUnknown,
+    /// Unit known, but the owner number has no $2A entry in it (e.g. a
+    /// compiler-generated helper or generic instantiation without its own
+    /// registry head).
+    fokUnnamed,
+    /// The owner number has a $2A name in the unit, but no discovered
+    /// struct in that unit matches it.
+    fokNamedNoStruct,
+    /// Resolved to the discovered struct <c>AClassIdx</c> in that unit.
+    fokResolved
+  );
+
+  /// <summary>
+  ///   Asked for each field record ($2C): resolves the record's owner type
+  ///   number <c>AOwnerNumber</c> in the unit the record at
+  ///   <c>ARecordPos</c> stands in. Returns that unit in
+  ///   <c>ASourceFileIdx</c> (-1 when unknown) and, on
+  ///   <c>fokResolved</c>, the index into <c>Classes</c> in
+  ///   <c>AClassIdx</c>. Passing <c>AOwnerNumber = 0</c> queries only
+  ///   <c>ASourceFileIdx</c> for <c>ARecordPos</c>.
+  /// </summary>
+  TRsmFieldOwnerFunc = function(ARecordPos: NativeUInt; AOwnerNumber: UInt32;
+    out ASourceFileIdx, AClassIdx: Integer): TRsmFieldOwnerKind of object;
+
+  /// <summary>
+  ///   Asked for a field whose record carries the type index
+  ///   <c>AUnitTypeIdx</c> of the unit <c>ASourceFileIdx</c>: follows the
+  ///   index to the declaration of the type. True when the declaration was
+  ///   located; then <c>ATypeName</c> is the type's name in its declaring
+  ///   unit (empty for a type without one) and <c>AStructIdx</c> the index
+  ///   into <c>Classes</c> of the class or record that declaration is, -1
+  ///   when it is no discovered struct. False leaves the type undecided.
+  /// </summary>
+  TRsmFieldTypeFunc = function(ASourceFileIdx: Integer; AUnitTypeIdx: UInt32;
+    out AStructIdx: Integer; out ATypeName: String): Boolean of object;
 
   /// <summary>
   ///   Second-pass linker that walks the RSM byte stream for Format-A
@@ -53,6 +94,8 @@ type
       FClassByName        : IKeyValue<String, Integer>;
       FRsmTypeIdToClassIdx: IKeyValue<UInt32, Integer>;
       FTypeIdByName       : IKeyValue<String, UInt32>;
+      FOnFieldOwner       : TRsmFieldOwnerFunc;
+      FOnFieldType        : TRsmFieldTypeFunc;
       /// Maps the raw 2-byte id of a Delphi pointer alias (e.g.
       /// <c>PMixedRec</c>, <c>PAd</c>) to the <c>TRsmClassInfo.TypeIdx</c>
       /// of the record it points at. Built by <see cref="ScanTypeRegistry"/>
@@ -96,13 +139,6 @@ type
       /// map would last-wins to the wrong class).
       FBlockStarts        : TArray<UInt32>;
       FBlockOwners        : TArray<Integer>;
-      /// Reference to the scanner-owned enum decoder. Used by the
-      /// §6.9 FieldId -&gt; Enum bridge in <c>LinkFieldsFromFormatA</c>:
-      /// enum-typed $2C field bodies (marker $0C immediately before
-      /// the "$9C $01" reference) carry only the secondary id's
-      /// LOW byte at +3, so we ask the decoder to resolve the
-      /// matching primary via the nearest-$2A-offset rule.
-      FEnumDecoder        : TRsmEnumDecoder;
     function  ByteAt(AOffset: NativeInt): Byte; inline;
     /// True when the 4 bytes at AOffset equal AB0..AB3 in stream order
     /// (one 32-bit load; the call spells out the anchor bytes — see
@@ -123,60 +159,49 @@ type
     procedure LinkFieldsFromFormatA;
     procedure PruneSpuriousMembers;
     /// <summary>
-    ///   §6.19 closure pass for fields the <c>$2C</c> linker never
-    ///   sees. TFW's strict-private F-prefixed instance fields (e.g.
-    ///   <c>TFormAd.FAd: PAd</c>) are NOT emitted as $2C records --
-    ///   only the backward Format-B scan picks them up, and that
-    ///   carries no type information. Without this pass
-    ///   <c>Member.PointerTargetTypeIdx</c> stays 0 for every such
-    ///   field, the dotted-walk falls into the §6.18 name-based
-    ///   record fallback, and the fallback's unique-match guard
-    ///   bails whenever the next segment is ambiguous (TFW's
-    ///   <c>Land</c> on TAd plus Anschrift siblings).
-    ///
-    ///   The bridge uses Delphi's strict <c>F&lt;X&gt;:P&lt;X&gt;</c>
-    ///   convention plus the $2A registry as ground truth: for
-    ///   every member where <c>TypeIdx = 0</c> AND
-    ///   <c>PrimitiveTypeId = 0</c> AND
-    ///   <c>PointerTargetTypeIdx = 0</c> AND name starts with
-    ///   <c>F</c> + uppercase, look up <c>P&lt;X&gt;</c> in
-    ///   <c>FTypeIdByName</c> (the $2A registry's name index). A hit
-    ///   means the field's declared type is a pointer alias; bind
-    ///   <c>PointerTargetTypeIdx</c> to <c>T&lt;X&gt;</c>'s class
-    ///   index. The combined F-name + P-alias-exists condition is
-    ///   what keeps this from over-binding (FName: AnsiString,
-    ///   FCount: Integer, etc. have no matching P-alias in the
-    ///   registry and are left alone).
+    ///   §6.19 pass for members no field record (<c>$2C</c>) was read
+    ///   for: they come from the field-table scan alone and carry no
+    ///   type. Uses the <c>F&lt;X&gt;: P&lt;X&gt;</c> naming convention with
+    ///   the $2A registry as ground truth: for every member where
+    ///   <c>TypeIdx</c>, <c>PrimitiveTypeId</c>,
+    ///   <c>PointerTargetTypeIdx</c> and <c>UnitTypeIdx</c> are all 0 and
+    ///   the name is <c>F</c> + upper-case letter, look up
+    ///   <c>P&lt;X&gt;</c> in <c>FTypeIdByName</c>. A hit that is bound to
+    ///   <c>T&lt;X&gt;</c> gives the member's
+    ///   <c>PointerTargetTypeIdx</c>. The combined F-name + P-alias-exists
+    ///   condition keeps this from over-binding (FName: AnsiString,
+    ///   FCount: Integer have no matching P-alias in the registry).
+    ///   A member with a field record is typed by its declared type in
+    ///   <see cref="LinkFieldsFromFormatA"/> and not touched here.
     /// </summary>
     procedure BindPointerAliasMembersByNameConvention;
     /// <summary>
-    ///   §6.33-C closure. Attributes a contiguous wide-encoded $2C field
-    ///   block to the discovered class whose member-name SET uniquely
-    ///   matches the block's field names, but only when that class is
-    ///   currently fully unlinked. This recovers field types for
-    ///   convention-discovered classes (e.g. the C-prefixed
-    ///   <c>CJwksValidator</c>) whose wide parent id is a unit-local id
-    ///   that collides across many unrelated types -- so neither the
-    ///   registry path (<c>FindClassIdxForRawId</c>) nor the block-owner
-    ///   index (narrow / $0E-record only) can attribute them. The
-    ///   member-name set is the disambiguator the colliding parent id
-    ///   cannot provide. Only the unambiguous primitive body shapes are
-    ///   recovered (body=9 managed-reference single-byte id; body=14/15
-    ///   numeric from the tail) -- the marker@+6/+7 enum/class shapes are
-    ///   skipped because their FieldId is the same unreliable unit-local
-    ///   id. Runs after <see cref="PruneSpuriousMembers"/> so link state
-    ///   from the normal path is final; the unlinked-class guard ensures
-    ///   it never disturbs anything the registry / block-owner paths
-    ///   already resolved.
+    ///   §6.33-C. Attributes a contiguous block of field records ($2C)
+    ///   to the discovered struct whose member-name SET uniquely matches
+    ///   the block's field names, but only when that struct has no typed
+    ///   member yet. This is for blocks whose owner no other rule could
+    ///   name. The member-name set is the disambiguator; a set shared by
+    ///   several structs is skipped. A matching member gets the record's
+    ///   type index (struct and block in the same unit) and the
+    ///   PrimitiveTypeId of the unambiguous body shapes. Runs after
+    ///   <see cref="PruneSpuriousMembers"/> so link state from the normal
+    ///   path is final.
     /// </summary>
     procedure BindUnresolvedWideBlocksByMemberNameSet;
+    function  SourceFileIdxAt(AOffset: NativeUInt): Integer;
+    procedure StampMemberUnitTypeIndex(AClsIdx, ASourceFileIdx: Integer;
+      const AFieldName: String; AUnitTypeIdx: UInt32);
+    function  TryReadFieldRecord(ATagOff: Integer; AReadName: Boolean;
+      out AName: String; out AAfter, AEndOff, ANextPos, AOwnerOff: Integer;
+      out AUnitTypeIdx, AOwnerNumber: UInt32; out AFieldOffset: UInt64): Boolean;
+    procedure AddMemberFromFieldRecord(AClsIdx: Integer; const AFieldName: String; AFieldOffset: UInt64);
+    procedure DeriveMemberSizes(AClsIdx: Integer);
   public
     constructor Create(
       AClasses             : IList<TRsmClassInfo>;
       AClassByName         : IKeyValue<String, Integer>;
       ARsmTypeIdToClassIdx : IKeyValue<UInt32, Integer>;
-      ATypeIdByName        : IKeyValue<String, UInt32>;
-      AEnumDecoder         : TRsmEnumDecoder);
+      ATypeIdByName        : IKeyValue<String, UInt32>);
 
     /// <summary>
     ///   Run the three Format-A passes (type-registry scan, field
@@ -196,6 +221,10 @@ type
     ///   the same class as the surrounding $2C field block.
     /// </summary>
     function  FindBlockOwnerAt(AOffset: UInt32): Integer;
+    /// Names the owner of a field record; see TRsmFieldOwnerFunc. While
+    /// it is not assigned, no member gets a UnitTypeIdx.
+    property OnFieldOwner: TRsmFieldOwnerFunc read FOnFieldOwner write FOnFieldOwner;
+    property OnFieldType: TRsmFieldTypeFunc read FOnFieldType write FOnFieldType;
   end;
 
 implementation
@@ -211,15 +240,13 @@ constructor TRsmFormatALinker.Create(
   AClasses             : IList<TRsmClassInfo>;
   AClassByName         : IKeyValue<String, Integer>;
   ARsmTypeIdToClassIdx : IKeyValue<UInt32, Integer>;
-  ATypeIdByName        : IKeyValue<String, UInt32>;
-  AEnumDecoder         : TRsmEnumDecoder);
+  ATypeIdByName        : IKeyValue<String, UInt32>);
 begin
   inherited Create;
   FClasses             := AClasses;
   FClassByName         := AClassByName;
   FRsmTypeIdToClassIdx := ARsmTypeIdToClassIdx;
   FTypeIdByName        := ATypeIdByName;
-  FEnumDecoder         := AEnumDecoder;
 end;
 
 function TRsmFormatALinker.ByteAt(AOffset: NativeInt): Byte;
@@ -405,49 +432,27 @@ begin
     var B: Byte := ByteAt(P);
     if (B = $2C) and (ByteAt(P - 1) <> $FF) then
     begin
-      // Candidate new $2C block start. Validate with the same
-      // payload-prefix + terminator filter the main linker uses
-      // so binary noise that incidentally contains a $2C byte
-      // doesn't poison the pairing.
-      var NL: Integer := ByteAt(P + 1);
-      if (NL < 2) or (NL > 40) or (P + 2 + NL + 12 >= FSz) then
+      // Candidate new $2C block start. Validate against the full $2C
+      // grammar so 1-character and >40-character field names (e.g.
+      // TUefShort.N, TUefLong) start their block properly while binary
+      // noise is still rejected without heap allocation.
+      var DummyName: String;
+      var After, EndOff, NextPos, OwnerOff: Integer;
+      var DummyTypeIdx, DummyOwner: UInt32;
+      var DummyOffset: UInt64;
+      if not TryReadFieldRecord(P, False, DummyName, After, EndOff, NextPos,
+               OwnerOff, DummyTypeIdx, DummyOwner, DummyOffset) then
       begin
         Inc(P);
         Continue;
       end;
-      var After: Integer := P + 2 + NL;
-      // Accept BOTH known anchor variants here so the block-owner
-      // index also covers $2C records that back properties (§4.16
-      // / TPropHost.FPlainInt). LinkFieldsFromFormatA's own filter
-      // stays strict (`$00 $02 $00` only); accepting the variant
-      // here just lets the $2C-block→class pairing capture the
-      // wider block.
-      //   $00 $02 $00 — canonical Format-A field anchor
-      //   $00 $00 $00 — variant emitted for fields that are the
-      //                 direct read-target of a property record
-      if (ByteAt(After) <> $00) or (ByteAt(After + 2) <> $00) or
-         ((ByteAt(After + 1) <> $02) and (ByteAt(After + 1) <> $00)) then
+      if (ByteAt(After + 1) <> $02) and (ByteAt(After + 1) <> $00) then
       begin
         Inc(P);
         Continue;
       end;
-      var EndOff: Integer := -1;
-      for I := After + 5 to After + 30 do
-      begin
-        if I + 5 >= FSz then Break;
-        if DwordAtEquals(I, $07, $00, $00, $08) then  // block terminator
-        begin
-          EndOff := I;
-          Break;
-        end;
-      end;
-      if EndOff < 0 then
-      begin
-        Inc(P);
-        Continue;
-      end;
-      var Lo: Byte := ByteAt(EndOff + 4);
-      var Hi: Byte := ByteAt(EndOff + 5);
+      var Lo: Byte := ByteAt(OwnerOff);
+      var Hi: Byte := ByteAt(OwnerOff + 1);
       // Only the narrow encoding (Hi==$FF as next-record
       // continuation marker, parent id is just the byte Lo)
       // needs the block-owner fallback. The wide encoding's
@@ -458,7 +463,7 @@ begin
       // narrow id space.
       if Hi <> $FF then
       begin
-        P := EndOff + 6;
+        P := NextPos;
         Continue;
       end;
       var LocalId: Integer := Lo;
@@ -472,22 +477,23 @@ begin
         LastLocalId := LocalId;
         State := STATE_FIELDS;
       end;
-      P := EndOff + 6;
+      P := NextPos;
       Continue;
     end;
-    if B = $0E then
+    if (B = TRsmTag.RECORD_SENTINEL) or (B = TRsmTag.MANAGED_RECORD_SENTINEL) then
     begin
       // TRsmClassInfo.TypeIdx stores the NAME-LENGTH byte
       // position (one past the $0E sentinel itself, where the
       // discoverer parses the identifier from). Match that by
       // probing P+1 instead of P.
       var ClsIdx: Integer := FindRecordAtOffset(P + 1);
-      // Only pair records that ACTUALLY have fields in the
-      // structural view. Records without fields (or with only
-      // managed-type filler) produce no $2C block, so counting
-      // them here would skew the pairing -- every empty record
-      // we accumulate steals a slot from a real one.
-      if (ClsIdx >= 0) and (FClasses[ClsIdx].Members.Count > 0) then
+      // Only pair records that ACTUALLY have fields. Records without
+      // fields produce no $2C block, so counting them here would skew
+      // the pairing -- every empty record we accumulate steals a slot
+      // from a real one. A record whose type information lists no
+      // fields but has a size does have fields, and a block.
+      if (ClsIdx >= 0) and
+         ((FClasses[ClsIdx].Members.Count > 0) or (FClasses[ClsIdx].Size > 0)) then
       begin
         RecordClsIdxs.Add(ClsIdx);
         State := STATE_RECORDS;
@@ -683,8 +689,8 @@ begin
   end;
 
   // Materialize the collected interfaces as skInterface structs. Each
-  // gets a non-nil empty Members list (ClassParentDeriver /
-  // FieldAliasEnumBridge read Members.Count unconditionally) and zero
+  // gets a non-nil empty Members list (ClassParentDeriver reads
+  // Members.Count unconditionally) and zero
   // parent id, so the Kind-gated passes downstream skip them. The
   // FClasses entry is APPENDED, so every pre-existing index stays
   // valid and the skRecord-only offset/owner indices built afterwards
@@ -711,152 +717,439 @@ begin
   end;
 end;
 
+/// <summary>
+///   Queries the unit index (<c>SourceFiles</c>) that owns stream offset
+///   <paramref name="AOffset"/>, or -1 when unavailable.
+/// </summary>
+function TRsmFormatALinker.SourceFileIdxAt(AOffset: NativeUInt): Integer;
+var
+  DummyCls: Integer;
+begin
+  Result := -1;
+  if Assigned(FOnFieldOwner) then
+    FOnFieldOwner(AOffset, 0, Result, DummyCls);
+end;
+
+/// <summary>
+///   Parses a <c>$2C</c> field record at <paramref name="ATagOff"/> by its
+///   wire grammar (Format.md §4.9):
+///   <code>
+///   $2C &lt;NL: 1..254&gt; &lt;Name&gt; $00 &lt;flags&gt; $00 &lt;type: varint&gt; &lt;offset: varint&gt;
+///       $9C &lt;item&gt;... $FF
+///   item:
+///     $01 &lt;sym&gt; &lt;decl flags: varint&gt; &lt;owner: varint&gt; [message] [attribute]
+///     $09 &lt;sym&gt; &lt;varint&gt;
+///     $08 &lt;sym&gt; &lt;len: varint&gt; &lt;bytes&gt;
+///     $17 &lt;sym&gt; ( $02 &lt;varint&gt; $00 | $14 &lt;len: varint&gt; &lt;bytes&gt; $00
+///                 | $0C &lt;byte&gt; &lt;zero-terminated text&gt; )
+///   </code>
+///   <c>sym</c> is the field's own symbol number and is the same varint in
+///   every item of one record. The declaration item <c>$01</c> carries the
+///   owner: the type number of the struct in the record's unit. A message
+///   (<c>len: varint</c> + bytes) follows the owner when decl-flag bit 0 is
+///   set, an attribute block when bit 31 is set; the attribute block is
+///   only decoded in its argument-less form <c>$02 &lt;varint&gt; $00
+///   &lt;varint&gt; $00</c>. Parsing stops at the first item it cannot read;
+///   the record is still accepted when the declaration item was read
+///   before that point.
+///   <paramref name="AEndOff"/> receives the offset of the decl-flags
+///   varint, <paramref name="AOwnerOff"/> that of the owner varint,
+///   <paramref name="AUnitTypeIdx"/> the raw LE bytes of the type varint,
+///   <paramref name="AFieldOffset"/> the offset of the field in its
+///   struct (for a class counted from the start of the instance).
+///   The identifier string is only allocated when the structure is valid
+///   and <paramref name="AReadName"/> is True.
+/// </summary>
+function TRsmFormatALinker.TryReadFieldRecord(ATagOff: Integer; AReadName: Boolean;
+  out AName: String; out AAfter, AEndOff, ANextPos, AOwnerOff: Integer;
+  out AUnitTypeIdx, AOwnerNumber: UInt32; out AFieldOffset: UInt64): Boolean;
+const
+  DeclFlagBase      = UInt64($00800000); // set in every observed record
+  DeclFlagMessage   = UInt64($00000001);
+  DeclFlagAttribute = UInt64($80000000);
+  MaxItems          = 64;
+  MaxTextLen        = 4096;
+var
+  DeclSeen: Boolean;
+  FirstSym: UInt64;
+  HaveSym : Boolean;
+  I       : Integer;
+  Items   : Integer;
+  L1, L2  : Integer;
+  NL      : Integer;
+  O       : Integer;
+  OffLen  : Integer;
+  OffVal  : UInt64;
+  Q       : Integer;
+  Raw     : UInt32;
+  Sub     : Byte;
+  SymLen  : Integer;
+  SymVal  : UInt64;
+  Tag     : Byte;
+  TypeLen : Integer;
+  TypeVal : UInt64;
+  V1, V2  : UInt64;
+  Z       : Integer;
+begin
+  Result := False;
+  AName := '';
+  AAfter := 0;
+  AEndOff := -1;
+  ANextPos := 0;
+  AOwnerOff := 0;
+  AUnitTypeIdx := 0;
+  AOwnerNumber := 0;
+  AFieldOffset := 0;
+  if ATagOff + 14 >= FSz then Exit;
+  NL := ByteAt(ATagOff + 1);
+  if (NL < 1) or (NL = $FF) then Exit;
+  AAfter := ATagOff + 2 + NL;
+  if AAfter + 11 >= FSz then Exit;
+  if (ByteAt(AAfter) <> $00) or (ByteAt(AAfter + 2) <> $00) then Exit;
+  if not RsmReadVarUInt(FBuf, FSz, AAfter + 3, TypeVal, TypeLen) then Exit;
+  if (TypeVal = 0) or (TypeLen > 4) then Exit;
+  if not RsmReadVarUInt(FBuf, FSz, AAfter + 3 + TypeLen, OffVal, OffLen) then Exit;
+  Q := AAfter + 3 + TypeLen + OffLen;
+  if (Q + 6 >= FSz) or (ByteAt(Q) <> $9C) then Exit;
+
+  DeclSeen := False;
+  HaveSym := False;
+  FirstSym := 0;
+  Items := 0;
+  O := Q + 1;
+  while True do
+  begin
+    // ANextPos stays at the last cleanly parsed position; a Break below
+    // means "cannot read further".
+    ANextPos := O;
+    if (O + 8 >= FSz) or (Items >= MaxItems) then Break;
+    Tag := ByteAt(O);
+    if Tag = $FF then
+    begin
+      ANextPos := O + 1;
+      Break;
+    end;
+    if not (Tag in [$01, $08, $09, $17]) then Break;
+    if not RsmReadVarUInt(FBuf, FSz, O + 1, SymVal, SymLen) then Break;
+    if HaveSym and (SymVal <> FirstSym) then Break;
+    Z := O + 1 + SymLen;
+    case Tag of
+      $01:
+        begin
+          if DeclSeen then Break;
+          if not RsmReadVarUInt(FBuf, FSz, Z, V1, L1) then Break;
+          if (V1 and DeclFlagBase) = 0 then Break;
+          if not RsmReadVarUInt(FBuf, FSz, Z + L1, V2, L2) then Break;
+          if (V2 = 0) or (V2 > High(UInt32)) then Break;
+          AEndOff := Z;
+          AOwnerOff := Z + L1;
+          AOwnerNumber := UInt32(V2);
+          DeclSeen := True;
+          HaveSym := True;
+          FirstSym := SymVal;
+          Inc(Items);
+          O := Z + L1 + L2;
+          ANextPos := O;
+          if (V1 and DeclFlagMessage) <> 0 then
+          begin
+            if not RsmReadVarUInt(FBuf, FSz, O, V2, L2) or (V2 > MaxTextLen) or
+               (O + L2 + Integer(V2) >= FSz) then Break;
+            O := O + L2 + Integer(V2);
+            ANextPos := O;
+          end;
+          if (V1 and DeclFlagAttribute) <> 0 then
+          begin
+            if ByteAt(O) <> $02 then Break;
+            if not RsmReadVarUInt(FBuf, FSz, O + 1, V2, L1) or
+               (O + 1 + L1 >= FSz) or (ByteAt(O + 1 + L1) <> $00) then Break;
+            if not RsmReadVarUInt(FBuf, FSz, O + 2 + L1, V2, L2) or
+               (O + 2 + L1 + L2 >= FSz) or (ByteAt(O + 2 + L1 + L2) <> $00) then Break;
+            O := O + 3 + L1 + L2;
+          end;
+          Continue;
+        end;
+      $09:
+        begin
+          if not RsmReadVarUInt(FBuf, FSz, Z, V1, L1) then Break;
+          O := Z + L1;
+        end;
+      $08:
+        begin
+          if not RsmReadVarUInt(FBuf, FSz, Z, V1, L1) or (V1 > MaxTextLen) or
+             (Z + L1 + Integer(V1) >= FSz) then Break;
+          O := Z + L1 + Integer(V1);
+        end;
+    else // $17
+      if Z + 2 >= FSz then Break;
+      Sub := ByteAt(Z);
+      if Sub = $02 then
+      begin
+        if not RsmReadVarUInt(FBuf, FSz, Z + 1, V1, L1) or
+           (Z + 1 + L1 >= FSz) or (ByteAt(Z + 1 + L1) <> $00) then Break;
+        O := Z + 2 + L1;
+      end
+      else if Sub = $14 then
+      begin
+        if not RsmReadVarUInt(FBuf, FSz, Z + 1, V1, L1) or (V1 > MaxTextLen) or
+           (Z + 1 + L1 + Integer(V1) >= FSz) or
+           (ByteAt(Z + 1 + L1 + Integer(V1)) <> $00) then Break;
+        O := Z + 2 + L1 + Integer(V1);
+      end
+      else if Sub = $0C then
+      begin
+        I := Z + 2;
+        while (I < FSz) and (I - Z < MaxTextLen) and (ByteAt(I) <> $00) do
+          Inc(I);
+        if (I >= FSz) or (ByteAt(I) <> $00) then Break;
+        O := I + 1;
+      end
+      else
+        Break;
+    end;
+    HaveSym := True;
+    FirstSym := SymVal;
+    Inc(Items);
+  end;
+  if not DeclSeen then Exit;
+
+  if AReadName then
+  begin
+    if not RsmReadIdentifier(FBuf, FSz, ATagOff + 1, 254, AName) then Exit;
+  end
+  else
+  begin
+    for I := 0 to NL - 1 do
+      if not RsmIsPrintableAscii(ByteAt(ATagOff + 2 + I)) then Exit;
+  end;
+  Raw := 0;
+  for I := TypeLen - 1 downto 0 do
+    Raw := (Raw shl 8) or ByteAt(AAfter + 3 + I);
+  AUnitTypeIdx := Raw;
+  AFieldOffset := OffVal;
+  Result := True;
+end;
+
+/// <summary>
+///   Adds the field <paramref name="AFieldName"/> at
+///   <paramref name="AFieldOffset"/> to <c>FClasses[AClsIdx]</c> when the
+///   struct has no member of that name. Used for a struct whose type
+///   information lists no fields (see <see cref="LinkFieldsFromFormatA"/>):
+///   its field records are then the only description of its fields. An
+///   offset outside a record of known size is not a field of it.
+/// </summary>
+procedure TRsmFormatALinker.AddMemberFromFieldRecord(AClsIdx: Integer; const AFieldName: String;
+  AFieldOffset: UInt64);
+var
+  Info  : TRsmClassInfo;
+  M     : Integer;
+  Member: TRsmClassMember;
+begin
+  Info := FClasses[AClsIdx];
+  if AFieldOffset > High(UInt32) then Exit;
+  if (Info.Kind = skRecord) and (AFieldOffset >= Info.Size) then Exit;
+  for M := 0 to Info.Members.Count - 1 do
+    if SameText(Info.Members[M].Name, AFieldName) then Exit;
+  Member := Default(TRsmClassMember);
+  Member.Name := AFieldName;
+  Member.Offset := UInt32(AFieldOffset);
+  Info.Members.Add(Member);
+end;
+
+/// <summary>
+///   Sets the size of each member of <c>FClasses[AClsIdx]</c> to the
+///   distance to the next member at a higher offset, as the struct
+///   discoverer does for the members of a field table; the last member of
+///   a record reaches to the record's size. A member that shares its
+///   offset with the next one (variant part) keeps the size 0.
+/// </summary>
+procedure TRsmFormatALinker.DeriveMemberSizes(AClsIdx: Integer);
+var
+  Info   : TRsmClassInfo;
+  M      : Integer;
+  Member : TRsmClassMember;
+  Members: IList<TRsmClassMember>;
+begin
+  Info := FClasses[AClsIdx];
+  Members := Info.Members;
+  for M := 0 to Members.Count - 1 do
+  begin
+    Member := Members[M];
+    if (M + 1 < Members.Count) and (Members[M + 1].Offset > Member.Offset) then
+      Member.Size := Members[M + 1].Offset - Member.Offset
+    else if (M + 1 = Members.Count) and (Info.Size > Member.Offset) then
+      Member.Size := Info.Size - Member.Offset
+    else
+      Member.Size := 0;
+    Members[M] := Member;
+  end;
+end;
+
+/// <summary>
+///   Stores <paramref name="AUnitTypeIdx"/> and
+///   <paramref name="ASourceFileIdx"/> on member
+///   <paramref name="AFieldName"/> of <c>FClasses[AClsIdx]</c> (if not yet
+///   stamped) and marks the member as Format-A-confirmed so
+///   <see cref="PruneSpuriousMembers"/> retains it.
+/// </summary>
+procedure TRsmFormatALinker.StampMemberUnitTypeIndex(AClsIdx, ASourceFileIdx: Integer;
+  const AFieldName: String; AUnitTypeIdx: UInt32);
+var
+  Member : TRsmClassMember;
+  Members: IList<TRsmClassMember>;
+begin
+  if (AClsIdx < 0) or (AClsIdx >= FClasses.Count) or (AUnitTypeIdx = 0) or
+     (ASourceFileIdx < 0) then Exit;
+  Members := FClasses[AClsIdx].Members;
+  if Members = nil then Exit;
+  for var M: Integer := 0 to Members.Count - 1 do
+  begin
+    Member := Members[M];
+    if not SameText(Member.Name, AFieldName) then Continue;
+    if Member.UnitTypeIdx = 0 then
+    begin
+      Member.UnitTypeIdx := AUnitTypeIdx;
+      Member.SourceFileIdx := ASourceFileIdx;
+      Members[M] := Member;
+    end;
+    ConfirmedAdd(AClsIdx, AFieldName);
+    Break;
+  end;
+end;
+
 procedure TRsmFormatALinker.LinkFieldsFromFormatA;
 var
-  P, NL    : Integer;
-  Skip     : PtrInt;
-  Name     : String;
-  FieldId  : TRawId;
-  ParentId : TRawId;
-  ParentIdx: Integer;
-  FieldIdx : Integer;
-  I, M     : Integer;
-  Member   : TRsmClassMember;
-  EndOff   : Integer;
+  After       : Integer;
+  EndOff      : Integer;
+  FieldId     : TRawId;
+  FieldIdx    : Integer;
+  FieldOffset : UInt64;
+  FromRecords : TArray<Boolean>;
+  I           : Integer;
+  M           : Integer;
+  Member      : TRsmClassMember;
+  Name        : String;
+  NextPos     : Integer;
+  OwnerClsIdx : Integer;
+  OwnerKind   : TRsmFieldOwnerKind;
+  OwnerNumber : UInt32;
+  OwnerOff    : Integer;
+  P           : Integer;
+  ParentId    : TRawId;
+  ParentIdx   : Integer;
+  Skip        : PtrInt;
+  SrcIdx      : Integer;
+  UnitTypeIdx : UInt32;
 begin
-  // Same SSE2-accelerated scanning as ScanTypeRegistry, but the
-  // tag we hunt for is $2C and the record may be prefixed with
-  // a $FF byte (continuation marker for non-first fields). We
-  // jump directly to the next $2C using ByteScanIndex, then
-  // resolve the actual TagOff from the byte one position before
-  // (if it's $FF). The first-character peek for 'F' rejects
-  // 99.6% of incidental $2C hits before allocating the name.
+  // A struct the discoverer found without a single field takes its
+  // members from its field records: a class or record declared with the
+  // type information of fields switched off ($RTTI EXPLICIT FIELDS([]))
+  // has no field table, while its field records name every field with
+  // type and offset. A record without fields has the size 0 and a class
+  // without fields of its own has no field records, so neither gains
+  // anything. Members are only added where the owner number of the field
+  // record resolves to the struct by name in its unit (fokResolved).
+  SetLength(FromRecords, FClasses.Count);
+  for I := 0 to FClasses.Count - 1 do
+    FromRecords[I] := (FClasses[I].Members <> nil) and (FClasses[I].Members.Count = 0) and
+      ((FClasses[I].Kind = skClass) or (FClasses[I].Size > 0));
+
+  // Same SSE2-accelerated scanning as ScanTypeRegistry, hunting for $2C
+  // and validating each candidate by its full record grammar.
   P := 0;
-  while P + 24 < FSz do
+  while P + 14 < FSz do
   begin
-    Skip := ByteScanIndex(PByteArray(FBuf + P), FSz - P - 24, $2C);
+    Skip := ByteScanIndex(PByteArray(FBuf + P), FSz - P - 14, $2C);
     if Skip < 0 then Break;
     Inc(P, Skip);
     var TagOff: Integer := P;
-    // Tag form $FF $2C uses the position one before, but the
-    // field name still starts at TagOff+2 (i.e. one past the
-    // length byte). Either way the first-character byte that
-    // determines whether this is a field name lives at TagOff+2.
-    // Structural anchor instead of "Name[1]='F'". The Delphi
-    // F-prefix convention isn't universal -- real-world records
-    // have fields named WhdrHeader, DbKindName, etc. that the
-    // old check rejected, leaving them with TypeIdx=0 so the
-    // dotted-walk couldn't transition from a parent record
-    // into them. Validate the payload prefix BEFORE allocating
-    // the name; this is a more selective guard than any first-
-    // character rule could be.
-    //
-    // §6.33: the prefix is "$00 <scope-byte> $00", NOT a fixed
-    // "$00 $02 $00". The middle byte at After+1 is a per-binary /
-    // per-scope discriminator that is $02 only on the small single-
-    // unit DebugTarget fixture; on multi-unit binaries it takes
-    // other small values ($00, $10, $14, ...). Requiring it to be
-    // $02 silently dropped EVERY field record outside that one shape
-    // (e.g. Test.Lib's CTestJwksValidator string fields at After+1=
-    // $10, and even DebugTarget's own property-backing FBackingStr at
-    // After+1=$00), leaving Member.PrimitiveTypeId=0 so bare evaluate
-    // could not auto-type them. The two zero bytes at After+0 /
-    // After+2 (After+2 is the scope value's always-zero high byte)
-    // stay as the structural anchor; the variable middle byte is no
-    // longer constrained. Downstream name-match + parent resolution
-    // reject any incidental $2C hit that slips through.
-    NL := ByteAt(TagOff + 1);
-    if (NL < 2) or (NL > 40) or (TagOff + 2 + NL + 7 >= FSz) then
-    begin
-      Inc(P);
-      Continue;
-    end;
-    var After: Integer := TagOff + 2 + NL;
-    if (ByteAt(After) <> $00) or (ByteAt(After + 2) <> $00) then
-    begin
-      Inc(P);
-      Continue;
-    end;
-    if not ReadIdentifier(TagOff + 1, Name) then
-    begin
-      Inc(P);
-      Continue;
-    end;
-    // Final size guard for the rest of the field record (a
-    // bounded forward window plus the 2-byte parent id).
-    if After + 5 + 6 + 2 > FSz then
+    if not TryReadFieldRecord(TagOff, True, Name, After, EndOff, NextPos,
+             OwnerOff, UnitTypeIdx, OwnerNumber, FieldOffset) then
     begin
       Inc(P);
       Continue;
     end;
     FieldId.Lo := ByteAt(After + 3);
     FieldId.Hi := ByteAt(After + 4);
-    // Record varies in length: scan a bounded window for the
-    // terminator "07 00 00 08 <parent-id-lo> <parent-id-hi>".
-    EndOff := -1;
-    for I := After + 5 to After + 30 do
+    SrcIdx := -1;
+    OwnerClsIdx := -1;
+    OwnerKind := fokUnknown;
+    if Assigned(FOnFieldOwner) then
+      OwnerKind := FOnFieldOwner(NativeUInt(TagOff), OwnerNumber, SrcIdx, OwnerClsIdx);
+
+    if OwnerKind = fokResolved then
     begin
-      if I + 5 > FSz then Break;
-      if DwordAtEquals(I, $07, $00, $00, $08) then  // field-record terminator
-      begin
-        EndOff := I;
-        Break;
-      end;
-    end;
-    if EndOff < 0 then
+      if FromRecords[OwnerClsIdx] then
+        AddMemberFromFieldRecord(OwnerClsIdx, Name, FieldOffset);
+      StampMemberUnitTypeIndex(OwnerClsIdx, SrcIdx, Name, UnitTypeIdx);
+      ParentIdx := OwnerClsIdx;
+    end
+    else if OwnerKind = fokNamedNoStruct then
     begin
-      Inc(P);
+      // The field record names a type in this unit that is not one of this
+      // unit's discovered structs -- do not let the file-wide id or
+      // block-owner fallbacks misattribute it to a neighbour.
+      P := NextPos;
       Continue;
-    end;
-    // Resolve the owning class/record. Two paths, tried in
-    // order:
-    //   1. $2A registry id (Wide encoding only). This is the
-    //      common DebugTarget case and the cross-unit-resolvable
-    //      case where the parent id ended up in the global
-    //      registry. The 1-byte form (Hi=$FF) skips this because
-    //      $FF would be misread as a high byte, mapping to a
-    //      bogus class on a registry hit.
-    //   2. Byte-stream block-owner index. Built by pairing each
-    //      unit's contiguous $2C field-blocks with its $0E
-    //      record name markers in source-declaration order;
-    //      handles the TFW UserKonsOutlook case where the unit-
-    //      local parent id ($44, $48, ...) collides with other
-    //      units' classes in the registry and the registry
-    //      lookup would return the wrong record.
-    var ParentLoB: Byte := ByteAt(EndOff + 4);
-    var ParentHiB: Byte := ByteAt(EndOff + 5);
-    ParentIdx := -1;
-    if ParentHiB <> $FF then
+    end
+    else
     begin
-      ParentId.Lo := ParentLoB;
-      ParentId.Hi := ParentHiB;
-      ParentIdx := FindClassIdxForRawId(ParentId);
-    end;
-    if ParentIdx < 0 then
-    begin
-      ParentIdx := FindBlockOwnerAt(UInt32(TagOff));
+      // Resolve the owning class/record when the unit has no $2A head for
+      // OwnerNumber (or the unit is unknown). Guard against cross-unit
+      // 2-byte id collisions by requiring the resolved struct to live in
+      // the same unit when SrcIdx is known.
+      var ParentLoB: Byte := ByteAt(OwnerOff);
+      var ParentHiB: Byte := ByteAt(OwnerOff + 1);
+      ParentIdx := -1;
+      if ParentHiB <> $FF then
+      begin
+        ParentId.Lo := ParentLoB;
+        ParentId.Hi := ParentHiB;
+        ParentIdx := FindClassIdxForRawId(ParentId);
+        if (ParentIdx >= 0) and (SrcIdx >= 0) and
+           (SourceFileIdxAt(FClasses[ParentIdx].TypeIdx) <> SrcIdx) then
+          ParentIdx := -1;
+      end;
       if ParentIdx < 0 then
       begin
-        Inc(P);
-        Continue;
+        ParentIdx := FindBlockOwnerAt(UInt32(TagOff));
+        if (ParentIdx >= 0) and (SrcIdx >= 0) and
+           (SourceFileIdxAt(FClasses[ParentIdx].TypeIdx) <> SrcIdx) then
+          ParentIdx := -1;
+        if ParentIdx < 0 then
+        begin
+          P := NextPos;
+          Continue;
+        end;
       end;
+      if SrcIdx >= 0 then
+        StampMemberUnitTypeIndex(ParentIdx, SrcIdx, Name, UnitTypeIdx);
     end;
-    // Find the member by name in the parent class and resolve
-    // its TypeIdx via the field-type-id. Also record that this
-    // (class, field-name) pair was authoritatively confirmed by
-    // Format A so PruneSpuriousMembers can drop members the
+    // Find the member by name in the parent class and type it. Also
+    // record that this (class, field-name) pair was authoritatively
+    // confirmed by Format A so PruneSpuriousMembers can drop members the
     // backward field scan over-eagerly attributed to this class.
     //
-    // Three $2C body shapes the compiler emits for non-class
-    // fields, all routed into Member.PrimitiveTypeId so the
-    // evaluate-tool's auto-detection path can pick the matching
-    // formatter without an explicit <c>type</c> argument:
-    //   - body=14: numeric primitive (Integer, Word, Byte,
-    //     Int64, UnicodeString, Single, Double, Extended).
-    //   - body=15: numeric primitive with extra leading byte
-    //     (Boolean, Currency, ...).
-    //   - body=9: managed reference primitive (AnsiString,
-    //     WideString, ShortString).
+    // The type index of the record counts through the types of the
+    // record's unit. Where the unit is known and the index can be followed
+    // to the declaration of the type (OnFieldType), that declaration
+    // decides: a class or record gives Member.TypeIdx, a pointer alias
+    // bound to its record during ScanTypeRegistry gives
+    // Member.PointerTargetTypeIdx, anything else is no struct. Only a
+    // field whose type stays undecided goes by the raw two bytes of the
+    // index against the file-wide $2A registry, as before -- those bytes
+    // mean another type in every unit, so that lookup can hit a foreign
+    // struct.
+    //
+    // Member.PrimitiveTypeId is the id the fixed formatter table of the
+    // evaluator is keyed by; it is taken from three body shapes:
+    //   - body=9 with "$9C $01" at +5: the low byte of the type index
+    //     (managed reference types of the main program: $04 string, $0C
+    //     ShortString, $1C AnsiString, $1E WideString).
+    //   - body=14 / body=15: the bytes at EndOff-5, the type number of the
+    //     record's $17 item (Integer, Word, Byte, Int64, UnicodeString,
+    //     Single, Double, Extended, Boolean, Currency).
+    // The evaluator consults that table only for a field whose type index
+    // could not be resolved to a name.
     for M := 0 to FClasses[ParentIdx].Members.Count - 1 do
     begin
       Member := FClasses[ParentIdx].Members[M];
@@ -864,118 +1157,61 @@ begin
          (Member.PrimitiveTypeId = 0) then
       begin
         var BodyLen: Integer := EndOff - After;
+        var TypeDecided: Boolean := False;
+        var TypeStructIdx: Integer := -1;
+        var TypeName: String := '';
+        if (SrcIdx >= 0) and (UnitTypeIdx <> 0) and Assigned(FOnFieldType) then
+          TypeDecided := FOnFieldType(SrcIdx, UnitTypeIdx, TypeStructIdx, TypeName);
+        var AliasId: UInt32;
+        var AliasTarget: UInt32;
+        if TypeDecided and (TypeStructIdx >= 0) then
+          Member.TypeIdx := FClasses[TypeStructIdx].TypeIdx
+        else if TypeDecided and (TypeName <> '') and
+                FTypeIdByName.TryGetValue(LowerCase(TypeName), AliasId) and
+                FAliasToTargetTypeIdx.TryGetValue(AliasId, AliasTarget) then
+          // §6.19: the field's type is a pointer alias bound via the
+          // P<X> = ^T<X> convention. Member.TypeIdx stays 0 (so the
+          // walker still differentiates pointer-to-record from inline
+          // record); PointerTargetTypeIdx carries the target record.
+          Member.PointerTargetTypeIdx := AliasTarget
         // §6.33: a managed-reference primitive field (body=9 with the
-        // "$9C $01" marker at +5..+6) is recognised FIRST, before the
-        // registry / pointer-alias lookups. Its FieldId (After+3..+4)
-        // is (type-id-low-byte, 2x instance offset) -- NOT a registry
-        // id -- so feeding it to FindClassIdxForRawId / the alias map
-        // would risk a spurious class hit on a large multi-unit binary
-        // where the 2x-offset high byte collides with a real registry
-        // id. Only After+3 is the type id (single-byte id space:
-        // $04=string/UnicodeString, $0C=ShortString, $1C=AnsiString,
-        // $1E=WideString). After+4 = 2x offset (FAnsi@0 -> $00,
-        // FWide@4 -> $08, FShort@8 -> $10; Test.Lib's TenantId@16 ->
-        // $20). The old "+3 | +4 shl 8" read baked the offset into the
-        // id, so the same managed type at a different offset produced a
-        // different, unmapped id ($1004/$1804/$2004/$2804 for Test.Lib's
-        // strings) and bare evaluate could not auto-type it.
-        if (BodyLen = 9) and (ByteAt(After + 5) = $9C) and
-           (ByteAt(After + 6) = $01) then
+        // "$9C $01" marker at +5..+6) is recognised before the registry
+        // lookups of an undecided type. After+3 is the type index, After+4
+        // the offset varint (FAnsi@0 -> $00, FWide@4 -> $08, FShort@8 ->
+        // $10); reading both as one id baked the offset into it.
+        else if (BodyLen = 9) and (ByteAt(After + 5) = $9C) and
+                (ByteAt(After + 6) = $01) then
           Member.PrimitiveTypeId := UInt16(ByteAt(After + 3))
         else
         begin
-          FieldIdx := FindClassIdxForRawId(FieldId);
+          FieldIdx := -1;
+          if not TypeDecided then
+            FieldIdx := FindClassIdxForRawId(FieldId);
           if FieldIdx >= 0 then
             Member.TypeIdx := FClasses[FieldIdx].TypeIdx
-          // §6.19: the field's type id is a Delphi pointer alias
-          // bound via the P<X>=^T<X> convention during ScanTypeRegistry.
-          // Record the dereference target so the dotted-walk evaluator
-          // can route the next segment straight into the record-hop
-          // branch (with a deref) instead of the §6.18 name-based
-          // fallback (whose unique-match guard bails on ambiguous
-          // member names like TFW's Land).
-          else if FAliasToTargetTypeIdx.TryGetValue(RawIdKey(FieldId),
+          else if (not TypeDecided) and
+                  FAliasToTargetTypeIdx.TryGetValue(RawIdKey(FieldId),
                     Member.PointerTargetTypeIdx) then
           begin
-            // Nothing else to set -- Member.TypeIdx stays 0 (so the
-            // walker still differentiates pointer-to-record from
-            // inline record), and Member.PointerTargetTypeIdx now
-            // carries the target record's TypeIdx.
+            // Undecided type whose raw id is that of a bound pointer
+            // alias: PointerTargetTypeIdx is set, nothing else to do.
           end
-          else
-          begin
-            if (BodyLen = 14) or (BodyLen = 15) then
-              Member.PrimitiveTypeId :=
-                UInt16(ByteAt(EndOff - 5)) or
-                (UInt16(ByteAt(EndOff - 4)) shl 8)
-            // Enum-typed field. Body shape adds a $00 separator
-            // between the type id and the "$9C $01" reference
-            // marker (so the marker sits at +6..+7 instead of
-            // +5..+6).
-            //
-            // §6.9 closure: when byte +5 = $0C the field is a same-
-            // compilation cross-unit enum and byte +3 carries only
-            // the secondary id's LOW byte (not a 2-byte primary).
-            // Resolve via the EnumDecoder's nearest-$2A-offset rule;
-            // fall through to the 2-byte read when no $2A entry with
-            // that LOW byte exists (cross-unit RTL enums, program-
-            // local enums, non-enum primitives all keep their
-            // historical behaviour).
-            else if (BodyLen >= 10) and
-                    (ByteAt(After + 6) = $9C) and
-                    (ByteAt(After + 7) = $01) then
-            begin
-              var ResolvedPrim: UInt32;
-              if (ByteAt(After + 5) = $0C) and (FEnumDecoder <> nil) and
-                 FEnumDecoder.FindNearestPrimaryByLowByte(
-                   ByteAt(After + 3), UInt32(TagOff), ResolvedPrim) then
-                Member.PrimitiveTypeId := UInt16(ResolvedPrim)
-              else
-                Member.PrimitiveTypeId :=
-                  UInt16(ByteAt(After + 3)) or
-                  (UInt16(ByteAt(After + 4)) shl 8);
-            end
-            // Same shape as the BodyLen>=10 branch above, but with
-            // a TWO-byte separator between the field's type id and
-            // the "$9C $01" marker (marker at +7..+8 instead of
-            // +6..+7). The compiler emits this longer separator
-            // when the field's byte offset within the record
-            // doesn't fit in the shorter form (observed for fields
-            // at record offsets >= 256: CalendarID at 259,
-            // SyncDirection at 771, etc). Without this branch the
-            // linker leaves Member.PrimitiveTypeId at 0 for every
-            // enum/string field past a 256-byte boundary, which
-            // sends the evaluator's auto-detect chain into the
-            // name-based fallback -- the source of the TFW
-            // UserKonsOutlook.SyncDirection misroute.
-            //
-            // §6.9 closure: the same-comp $0C marker sits at +5
-            // in this longer-separator form too (the same byte
-            // position as the +5 branch above); the LOW byte at
-            // +3 unchanged. Same nearest-offset bridge.
-            else if (BodyLen >= 11) and
-                    (ByteAt(After + 7) = $9C) and
-                    (ByteAt(After + 8) = $01) then
-            begin
-              var ResolvedPrim: UInt32;
-              if (ByteAt(After + 5) = $0C) and (FEnumDecoder <> nil) and
-                 FEnumDecoder.FindNearestPrimaryByLowByte(
-                   ByteAt(After + 3), UInt32(TagOff), ResolvedPrim) then
-                Member.PrimitiveTypeId := UInt16(ResolvedPrim)
-              else
-                Member.PrimitiveTypeId :=
-                  UInt16(ByteAt(After + 3)) or
-                  (UInt16(ByteAt(After + 4)) shl 8);
-            end;
-          end;
+          else if (BodyLen = 14) or (BodyLen = 15) then
+            Member.PrimitiveTypeId :=
+              UInt16(ByteAt(EndOff - 5)) or
+              (UInt16(ByteAt(EndOff - 4)) shl 8);
         end;
         FClasses[ParentIdx].Members[M] := Member;
         ConfirmedAdd(ParentIdx, Name);
         Break;
       end;
     end;
-    P := EndOff + 6;
+    P := NextPos;
   end;
+
+  for I := 0 to High(FromRecords) do
+    if FromRecords[I] and (FClasses[I].Members.Count > 0) then
+      DeriveMemberSizes(I);
 end;
 
 procedure TRsmFormatALinker.PruneSpuriousMembers;
@@ -1024,19 +1260,24 @@ var
   TargetIx: Integer;
   Ci, Mi  : Integer;
 begin
-  // §6.19 closure for the path Format-A's $2C scanner does not
-  // see: TFW's strict-private F-prefixed instance fields (e.g.
-  // TFormAd.FAd: PAd) are only captured by the backward Format-B
-  // scan, which carries no type information. This pass bridges
-  // that gap via the F<X>:P<X> Delphi naming convention plus the
-  // $2A registry as ground truth. See the interface declaration
-  // for the predicate details.
+  // §6.19 for members the $2C pass could not type: a member the backward
+  // Format-B scan found but no field record was attributed to carries no
+  // type information. This pass bridges that gap via the F<X>:P<X> Delphi
+  // naming convention plus the $2A registry as ground truth. See the
+  // interface declaration for the predicate details. (A field whose record
+  // was read -- TFW's TFormAd.FAd: PAd among them -- is bound by the name
+  // of its declared type in LinkFieldsFromFormatA instead.)
   for Ci := 0 to FClasses.Count - 1 do
     for Mi := 0 to FClasses[Ci].Members.Count - 1 do
     begin
       Member := FClasses[Ci].Members[Mi];
       if (Member.TypeIdx <> 0) or (Member.PrimitiveTypeId <> 0) or
          (Member.PointerTargetTypeIdx <> 0) then
+        Continue;
+      // A member with a type index of its own was typed from its field
+      // record in LinkFieldsFromFormatA; its declared type decides, not
+      // its name.
+      if Member.UnitTypeIdx <> 0 then
         Continue;
       N := Member.Name;
       if (Length(N) < 2) or (N[1] <> 'F') or
@@ -1082,18 +1323,23 @@ var
   // Sorted member-name-set -> classIdx (last-wins) and its collision
   // count. The collision count is what makes the match SAFE: a key
   // shared by >1 class is ambiguous and skipped, so we never guess.
-  KeyToIdx : IKeyValue<String, Integer>;
-  KeyCount : IKeyValue<String, Integer>;
-  SortBuf  : TStringList;
+  KeyToIdx     : IKeyValue<String, Integer>;
+  KeyCount     : IKeyValue<String, Integer>;
+  UnitKeyToIdx : IKeyValue<String, Integer>;
+  UnitKeyCount : IKeyValue<String, Integer>;
+  SortBuf      : TStringList;
   // Current block's records, in stream order.
-  RecName  : TArray<String>;
-  RecAfter : TArray<Integer>;
-  RecEnd   : TArray<Integer>;
-  RecCount : Integer;
-  P, NL    : Integer;
-  Skip     : PtrInt;
-  Name     : String;
-  I        : Integer;
+  RecName        : TArray<String>;
+  RecAfter       : TArray<Integer>;
+  RecEnd         : TArray<Integer>;
+  RecUnitTypeIdx : TArray<UInt32>;
+  RecCount       : Integer;
+  BlockSrcIdx    : Integer;
+  BlockOwnerKind : TRsmFieldOwnerKind;
+  P              : Integer;
+  Skip           : PtrInt;
+  Name           : String;
+  I              : Integer;
 
   function SortedKey(const AList: TStringList): String;
   var
@@ -1117,7 +1363,7 @@ var
     begin
       Mb := FClasses[ACi].Members[K];
       if (Mb.TypeIdx <> 0) or (Mb.PrimitiveTypeId <> 0) or
-         (Mb.PointerTargetTypeIdx <> 0) then
+         (Mb.PointerTargetTypeIdx <> 0) or (Mb.UnitTypeIdx <> 0) then
         Exit(False);
     end;
   end;
@@ -1125,28 +1371,43 @@ var
   procedure FlushBlock;
   var
     K, N, Idx, Cnt, Mi, BodyLen: Integer;
-    Key   : String;
-    Member: TRsmClassMember;
+    Key     : String;
+    UnitKey : String;
+    Matched : Boolean;
+    SameUnit: Boolean;
+    Member  : TRsmClassMember;
   begin
     N := RecCount;
     RecCount := 0;            // reset for the next block right away
-    if N = 0 then Exit;
+    if (N = 0) or (BlockOwnerKind = fokNamedNoStruct) then Exit;
     SortBuf.Clear;
     for K := 0 to N - 1 do
       SortBuf.Add(RecName[K]);
     SortBuf.Sort;
     Key := SortedKey(SortBuf);
-    // Unique sorted-name-set match to a currently-unlinked class is the
-    // only case we act on; ambiguous (Cnt > 1) and no-match are skipped.
-    if not (KeyCount.TryGetValue(Key, Cnt) and (Cnt = 1)) then Exit;
-    if not KeyToIdx.TryGetValue(Key, Idx) then Exit;
-    if not ClassFullyUnlinked(Idx) then Exit;
-    // Attribute each block record's primitive type to the matching
-    // member by NAME. Only the unambiguous primitive body shapes are
-    // recovered (body=9 managed-reference single byte at After+3;
-    // body=14/15 numeric from the tail at EndOff-5). The marker@+6/+7
-    // enum/class shapes are skipped -- their FieldId is the unreliable
-    // unit-local id, so we cannot safely resolve them here.
+    Idx := -1;
+    Matched := False;
+    SameUnit := False;
+    if BlockSrcIdx >= 0 then
+    begin
+      UnitKey := IntToStr(BlockSrcIdx) + '#' + Key;
+      if UnitKeyCount.TryGetValue(UnitKey, Cnt) and (Cnt = 1) and
+         UnitKeyToIdx.TryGetValue(UnitKey, Idx) then
+      begin
+        Matched := True;
+        SameUnit := True;
+      end;
+    end;
+    if (not Matched) and (BlockSrcIdx < 0) then
+    begin
+      if KeyCount.TryGetValue(Key, Cnt) and (Cnt = 1) and
+         KeyToIdx.TryGetValue(Key, Idx) then
+        Matched := True;
+    end;
+    if (not Matched) or (Idx < 0) or (not ClassFullyUnlinked(Idx)) then Exit;
+    // Attribute each block record's per-unit type index (when matched
+    // within the same unit) and unambiguous primitive body shape to the
+    // matching member by NAME.
     for K := 0 to N - 1 do
     begin
       Mi := -1;
@@ -1155,99 +1416,120 @@ var
         begin Mi := J; Break; end;
       if Mi < 0 then Continue;
       Member := FClasses[Idx].Members[Mi];
-      if (Member.TypeIdx <> 0) or (Member.PrimitiveTypeId <> 0) then Continue;
-      BodyLen := RecEnd[K] - RecAfter[K];
-      // Managed-reference field (e.g. a UnicodeString) -- the single-byte
-      // primitive id sits at After+3 behind the `$9C` marker. Two encodings
-      // seen across Delphi versions: the older body=9 / `$9C $01` form
-      // (2-byte secondary section) and the current body=13 / `$9C $09` form
-      // (6-byte secondary section). The prim id is at After+3 in BOTH; only
-      // the trailing secondary section differs, so accept either length.
-      if (ByteAt(RecAfter[K] + 5) = $9C) and
-         (((BodyLen = 9)  and (ByteAt(RecAfter[K] + 6) = $01)) or
-          ((BodyLen = 13) and (ByteAt(RecAfter[K] + 6) = $09))) then
-        Member.PrimitiveTypeId := UInt16(ByteAt(RecAfter[K] + 3))
-      else if (BodyLen = 14) or (BodyLen = 15) then
-        Member.PrimitiveTypeId :=
-          UInt16(ByteAt(RecEnd[K] - 5)) or
-          (UInt16(ByteAt(RecEnd[K] - 4)) shl 8)
-      else
-        Continue;  // enum / class shape -- skip
-      FClasses[Idx].Members[Mi] := Member;
+      var Changed: Boolean := False;
+      if SameUnit and (BlockSrcIdx >= 0) and (Member.UnitTypeIdx = 0) and
+         (RecUnitTypeIdx[K] <> 0) then
+      begin
+        Member.UnitTypeIdx := RecUnitTypeIdx[K];
+        Member.SourceFileIdx := BlockSrcIdx;
+        Changed := True;
+      end;
+      if (Member.TypeIdx = 0) and (Member.PrimitiveTypeId = 0) then
+      begin
+        BodyLen := RecEnd[K] - RecAfter[K];
+        if (ByteAt(RecAfter[K] + 5) = $9C) and
+           (((BodyLen = 9)  and (ByteAt(RecAfter[K] + 6) = $01)) or
+            ((BodyLen = 13) and (ByteAt(RecAfter[K] + 6) = $09))) then
+        begin
+          Member.PrimitiveTypeId := UInt16(ByteAt(RecAfter[K] + 3));
+          Changed := True;
+        end
+        else if (BodyLen = 14) or (BodyLen = 15) then
+        begin
+          Member.PrimitiveTypeId :=
+            UInt16(ByteAt(RecEnd[K] - 5)) or
+            (UInt16(ByteAt(RecEnd[K] - 4)) shl 8);
+          Changed := True;
+        end;
+      end;
+      if Changed then
+        FClasses[Idx].Members[Mi] := Member;
     end;
   end;
 
 begin
   if (FClasses = nil) or (FClasses.Count = 0) or (FBuf = nil) then Exit;
-  KeyToIdx := Collections.NewKeyValue<String, Integer>;
-  KeyCount := Collections.NewKeyValue<String, Integer>;
-  SortBuf  := TStringList.Create;
+  KeyToIdx     := Collections.NewPlainKeyValue<String, Integer>;
+  KeyCount     := Collections.NewPlainKeyValue<String, Integer>;
+  UnitKeyToIdx := Collections.NewPlainKeyValue<String, Integer>;
+  UnitKeyCount := Collections.NewPlainKeyValue<String, Integer>;
+  SortBuf      := TStringList.Create;
   try
-    // 1. Index every discovered class/record by its SORTED member-name
-    //    set. Sorting makes the match independent of the block's
-    //    stream order vs the discoverer's offset order.
+    // 1. Index every discovered class/record that is still fully unlinked
+    //    by its SORTED member-name set (both per-unit and file-wide).
     for I := 0 to FClasses.Count - 1 do
     begin
-      if FClasses[I].Members.Count = 0 then Continue;
+      if (FClasses[I].Members.Count = 0) or (not ClassFullyUnlinked(I)) then Continue;
       SortBuf.Clear;
       for var M := 0 to FClasses[I].Members.Count - 1 do
-        SortBuf.Add(FClasses[I].Members[M].Name);
+        SortBuf.Add(LowerCase(FClasses[I].Members[M].Name));
       SortBuf.Sort;
       var Key: String := SortedKey(SortBuf);
       KeyToIdx[Key] := I;
       var C: Integer;
       if KeyCount.TryGetValue(Key, C) then KeyCount[Key] := C + 1
       else KeyCount[Key] := 1;
+      var ClsUnit: Integer := SourceFileIdxAt(FClasses[I].TypeIdx);
+      if ClsUnit >= 0 then
+      begin
+        var UKey: String := IntToStr(ClsUnit) + '#' + Key;
+        UnitKeyToIdx[UKey] := I;
+        if UnitKeyCount.TryGetValue(UKey, C) then UnitKeyCount[UKey] := C + 1
+        else UnitKeyCount[UKey] := 1;
+      end;
     end;
 
     // 2. Walk the byte stream for $2C field records, grouping them into
     //    contiguous blocks (a block starts at a $2C NOT preceded by the
     //    $FF continuation marker and runs through the $FF $2C records
-    //    that follow). Mirrors LinkFieldsFromFormatA's SSE2-accelerated
-    //    tag hunt.
+    //    that follow).
     RecCount := 0;
+    BlockSrcIdx := -1;
+    BlockOwnerKind := fokUnknown;
     SetLength(RecName, 16);
     SetLength(RecAfter, 16);
     SetLength(RecEnd, 16);
+    SetLength(RecUnitTypeIdx, 16);
     P := 0;
-    while P + 24 < FSz do
+    while P + 14 < FSz do
     begin
-      Skip := ByteScanIndex(PByteArray(FBuf + P), FSz - P - 24, $2C);
+      Skip := ByteScanIndex(PByteArray(FBuf + P), FSz - P - 14, $2C);
       if Skip < 0 then Break;
       Inc(P, Skip);
       var TagOff: Integer := P;
-      NL := ByteAt(TagOff + 1);
-      if (NL < 2) or (NL > 40) or (TagOff + 2 + NL + 12 >= FSz) then
-      begin Inc(P); Continue; end;
-      var After: Integer := TagOff + 2 + NL;
-      if (ByteAt(After) <> $00) or (ByteAt(After + 2) <> $00) then
-      begin Inc(P); Continue; end;
-      if not ReadIdentifier(TagOff + 1, Name) then
-      begin Inc(P); Continue; end;
-      var EndOff: Integer := -1;
-      for I := After + 5 to After + 40 do
-      begin
-        if I + 5 > FSz then Break;
-        if DwordAtEquals(I, $07, $00, $00, $08) then
-        begin EndOff := I; Break; end;
-      end;
-      if EndOff < 0 then
+      var After, EndOff, NextPos, OwnerOff: Integer;
+      var UnitTypeIdx, OwnerNumber: UInt32;
+      var FieldOffset: UInt64;
+      if not TryReadFieldRecord(TagOff, True, Name, After, EndOff, NextPos,
+               OwnerOff, UnitTypeIdx, OwnerNumber, FieldOffset) then
       begin Inc(P); Continue; end;
       var IsContinuation: Boolean :=
         (TagOff > 0) and (ByteAt(TagOff - 1) = $FF);
       if not IsContinuation then
+      begin
         FlushBlock;
+        BlockSrcIdx := -1;
+        BlockOwnerKind := fokUnknown;
+        if Assigned(FOnFieldOwner) then
+        begin
+          var DummyCls: Integer;
+          BlockOwnerKind := FOnFieldOwner(NativeUInt(TagOff), OwnerNumber,
+            BlockSrcIdx, DummyCls);
+        end;
+      end;
       if RecCount >= Length(RecName) then
       begin
         SetLength(RecName, Length(RecName) * 2);
         SetLength(RecAfter, Length(RecAfter) * 2);
         SetLength(RecEnd, Length(RecEnd) * 2);
+        SetLength(RecUnitTypeIdx, Length(RecUnitTypeIdx) * 2);
       end;
-      RecName[RecCount]  := Name;
-      RecAfter[RecCount] := After;
-      RecEnd[RecCount]   := EndOff;
+      RecName[RecCount]        := LowerCase(Name);
+      RecAfter[RecCount]       := After;
+      RecEnd[RecCount]         := EndOff;
+      RecUnitTypeIdx[RecCount] := UnitTypeIdx;
       Inc(RecCount);
-      P := EndOff + 6;
+      P := NextPos;
     end;
     FlushBlock;
   finally

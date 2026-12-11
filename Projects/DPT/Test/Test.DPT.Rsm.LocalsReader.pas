@@ -136,14 +136,13 @@ type
     [Test]
     procedure TestSelfTypeIdxResolvesInCleanRegime64;
     {$ENDIF}
-    /// §6.15 PIN. After
-    /// <see cref="TRsmFieldAliasEnumBridge.Run"/> has registered the
-    /// per-binary RTL type alias <c>$0671</c> against TThreadPriority's
-    /// <c>$03</c> ENUM_DEF (via the F-prefix field-name convention),
-    /// the Reader must recognize the alias as an enum AND resolve
-    /// ordinals to element names.
+    /// §6.15 PIN, per unit. The field <c>TThPriHost.FThreadPriority</c>
+    /// carries the type index of its field record in the numbering of the
+    /// program; followed to the declaring RTL unit, that index is
+    /// TThreadPriority and its ordinals resolve to the element names. The
+    /// field's NAME plays no part (the former F-prefix bridge is gone).
     [Test]
-    procedure TestFieldAliasEnumBridgeResolvesTThreadPriority32;
+    procedure TestThreadPriorityFieldResolvesByUnit32;
     /// §4.16 PIN. The <c>$31</c> property-record linker
     /// (<c>TRsmPropertyLinker</c>) must surface read-accessible
     /// properties on TPropHost, distinguishing field-backed from
@@ -193,13 +192,11 @@ type
     procedure TestPropertyGetterNameRecovered32;
     /// §6.47 PIN. A <c>TGUID</c> stack local (an RTL packed record) must
     /// NOT have its <c>$20</c>-encoded local TypeIdx classified as an enum
-    /// by <see cref="TRsmReader.IsEnumTypeId"/>. The live <c>evaluate G</c>
-    /// auto-typed the whole-name local as <c>enum: &lt;unknown&gt; (16)</c>
-    /// — Path-3 of <c>AutoDetectFormatterName</c> called
-    /// <c>EnumLookup(MatchedLocalTypeIdx)</c> and <c>IsEnumTypeId</c>
-    /// returned True for the TGUID local id. Pins that <c>GuidLocal</c>'s
-    /// TypeIdx is not an enum id (leakage guard: the sibling Integer
-    /// <c>GuidLow</c> is not affected).
+    /// (<see cref="TRsmReader.ClassifyEnumTypeIndex"/> in the numbering of
+    /// the routine's unit). The live <c>evaluate G</c> once auto-typed the
+    /// whole-name local as <c>enum: &lt;unknown&gt; (16)</c> because a
+    /// file-wide id table answered "enum" for the local's index. Pins that
+    /// <c>GuidLocal</c>'s TypeIdx is no enumeration.
     [Test]
     procedure TestGuidLocalNotEnum32;
     {$IFDEF CPUX64}
@@ -1157,10 +1154,11 @@ begin
     for I := 0 to Proc.Locals.Count - 1 do
     begin
       // Diagnostic context surfaced in the failure message: each local's
-      // decoded TypeIdx and whether IsEnumTypeId mis-classifies it.
+      // decoded TypeIdx and whether it is classified as an enum.
       Diag := Diag + Format('[%s typeIdx=$%x isEnum=%s] ',
         [Proc.Locals[I].Name, Proc.Locals[I].TypeIdx,
-         BoolToStr(Reader.IsEnumTypeId(Proc.Locals[I].TypeIdx), True)]);
+         BoolToStr(Reader.ClassifyEnumTypeIndex(Proc.SourceFileIdx,
+           Proc.Locals[I].TypeIdx) = eaEnum, True)]);
       if SameText(Proc.Locals[I].Name, 'GuidLocal') then
       begin
         GuidTypeIdx := Proc.Locals[I].TypeIdx;
@@ -1170,10 +1168,10 @@ begin
 
     Assert.IsTrue(Found, 'GuidLocal local missing from GuidLocalProbe. ' +
       'Locals: ' + Diag);
-    // The defect: the TGUID local's type id is classified as an enum, so
-    // AutoDetectFormatterName Path-3 picks the 'enum' formatter.
-    Assert.IsFalse(Reader.IsEnumTypeId(GuidTypeIdx),
-      Format('TGUID local TypeIdx $%x must NOT be an enum id. Locals: %s',
+    // The defect: the TGUID local's type index is classified as an enum,
+    // so AutoDetectFormatterName Path-3 picks the 'enum' formatter.
+    Assert.IsFalse(Reader.ClassifyEnumTypeIndex(Proc.SourceFileIdx, GuidTypeIdx) = eaEnum,
+      Format('TGUID local TypeIdx $%x must NOT be an enum. Locals: %s',
         [GuidTypeIdx, Diag]));
   finally
     Reader.Free;
@@ -1360,47 +1358,38 @@ procedure TRsmReaderLegacyTests.TestInlineVarWideOffsetMonotonic64;     begin Do
 procedure TRsmReaderLegacyTests.TestNonTPrefixClassDiscovered64;        begin DoTestNonTPrefixClassDiscovered(True);         end;
 {$ENDIF}
 
-procedure TRsmReaderLegacyTests.TestFieldAliasEnumBridgeResolvesTThreadPriority32;
+procedure TRsmReaderLegacyTests.TestThreadPriorityFieldResolvesByUnit32;
 const
-  // The $21 REGVAR record's typeId for AStatusPriority -- the same
-  // value the linker uses in the $2C FThreadPriority field record
-  // for TThPriHost.FThreadPriority. Read via the structural
-  // disambiguator landed in the previous session.
-  TThreadPriorityAlias: UInt32 = $0671;
+  Expected: array [0..2] of record Ordinal: Integer; Name: String; end = (
+    (Ordinal: 0; Name: 'tpIdle'),
+    (Ordinal: 4; Name: 'tpHigher'),
+    (Ordinal: 6; Name: 'tpTimeCritical'));
 var
-  Reader : TRsmReader;
-  Name   : String;
+  I       : Integer;
+  Member  : TRsmClassMember;
+  Name    : String;
+  Reader  : TRsmReader;
+  TypeName: String;
 begin
   Reader := TRsmReader.Create;
   try
     Reader.LoadFromFile(ResolveExePath(False));
-    Assert.IsTrue(Reader.IsEnumTypeId(TThreadPriorityAlias),
-      Format('Reader.IsEnumTypeId(`$%x) must be True after the §6.15 ' +
-             'field-alias bridge resolves the alias to TThreadPriority''s ' +
-             'EnumDef via the FThreadPriority field convention.',
-             [TThreadPriorityAlias]));
-    Assert.IsTrue(Reader.TryGetEnumConstantName(
-                    TThreadPriorityAlias, 4, Name),
-      Format('TryGetEnumConstantName(`$%x, 4) must resolve to ' +
-             'tpHigher via the field-alias bridge.',
-             [TThreadPriorityAlias]));
-    Assert.AreEqual('tpHigher', Name,
-      'Ordinal 4 of TThreadPriority must resolve to ''tpHigher'' -- ' +
-      'got: ' + Name);
-    Assert.IsTrue(Reader.TryGetEnumConstantName(
-                    TThreadPriorityAlias, 0, Name),
-      Format('TryGetEnumConstantName(`$%x, 0) must resolve to tpIdle.',
-             [TThreadPriorityAlias]));
-    Assert.AreEqual('tpIdle', Name,
-      'Ordinal 0 of TThreadPriority must resolve to ''tpIdle'' -- ' +
-      'got: ' + Name);
-    Assert.IsTrue(Reader.TryGetEnumConstantName(
-                    TThreadPriorityAlias, 6, Name),
-      Format('TryGetEnumConstantName(`$%x, 6) must resolve to tpTimeCritical.',
-             [TThreadPriorityAlias]));
-    Assert.AreEqual('tpTimeCritical', Name,
-      'Ordinal 6 of TThreadPriority must resolve to ''tpTimeCritical'' -- ' +
-      'got: ' + Name);
+    Assert.IsTrue(Reader.FindClassMember('TThPriHost', 'FThreadPriority', Member),
+      'TThPriHost.FThreadPriority must be discovered');
+    Assert.IsTrue(Member.UnitTypeIdx <> 0,
+      'the field must carry the type index of its $2C record');
+    Assert.IsTrue(Reader.ResolveUnitTypeIndex(Member.SourceFileIdx, Member.UnitTypeIdx,
+      TypeName) = tioImported, 'TThreadPriority is imported by the program');
+    Assert.AreEqual('TThreadPriority', TypeName);
+    Assert.IsTrue(Reader.ClassifyEnumTypeIndex(Member.SourceFileIdx, Member.UnitTypeIdx) = eaEnum,
+      'the field''s type must be an enumeration by the tables of its declaring unit');
+    for I := Low(Expected) to High(Expected) do
+    begin
+      Assert.IsTrue(Reader.TryGetEnumElementName(Member.SourceFileIdx, Member.UnitTypeIdx,
+        Expected[I].Ordinal, Name),
+        Format('ordinal %d of TThreadPriority must have a name', [Expected[I].Ordinal]));
+      Assert.AreEqual(Expected[I].Name, Name);
+    end;
   finally
     Reader.Free;
   end;

@@ -16,7 +16,9 @@ unit Test.DPT.Rsm.Scanner;
 interface
 
 uses
-  DUnitX.TestFramework;
+  DUnitX.TestFramework,
+
+  DPT.Rsm.Scanner;
 
 type
 
@@ -38,6 +40,9 @@ type
     /// TMapLineNumber.VA is already the .text segment offset (MAPAddrToVA
     /// strips the .text base), matching what the $27/$28 wire forms encode.
     function TargetProcLineOffsets(out AEntryOffset: UInt32): TArray<UInt32>;
+    function ProgramTypeEntry(AScanner: TRsmScanner; const AName: String; out ABody: NativeInt;
+      out ANumberLen: Integer): Boolean;
+    procedure DoTestProcMarkerOwnerRefDecodes(AUse64Bit: Boolean);
   public
     /// Loading a non-existent EXE path leaves the scanner empty and
     /// does not raise. Mirrors the reader's behaviour.
@@ -111,9 +116,9 @@ type
     /// can route through it.
     [Test]
     procedure TestGlobalsRegistered32;
-    /// Enum constants registered. The $25 program-local form
-    /// puts lsGreen / lsYellow / lsRed under TLightStatus's $2E
-    /// type id.
+    /// Enum constants registered. The $25 constants of the program
+    /// put lsGreen / lsYellow / lsRed under TLightStatus's type id
+    /// (published after the scan, PublishProgramEnums).
     [Test]
     procedure TestProgramLocalEnumConstantsRegistered32;
     /// Cross-unit enum aliasing. tpHigher (TThreadPriority,
@@ -281,8 +286,9 @@ type
     /// existing $25 program-local channel and decode correctly today
     /// (seAlpha=1, seBeta=5, seGamma=11 for TSparseEnum). The
     /// consequence is that <c>EnumDefs</c> does not list TSparseEnum;
-    /// callers must use <c>TryGetEnumConstantName</c> or another
-    /// resolver path that doesn't rely on the EnumDef list.
+    /// callers must use <c>TRsmReader.TryGetEnumElementName</c>, which
+    /// reads the elements from the unit's own constants, not from the
+    /// EnumDef list.
     [Test]
     procedure TestSparseEnumResolvesViaEnumConstNames32;
 
@@ -377,32 +383,24 @@ type
     procedure TestUnitUseFalsePositiveRejection;
 
     /// <summary>
-    ///   §6.22 closure pin (Win32). Every <c>$28</c> PROC record on
-    ///   Win32 carries a marker `<c>$04 ?? ?? ?? ?? ?? $11 $2E
-    ///   &lt;owner-ref&gt;</c>` after its proc-address payload, where
-    ///   the bytes after <c>$11 $2E</c> are either a single sentinel
-    ///   <c>$00</c> (plain proc) or a 2-byte LE pair encoding the
-    ///   owning class's <c>$2A</c> raw type-id (instance method).
-    ///   See §4.1 for the full table. This pin asserts: plain
-    ///   <c>TargetProcedure</c> ends with <c>$11 $2E $00</c>;
-    ///   instance method <c>TDerived.TouchSelf</c> ends with
-    ///   <c>$11 $2E &lt;TDerived's raw id LE&gt;</c>; siblings of
-    ///   the same class (<c>TPropHost.Create</c> + <c>TPropHost.</c>
-    ///   <c>GetCalcInt</c>) carry the SAME owner-ref pair (the
-    ///   intra-class consistency check).
+    ///   §6.22 closure pin (Win32). The signature block of a <c>$28</c>
+    ///   PROC definition (Format.md §4.1 "Code size and tail") ends with
+    ///   the owner class: 0 for a plain routine, the type number of the
+    ///   class for a method. Asserts: <c>TargetProcedure</c> has 0;
+    ///   <c>TDerived.TouchSelf</c> has the number of <c>TDerived</c>;
+    ///   <c>TPropHost.Create</c> and <c>TPropHost.GetCalcInt</c> (a
+    ///   constructor and a function, whose blocks differ in length) both
+    ///   have the number of <c>TPropHost</c>; another class has another
+    ///   number.
     /// </summary>
     [Test]
     procedure TestProcMarkerOwnerRefDecodes32;
 
     {$IFDEF CPUX64}
     /// <summary>
-    ///   §6.22 closure pin (Win64). Same shape as the Win32 sibling
-    ///   above but the platform-anchor byte is <c>$3D</c> instead of
-    ///   <c>$11</c>, and the class raw-ids differ (Win64 typically
-    ///   assigns ids in the <c>$2E00..$2FFF</c> range too but with
-    ///   different per-class values). Asserts the plain-proc
-    ///   <c>$00</c> sentinel + the intra-class consistency in the
-    ///   Win64 fixture.
+    ///   §6.22 closure pin (Win64). The same assertions on the Win64
+    ///   fixture, where the block's lead byte is <c>$04</c> instead of
+    ///   <c>$02</c> and the address slot in front of it is shorter.
     /// </summary>
     [Test]
     procedure TestProcMarkerOwnerRefDecodes64;
@@ -468,13 +466,15 @@ type
     /// (b) the plain absolute VA O+$401000; (c) the raw u32 segment
     /// offset O; (d) the raw 3-byte offset O. Then scan the whole .rsm:
     ///   * the ENTRY ($DA004) appears ONLY in the token form (its `$28`
-    ///     record address slot) and in NEITHER (b) NOR (c);
-    ///   * EVERY mid-statement line address is absent in forms (a)-(c);
-    ///   * form (d) is checked PAIRWISE: no two neighbouring line offsets
-    ///     occur as raw 3-byte values within 64 bytes of each other. A
-    ///     single 3-byte needle hits a multi-megabyte file by chance
-    ///     (about 37 % at 7.7 MB), so its mere presence says nothing; a
-    ///     table of such offsets would put neighbours side by side.
+    ///     record address slot) and NOT in (b);
+    ///   * EVERY mid-statement line address is absent in forms (a)-(b);
+    ///   * forms (c) and (d) are checked PAIRWISE: no two neighbouring
+    ///     line offsets occur as raw values within 64 bytes of each
+    ///     other. A single 3-byte needle hits a multi-megabyte file by
+    ///     chance (about 37 % at 7.7 MB), and so does a 4-byte one whose
+    ///     offset has a zero byte (00 CD 0D 00 for $DCD00), so mere
+    ///     presence says nothing; a table of such offsets would put
+    ///     neighbours side by side.
     /// This pins the integer-form negative: the per-statement
     /// address->line table is NOT stored in any integer-address form
     /// anywhere in this Studio-37 `-VR` .rsm (only proc-entry addresses
@@ -488,13 +488,15 @@ type
     [Test]
     procedure TestLineStatementAddrAbsentInAllIntegerForms32;
     /// §6.29 reconnaissance pin -- the CSH7 container header layout.
-    /// The first 32 bytes ($20, the self-described header size) are a
+    /// The first 32 bytes are a
     /// fixed-field header preceding the directory / path table at the
     /// recorded directory offset ($420). Byte-exact, both platforms:
     ///   +0  (4) magic 'CSH7'
     ///   +4  (4) directory offset = $420 (the typed source-search-path
     ///           table at +6 within it; see §4.18 / §6.29)
-    ///   +8  (4) header size      = $20
+    ///   +8  (4) unit count       = number of $70 source-file
+    ///           introducers, System included (was read as "header size
+    ///           $20" while the fixture had 32 units)
     ///   +C  (4) version          = 1
     ///   +10 (4) link timestamp   = $5CC3424A (source-build stamp, same
     ///           on both platforms because the fixture sources match)
@@ -543,9 +545,10 @@ uses
   mormot.core.collections,
 
   DPT.MapFileParser,
+  DPT.Rsm.BufferIO,
   DPT.Rsm.Model,
-  DPT.Rsm.Scanner,
-  DPT.Rsm.Reader;
+  DPT.Rsm.Reader,
+  DPT.Rsm.UnitTypes;
 
 function TRsmScannerTests.ResolveExePath(AUse64Bit: Boolean): String;
 var
@@ -1219,7 +1222,7 @@ begin
     S.LoadFromFile(ResolveExePath(False));
     // GGlobalLight: TLightStatus -- typed enum global emitted via
     // the $20 form. Must appear in GlobalByName with a non-zero
-    // type id (enum hi byte $2E).
+    // type id.
     Assert.IsTrue(S.GlobalByName.TryGetValue('ggloballight', TypeId),
       'GGlobalLight missing from GlobalByName');
     Assert.IsTrue(TypeId <> 0, 'GGlobalLight type id is zero');
@@ -1280,10 +1283,36 @@ begin
   end;
 end;
 
+/// <summary>
+///   The type-registry entry ($2A) the program file has for the type
+///   <paramref name="AName"/>, taken from the scanner's per-unit type
+///   table. <paramref name="ABody"/> is the offset of the entry's form
+///   byte, <paramref name="ANumberLen"/> the length of the type number
+///   behind the two zero bytes that follow it. The pins that call this
+///   used to walk the file for a $2A record of that name whose "primary
+///   id" had the second byte $2E -- which holds for the types of a program
+///   that imports about 2,950 types, and went red when the fixture's
+///   import count moved.
+/// </summary>
+function TRsmScannerTests.ProgramTypeEntry(AScanner: TRsmScanner; const AName: String; out ABody: NativeInt;
+  out ANumberLen: Integer): Boolean;
+var
+  Entry : TRsmUnitTypeEntry;
+  Number: UInt64;
+begin
+  ABody := 0;
+  ANumberLen := 0;
+  Result := AScanner.UnitTypes.FindTypeByName(AScanner.FindSourceFileByUnitName('DebugTarget'), AName, Entry);
+  if not Result then Exit;
+  ABody := NativeInt(Entry.RecordPos) + 2 + AScanner.ByteAt(NativeInt(Entry.RecordPos) + 1);
+  // A type of the program has no link token: the number follows directly.
+  Result := not Entry.HasToken and RsmReadVarUInt(AScanner.Buf, AScanner.Sz, ABody + 3, Number, ANumberLen);
+end;
+
 procedure TRsmScannerTests.Test2ATypeRegistryFlagIsBodyShapeNotKind32;
 // Pins the body-shape vs. kind finding for the $2A entry byte at +0.
-// We locate the registry entries for three DebugTarget-declared
-// program-local types whose primary id hi byte is $2E:
+// We locate the registry entries of three types DebugTarget.dpr
+// declares:
 //
 //   TInner        - class  - expected Flag=$20 (wide body)
 //   TLightStatus  - enum   - expected Flag=$00 (narrow body)
@@ -1292,16 +1321,14 @@ procedure TRsmScannerTests.Test2ATypeRegistryFlagIsBodyShapeNotKind32;
 // The (class -> $20) and (enum -> $00) pair alone refutes any kind
 // hypothesis: an enum and a record share the same Flag, and a class
 // uses a different Flag than the same-kind-as-record TEnumHostRec.
-// We also assert the shape correlate: Flag=$00 entries have body[5]
-// == $00 (single pad byte before the next record); Flag=$20 entries
-// have body[5] != $00 (the secondary-candidate / typeinfo-ref slot
-// starts there).
+// We also assert the shape correlate: behind the type number a Flag=$00
+// entry has $00 (a single pad byte before the next record), a Flag=$20
+// entry a non-zero byte (the typeinfo-ref slot starts there). With the
+// 2-byte type number of a program type that is body[5].
 type
   TFound = record
-    Pos  : NativeInt;
     Flag : Byte;
     B5   : Byte;
-    PriHi: Byte;
   end;
 var
   S       : TRsmScanner;
@@ -1310,43 +1337,13 @@ var
   function TryFindRegistryEntry(const AName: String;
     out AFound: TFound): Boolean;
   var
-    P, EndPos: NativeInt;
-    NL       : Byte;
-    Name     : String;
-    PriHi    : Byte;
+    Body  : NativeInt;
+    NumLen: Integer;
   begin
-    Result := False;
-    EndPos := S.Sz - 12;
-    P := 4;
-    while P < EndPos do
-    begin
-      if S.ByteAt(P) = TRsmTag.TYPE_REGISTRY_TAG then
-      begin
-        NL := S.ByteAt(P + 1);
-        if (NL = Length(AName)) and
-           (P + 2 + NL + 10 < S.Sz) and
-           (S.ByteAt(P + 2) = Byte(Ord('T'))) and
-           (S.ByteAt(P + 2 + NL + 1) = $00) and
-           (S.ByteAt(P + 2 + NL + 2) = $00) and
-           S.ReadIdentifier(P + 1, Name) and
-           SameText(Name, AName) then
-        begin
-          PriHi := S.ByteAt(P + 2 + NL + 4);
-          // Filter to the program-local cluster: hi byte $2E. Any
-          // false-positive $2A bytes scattered earlier in the file
-          // won't carry $2E in this slot, so we skip them.
-          if PriHi = $2E then
-          begin
-            AFound.Pos   := P;
-            AFound.Flag  := S.ByteAt(P + 2 + NL + 0);
-            AFound.B5    := S.ByteAt(P + 2 + NL + 5);
-            AFound.PriHi := PriHi;
-            Exit(True);
-          end;
-        end;
-      end;
-      Inc(P);
-    end;
+    Result := ProgramTypeEntry(S, AName, Body, NumLen);
+    if not Result then Exit;
+    AFound.Flag := S.ByteAt(Body);
+    AFound.B5   := S.ByteAt(Body + 3 + NumLen);
   end;
 
   procedure Expect(const AName: String);
@@ -1354,7 +1351,7 @@ var
     F: TFound;
   begin
     Assert.IsTrue(TryFindRegistryEntry(AName, F),
-      AName + ' has no $2A registry entry with PriHi=$2E');
+      AName + ' has no $2A registry entry in the program');
     Hits[AName] := F;
   end;
 
@@ -1702,25 +1699,36 @@ procedure TRsmScannerTests.TestVisibilityMarkerTaxonomy32;
 // visibility section (private, strict private, protected×2, strict
 // protected, public, published). All seven fields must appear in
 // the discovered members list after the walker predicate widened
-// from [$00..$02] to [$00..$0F]. The marker byte +2 of each field's
-// anchor is also pinned against the observed taxonomy so a future
-// Delphi linker change that re-numbers visibilities surfaces here
-// as a regression.
+// from [$00..$02] to [$00..$0F].
+//
+// The entries are those of the class's extended field table (run-time
+// type information):
+//   <visibility: u8> <type ref: ptr> <offset: u32> <NL> <name> <attribute data>
+// The byte in FRONT of an entry is the field's own visibility: 0 private
+// (strict or not), 1 protected (strict or not), 2 public, 3 published.
+// The "marker" two bytes behind a name, which the walker's anchor checks,
+// is the visibility byte of the NEXT entry (behind the attribute data
+// `02 00` of a field without attributes); behind the last field it is
+// what follows the table. Both are pinned, so a linker change that
+// re-numbers visibilities surfaces here.
 type
   TProbe = record
     Name           : String;
-    ExpectedMarker : Byte;  // anchor byte +2
+    OwnVisibility  : Byte;  // the byte in front of the entry
+    ExpectedMarker : Byte;  // anchor byte +2 = visibility of the next entry
     SectionKind    : String; // documentation only
   end;
 const
+  // Win32 file: a type reference is 4 bytes.
+  PtrSize = 4;
   Probes: array[0..6] of TProbe = (
-    (Name: 'PrivateInt';         ExpectedMarker: $00; SectionKind: 'private'),
-    (Name: 'StrictPrivateInt';   ExpectedMarker: $01; SectionKind: 'strict private'),
-    (Name: 'PlainInt';           ExpectedMarker: $01; SectionKind: 'protected'),
-    (Name: 'PlainLabel';         ExpectedMarker: $01; SectionKind: 'protected (last in section)'),
-    (Name: 'StrictProtectedInt'; ExpectedMarker: $02; SectionKind: 'strict protected'),
-    (Name: 'PublicInt';          ExpectedMarker: $03; SectionKind: 'public ($M+ class)'),
-    (Name: 'PublishedObj';       ExpectedMarker: $00; SectionKind: 'published (terminal)'));
+    (Name: 'PrivateInt';         OwnVisibility: 0; ExpectedMarker: $00; SectionKind: 'private'),
+    (Name: 'StrictPrivateInt';   OwnVisibility: 0; ExpectedMarker: $01; SectionKind: 'strict private'),
+    (Name: 'PlainInt';           OwnVisibility: 1; ExpectedMarker: $01; SectionKind: 'protected'),
+    (Name: 'PlainLabel';         OwnVisibility: 1; ExpectedMarker: $01; SectionKind: 'protected (last in section)'),
+    (Name: 'StrictProtectedInt'; OwnVisibility: 1; ExpectedMarker: $02; SectionKind: 'strict protected'),
+    (Name: 'PublicInt';          OwnVisibility: 2; ExpectedMarker: $03; SectionKind: 'public'),
+    (Name: 'PublishedObj';       OwnVisibility: 3; ExpectedMarker: $00; SectionKind: 'published (last field)'));
 var
   S       : TRsmScanner;
   ClassIdx: Integer;
@@ -1729,12 +1737,11 @@ var
   Has     : Boolean;
 
   function ProbeMarkerInByteStream(const AName: String;
-    var AMarker: Byte): Boolean;
+    var AMarker, AOwnVisibility: Byte): Boolean;
   // Walk the byte stream for the structural pattern
-  //   <DWORD-off> <NL> <name> $02 $00 <marker> $00
-  // and return the marker byte. Used to assert the on-wire byte +2
-  // matches the discovered member's section, independently of the
-  // walker's internal logic.
+  //   <visibility> <type ref> <DWORD-off> <NL> <name> $02 $00 <marker> $00
+  // and return the marker byte and the entry's own visibility byte,
+  // independently of the walker's internal logic.
   var
     P, EndP, NL: NativeInt;
     FoundName  : String;
@@ -1761,6 +1768,7 @@ var
            SameText(FoundName, AName) then
         begin
           AMarker := S.ByteAt(P + 1 + NL + 2);
+          AOwnVisibility := S.ByteAt(P - 4 - PtrSize - 1);
           Exit(True);
         end;
       end;
@@ -1770,6 +1778,7 @@ var
 
 var
   ActualMarker: Byte;
+  ActualOwn   : Byte;
 begin
   S := TRsmScanner.Create;
   try
@@ -1796,9 +1805,12 @@ begin
                'closure widened in.',
           [Probes[I].Name, Probes[I].SectionKind]));
 
-      Assert.IsTrue(ProbeMarkerInByteStream(Probes[I].Name, ActualMarker),
+      Assert.IsTrue(ProbeMarkerInByteStream(Probes[I].Name, ActualMarker, ActualOwn),
         Format('Probe %s field-record not found in byte stream',
           [Probes[I].Name]));
+      Assert.AreEqual<Byte>(Probes[I].OwnVisibility, ActualOwn,
+        Format('Probe %s (%s): visibility byte in front of the entry',
+          [Probes[I].Name, Probes[I].SectionKind]));
       Assert.AreEqual<Byte>(Probes[I].ExpectedMarker, ActualMarker,
         Format('Probe %s (%s) marker mismatch: expected $%.2X, got $%.2X. ' +
                'A change here means the Delphi linker re-numbered ' +
@@ -1845,10 +1857,8 @@ const
 var
   S        : TRsmScanner;
   I        : Integer;
-  P, EndPos: NativeInt;
-  NL       : Byte;
-  Name     : String;
-  PriHi    : Byte;
+  Body     : NativeInt;
+  NumLen   : Integer;
   Flag     : Byte;
   Found    : Boolean;
 begin
@@ -1859,35 +1869,10 @@ begin
 
     for I := Low(Probes) to High(Probes) do
     begin
-      Found := False;
-      EndPos := S.Sz - 12;
-      P := 4;
-      while P < EndPos do
-      begin
-        if S.ByteAt(P) = TRsmTag.TYPE_REGISTRY_TAG then
-        begin
-          NL := S.ByteAt(P + 1);
-          if (NL = Length(Probes[I].Name)) and
-             (P + 2 + NL + 10 < S.Sz) and
-             (S.ByteAt(P + 2 + NL + 1) = $00) and
-             (S.ByteAt(P + 2 + NL + 2) = $00) and
-             S.ReadIdentifier(P + 1, Name) and
-             SameText(Name, Probes[I].Name) then
-          begin
-            PriHi := S.ByteAt(P + 2 + NL + 4);
-            // Restrict to the program-local cluster (hi byte $2E)
-            // so the same name in a cross-unit cluster doesn't
-            // false-positive.
-            if PriHi = $2E then
-            begin
-              Flag := S.ByteAt(P + 2 + NL + 0);
-              Found := True;
-              Break;
-            end;
-          end;
-        end;
-        Inc(P);
-      end;
+      Flag := 0;
+      Found := ProgramTypeEntry(S, Probes[I].Name, Body, NumLen);
+      if Found then
+        Flag := S.ByteAt(Body);
       Assert.IsTrue(Found,
         Format('Probe %s: no program-local $2A registry entry found',
           [Probes[I].Name]));
@@ -1962,7 +1947,8 @@ end;
 
 procedure TRsmScannerTests.TestTypeRegistryWideBodyHoldsRttiVA32;
 // §6.6.1 PIN. For each $20-flagged $2A entry (program-local class /
-// record with RTTI emitted), decodes body bytes +5..+8 as Win32
+// record with RTTI emitted), decodes the four bytes behind the type
+// number (body +5..+8 for a 2-byte number) as Win32
 // (VA shl 4) | $07 and asserts the recovered VA is in the .text
 // window. Then asserts the VAs are monotonically increasing across
 // the probe list (the linker emits RTTI in declaration order, so
@@ -1979,12 +1965,9 @@ const
 var
   S       : TRsmScanner;
   I, J    : Integer;
-  P, EndP : NativeInt;
-  NL      : Byte;
-  Name    : String;
   Body    : NativeInt;
-  Flag    : Byte;
-  PriHi   : Byte;
+  NumLen  : Integer;
+  Slot    : NativeInt;
   DW      : UInt32;
   VA      : UInt32;
   Found   : array of Boolean;
@@ -1998,56 +1981,33 @@ begin
     SetLength(Found, Length(Probes));
     SetLength(VAs,   Length(Probes));
 
-    EndP := S.Sz - 16;
-    P := 4;
-    while P < EndP do
+    for J := Low(Probes) to High(Probes) do
     begin
-      if S.ByteAt(P) = TRsmTag.TYPE_REGISTRY_TAG then
-      begin
-        NL := S.ByteAt(P + 1);
-        if (NL >= 2) and (NL <= 40) and
-           (P + 2 + NL + 12 < S.Sz) and
-           (S.ByteAt(P + 2) = Byte(Ord('T'))) and
-           (S.ByteAt(P + 2 + NL + 1) = $00) and
-           (S.ByteAt(P + 2 + NL + 2) = $00) and
-           S.ReadIdentifier(P + 1, Name) then
-        begin
-          Body := P + 2 + NL;
-          Flag := S.ByteAt(Body);
-          PriHi := S.ByteAt(Body + 4);
-          if (Flag = $20) and (PriHi = $2E) then
-          begin
-            for J := Low(Probes) to High(Probes) do
-              if SameText(Probes[J], Name) and not Found[J] then
-              begin
-                DW := UInt32(S.ByteAt(Body + 5)) or
-                      (UInt32(S.ByteAt(Body + 6)) shl 8) or
-                      (UInt32(S.ByteAt(Body + 7)) shl 16) or
-                      (UInt32(S.ByteAt(Body + 8)) shl 24);
-                // Win32 wire format: low nibble must be $07.
-                Assert.AreEqual<UInt32>(UInt32($07), DW and UInt32($0F),
-                  Format('Probe %s: $20 wide-body slot byte +5 low nibble ' +
-                         'must be $07 (Win32 (VA shl 4) | $07 format); ' +
-                         'got DW=$%x', [Probes[J], DW]));
-                VA := DW shr 4;
-                Assert.IsTrue((VA >= $401000) and (VA < $00800000),
-                  Format('Probe %s: decoded RTTI-VA $%x is outside the ' +
-                         'plausible DebugTarget .text window ' +
-                         '[$401000, $800000)', [Probes[J], VA]));
-                Found[J] := True;
-                VAs[J]   := VA;
-                Break;
-              end;
-          end;
-        end;
-      end;
-      Inc(P);
+      if not ProgramTypeEntry(S, Probes[J], Body, NumLen) or (S.ByteAt(Body) <> $20) then
+        Continue;
+      Slot := Body + 3 + NumLen;
+      DW := UInt32(S.ByteAt(Slot)) or
+            (UInt32(S.ByteAt(Slot + 1)) shl 8) or
+            (UInt32(S.ByteAt(Slot + 2)) shl 16) or
+            (UInt32(S.ByteAt(Slot + 3)) shl 24);
+      // Win32 wire format: low nibble must be $07.
+      Assert.AreEqual<UInt32>(UInt32($07), DW and UInt32($0F),
+        Format('Probe %s: the slot behind the type number of a $20 entry ' +
+               'must have the low nibble $07 (Win32 (VA shl 4) | $07 ' +
+               'format); got DW=$%x', [Probes[J], DW]));
+      VA := DW shr 4;
+      Assert.IsTrue((VA >= $401000) and (VA < $00800000),
+        Format('Probe %s: decoded RTTI-VA $%x is outside the ' +
+               'plausible DebugTarget .text window ' +
+               '[$401000, $800000)', [Probes[J], VA]));
+      Found[J] := True;
+      VAs[J]   := VA;
     end;
 
     for I := Low(Probes) to High(Probes) do
       Assert.IsTrue(Found[I],
-        Format('Probe %s: no $20-flagged $2A entry with PriHi=$2E ' +
-               'found in .rsm', [Probes[I]]));
+        Format('Probe %s: no $20-flagged $2A entry in the program',
+          [Probes[I]]));
 
     // Monotonic RTTI-VA increase across declaration-ordered probes.
     for I := Low(Probes) + 1 to High(Probes) do
@@ -2542,211 +2502,147 @@ begin
   end;
 end;
 
-procedure TRsmScannerTests.TestProcMarkerOwnerRefDecodes32;
-// §6.22 closure pin (Win32). The byte immediately after the
-// platform-anchor `$11 $2E` in every $28 PROC record encodes the
-// owning class:
-//   * plain proc            => single $00 sentinel
-//   * instance method <C.M> => 2-byte LE = C's $2A raw type id
+procedure TRsmScannerTests.DoTestProcMarkerOwnerRefDecodes(AUse64Bit: Boolean);
+// §6.22 closure pin, in the terms of Format.md §4.1 "Code size and tail".
+// Behind the address slot and the code size of a proc definition stands
+// the signature block
 //
-// SELF-DERIVING: the owner-ref is the owning class's $2A raw id, which
-// is exactly what the reader indexes in FTypeIdByName -- both are the
-// same 2-byte value `Lo | (Hi shl 8)` (RawIdKey / the $28 marker read).
-// So the expected value is looked up from the same binary via
-// FindTypeIdByName(<class>) rather than pinned as a literal that drifts
-// every time DebugTarget.dpr's type registry grows (it had drifted +8
-// then +$14 across earlier fixture additions). This ALSO tests a
-// stronger invariant for free: that the $28 PROC record and the $2A type
-// registry agree on the class id. The only constants left are the
-// drift-free structural facts: a plain proc's $00 and the
-// different-class leakage guard.
+//   <lead: $02 Win32 | $04 Win64> <attributes: varint> <result type: varint> <owner class: varint>
+//
+// owner class is 0 for a plain routine and, for a method, the number its
+// class has in the unit -- the number of the class's $2A entry.
+//
+// The block is read by its grammar, and the expected number comes from
+// the per-unit type table of the same file. The pin used to take "the
+// first byte $2E behind the name" for a marker: that is the second byte
+// of the 2-byte result-type number of a procedure in a program with about
+// 2,950 type imports. It found nothing when the fixture's import count
+// moved, and it could not read a function, whose result type has another
+// number.
 const
-  NotFound: UInt32 = $FFFFFFFF;
+  NoDefinition = High(UInt32);
 var
-  R: TRsmReader;
+  R         : TRsmReader;
+  ProgramIdx: Integer;
 
-  // Scan EVERY `$28 <NL> <name>` record for AName and return the
-  // owner-ref from the FIRST occurrence that actually carries the
-  // `<anchor> $2E` marker. A proc can appear more than once in the
-  // stream -- a forward / external reference ($80 / $00 sub-form has no
-  // address payload and hence no marker; §4.1) can precede the real
-  // definition -- so taking the first byte match could land on a
-  // markerless ref and wrongly report NotFound. Skipping markerless
-  // occurrences finds the definition regardless of order.
-  function OwnerRefByName(const AName: String): UInt32;
+  // The owner field of the first record `$28 <NL> AName` that has an
+  // address slot. A forward or external reference to the same routine has
+  // none (flag bits $40 / $20 clear, §4.1) and is passed over.
+  function OwnerNumberByName(const AName: String): UInt32;
   var
-    NL: Byte; I, K: NativeInt; OK: Boolean;
-    ScanFrom, ScanTo, P: NativeInt;
+    Flags: Byte;
+    Len  : Integer;
+    Match: Boolean;
+    NL   : Integer;
+    P, Q : NativeInt;
+    S    : TRsmScanner;
+    Value: UInt64;
   begin
-    Result := NotFound;
+    Result := NoDefinition;
+    S := R.Scanner;
     NL := Length(AName);
-    if NL = 0 then Exit;
-    for I := 0 to R.Scanner.Sz - 2 - NL do
+    P := 0;
+    while P + 2 + NL + 32 < S.Sz do
     begin
-      if (R.Scanner.ByteAt(I) <> $28) or (R.Scanner.ByteAt(I + 1) <> NL) then Continue;
-      OK := True;
-      for K := 1 to NL do
-        if R.Scanner.ByteAt(I + 1 + K) <> Byte(AName[K]) then begin OK := False; Break; end;
-      if not OK then Continue;
-      ScanFrom := I + 2 + NL;
-      ScanTo := ScanFrom + 40;
-      if ScanTo + 4 >= R.Scanner.Sz then ScanTo := R.Scanner.Sz - 4;
-      // The owner-ref sits right after the marker's `$2E` byte (the
-      // owning class's $2A id HI byte): a single `$00` for a plain
-      // proc, or `<lo> $2E` (= $2Exx LE) for an instance method. Key on
-      // that `$2E` -- NOT on the preceding per-proc anchor byte (§6.22),
-      // which is parameter-signature data and not constant. The first
-      // `$2E` after the name is the marker for every DebugTarget proc
-      // (the address payload + sub-tag carry none).
-      for P := ScanFrom to ScanTo do
-        if R.Scanner.ByteAt(P) = $2E then
+      Match := (S.ByteAt(P) = TRsmTag.PROC_TAG) and (S.ByteAt(P + 1) = NL);
+      if Match then
+        for var K: Integer := 1 to NL do
+          if S.ByteAt(P + 1 + K) <> Byte(AName[K]) then
+          begin
+            Match := False;
+            Break;
+          end;
+      Q := P + 2 + NL;
+      if Match then
+        Flags := S.ByteAt(Q)
+      else
+        Flags := 0;
+      if (Flags and $60) <> 0 then
+      begin
+        // Payload header: 3 bytes, 4 for a nested routine, and a 4-byte
+        // token when bit $80 is set.
+        if (Flags and $01) <> 0 then Inc(Q, 4) else Inc(Q, 3);
+        if (Flags and $80) <> 0 then Inc(Q, 4);
+        // Address slot, code size.
+        for var Field: Integer := 1 to 2 do
         begin
-          if R.Scanner.ByteAt(P + 1) = $00 then Exit(0);
-          Exit(UInt32(R.Scanner.ByteAt(P + 1)) or (UInt32(R.Scanner.ByteAt(P + 2)) shl 8));
+          Assert.IsTrue(RsmReadVarUInt(S.Buf, S.Sz, Q, Value, Len), AName + ': address slot / code size');
+          Inc(Q, Len);
         end;
-      // markerless occurrence (forward / external ref) -- keep looking.
+        if AUse64Bit then
+          Assert.AreEqual<Byte>($04, S.ByteAt(Q), AName + ': lead byte of the signature block (Win64)')
+        else
+          Assert.AreEqual<Byte>($02, S.ByteAt(Q), AName + ': lead byte of the signature block (Win32)');
+        Inc(Q);
+        // Attributes, result type.
+        for var Field: Integer := 1 to 2 do
+        begin
+          Assert.IsTrue(RsmReadVarUInt(S.Buf, S.Sz, Q, Value, Len), AName + ': attributes / result type');
+          Inc(Q, Len);
+        end;
+        Assert.IsTrue(RsmReadVarUInt(S.Buf, S.Sz, Q, Value, Len), AName + ': owner class');
+        Exit(UInt32(Value));
+      end;
+      Inc(P);
     end;
   end;
 
-  // Expected owner-ref for an instance method: the owning class's $2A
-  // registry id, looked up from the same binary. Asserts it is non-zero
-  // first, so a registry miss surfaces here rather than as a misleading
-  // "owner-ref must be 0" further down.
-  function ClassRegistryId(const AClassName: String): UInt32;
+  // The number the program gives the class: the one of its $2A entry.
+  function ClassNumber(const AClassName: String): UInt32;
+  var
+    Entry: TRsmUnitTypeEntry;
   begin
-    Result := R.FindTypeIdByName(AClassName);
-    Assert.AreNotEqual<UInt32>(UInt32(0), Result,
-      AClassName + ' must have a $2A registry id (FindTypeIdByName); ' +
-      'got 0 -- fixture missing or the type-registry scan regressed.');
+    Assert.IsTrue(R.Scanner.UnitTypes.FindTypeByName(ProgramIdx, AClassName, Entry),
+      AClassName + ' has no type-registry entry in the program -- fixture missing or the per-unit type ' +
+      'table regressed.');
+    Result := Entry.Number;
   end;
 
 begin
   R := TRsmReader.Create;
   try
-    R.LoadFromFile(ResolveExePath(False));
+    R.LoadFromFile(ResolveExePath(AUse64Bit));
+    ProgramIdx := R.Scanner.FindSourceFileByUnitName('DebugTarget');
+    Assert.IsTrue(ProgramIdx >= 0, 'the program file has no source-file record');
 
-    // 1. Plain proc: single $00 sentinel.
-    Assert.AreEqual<UInt32>(0, OwnerRefByName('TargetProcedure'),
-      Format('TargetProcedure (plain proc) owner-ref must be $00 ' +
-             'sentinel. NotFound=$%x means no $28 occurrence carried the ' +
-             '$2E marker.', [NotFound]));
+    // 1. Plain proc: no owner.
+    Assert.AreEqual<UInt32>(0, OwnerNumberByName('TargetProcedure'),
+      Format('TargetProcedure (plain proc) must have the owner 0. $%x means no record of that name ' +
+             'has an address slot.', [NoDefinition]));
 
-    // 2. Instance method on TDerived: owner-ref MUST equal TDerived's own
-    // $2A registry id (the $28 PROC record and the $2A registry agree).
-    Assert.AreEqual<UInt32>(ClassRegistryId('TDerived'),
-      OwnerRefByName('TDerived.TouchSelf'),
-      'TDerived.TouchSelf $28 owner-ref must equal TDerived''s $2A ' +
-      'registry id. A mismatch means the marker walk read the wrong ' +
-      'bytes after $2E, or the PROC record and registry disagree.');
+    // 2. Instance method on TDerived: the owner is TDerived's number (the
+    // $28 PROC record and the $2A entry agree).
+    Assert.AreEqual<UInt32>(ClassNumber('TDerived'), OwnerNumberByName('TDerived.TouchSelf'),
+      'TDerived.TouchSelf: the owner must be the type number of TDerived.');
 
-    // 3. Multi-parameter constructor with the long-form middle section
-    // (`04 ?? ?? 02 31 03 11 2E ??`): owner-ref = TPropHost's $2A id.
-    // (TPropHost.GetCalcInt uses the short-form marker without the
-    // `$11 $2E` middle anchor, which this pin intentionally doesn't
-    // cover; re-pinning the short form is deferred until a §6 gap needs
-    // it.)
-    Assert.AreEqual<UInt32>(ClassRegistryId('TPropHost'),
-      OwnerRefByName('TPropHost.Create'),
-      'TPropHost.Create $28 owner-ref must equal TPropHost''s $2A ' +
-      'registry id.');
+    // 3. A constructor (attributes of two bytes) and a function (result
+    // type Integer instead of the procedure's) of one class: the blocks
+    // differ in length, the owner is the same.
+    Assert.AreEqual<UInt32>(ClassNumber('TPropHost'), OwnerNumberByName('TPropHost.Create'),
+      'TPropHost.Create: the owner must be the type number of TPropHost.');
+    Assert.AreEqual<UInt32>(ClassNumber('TPropHost'), OwnerNumberByName('TPropHost.GetCalcInt'),
+      'TPropHost.GetCalcInt: the owner must be the type number of TPropHost.');
 
-    // 4. Different class resolves to its own id, and NOT to TDerived's
-    // (leakage guard -- distinct classes must not share an owner-ref).
-    Assert.AreEqual<UInt32>(ClassRegistryId('TStaleSelfHost'),
-      OwnerRefByName('TStaleSelfHost.Probe'),
-      'TStaleSelfHost.Probe $28 owner-ref must equal TStaleSelfHost''s ' +
-      '$2A registry id.');
-    Assert.AreNotEqual<UInt32>(OwnerRefByName('TDerived.TouchSelf'),
-      OwnerRefByName('TStaleSelfHost.Probe'),
-      'TStaleSelfHost.Probe and TDerived.TouchSelf must NOT share an ' +
-      'owner-ref (different classes).');
+    // 4. Another class has its own number, and NOT TDerived's (leakage
+    // guard -- distinct classes must not share an owner).
+    Assert.AreEqual<UInt32>(ClassNumber('TStaleSelfHost'), OwnerNumberByName('TStaleSelfHost.Probe'),
+      'TStaleSelfHost.Probe: the owner must be the type number of TStaleSelfHost.');
+    Assert.AreNotEqual<UInt32>(OwnerNumberByName('TDerived.TouchSelf'), OwnerNumberByName('TStaleSelfHost.Probe'),
+      'TStaleSelfHost.Probe and TDerived.TouchSelf must NOT have the same owner (different classes).');
   finally
     R.Free;
   end;
 end;
 
+procedure TRsmScannerTests.TestProcMarkerOwnerRefDecodes32;
+begin
+  DoTestProcMarkerOwnerRefDecodes(False);
+end;
+
 {$IFDEF CPUX64}
 procedure TRsmScannerTests.TestProcMarkerOwnerRefDecodes64;
-// §6.22 closure pin (Win64). Same shape as the Win32 sibling, and
-// SELF-DERIVING the same way: the $28 PROC owner-ref must equal the
-// owning class's $2A registry id (FindTypeIdByName), so no per-build
-// literal id is pinned. The per-proc "anchor" byte before the `$2E`
-// marker is NOT constant (§6.22), so the scan keys on the `$2E` marker
-// itself (anchor-agnostic). Win64 class ids live in the $2Fxx/$2Exx
-// range and the marker walk reads the same 2-byte LE value the registry
-// stores.
-const
-  NotFound: UInt32 = $FFFFFFFF;
-var
-  R: TRsmReader;
-
-  // Anchor-agnostic owner-ref scan (see the Win32 sibling): for every
-  // `$28 <NL> <name>` record matching AName, return the owner-ref from
-  // the first occurrence carrying the `$2E` marker -- $00 for a plain
-  // proc, or `<lo> $2Exx/$2Fxx` for an instance method -- skipping
-  // markerless forward/external refs. Keys on the `$2E` marker, NOT the
-  // drifting per-proc anchor byte before it (§6.22).
-  function OwnerRefByName(const AName: String): UInt32;
-  var
-    NL: Byte; I, K: NativeInt; OK: Boolean;
-    ScanFrom, ScanTo, P: NativeInt;
-  begin
-    Result := NotFound;
-    NL := Length(AName);
-    if NL = 0 then Exit;
-    for I := 0 to R.Scanner.Sz - 2 - NL do
-    begin
-      if (R.Scanner.ByteAt(I) <> $28) or (R.Scanner.ByteAt(I + 1) <> NL) then Continue;
-      OK := True;
-      for K := 1 to NL do
-        if R.Scanner.ByteAt(I + 1 + K) <> Byte(AName[K]) then begin OK := False; Break; end;
-      if not OK then Continue;
-      ScanFrom := I + 2 + NL;
-      ScanTo := ScanFrom + 40;
-      if ScanTo + 4 >= R.Scanner.Sz then ScanTo := R.Scanner.Sz - 4;
-      for P := ScanFrom to ScanTo do
-        if R.Scanner.ByteAt(P) = $2E then
-        begin
-          if R.Scanner.ByteAt(P + 1) = $00 then Exit(0);
-          Exit(UInt32(R.Scanner.ByteAt(P + 1)) or (UInt32(R.Scanner.ByteAt(P + 2)) shl 8));
-        end;
-    end;
-  end;
-
-  function ClassRegistryId(const AClassName: String): UInt32;
-  begin
-    Result := R.FindTypeIdByName(AClassName);
-    Assert.AreNotEqual<UInt32>(UInt32(0), Result,
-      AClassName + ' must have a $2A registry id (Win64); got 0 -- ' +
-      'fixture missing or the type-registry scan regressed.');
-  end;
-
 begin
-  R := TRsmReader.Create;
-  try
-    R.LoadFromFile(ResolveExePath(True));
-
-    Assert.AreEqual<UInt32>(0, OwnerRefByName('TargetProcedure'),
-      Format('TargetProcedure (plain, Win64) owner-ref must be $00. ' +
-             'NotFound=$%x means no $28 occurrence carried the $2E marker.',
-             [NotFound]));
-
-    Assert.AreEqual<UInt32>(ClassRegistryId('TDerived'),
-      OwnerRefByName('TDerived.TouchSelf'),
-      'TDerived.TouchSelf $28 owner-ref must equal TDerived''s $2A ' +
-      'registry id (Win64).');
-
-    Assert.AreEqual<UInt32>(ClassRegistryId('TStaleSelfHost'),
-      OwnerRefByName('TStaleSelfHost.Probe'),
-      'TStaleSelfHost.Probe $28 owner-ref must equal TStaleSelfHost''s ' +
-      '$2A registry id (Win64).');
-    Assert.AreNotEqual<UInt32>(OwnerRefByName('TDerived.TouchSelf'),
-      OwnerRefByName('TStaleSelfHost.Probe'),
-      'TStaleSelfHost.Probe and TDerived.TouchSelf must NOT share an ' +
-      'owner-ref on Win64 either.');
-  finally
-    R.Free;
-  end;
+  DoTestProcMarkerOwnerRefDecodes(True);
 end;
 {$ENDIF}
 
@@ -2981,44 +2877,48 @@ var
                          (V shr 16) and $FF, (V shr 24) and $FF]);
   end;
 
-  function RawU32(AOffset: UInt32): Boolean;
-  begin
-    Result := ScanBytes([AOffset and $FF, (AOffset shr 8) and $FF,
-                         (AOffset shr 16) and $FF, (AOffset shr 24) and $FF]);
-  end;
-
-  // Raw 3-byte form. A single 3-byte needle proves nothing in a file of
-  // this size: it turns up by chance with p = 1 - exp(-Sz / 2^24), about
-  // 37 % at 7.7 MB -- the bare "must not appear" check this replaces went
-  // red when a fixture rebuild moved TargetProcedure to $DB420 and the
-  // bytes 20 B4 0D happened to occur inside an unrelated proc record. A
-  // TABLE of raw 3-byte offsets, however, would hold the offsets of two
-  // neighbouring source lines close together, and that does not happen
-  // by chance: require both needles within a small window.
-  function Raw3PairNearby(AFirst, ASecond: UInt32): Boolean;
+  // Raw offset forms, 3 or 4 bytes wide. A single needle proves nothing in
+  // a file of this size. A 3-byte one turns up by chance with
+  // p = 1 - exp(-Sz / 2^24), about 37 % at 7.7 MB -- the bare "must not
+  // appear" check went red when a fixture rebuild moved TargetProcedure to
+  // $DB420 and the bytes 20 B4 0D happened to occur inside an unrelated
+  // proc record. The 4-byte one is no better once the offset has a zero
+  // byte: for the statement at $DCD00 the needle is 00 CD 0D 00, two bytes
+  // between zeros, and it went red the same way. A TABLE of raw offsets,
+  // however, would hold the offsets of two neighbouring source lines close
+  // together and in ascending order, and that does not happen by chance:
+  // require the second needle within a small window BEHIND the first.
+  // (Without the order the 3-byte check went red once more: $DCD00 and
+  // $DCD05 share their upper two bytes with the varint CD 0D of a symbol
+  // number, and a symbol list held "05 CD 0D 0E 00 CD 0D 0C" -- two entries
+  // for that symbol with their flag bytes, the larger value first.)
+  function RawPairNearby(AFirst, ASecond: UInt32; AWidth: Integer): Boolean;
   const
     Window = 64;
   var
     P, Q, QEnd: NativeInt;
+
+    function IsAt(APos: NativeInt; AValue: UInt32): Boolean;
+    begin
+      Result := True;
+      for var K: Integer := 0 to AWidth - 1 do
+        if S.ByteAt(APos + K) <> ((AValue shr (8 * K)) and $FF) then
+          Exit(False);
+    end;
+
   begin
     Result := False;
     P := 0;
-    while P + 3 <= S.Sz do
+    while P + AWidth <= S.Sz do
     begin
-      if (S.ByteAt(P) = (AFirst and $FF)) and
-         (S.ByteAt(P + 1) = ((AFirst shr 8) and $FF)) and
-         (S.ByteAt(P + 2) = ((AFirst shr 16) and $FF)) then
+      if IsAt(P, AFirst) then
       begin
-        Q := P - Window;
-        if Q < 0 then Q := 0;
+        Q := P + AWidth;
         QEnd := P + Window;
-        if QEnd + 3 > S.Sz then QEnd := S.Sz - 3;
+        if QEnd + AWidth > S.Sz then QEnd := S.Sz - AWidth;
         while Q <= QEnd do
         begin
-          if (Q <> P) and
-             (S.ByteAt(Q) = (ASecond and $FF)) and
-             (S.ByteAt(Q + 1) = ((ASecond shr 8) and $FF)) and
-             (S.ByteAt(Q + 2) = ((ASecond shr 16) and $FF)) then
+          if IsAt(Q, ASecond) then
             Exit(True);
           Inc(Q);
         end;
@@ -3031,7 +2931,6 @@ var
   begin
     Assert.IsFalse(TokenForm(AOffset), AName + ': token form present (§6.29)');
     Assert.IsFalse(AbsVa(AOffset),     AName + ': abs-VA form present (§6.29)');
-    Assert.IsFalse(RawU32(AOffset),    AName + ': raw-u32 offset present (§6.29)');
   end;
 
 begin
@@ -3051,21 +2950,23 @@ begin
       Format('TargetProcedure entry $%x token must be present (its $28 ' +
         'address slot) -- finder sanity / control', [EntryOffset]));
     Assert.IsFalse(AbsVa(EntryOffset),  'entry abs-VA must NOT appear');
-    Assert.IsFalse(RawU32(EntryOffset), 'entry raw-u32 must NOT appear');
 
-    // Mid-statement line addresses: absent in the three 4-byte forms.
+    // Mid-statement line addresses: absent in the token and the abs-VA form.
     for SOff in Stmts do
       AssertAllFormsAbsent(SOff, Format('line offset $%x', [SOff]));
 
-    // Raw 3-byte form: no two neighbouring line offsets sit close together.
-    Assert.IsFalse(Raw3PairNearby(EntryOffset, Stmts[0]),
-      'entry and first statement offset both present as raw 3-byte values ' +
-      'within one window -- a raw 3-byte line table? (§6.29)');
-    for I := 0 to High(Stmts) - 1 do
-      Assert.IsFalse(Raw3PairNearby(Stmts[I], Stmts[I + 1]),
-        Format('line offsets $%x and $%x both present as raw 3-byte values ' +
-          'within one window -- a raw 3-byte line table? (§6.29)',
-          [Stmts[I], Stmts[I + 1]]));
+    // Raw offset forms: no two neighbouring line offsets sit close together.
+    for var Width: Integer := 3 to 4 do
+    begin
+      Assert.IsFalse(RawPairNearby(EntryOffset, Stmts[0], Width),
+        Format('entry and first statement offset both present as raw %d-byte values ' +
+          'within one window -- a raw line table? (§6.29)', [Width]));
+      for I := 0 to High(Stmts) - 1 do
+        Assert.IsFalse(RawPairNearby(Stmts[I], Stmts[I + 1], Width),
+          Format('line offsets $%x and $%x both present as raw %d-byte values ' +
+            'within one window -- a raw line table? (§6.29)',
+            [Stmts[I], Stmts[I + 1], Width]));
+    end;
   finally
     S.Free;
   end;
@@ -3074,9 +2975,10 @@ end;
 procedure TRsmScannerTests.DoTestContainerHeaderLayout(AUse64Bit: Boolean);
 // §6.29 reconnaissance pin -- see the [Test] docstring for the full
 // field map. Asserts the 32-byte CSH7 header byte-exactly on both
-// platforms. These are FORMAT CONSTANTS (dir offset, header size,
-// version) plus the image base the scanner already relies on; none
-// drift on a fixture rebuild, so no $IFDEF gating is needed.
+// platforms. These are FORMAT CONSTANTS (dir offset, version) plus the
+// image base the scanner already relies on, and the unit count, which is
+// compared with the scanner's own source-file list; none drift on a
+// fixture rebuild, so no $IFDEF gating is needed.
 var
   S: TRsmScanner;
 
@@ -3104,21 +3006,22 @@ begin
     Assert.AreEqual<Byte>(Ord('H'), S.ByteAt(2), 'magic[2]');
     Assert.AreEqual<Byte>(Ord('7'), S.ByteAt(3), 'magic[3]');
 
-    // +4 directory offset, +8 header size, +C version
+    // +4 directory offset, +8 unit count, +C version
     Assert.AreEqual<UInt32>($420, U32At($4),
       'directory offset (+4) must be $420');
-    // +8 is a small count, not a literal header size: it tracks the
+    // +8 is a count, not a header size: it tracks the
     // module/unit population and increments as DebugTarget gains units
     // (observed $20 -> $21 for the §6.37 TRttiPropHost unit, $21 -> $22
     // for the §6.36 DebugTarget.IfaceProbe unit). Instead of re-pinning a
     // literal on every fixture change, assert it RELATIVELY against the
     // scanner's own discovery: +8 is the count of MODULE records, which is
-    // consistently the number of distinct source-file ($70) records PLUS ONE
-    // (a root/self module that carries no $70). Both move together on a unit
-    // addition, so this invariant survives fixture growth.
-    Assert.AreEqual<UInt32>(UInt32(S.SourceFiles.Count) + 1, U32At($8),
+    // the number of distinct source-file ($70) records -- System included
+    // (while its introducer was not recorded, the count was one ahead and
+    // the difference was taken for a "root module"). Both move together on
+    // a unit addition, so this invariant survives fixture growth.
+    Assert.AreEqual<UInt32>(UInt32(S.SourceFiles.Count), U32At($8),
       Format('header module-count (+8) = $%x must equal the scanner''s ' +
-        'discovered source-file population (%d) + 1 root module',
+        'discovered source-file population (%d)',
         [U32At($8), S.SourceFiles.Count]));
     Assert.AreEqual<UInt32>($1, U32At($C),
       'version (+C) must be 1');

@@ -48,15 +48,16 @@ type
     [Test]
     procedure TestInheritedFieldVisibleViaFindClassMember;
 
-    /// Enum oracle. TLightStatus is a program-local enum; its primary
-    /// 2-byte id must be marked as an enum and lsGreen at ordinal 2
-    /// resolves to its identifier.
+    /// Enum oracle. TLightStatus is a program-local enum: the type index
+    /// of the global GGlobalLight, asked in the numbering of the unit the
+    /// global stands in, is an enumeration and ordinal 2 is lsGreen.
     [Test]
     procedure TestEnumOracleResolvesLightStatus;
 
-    /// Cross-unit enum via the $25 $8A-prefix + $2A alias linking
-    /// path: TThreadPriority's tpHigher (ordinal 4) resolves through
-    /// the name-based prefix disambiguator.
+    /// Cross-unit enum: the type index of the TThreadPriority parameter
+    /// of TouchRegEnumParam is followed from the program's import list to
+    /// the declaring RTL unit, whose tables give tpHigher for ordinal 4.
+    /// No name convention is involved.
     [Test]
     procedure TestEnumOracleResolvesCrossUnitThreadPriority;
 
@@ -65,10 +66,9 @@ type
     ///   enum late-binding pass (TFW's TAd.Land -> TLandTyp, pinned in
     ///   Test.DPT.Rsm.Taifun) must NOT invent a phantom enum on the clean
     ///   DebugTarget fixture: <c>TMixedRec.FMixedInt</c> is an Integer
-    ///   field with no matching <c>TMixedInt</c> / <c>TMixedIntTyp</c>
-    ///   enum, so it must stay non-enum-typed. The genuine TLightStatus
-    ///   enum must still resolve (lsGreen at ordinal 2), proving the
-    ///   extended pass did not corrupt the shared scope-local map.
+    ///   field, so the tables of its unit must say "no enumeration" for
+    ///   its type index. The genuine TLightStatus enum must still resolve
+    ///   (lsGreen at ordinal 2).
     /// </summary>
     [Test]
     procedure TestRecordFieldEnumNameConventionDoesNotPhantomBind32;
@@ -120,9 +120,10 @@ type
     ///   (b) the `uses` relationship `Winapi.ImageHlp -> Winapi.Windows`
     ///   is attributable (a segment imported by Winapi.ImageHlp that
     ///   declares Winapi.Windows), with FK integrity;
-    ///   (c) leakage: the lone `System.pas` (System imports nothing, no
-    ///   `$64` follows) is NOT recorded as a SourceFile, and no segment
-    ///   is orphaned (SourceFileIdx >= 0);
+    ///   (c) `System.pas` -- the one unit whose introducer is followed by
+    ///   `$65` instead of `$64`, because it imports no type -- IS recorded,
+    ///   as the first SourceFile and with a complete, empty import list;
+    ///   and no segment is orphaned (SourceFileIdx >= 0);
     ///   (d) UnitsImporting is the exact inverse of UnitsDeclaringType --
     ///   `Boolean` has one declaring unit (System) but many importers.
     ///   Offset-free / name-based, so it holds on Win32 and Win64 alike.
@@ -313,21 +314,25 @@ end;
 
 procedure TRsmReaderTests.TestEnumOracleResolvesLightStatus;
 var
-  R     : TRsmReader;
-  TypeId: UInt32;
-  Name  : String;
+  Name    : String;
+  R       : TRsmReader;
+  SrcIdx  : Integer;
+  TypeIdx : UInt32;
+  TypeName: String;
 begin
   R := TRsmReader.Create;
   try
     R.LoadFromFile(ResolveExePath(False));
-    // GGlobalLight is typed TLightStatus -- its encoded type id must
-    // appear in the enum oracle, and ordinal 2 must resolve to lsGreen.
-    TypeId := R.FindGlobalTypeIdx('GGlobalLight');
-    Assert.IsTrue(TypeId <> 0, 'GGlobalLight type id is zero');
-    Assert.IsTrue(R.IsEnumTypeId(TypeId),
-      'IsEnumTypeId returned False for TLightStatus');
-    Assert.IsTrue(R.TryGetEnumConstantName(TypeId, 2, Name),
-      'TryGetEnumConstantName failed for TLightStatus ordinal 2');
+    // GGlobalLight is typed TLightStatus.
+    R.ResolveGlobalTypeIndex('GGlobalLight', TypeIdx, TypeName);
+    SrcIdx := R.FindGlobalSourceFileIdx('GGlobalLight');
+    Assert.IsTrue(TypeIdx <> 0, 'GGlobalLight type index is zero');
+    Assert.IsTrue(SrcIdx >= 0, 'GGlobalLight has no unit');
+    Assert.AreEqual('TLightStatus', TypeName, 'the unit''s name for the type index');
+    Assert.IsTrue(R.ClassifyEnumTypeIndex(SrcIdx, TypeIdx) = eaEnum,
+      'TLightStatus must be an enumeration by the tables of its unit');
+    Assert.IsTrue(R.TryGetEnumElementName(SrcIdx, TypeIdx, 2, Name),
+      'TryGetEnumElementName failed for TLightStatus ordinal 2');
     Assert.AreEqual('lsGreen', Name);
   finally
     R.Free;
@@ -336,24 +341,37 @@ end;
 
 procedure TRsmReaderTests.TestEnumOracleResolvesCrossUnitThreadPriority;
 var
-  R     : TRsmReader;
-  TypeId: UInt32;
-  Name  : String;
+  Found   : Boolean;
+  I       : Integer;
+  Name    : String;
+  Proc    : TRsmProc;
+  ProcIdx : Integer;
+  R       : TRsmReader;
+  TypeIdx : UInt32;
+  TypeName: String;
 begin
   R := TRsmReader.Create;
   try
     R.LoadFromFile(ResolveExePath(False));
-    // The primary id for TThreadPriority is discovered through the
-    // $2A registry; cross-unit linking joins it to the secondary
-    // that carries the $25 $8A-prefix constants. The "tp" prefix
-    // hint disambiguates against any aliased secondaries that may
-    // share the same id space.
-    TypeId := R.FindTypeIdByName('TThreadPriority');
-    Assert.IsTrue(TypeId <> 0, 'TThreadPriority not registered by ScanTypeRegistry');
-    Assert.IsTrue(R.IsEnumTypeId(TypeId),
-      'IsEnumTypeId returned False for TThreadPriority');
-    Assert.IsTrue(R.TryGetEnumConstantName(TypeId, 4, Name, 'tp'),
-      'TryGetEnumConstantName failed for TThreadPriority ordinal 4 with prefix tp');
+    ProcIdx := R.FindProcByName('TouchRegEnumParam');
+    Assert.IsTrue(ProcIdx >= 0, 'TouchRegEnumParam not found');
+    Proc := R.Procs[ProcIdx];
+    Found := False;
+    TypeIdx := 0;
+    for I := 0 to Proc.Locals.Count - 1 do
+      if SameText(Proc.Locals[I].Name, 'AStatusPriority') then
+      begin
+        TypeIdx := Proc.Locals[I].TypeIdx;
+        Found := True;
+      end;
+    Assert.IsTrue(Found and (TypeIdx <> 0), 'parameter AStatusPriority not decoded');
+    Assert.IsTrue(R.ResolveProcTypeIndex(ProcIdx, TypeIdx, TypeName) = tioImported,
+      'TThreadPriority is imported by the program, not declared in it');
+    Assert.AreEqual('TThreadPriority', TypeName);
+    Assert.IsTrue(R.ClassifyEnumTypeIndex(Proc.SourceFileIdx, TypeIdx) = eaEnum,
+      'TThreadPriority must be an enumeration by the tables of its declaring unit');
+    Assert.IsTrue(R.TryGetEnumElementName(Proc.SourceFileIdx, TypeIdx, 4, Name),
+      'TryGetEnumElementName failed for TThreadPriority ordinal 4');
     Assert.AreEqual('tpHigher', Name);
   finally
     R.Free;
@@ -420,35 +438,35 @@ end;
 
 procedure TRsmReaderTests.TestRecordFieldEnumNameConventionDoesNotPhantomBind32;
 var
-  R     : TRsmReader;
-  Member: TRsmClassMember;
-  TypeId: UInt32;
-  Name  : String;
+  Member  : TRsmClassMember;
+  Name    : String;
+  R       : TRsmReader;
+  SrcIdx  : Integer;
+  TypeIdx : UInt32;
+  TypeName: String;
 begin
   R := TRsmReader.Create;
   try
     R.LoadFromFile(ResolveExePath(False));
 
-    // No-phantom guard: FMixedInt is a plain Integer field, and there is
-    // no TMixedInt / TMixedIntTyp enum, so the §6.24 name-convention pass
-    // must leave it non-enum-typed.
+    // No-phantom guard: FMixedInt is a plain Integer field.
     Assert.IsTrue(R.FindClassMember('TMixedRec', 'FMixedInt', Member),
       'TMixedRec.FMixedInt must be discovered as a member.');
-    Assert.IsFalse(R.IsEnumTypeId(Member.PrimitiveTypeId),
-      'TMixedRec.FMixedInt must NOT be enum-typed -- the §6.24 heuristic ' +
-      'must not phantom-bind a field whose name has no matching enum.');
+    Assert.IsTrue(Member.UnitTypeIdx <> 0,
+      'TMixedRec.FMixedInt must carry the type index of its field record.');
+    Assert.IsTrue(R.ClassifyEnumTypeIndex(Member.SourceFileIdx, Member.UnitTypeIdx) = eaNotEnum,
+      'TMixedRec.FMixedInt must NOT be enum-typed.');
     Assert.AreEqual<UInt32>(0, R.FindTypeIdByName('TMixedInt'),
-      'Premise check: there must be no TMixedInt enum for FMixedInt to ' +
-      'match -- otherwise this guard is not exercising the no-match path.');
+      'Premise check: there must be no TMixedInt type that a name ' +
+      'convention could bind FMixedInt to.');
 
-    // Regression guard: extending the FieldAliasEnumBridge with the
-    // §6.24 pass must not corrupt the shared scope-local map -- a genuine
-    // program-local enum still resolves.
-    TypeId := R.FindGlobalTypeIdx('GGlobalLight');
-    Assert.IsTrue(R.IsEnumTypeId(TypeId),
-      'TLightStatus must still be enum-typed after the §6.24 pass.');
-    Assert.IsTrue(R.TryGetEnumConstantName(TypeId, 2, Name) and (Name = 'lsGreen'),
-      'TLightStatus ordinal 2 must still resolve to lsGreen.');
+    // A genuine program-local enum still resolves.
+    R.ResolveGlobalTypeIndex('GGlobalLight', TypeIdx, TypeName);
+    SrcIdx := R.FindGlobalSourceFileIdx('GGlobalLight');
+    Assert.IsTrue(R.ClassifyEnumTypeIndex(SrcIdx, TypeIdx) = eaEnum,
+      'TLightStatus must be enum-typed.');
+    Assert.IsTrue(R.TryGetEnumElementName(SrcIdx, TypeIdx, 2, Name) and (Name = 'lsGreen'),
+      'TLightStatus ordinal 2 must resolve to lsGreen.');
   finally
     R.Free;
   end;
@@ -540,8 +558,7 @@ begin
     Assert.IsTrue(R.UnitUseSegments.Count > 0,
       'No $64 segments decoded (' + Plat + ').');
 
-    // (a) SourceFiles deduped (stored once) + StripDirAndExt applied +
-    //     leakage guard: no lone 'System' introducer.
+    // (a) SourceFiles deduped (stored once) + StripDirAndExt applied.
     Seen := Collections.NewPlainKeyValue<String, Boolean>;
     ImageHlpIdx := -1;
     for I := 0 to R.SourceFiles.Count - 1 do
@@ -552,9 +569,6 @@ begin
         'SourceFiles must be deduped -- duplicate ' + SF.UnitName +
         ' (' + Plat + ').');
       Seen[LowerName] := True;
-      Assert.IsFalse(SameText(SF.UnitName, 'System'),
-        'The lone System.pas (no $64 follows) must NOT be recorded as a ' +
-        'SourceFile introducer (' + Plat + ').');
       // UnitName must have the .pas/.inc stripped; SourceFile retains it.
       Assert.IsFalse(SF.UnitName.ToLower.EndsWith('.pas'),
         'UnitName must not keep the .pas extension: ' + SF.UnitName);
@@ -569,6 +583,13 @@ begin
     Assert.IsTrue(ImageHlpIdx >= 0,
       'Winapi.ImageHlp $70 introducer must be decoded into SourceFiles (' +
       Plat + ').');
+
+    // (c) System: the first unit of the stream. It imports no type, so its
+    //     own types start at number 1.
+    SF := R.SourceFiles[0];
+    Assert.AreEqual('System', SF.UnitName, 'the first SourceFile (' + Plat + ')');
+    Assert.IsTrue(SF.TypeImportsComplete, 'System: import block not read to its end (' + Plat + ')');
+    Assert.AreEqual(0, Integer(Length(SF.TypeImportOffsets)), 'System: type imports (' + Plat + ')');
 
     // (b) the uses-relationship Winapi.ImageHlp -> Winapi.Windows must be
     //     attributable, with FK integrity; AND (c) no orphan segments.
@@ -975,7 +996,7 @@ begin
       'an interface must not be classified skClass');
 
     // (2) Non-nil empty Members list (ClassParentDeriver /
-    // FieldAliasEnumBridge read Members.Count unconditionally -- a nil list
+    // a former post-process pass read Members.Count unconditionally -- a nil list
     // would crash those passes).
     Assert.IsTrue(Info.Members <> nil, 'interface Members list must be non-nil');
     Assert.AreEqual<Integer>(0, Info.Members.Count,

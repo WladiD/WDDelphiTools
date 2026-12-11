@@ -83,7 +83,9 @@ once into `FImporterGroups` (contiguous-run scan of `SourceFileIdx`).
 Query / lookup methods the reader exposes that are **not yet wired into
 any view** but enable richer navigation (cross-links, jump-to-type):
 `FindClassByName`, `FindStructByTypeIdx`, `FindClassIdxByRsmTypeId`,
-`TryGetEnumConstantName`, `IsEnumTypeId`, `IsRecordTypeIdx`,
+`ResolveTypeDefinition`, `ClassifyEnumTypeIndex`, `TryGetEnumElementName`
+(by unit and type index; `TryGetEnumConstantName` / `IsEnumTypeId` no
+longer exist), `IsRecordTypeIdx`,
 `FindTypeIdByName`, `FindRecordsByMemberName`,
 `FindBestRecordForGlobalAndField`, `UnitsDeclaringType`,
 `UnitsImporting`, `FindGlobalTypeIdx`, `TryGetGlobalVa`,
@@ -231,9 +233,16 @@ building a view for it.
 
 ### RD-5 Enum type name not resolvable from a type id (reader limitation — Mode-B candidate)
 
-The reader can say a type id *is* an enum (`IsEnumTypeId`) and resolve a
+> Outdated since the reader resolves types per unit:
+> `TRsmReader.ResolveTypeDefinition(unit, type index)` returns the type
+> name, `ClassifyEnumTypeIndex` says whether it is an enumeration and
+> `TryGetEnumElementName` names an element. `IsEnumTypeId` and
+> `TryGetEnumConstantName` are removed. RsmDesk does not use the new
+> functions yet.
+
+The reader could say a type id *is* an enum (`IsEnumTypeId`) and resolve a
 `(typeId, ordinal)` to a constant name (`TryGetEnumConstantName`), but
-there is **no read-only API that returns the enum's TYPE name from a
+there was **no read-only API that returns the enum's TYPE name from a
 type id** (works only when the enum also has a `$2A` registry entry,
 which RTL/cross-unit-aliased and sparse enums often lack). So a local /
 member typed as an enum currently shows just "enum" rather than e.g.

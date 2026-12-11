@@ -22,6 +22,7 @@ uses
   DPT.Rsm.BufferIO,
   DPT.Rsm.Model,
   DPT.Rsm.Reader,
+  DPT.Rsm.UnitTypes,
   DPT.Td32.Reader,
   DPT.Debugger.Types,
   DPT.Debugger.Evaluate;
@@ -150,6 +151,9 @@ type
     /// name (and stay within the uniform formatter contract that
     /// otherwise carries no type-id context).
     FLastEnumTypeId          : UInt32;
+    /// The unit FLastEnumTypeId is a type index of, -1 when it is an id
+    /// of the file-wide tables. See IEvalProcessAccess.
+    FLastEnumSourceFileIdx   : Integer;
     FBaseAddress             : UIntPtr;
     FBreakpointHitEvent      : TEvent;
     FBreakpointLock          : TCriticalSection;
@@ -372,6 +376,8 @@ type
     function GetCallResultSlot: UIntPtr;
     function GetLastEnumTypeId: UInt32;
     procedure SetLastEnumTypeId(AValue: UInt32);
+    function GetLastEnumSourceFileIdx: Integer;
+    procedure SetLastEnumSourceFileIdx(AValue: Integer);
     function GetLocalsReader: TRsmReader;
     function GetTd32Reader: TTd32Reader;
     function GetFormatters: IKeyValue<String, TEvaluateFormatter>;
@@ -1399,7 +1405,15 @@ begin
       Result.LocalSize := Buf[P+3]
     // sub rsp, imm32 (48 81 EC XX XX XX XX)
     else if (P + 6 < Length(Buf)) and (Buf[P] = $48) and (Buf[P+1] = $81) and (Buf[P+2] = $EC) then
-      Result.LocalSize := PLongWord(@Buf[P+3])^;
+      Result.LocalSize := PLongWord(@Buf[P+3])^
+    // add rsp, -imm8 (48 83 C4 XX; dcc64 emits 48 83 C4 80 for a 128-byte frame)
+    else if (P + 3 < Length(Buf)) and (Buf[P] = $48) and (Buf[P+1] = $83) and (Buf[P+2] = $C4) and
+            (ShortInt(Buf[P+3]) < 0) then
+      Result.LocalSize := -Integer(ShortInt(Buf[P+3]))
+    // add rsp, -imm32 (48 81 C4 XX XX XX XX)
+    else if (P + 6 < Length(Buf)) and (Buf[P] = $48) and (Buf[P+1] = $81) and (Buf[P+2] = $C4) and
+            (LongInt(PLongInt(@Buf[P+3])^) < 0) then
+      Result.LocalSize := -LongInt(PLongInt(@Buf[P+3])^);
     // After sub rsp, the compiler emits mov rbp, rsp (48 8B EC or 48 89 E5)
     // We don't need to advance P further since LocalSize is already determined.
   end
@@ -1619,10 +1633,12 @@ begin
       Inc(P, 2)
     else
       Break;
-  // sub rsp, imm8 / imm32
-  if (P + 3 < Len) and (ACode[P] = $48) and (ACode[P + 1] = $83) and (ACode[P + 2] = $EC) then
+  // sub rsp, imm8 / imm32 (or add rsp, -imm8 / -imm32)
+  if (P + 3 < Len) and (ACode[P] = $48) and (ACode[P + 1] = $83) and
+     ((ACode[P + 2] = $EC) or ((ACode[P + 2] = $C4) and (ShortInt(ACode[P + 3]) < 0))) then
     Inc(P, 4)
-  else if (P + 6 < Len) and (ACode[P] = $48) and (ACode[P + 1] = $81) and (ACode[P + 2] = $EC) then
+  else if (P + 6 < Len) and (ACode[P] = $48) and (ACode[P + 1] = $81) and
+          ((ACode[P + 2] = $EC) or ((ACode[P + 2] = $C4) and (LongInt(PLongInt(@ACode[P + 3])^) < 0))) then
     Inc(P, 7);
   // mov rbp, rsp -- without it the stores are not RBP-relative.
   if (P + 2 < Len) and (ACode[P] = $48) and
@@ -2045,7 +2061,13 @@ begin
         if (P + 3 < Length(Buf)) and (Buf[P] = $48) and (Buf[P+1] = $83) and (Buf[P+2] = $EC) then
           FrameSize := Buf[P+3]
         else if (P + 6 < Length(Buf)) and (Buf[P] = $48) and (Buf[P+1] = $81) and (Buf[P+2] = $EC) then
-          FrameSize := PLongWord(@Buf[P+3])^;
+          FrameSize := PLongWord(@Buf[P+3])^
+        else if (P + 3 < Length(Buf)) and (Buf[P] = $48) and (Buf[P+1] = $83) and (Buf[P+2] = $C4) and
+                (ShortInt(Buf[P+3]) < 0) then
+          FrameSize := Cardinal(-Integer(ShortInt(Buf[P+3])))
+        else if (P + 6 < Length(Buf)) and (Buf[P] = $48) and (Buf[P+1] = $81) and (Buf[P+2] = $C4) and
+                (LongInt(PLongInt(@Buf[P+3])^) < 0) then
+          FrameSize := Cardinal(-Int64(LongInt(PLongInt(@Buf[P+3])^)));
         if Pushes > 1 then
           Inc(FrameSize, (Pushes - 1) * 8);
       end;
@@ -2529,6 +2551,7 @@ begin
     // where the routine is known, so the evaluator can type a whole-name
     // local by the imported type's name.
     Loc.TypeOrigin := FLocalsReader.ResolveProcTypeIndex(ProcIdx, Loc.TypeIdx, Loc.TypeName);
+    Loc.TypeSourceFileIdx := Proc.SourceFileIdx;
     if Proc.Locals[I].Kind = lkRegister then
     begin
       // The record's own home slot (TRsmLocal.BpOffset of a memory form)
@@ -4089,6 +4112,16 @@ begin
   FLastEnumTypeId := AValue;
 end;
 
+function TDebugger.GetLastEnumSourceFileIdx: Integer;
+begin
+  Result := FLastEnumSourceFileIdx;
+end;
+
+procedure TDebugger.SetLastEnumSourceFileIdx(AValue: Integer);
+begin
+  FLastEnumSourceFileIdx := AValue;
+end;
+
 function TDebugger.GetLocalsReader: TRsmReader;
 begin
   Result := FLocalsReader;
@@ -4585,17 +4618,19 @@ end;
 ///   both the readable form and the underlying numeric value.
 /// </summary>
 /// <remarks>
-///   <c>FLastEnumTypeId</c> is the 2-byte enum type id the
-///   auto-detection layer matched. Without it, the formatter can't
-///   pick the right enum -- so callers must populate it before
-///   dispatching; the auto-detection path in <c>EvaluateVariable</c>
-///   takes care of that.
+///   <c>FLastEnumTypeId</c> is the enum type the auto-detection layer
+///   matched. Without it, the formatter can't pick the right enum -- so
+///   callers must populate it before dispatching; the auto-detection
+///   path in <c>EvaluateVariable</c> takes care of that. With
+///   <c>FLastEnumSourceFileIdx</c> at 0 or above it is a type index of
+///   that unit: the unit's enumeration definition then gives the storage
+///   size and tells whether the value is signed, and the value is read
+///   exactly. Without one only the ordinal is shown.
 /// </remarks>
 function TDebugger.FormatEnum(const ARawBytes: TBytes; AAddr: Pointer;
   AFieldKnownSize: Integer; out AValue: String): Boolean;
-const
-  Widths: array [0..2] of Integer = (1, 2, 4);
 var
+  EnumDef : TRsmUnitEnumDef;
   Ordinal : Integer;
   EnumName: String;
   W       : Integer;
@@ -4603,37 +4638,28 @@ begin
   Result := False;
   AValue := '';
   if Length(ARawBytes) < 1 then Exit;
-  // Enums commonly fit in 1 byte (up to 256 elements) but the Delphi
-  // compiler widens to 2 / 4 bytes when the declared element set
-  // demands it. AFieldKnownSize comes from Member.Size, which is
-  // derived from the gap to the next field's offset -- correct for
-  // dense record layouts but misleading for a 1-byte enum followed
-  // by an aligned 4-byte field (Size becomes 4 because of the
-  // padding gap). Probe widths smallest-first against the enum's
-  // registered constants: the smallest width that resolves to a
-  // known constant for FLastEnumTypeId wins. This recovers the
-  // correct 1-byte read for default-size enums even when Member.Size
-  // over-states it, while still widening for enums that genuinely
-  // need 2 / 4 bytes (compiler-widened by element count or by
-  // an explicit <c>{$MINENUMSIZE 4}</c>).
-  if (FLastEnumTypeId <> 0) and Assigned(FLocalsReader) then
-    for W in Widths do
-    begin
-      if Length(ARawBytes) < W then Continue;
-      Ordinal := 0;
-      Move(ARawBytes[0], Ordinal, W);
-      if FLocalsReader.TryGetEnumConstantName(
-        FLastEnumTypeId, Ordinal, EnumName) then
-      begin
-        AValue := Format('%s (%d)', [EnumName, Ordinal]);
-        Exit(True);
-      end;
-    end;
-  // No width resolved (no enum type id, no constants found, or
-  // the value is genuinely out of the registered range -- could
-  // happen on uninitialised stack memory or after a bad cast).
-  // Surface the field-size ordinal so the caller still sees
-  // something useful.
+  if (FLastEnumTypeId <> 0) and (FLastEnumSourceFileIdx >= 0) and Assigned(FLocalsReader) and
+     FLocalsReader.TryGetEnumTypeDef(FLastEnumSourceFileIdx, FLastEnumTypeId, EnumDef) and
+     (Length(ARawBytes) >= EnumDef.Size) then
+  begin
+    Ordinal := 0;
+    Move(ARawBytes[0], Ordinal, EnumDef.Size);
+    // An enumeration with a negative element is stored signed.
+    if (EnumDef.MinValue < 0) and (EnumDef.Size < SizeOf(Ordinal)) and
+       ((ARawBytes[EnumDef.Size - 1] and $80) <> 0) then
+      Ordinal := Ordinal or Integer(Cardinal($FFFFFFFF) shl (8 * EnumDef.Size));
+    if FLocalsReader.TryGetEnumElementName(FLastEnumSourceFileIdx, FLastEnumTypeId, Ordinal, EnumName) then
+      AValue := Format('%s (%d)', [EnumName, Ordinal])
+    else
+      AValue := Format('<unknown> (%d)', [Ordinal]);
+    Exit(True);
+  end;
+  // No enumeration definition: the enum type is not known (the caller
+  // asked for the formatter by name on a variable whose type could not be
+  // followed to its declaring unit), or the bytes are too few. Surface
+  // the field-size ordinal so the caller still sees something useful.
+  // AFieldKnownSize comes from Member.Size, the gap to the next field's
+  // offset; without it one byte is read.
   W := AFieldKnownSize;
   if W <= 0 then W := 1;
   if W > 4 then W := 4;

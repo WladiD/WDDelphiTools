@@ -6,11 +6,13 @@
 
 unit Test.DPT.Td32.Reader;
 
-// Head-to-head deliverable: prove the recovered TD32 reader
-// (TTd32Reader, parsing the embedded FB09/FB0A CodeView stream in
-// DebugTarget.exe) resolves the nested record-member -> sub-record-TYPE
-// edge that the RSM reader (TRsmReader, parsing the <exe>.rsm sidecar)
-// CANNOT for cross-unit records.
+// Head-to-head: the TD32 reader (TTd32Reader, parsing the embedded
+// FB09/FB0A CodeView stream in DebugTarget.exe) and the RSM reader
+// (TRsmReader, parsing the <exe>.rsm sidecar) both resolve the nested
+// record-member -> sub-record-TYPE edge, also where the sub-record type
+// is declared in another unit. The RSM reader was long held unable to do
+// that; it follows the type number of the field's $2C record through the
+// import list of the record's unit (DPT.Rsm.Format.md §4.9).
 //
 // The edge under test, for each parent.field:
 //   FindClassMember(parent, field, M) -> M.TypeIdx
@@ -18,12 +20,9 @@ unit Test.DPT.Td32.Reader;
 //   Classes[Idx].Name                 = expected sub-record name
 //
 // Cases:
-//   * SAME-UNIT sanity:   TWithHeader.WhdrHeader -> TWhdrHeader
-//                         (field-id == primary; RSM resolves this too)
-//   * CROSS-UNIT failures: TXAdresse.Anschrift   -> TXAnschrift
-//                          TComplexRec.CxR1       -> TCxRec1
-//                         (RSM returns M.TypeIdx = 0 / positional, so its
-//                          FindStructByTypeIdx cannot reach the sub-record)
+//   * SAME-UNIT:   TWithHeader.WhdrHeader -> TWhdrHeader
+//   * CROSS-UNIT:  TXAdresse.Anschrift    -> TXAnschrift
+//                  TComplexRec.CxR1       -> TCxRec1
 
 interface
 
@@ -34,9 +33,38 @@ uses
 
   DUnitX.TestFramework,
 
+  DPT.Rsm.Model,
+  DPT.Rsm.Reader,
   DPT.Td32.Reader;
 
 type
+
+  /// <summary>
+  ///   Result of CompareFieldStructTypes. A field is compared when the TD32
+  ///   reader types it with a class or record and the names of both structs
+  ///   are unique in the TD32 information.
+  /// </summary>
+  TFieldTypeCensus = record
+    /// Fields compared.
+    Edges      : Integer;
+    /// The .rsm reader names the same struct.
+    Agree      : Integer;
+    /// The .rsm reader names another struct.
+    Wrong      : Integer;
+    /// The .rsm reader lists the member without a struct type.
+    Untyped    : Integer;
+    /// The .rsm reader has the struct, but not the member.
+    Absent     : Integer;
+    /// The .rsm reader does not have the struct.
+    ClassAbsent: Integer;
+    /// Left out for a name that is not unique.
+    Skipped    : Integer;
+    /// The first fields counted under Wrong, Untyped and ClassAbsent.
+    Examples       : String;
+    UntypedExamples: String;
+    AbsentExamples : String;
+    function Summary: String;
+  end;
 
   [TestFixture]
   TTd32VsRsmCrossUnitEdgeTests = class
@@ -44,17 +72,162 @@ type
     function ResolveTargetPath(const AExeName: String; AUse64Bit: Boolean): String;
   public
     [Test]
-    procedure Td32ResolvesCrossUnitMemberTypeEdgeWhereRsmCannot;
+    procedure Td32AndRsmResolveCrossUnitMemberTypeEdge;
     [Test]
     procedure Td32StandaloneTdsResolvesSameMemberTypeEdges;
+    [Test]
+    procedure RsmFieldStructTypesAgreeWithTd32OnTheFixture;
   end;
+
+function CompareFieldStructTypes(ARsm: TRsmReader; ATd32: TTd32Reader;
+  AMaxExamples: Integer = 8): TFieldTypeCensus;
 
 implementation
 
 uses
 
-  DPT.Rsm.Model,
-  DPT.Rsm.Reader;
+  mormot.core.collections;
+
+const
+  // Floor of RsmFieldStructTypesAgreeWithTd32OnTheFixture: the Win32
+  // fixture has a little over 400 fields that TD32 types with a class or
+  // record whose name is unique in the file.
+  FixtureEdgesFloor = 350;
+
+function TFieldTypeCensus.Summary: String;
+begin
+  Result := Format('fields with a struct type by TD32 (unique names): %d; the .rsm reader agrees on %d, ' +
+    'names another struct for %d, leaves %d untyped, lacks the member for %d and the struct for %d ' +
+    '(%d more skipped for a non-unique name)',
+    [Edges, Agree, Wrong, Untyped, Absent, ClassAbsent, Skipped]);
+end;
+
+/// <summary>
+///   Compares the two readers on every field the TD32 information types
+///   with a class or record: does the .rsm reader name the same struct for
+///   it?
+///   <para>The structs are matched by name. TD32 names a nested type
+///   <c>Outer@Inner</c> and a type of a precompiled unit by its mangled
+///   name <c>@Unit@Type</c>; the .rsm reader has <c>Outer.Inner</c> and
+///   <c>Type</c>. A TD32 name therefore matches the .rsm name that equals
+///   its last components. Only structs whose last component occurs once
+///   in the TD32 information are compared: the .rsm reader keeps one
+///   struct per name, so it cannot be asked for one of several.</para>
+/// </summary>
+function CompareFieldStructTypes(ARsm: TRsmReader; ATd32: TTd32Reader;
+  AMaxExamples: Integer): TFieldTypeCensus;
+var
+  Cls       : TTd32ClassInfo;
+  I         : Integer;
+  LeafCount : IKeyValue<String, Integer>;
+  M         : Integer;
+  Member    : TRsmClassMember;
+  OwnerIdx  : Integer;
+  RsmByType : IKeyValue<UInt32, Integer>;
+  RsmIdx    : Integer;
+  Seen      : Integer;
+  TargetIdx : Integer;
+  TargetName: String;
+  TdsByType : IKeyValue<UInt32, Integer>;
+
+  function Leaf(const ATd32Name: String): String;
+  begin
+    Result := LowerCase(ATd32Name.Substring(ATd32Name.LastIndexOf('@') + 1));
+  end;
+
+  // The .rsm struct a TD32 name stands for: the longest run of its last
+  // components the reader knows.
+  function FindRsmStruct(const ATd32Name: String): Integer;
+  var
+    K    : Integer;
+    Parts: TArray<String>;
+  begin
+    Parts := ATd32Name.Split(['@'], TStringSplitOptions.ExcludeEmpty);
+    for K := 0 to High(Parts) do
+    begin
+      Result := ARsm.FindClassByName(String.Join('.', Parts, K, Length(Parts) - K));
+      if Result >= 0 then Exit;
+    end;
+    Result := -1;
+  end;
+
+  function SameStruct(const ARsmName, ATd32Name: String): Boolean;
+  begin
+    Result := ('@' + LowerCase(ATd32Name)).EndsWith('@' + LowerCase(ARsmName).Replace('.', '@'));
+  end;
+
+  procedure AddExample(var AList: String; ACount: Integer; const AText: String);
+  begin
+    if ACount <= AMaxExamples then
+      AList := AList + ' ' + AText + ';';
+  end;
+
+begin
+  Result := Default(TFieldTypeCensus);
+  // Both readers find a struct by its TypeIdx with a linear search; asked
+  // for every member of a large file that is quadratic. The first struct
+  // with a TypeIdx wins, as in their FindStructByTypeIdx.
+  TdsByType := Collections.NewPlainKeyValue<UInt32, Integer>;
+  LeafCount := Collections.NewPlainKeyValue<String, Integer>;
+  for I := 0 to ATd32.Classes.Count - 1 do
+  begin
+    if not TdsByType.ContainsKey(ATd32.Classes[I].TypeIdx) then
+      TdsByType[ATd32.Classes[I].TypeIdx] := I;
+    if not LeafCount.TryGetValue(Leaf(ATd32.Classes[I].Name), Seen) then
+      Seen := 0;
+    LeafCount[Leaf(ATd32.Classes[I].Name)] := Seen + 1;
+  end;
+  RsmByType := Collections.NewPlainKeyValue<UInt32, Integer>;
+  for I := 0 to ARsm.Classes.Count - 1 do
+    if not RsmByType.ContainsKey(ARsm.Classes[I].TypeIdx) then
+      RsmByType[ARsm.Classes[I].TypeIdx] := I;
+
+  for I := 0 to ATd32.Classes.Count - 1 do
+  begin
+    Cls := ATd32.Classes[I];
+    if Cls.Members = nil then Continue;
+    OwnerIdx := -2;
+    for M := 0 to Cls.Members.Count - 1 do
+    begin
+      if not TdsByType.TryGetValue(Cls.Members[M].TypeIdx, TargetIdx) then Continue;
+      TargetName := ATd32.Classes[TargetIdx].Name;
+      if (LeafCount[Leaf(Cls.Name)] <> 1) or (LeafCount[Leaf(TargetName)] <> 1) then
+      begin
+        Inc(Result.Skipped);
+        Continue;
+      end;
+      Inc(Result.Edges);
+      if OwnerIdx = -2 then
+        OwnerIdx := FindRsmStruct(Cls.Name);
+      if OwnerIdx < 0 then
+      begin
+        Inc(Result.ClassAbsent);
+        AddExample(Result.AbsentExamples, Result.ClassAbsent, Cls.Name);
+      end
+      else if not ARsm.FindClassMember(ARsm.Classes[OwnerIdx].Name, Cls.Members[M].Name, Member) then
+        Inc(Result.Absent)
+      else
+      begin
+        if (Member.TypeIdx = 0) or not RsmByType.TryGetValue(Member.TypeIdx, RsmIdx) then
+          RsmIdx := -1;
+        if RsmIdx < 0 then
+        begin
+          Inc(Result.Untyped);
+          AddExample(Result.UntypedExamples, Result.Untyped,
+            Format('%s.%s: %s', [Cls.Name, Cls.Members[M].Name, TargetName]));
+        end
+        else if SameStruct(ARsm.Classes[RsmIdx].Name, TargetName) then
+          Inc(Result.Agree)
+        else
+        begin
+          Inc(Result.Wrong);
+          AddExample(Result.Examples, Result.Wrong, Format('%s.%s: %s, TD32 %s',
+            [Cls.Name, Cls.Members[M].Name, ARsm.Classes[RsmIdx].Name, TargetName]));
+        end;
+      end;
+    end;
+  end;
+end;
 
 function TTd32VsRsmCrossUnitEdgeTests.ResolveTargetPath(const AExeName: String;
   AUse64Bit: Boolean): String;
@@ -72,7 +245,7 @@ begin
     Result := ExpandFileName(Sub + '\' + AExeName);
 end;
 
-procedure TTd32VsRsmCrossUnitEdgeTests.Td32ResolvesCrossUnitMemberTypeEdgeWhereRsmCannot;
+procedure TTd32VsRsmCrossUnitEdgeTests.Td32AndRsmResolveCrossUnitMemberTypeEdge;
 var
   ExePath  : String;
   Td32     : TTd32Reader;
@@ -154,25 +327,23 @@ begin
     Assert.IsTrue(Td32Resolves('TWithHeader', 'WhdrHeader', 'TWhdrHeader'),
       'TD32 must resolve same-unit TWithHeader.WhdrHeader -> TWhdrHeader');
 
-    // --- CROSS-UNIT: the RSM-failure cases. TD32 must resolve them. ---
+    // --- CROSS-UNIT: the sub-record type is declared in another unit. ---
     Assert.IsTrue(Td32Resolves('TXAdresse', 'Anschrift', 'TXAnschrift'),
       'TD32 must resolve cross-unit TXAdresse.Anschrift -> TXAnschrift');
     Assert.IsTrue(Td32Resolves('TComplexRec', 'CxR1', 'TCxRec1'),
       'TD32 must resolve cross-unit TComplexRec.CxR1 -> TCxRec1');
 
-    // --- Head-to-head: RSM does NOT resolve the cross-unit edge. ---
-    // This is the deliverable: TD32 succeeds where RSM fails, on the
-    // SAME binary. We log the RSM result for all three so the failure
-    // pattern is visible, and assert that the cross-unit ones are NOT
-    // resolved by RSM (its M.TypeIdx comes back positional/0).
-    RsmResolves('TWithHeader', 'WhdrHeader', 'TWhdrHeader');  // expected: RSM resolves (same-unit)
-
-    Assert.IsFalse(RsmResolves('TXAdresse', 'Anschrift', 'TXAnschrift'),
-      'RSM is expected to FAIL the cross-unit TXAdresse.Anschrift edge; ' +
-      'if this now passes, the RSM gap closed and the head-to-head premise changed');
-    Assert.IsFalse(RsmResolves('TComplexRec', 'CxR1', 'TCxRec1'),
-      'RSM is expected to FAIL the cross-unit TComplexRec.CxR1 edge; ' +
-      'if this now passes, the RSM gap closed and the head-to-head premise changed');
+    // --- Head-to-head: the RSM reader resolves the same edges. ---
+    // The type number of a field's $2C record counts through the types
+    // of the record's unit; followed through that unit's import list it
+    // names the declaring unit of the sub-record type (Format.md §4.9).
+    // These edges were long held to be absent from the .rsm.
+    Assert.IsTrue(RsmResolves('TWithHeader', 'WhdrHeader', 'TWhdrHeader'),
+      'RSM must resolve same-unit TWithHeader.WhdrHeader -> TWhdrHeader');
+    Assert.IsTrue(RsmResolves('TXAdresse', 'Anschrift', 'TXAnschrift'),
+      'RSM must resolve cross-unit TXAdresse.Anschrift -> TXAnschrift');
+    Assert.IsTrue(RsmResolves('TComplexRec', 'CxR1', 'TCxRec1'),
+      'RSM must resolve cross-unit TComplexRec.CxR1 -> TCxRec1');
   finally
     Rsm.Free;
     Td32.Free;
@@ -240,6 +411,50 @@ begin
     Assert.IsTrue(Td32Resolves('TComplexRec', 'CxR1', 'TCxRec1'),
       'TDS must resolve cross-unit TComplexRec.CxR1 -> TCxRec1');
   finally
+    Td32.Free;
+  end;
+end;
+
+/// <summary>
+///   The whole fixture instead of three named edges: every field the TD32
+///   information of DebugTarget.exe types with a class or record is asked
+///   of the .rsm reader. Both files come from the same build, so the
+///   reader must name the same struct for every one of them: none typed
+///   with another struct, none left untyped.
+/// </summary>
+procedure TTd32VsRsmCrossUnitEdgeTests.RsmFieldStructTypesAgreeWithTd32OnTheFixture;
+var
+  Census : TFieldTypeCensus;
+  ExePath: String;
+  Rsm    : TRsmReader;
+  Td32   : TTd32Reader;
+begin
+  ExePath := ResolveTargetPath('DebugTarget.exe', False);
+  if not TFile.Exists(ExePath) then
+  begin
+    Assert.Pass('DebugTarget.exe fixture missing (' + ExePath + ')');
+    Exit;
+  end;
+  Td32 := TTd32Reader.Create;
+  Rsm := TRsmReader.Create;
+  try
+    Td32.LoadFromFile(ExePath);
+    Rsm.LoadFromFile(ExePath);
+    Assert.IsTrue(Td32.Classes.Count > 0, 'no structs in the TD32 information of ' + ExePath);
+    Census := CompareFieldStructTypes(Rsm, Td32);
+    System.Writeln('  ' + Census.Summary);
+    if Census.Examples <> '' then
+      System.Writeln('  other struct:' + Census.Examples);
+    if Census.UntypedExamples <> '' then
+      System.Writeln('  untyped:' + Census.UntypedExamples);
+    if Census.AbsentExamples <> '' then
+      System.Writeln('  struct not listed:' + Census.AbsentExamples);
+    Assert.IsTrue(Census.Edges > FixtureEdgesFloor, Format('only %d fields to compare', [Census.Edges]));
+    Assert.AreEqual(0, Census.Wrong, 'fields typed with another struct than TD32 names:' + Census.Examples);
+    Assert.AreEqual(0, Census.Untyped, 'fields TD32 types with a struct and the reader leaves untyped:' +
+      Census.UntypedExamples);
+  finally
+    Rsm.Free;
     Td32.Free;
   end;
 end;

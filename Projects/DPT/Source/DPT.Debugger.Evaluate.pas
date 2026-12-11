@@ -36,6 +36,8 @@ type
     function GetPrimitiveTypeFormatters: IKeyValue<UInt16, String>; inline;
     function GetLastEnumTypeId: UInt32; inline;
     procedure SetLastEnumTypeId(AValue: UInt32); inline;
+    function GetLastEnumSourceFileIdx: Integer; inline;
+    procedure SetLastEnumSourceFileIdx(AValue: Integer); inline;
     function ReadProcessMemory(AAddress: Pointer; ASize: NativeUInt): TBytes; inline;
     function ReadTargetPointer(AAddress: Pointer): UIntPtr; inline;
     function ReadClassNameFromVMT(AVMTPtr: UIntPtr; out AClassName: String): Boolean; inline;
@@ -66,21 +68,19 @@ type
     function BuildAutoDetectHint(const AName: String;
       const ARawBytes: TBytes; AAddr: Pointer): String;
     function BuildUnresolvedHint(const AName: String): String;
-    function DeriveTypeHintFromVariableName(const AName: String): String;
-    function TryNameBasedEnumLookup(const AName: String;
-      const ARawBytes: TBytes; out AFormatted: String): Boolean;
     function TryProbeClassPointer(const ARawBytes: TBytes;
       out AFormatted: String): Boolean;
     function AutoDetectFormatterName(const AName: String; AIsLocal: Boolean;
       AMatchedLocalTypeIdx: UInt32; AMatchedLocalOrigin: TRsmTypeIndexOrigin;
-      const AMatchedLocalTypeName: String; const AMember: TRsmClassMember): String;
+      const AMatchedLocalTypeName: String; AMatchedLocalSourceFileIdx: Integer;
+      const AMember: TRsmClassMember): String;
     function FormatterForImportedType(const ATypeName: String;
       out AWidth: Integer; out ASigned: Boolean): String;
     // --- TD32-preferred dotted walk (§6.45 follow-up) -----------------
     /// Authoritative, convention-free dotted-walk over the TD32 reader's
     /// real member->type graph. Resolves the terminal field's live address
     /// (plus its TD32 type-index and inferred byte width) by following the
-    /// genuine type-indices the .rsm cannot carry for cross-unit records.
+    /// type-indices of the TD32 data.
     /// Returns False -- so the caller falls back to the RSM heuristic walk
     /// -- whenever the TD32 reader is absent or cannot resolve a hop
     /// authoritatively. Never raises.
@@ -105,6 +105,7 @@ type
     property Formatters: IKeyValue<String, TEvaluateFormatter> read GetFormatters;
     property PrimitiveTypeFormatters: IKeyValue<UInt16, String> read GetPrimitiveTypeFormatters;
     property LastEnumTypeId: UInt32 read GetLastEnumTypeId write SetLastEnumTypeId;
+    property LastEnumSourceFileIdx: Integer read GetLastEnumSourceFileIdx write SetLastEnumSourceFileIdx;
   public
     constructor Create(const AHost: IEvalProcessAccess);
     /// The whole evaluate operation (formerly TDebugger.EvaluateVariable):
@@ -176,6 +177,16 @@ end;
 procedure TVariableEvaluator.SetLastEnumTypeId(AValue: UInt32);
 begin 
   FHost.LastEnumTypeId := AValue; 
+end;
+
+function TVariableEvaluator.GetLastEnumSourceFileIdx: Integer;
+begin
+  Result := FHost.LastEnumSourceFileIdx;
+end;
+
+procedure TVariableEvaluator.SetLastEnumSourceFileIdx(AValue: Integer);
+begin
+  FHost.LastEnumSourceFileIdx := AValue;
 end;
 
 function TVariableEvaluator.ReadProcessMemory(AAddress: Pointer; ASize: NativeUInt): TBytes;
@@ -426,9 +437,10 @@ end;
 // SCOPE -- PURE INLINE-RECORD chains only. TD32 owns navigation that is
 // nothing but record offsets: a record or pointer-to-record ROOT
 // (e.g. Computer: PComputer = ^TComputer), then record-typed hops (inline
-// sub-records, or pointer-to-record fields like FAd: PAd). That is exactly
-// the cross-unit nested-record edge the .rsm cannot carry (§6.45) and where
-// there is no VMT, spill home or inheritance to reason about. The instant a
+// sub-records, or pointer-to-record fields like FAd: PAd). That is the
+// nested-record navigation the .rsm reader types from the type number of
+// the field records (Format.md §4.9) only where it finds the struct, and
+// where there is no VMT, spill home or inheritance to reason about. The instant a
 // hop would touch a CLASS instance (a class root such as Self / a
 // register-passed object param, or a class-typed field), the walk DECLINES
 // (Exit False) so the mature RSM walk handles it -- that path already owns
@@ -660,6 +672,7 @@ var
   /// type's name when it is an import (TLocalVar.TypeOrigin / TypeName).
   MatchedLocalTypeOrigin: TRsmTypeIndexOrigin;
   MatchedLocalTypeName  : String;
+  MatchedLocalSourceFileIdx: Integer;
   RawBytes       : TBytes;
   ObjPtr         : UIntPtr;
   ClsName        : String;
@@ -693,6 +706,7 @@ begin
   FieldKnownSize := 0;
   DottedTerminalIsRecordField := False;
   LastEnumTypeId := 0;
+  LastEnumSourceFileIdx := -1;
   Phase('begin');
 
   if LastThreadHit = 0 then Exit;
@@ -703,6 +717,7 @@ begin
   MatchedLocalTypeIdx := 0;
   MatchedLocalTypeOrigin := tioUnknown;
   MatchedLocalTypeName := '';
+  MatchedLocalSourceFileIdx := -1;
   // Stack-allocated record fields aren't zero-initialised in Delphi
   // (especially on Win64) -- a leftover PrimitiveTypeId / TypeIdx
   // from a prior call would trip the auto-detection's Path 1 / 2
@@ -729,6 +744,8 @@ begin
       MatchedLocalTypeIdx := Locals[I].TypeIdx;
       MatchedLocalTypeOrigin := Locals[I].TypeOrigin;
       MatchedLocalTypeName := Locals[I].TypeName;
+      if MatchedLocalTypeOrigin <> tioUnknown then
+        MatchedLocalSourceFileIdx := Locals[I].TypeSourceFileIdx;
       Break;
     end;
   end;
@@ -828,12 +845,15 @@ begin
       //     BPREL above. Also covers record-typed globals, which
       //     the priming block below detects and routes through the
       //     inline-record-hop path (no deref).
-      var FirstLocalTypeIdx: UInt32 := 0;
-      var FirstSegIsLocal  : Boolean := False;
+      var FirstLocalTypeIdx      : UInt32 := 0;
+      var FirstLocalSourceFileIdx: Integer := -1;
+      var FirstSegIsLocal        : Boolean := False;
       for I := 0 to High(Locals) do
         if SameText(Locals[I].Name, Segments[0]) then
         begin
           FirstLocalTypeIdx := Locals[I].TypeIdx;
+          if Locals[I].TypeOrigin <> tioUnknown then
+            FirstLocalSourceFileIdx := Locals[I].TypeSourceFileIdx;
           FirstSegIsLocal   := True;
           if (Locals[I].Kind = lkRegister) and
              (Length(Locals[I].RawBytes) >= TargetPointerSize) then
@@ -946,99 +966,142 @@ begin
           SkipRecordPriming := True;
       end;
       var GStructIdx: Integer := -1;
+      var GStructConfirmedInlineRecord: Boolean := False;
       if not SkipRecordPriming then
       begin
-        if FirstLocalTypeIdx <> 0 then
-          // RSM local records carry the 2-byte RSM registry id, so
-          // resolve through the registry-backed map -- same encoding
-          // used by FindGlobalTypeIdx below. FindStructByTypeIdx
-          // would mismatch because Classes[].TypeIdx is the
-          // file-offset token, a different id space.
-          GStructIdx := LocalsReader.FindClassIdxByRsmTypeId(FirstLocalTypeIdx);
-        // §6.41: discard a MIS-resolved alias. A record var-local's
-        // per-proc 2-byte ref (§4.2 design limit) is NOT a registry
-        // primary, so FindClassIdxByRsmTypeId can collide with an
-        // unrelated registry record (KonsMis's $02E5 -> the unrelated
-        // record TLogSharing). If the resolved record does not declare
-        // the accessed field Segments[1], it is the wrong type -- drop
-        // it so the routes below (the T<localName> bridge, then the
-        // §6.36 field-name fallback) get a chance to recover the real
-        // record. Gated to skRecord: a class alias is handled by the
-        // class-hop/VMT path, not here.
-        if (GStructIdx >= 0) and FirstSegIsLocal and (High(Segments) >= 1) and
-           (LocalsReader.Classes[GStructIdx].Kind = skRecord) then
+        // Per-unit type lookup first: the variable's type number is an
+        // index into the types of its own unit (Format.md §4.20), so it
+        // names the declared type without the collisions of the file-wide
+        // id routes below. It also tells an inline record variable (whose
+        // type IS the record, so its stack bytes must never be probed as
+        // a pointer) from a pointer alias (PComplexRec does not resolve
+        // to an skRecord). The routes below remain for variables whose
+        // type number does not resolve to a discovered struct.
+        var UnitStructIdx: Integer := -1;
+        if FirstSegIsLocal then
         begin
-          var AliasM: TRsmClassMember;
-          if not LocalsReader.FindClassMember(
-               LocalsReader.Classes[GStructIdx].Name, Segments[1], AliasM) then
-            GStructIdx := -1;
+          if (FirstLocalSourceFileIdx >= 0) and (FirstLocalTypeIdx <> 0) then
+            UnitStructIdx := LocalsReader.FindStructByUnitTypeIndex(
+              FirstLocalSourceFileIdx, FirstLocalTypeIdx);
+        end
+        else
+        begin
+          var GUnitIdx: Integer := LocalsReader.FindGlobalSourceFileIdx(Segments[0]);
+          var GUnitTypeIdx: UInt32 := LocalsReader.FindGlobalTypeIdx(Segments[0]);
+          if (GUnitIdx >= 0) and (GUnitTypeIdx <> 0) then
+            UnitStructIdx := LocalsReader.FindStructByUnitTypeIndex(
+              GUnitIdx, GUnitTypeIdx);
         end;
-        if GStructIdx < 0 then
+        var FirstSegConfirmedClass: Boolean := False;
+        if UnitStructIdx >= 0 then
         begin
-          var GTypeIdx: UInt32 := LocalsReader.FindGlobalTypeIdx(Segments[0]);
-          if GTypeIdx <> 0 then
-            GStructIdx := LocalsReader.FindClassIdxByRsmTypeId(GTypeIdx);
-          // §6.42: re-apply the §6.41 discard to the GLOBAL-resolved alias.
-          // A $20 stack-local also republishes (name -> per-proc id) into
-          // the global map (§4.4), and that id can collide with an
-          // unrelated registry record exactly like the FirstLocalTypeIdx
-          // path guarded above -- TFW's Computer local republishes $F822,
-          // which FindClassIdxByRsmTypeId maps to the unrelated record
-          // TKlkKons (declares neither OS nor Name). Without this guard the
-          // colliding record (>=0) pre-empts BOTH the
-          // FindBestRecordForGlobalAndField proximity/T<global> recovery
-          // (which resolves the correct TComputer) AND the T<localName>
-          // bridge below, so the walk primes the wrong record and
-          // Computer.OS.Name returns "Could not navigate". Mirror the §6.41
-          // guard: a record alias that does not declare the accessed field
-          // is the wrong type -- drop it so the recoveries run.
-          if (GStructIdx >= 0) and (High(Segments) >= 1) and
+          if LocalsReader.Classes[UnitStructIdx].Kind = skRecord then
+          begin
+            var UnitM: TRsmClassMember;
+            if (High(Segments) < 1) or
+               LocalsReader.FindClassMember(
+                 LocalsReader.Classes[UnitStructIdx].Name, Segments[1], UnitM) then
+            begin
+              GStructIdx := UnitStructIdx;
+              GStructConfirmedInlineRecord := True;
+            end;
+          end
+          else if LocalsReader.Classes[UnitStructIdx].Kind = skClass then
+            FirstSegConfirmedClass := True;
+        end;
+
+        if (GStructIdx < 0) and (not FirstSegConfirmedClass) then
+        begin
+          if FirstLocalTypeIdx <> 0 then
+            // Fallback by raw number through the registry-backed map --
+            // same encoding FindGlobalTypeIdx uses below. FindStructByTypeIdx
+            // would mismatch because Classes[].TypeIdx is the file-offset
+            // token, a different id space.
+            GStructIdx := LocalsReader.FindClassIdxByRsmTypeId(FirstLocalTypeIdx);
+          // §6.41: discard a MIS-resolved alias. A record var-local's
+          // type number counts within its unit and is NOT a registry
+          // primary, so FindClassIdxByRsmTypeId can collide with an
+          // unrelated registry record (KonsMis's $02E5 -> the unrelated
+          // record TLogSharing). If the resolved record does not declare
+          // the accessed field Segments[1], it is the wrong type -- drop
+          // it so the routes below (the T<localName> bridge, then the
+          // §6.36 field-name fallback) get a chance to recover the real
+          // record. Gated to skRecord: a class alias is handled by the
+          // class-hop/VMT path, not here.
+          if (GStructIdx >= 0) and FirstSegIsLocal and (High(Segments) >= 1) and
              (LocalsReader.Classes[GStructIdx].Kind = skRecord) then
           begin
-            var GAliasM: TRsmClassMember;
+            var AliasM: TRsmClassMember;
             if not LocalsReader.FindClassMember(
-                 LocalsReader.Classes[GStructIdx].Name, Segments[1], GAliasM) then
+                 LocalsReader.Classes[GStructIdx].Name, Segments[1], AliasM) then
               GStructIdx := -1;
           end;
           if GStructIdx < 0 then
-            GStructIdx := LocalsReader.FindBestRecordForGlobalAndField(
-              Segments[0], Segments[1]);
-          if (GStructIdx < 0) and FirstSegIsLocal and (High(Segments) >= 1) then
           begin
-            // §6.41 first hop: a pointer-to-record var-local whose
-            // per-proc alias (§4.2) doesn't key the registry binds to
-            // its record by the P<X>/T<X> naming convention -- a local
-            // named X of type PX (= ^TX) resolves to the record TX. This
-            // is tried BEFORE the §6.36 field-name fallback because it is
-            // far less ambiguous: TFW's KonsMis -> the unique TKonsMis,
-            // versus 321 records that all declare a "Name" field. Gated
-            // to a discovered skRecord that actually declares the
-            // accessed field; the live-pointer-deref probe below is the
-            // structural cross-check that the slot really points at that
-            // record. Class-typed locals never reach here -- the §6.32
-            // VMT-priority override already set SkipRecordPriming.
-            var TName: String := 'T' + Segments[0];
-            var TIdx : Integer := LocalsReader.FindClassByName(TName);
-            var ConvM: TRsmClassMember;
-            if (TIdx >= 0) and
-               (LocalsReader.Classes[TIdx].Kind = skRecord) and
-               LocalsReader.FindClassMember(TName, Segments[1], ConvM) then
-              GStructIdx := TIdx
-            else
+            var GTypeIdx: UInt32 := LocalsReader.FindGlobalTypeIdx(Segments[0]);
+            if GTypeIdx <> 0 then
+              GStructIdx := LocalsReader.FindClassIdxByRsmTypeId(GTypeIdx);
+            // §6.42: re-apply the §6.41 discard to the GLOBAL-resolved alias.
+            // A $20 stack-local also republishes (name -> its number) into
+            // the global map (§4.4), and that number can collide with an
+            // unrelated registry record exactly like the FirstLocalTypeIdx
+            // path guarded above -- TFW's Computer local republishes $F822,
+            // which FindClassIdxByRsmTypeId maps to the unrelated record
+            // TKlkKons (declares neither OS nor Name). Without this guard the
+            // colliding record (>=0) pre-empts BOTH the
+            // FindBestRecordForGlobalAndField proximity/T<global> recovery
+            // (which resolves the correct TComputer) AND the T<localName>
+            // bridge below, so the walk primes the wrong record and
+            // Computer.OS.Name returns "Could not navigate". A record alias
+            // that does not declare the accessed field is the wrong type --
+            // drop it so the recoveries run.
+            if (GStructIdx >= 0) and (High(Segments) >= 1) and
+               (LocalsReader.Classes[GStructIdx].Kind = skRecord) then
             begin
-              // §6.36 first hop: a cross-unit record LOCAL carries
-              // TypeIdx = 0 (no per-proc type id at all -- e.g.
-              // <AdrLoc: DebugTarget.RecTypes.TXAdresse>), so neither
-              // the registry-id route nor the global-proximity fallback
-              // (locals have no $20 file offset) can find its record.
-              // Recover by the accessed field name: if exactly one
-              // skRecord declares Segments[1], that record IS the local's
-              // type. The unique-match guard (same as §6.18/§6.19) keeps
-              // a class-instance local whose VMT probe failed from being
-              // mis-primed as a record on an ambiguous field name.
-              var RecHits := LocalsReader.FindRecordsByMemberName(Segments[1]);
-              if Length(RecHits) = 1 then
-                GStructIdx := RecHits[0];
+              var GAliasM: TRsmClassMember;
+              if not LocalsReader.FindClassMember(
+                   LocalsReader.Classes[GStructIdx].Name, Segments[1], GAliasM) then
+                GStructIdx := -1;
+            end;
+            if GStructIdx < 0 then
+              GStructIdx := LocalsReader.FindBestRecordForGlobalAndField(
+                Segments[0], Segments[1]);
+            if (GStructIdx < 0) and FirstSegIsLocal and (High(Segments) >= 1) then
+            begin
+              // §6.41 first hop: a pointer-to-record var-local whose
+              // number doesn't key the registry binds to its record by
+              // the P<X>/T<X> naming convention -- a local named X of
+              // type PX (= ^TX) resolves to the record TX. This is tried
+              // BEFORE the §6.36 field-name fallback because it is far
+              // less ambiguous: TFW's KonsMis -> the unique TKonsMis,
+              // versus 321 records that all declare a "Name" field. Gated
+              // to a discovered skRecord that actually declares the
+              // accessed field; the live-pointer-deref probe below is the
+              // structural cross-check that the slot really points at that
+              // record. Class-typed locals never reach here -- the §6.32
+              // VMT-priority override already set SkipRecordPriming.
+              var TName: String := 'T' + Segments[0];
+              var TIdx : Integer := LocalsReader.FindClassByName(TName);
+              var ConvM: TRsmClassMember;
+              if (TIdx >= 0) and
+                 (LocalsReader.Classes[TIdx].Kind = skRecord) and
+                 LocalsReader.FindClassMember(TName, Segments[1], ConvM) then
+                GStructIdx := TIdx
+              else
+              begin
+                // §6.36 first hop: a record LOCAL whose type number does
+                // not resolve to a discovered struct cannot be primed by
+                // any id route (locals have no $20 file offset for the
+                // global-proximity fallback either). Recover by the
+                // accessed field name: if exactly one skRecord declares
+                // Segments[1], that record IS the local's type. The
+                // unique-match guard (same as §6.18/§6.19) keeps a
+                // class-instance local whose VMT probe failed from being
+                // mis-primed as a record on an ambiguous field name.
+                var RecHits := LocalsReader.FindRecordsByMemberName(Segments[1]);
+                if Length(RecHits) = 1 then
+                  GStructIdx := RecHits[0];
+              end;
             end;
           end;
         end;
@@ -1051,28 +1114,30 @@ begin
           // resolves the record TYPE, but for a typed-pointer first
           // segment (e.g. <CxPtr: PComplexRec := @CxLoc>) the slot holds
           // a POINTER to the record, not the record inline -- so the
-          // record-hop base must be *Addr, not Addr. A cross-unit pointer
-          // local carries an unreliable per-proc type id (§4.2) -- its id
-          // does NOT key into the type registry (CxPtr's $B1 is not
-          // PComplexRec's registry id $8E80) -- so there is no type-based
-          // "this is a pointer" signal; probe at runtime instead: if the
-          // slot contents (*Addr = ProbeInstancePtr) form an address from
+          // record-hop base must be *Addr, not Addr. Where the priming
+          // came from a fallback route there is no type-based "this is a
+          // pointer" signal, so probe at runtime instead: if the slot
+          // contents (*Addr = ProbeInstancePtr) form an address from
           // which the ENTIRE record reads back, the slot is a pointer --
           // deref it. An inline record's first-field bytes (CxLoc.CxR1
           // .C1Int = $C1C1C1C1, or AdrLoc.Name's shortstring length+chars)
           // are virtually never a readable record-sized region, so the
           // inline case keeps Addr as the base.
           //
+          // Not probed when the per-unit lookup CONFIRMED the declared
+          // type to be the inline record itself: uninitialised padding
+          // inside a small stack record (a 1- or 2-byte enum followed by
+          // 2..3 bytes of stack residue) can happen to form a readable
+          // address in the target and would trigger a false deref.
+          //
           // Gated to FirstSegIsLocal: a record-typed GLOBAL is always
           // inline (its VA IS the record base), and some such globals have
           // a live pointer as their FIRST field (e.g. GGlobalPrim.FAnsi,
           // an AnsiString) whose readable target would otherwise trip the
-          // probe. Locals are where pointer-to-record first segments occur
-          // and where the inline first-field bytes are reliably non-address
-          // sentinels. Register-passed first hops already hold the instance
+          // probe. Register-passed first hops already hold the instance
           // pointer, so skip them.
-          if FirstSegIsLocal and (not FirstHopHasInstancePtr) and
-             (ProbeInstancePtr <> 0) then
+          if FirstSegIsLocal and (not GStructConfirmedInlineRecord) and
+             (not FirstHopHasInstancePtr) and (ProbeInstancePtr <> 0) then
           begin
             var RecExtent: NativeUInt := 0;
             for var Rm: Integer := 0 to
@@ -1326,10 +1391,11 @@ begin
         end;
 
         // Determine the next iteration's context purely from the
-        // resolved member's TypeIdx. With the RSM reader's
-        // Format-A type-id linking, structured-typed fields carry
-        // a real TypeIdx that resolves to a record (record-hop next)
-        // or a class (class-hop next); built-in-typed terminal
+        // resolved member's TypeIdx. The field linker sets it from the
+        // type number of the member's $2C record, resolved in the
+        // declaring unit (Format.md §4.9), so structured-typed fields
+        // carry a real TypeIdx that resolves to a record (record-hop
+        // next) or a class (class-hop next); built-in-typed terminal
         // fields have TypeIdx = 0 and the loop just exits with
         // FieldAddr pointing at their bytes.
         //
@@ -1538,7 +1604,7 @@ begin
     end;
     if AType = '' then
       AType := AutoDetectFormatterName(AName, IsLocal, MatchedLocalTypeIdx,
-        MatchedLocalTypeOrigin, MatchedLocalTypeName, Member);
+        MatchedLocalTypeOrigin, MatchedLocalTypeName, MatchedLocalSourceFileIdx, Member);
     // A whole-name local or unit-level variable whose type is known by
     // its imported name: the name also says how wide the value is,
     // whichever source picked the formatter above. The 8 bytes read from
@@ -1554,7 +1620,18 @@ begin
       var GlobalTypeIdx: UInt32;
       WholeNameOrigin := LocalsReader.ResolveGlobalTypeIndex(AName, GlobalTypeIdx, WholeNameTypeName);
     end;
-    if (FieldKnownSize = 0) and (WholeNameOrigin = tioImported) then
+    // A terminal field with a type index of its own: the name of its
+    // declared type says the same. Member.Size is only the gap to the next
+    // field's offset and overstates a Byte / Word / Boolean field in front
+    // of alignment padding.
+    var WidthByTypeName: Boolean := (FieldKnownSize = 0) and (WholeNameOrigin = tioImported);
+    if (Member.UnitTypeIdx <> 0) and Assigned(LocalsReader) and (Length(RawBytes) > 0) then
+    begin
+      WholeNameOrigin := LocalsReader.ResolveUnitTypeIndex(Member.SourceFileIdx,
+        Member.UnitTypeIdx, WholeNameTypeName);
+      WidthByTypeName := WholeNameOrigin <> tioUnknown;
+    end;
+    if WidthByTypeName then
     begin
       var ImpWidth : Integer;
       var ImpSigned: Boolean;
@@ -1573,42 +1650,6 @@ begin
         else
           FieldKnownSize := ImpWidth;
       end;
-    end;
-  end;
-
-  // §6.47: a whole-name LOCAL classified as 'enum' purely via the RSM
-  // low-byte local type id is SUSPECT. The §6.36 compact stack-local form
-  // stores only the LOW byte of the 2-byte type id, so a record- or
-  // reference-typed local's truncated id can numerically collide with a
-  // small enum-secondary id -- e.g. in Test.Tfw.exe a TGUID local's id
-  // $0E collides with enum secondary $000E, so IsEnumTypeId returns True
-  // even though the id resolves to NO record/class
-  // (FindClassIdxByRsmTypeId < 0). Trust the enum classification only when
-  // the live value actually resolves to one of that enum's constants (the
-  // same width-probe FormatEnum uses); otherwise it is a collision
-  // artefact, so drop it and let the record-terminal / hint fallbacks
-  // below run instead of emitting a confidently-wrong "enum: <unknown>".
-  if SameText(AType, 'enum') and IsLocal and (MatchedLocalTypeIdx <> 0) and
-     (MatchedLocalTypeIdx < $100) and Assigned(LocalsReader) and
-     (LocalsReader.FindClassIdxByRsmTypeId(MatchedLocalTypeIdx) < 0) then
-  begin
-    var EnumConfirmed: Boolean := False;
-    for var W in [1, 2, 4] do
-    begin
-      if Length(RawBytes) < W then Continue;
-      var Ord_: Integer := 0;
-      Move(RawBytes[0], Ord_, W);
-      var ConfName: String := '';
-      if LocalsReader.TryGetEnumConstantName(LastEnumTypeId, Ord_, ConfName) then
-      begin
-        EnumConfirmed := True;
-        Break;
-      end;
-    end;
-    if not EnumConfirmed then
-    begin
-      AType := '';
-      LastEnumTypeId := 0;
     end;
   end;
 
@@ -1638,81 +1679,6 @@ begin
       AType  := 'object';
       Result := True;
       Exit;
-    end;
-  end;
-
-  // Name-based enum resolver: when the dotted walk resolved a
-  // terminal Member with no type info AND the class-pointer probe
-  // declined (bytes don't look like a class instance), try matching
-  // the field name's F-prefix convention to an enum type name. Only
-  // fire when the raw bytes look like a small enum ordinal -- if
-  // higher-order bytes are non-zero, the value is probably a
-  // pointer or wide integer, not an enum.
-  if AType = '' then
-  begin
-    var EnumName: String := '';
-    if TryNameBasedEnumLookup(AName, RawBytes, EnumName) then
-    begin
-      AValue := EnumName;
-      AType  := 'enum';
-      Result := True;
-      Exit;
-    end;
-  end;
-
-  // Scope-local enum resolver: same-compilation cross-unit enums
-  // (e.g. <c>TStatus</c> declared in three sibling units pulled
-  // into one program) carry a scope-local type alias in their $20
-  // record's payload with hi-byte $1E -- a marker the name index
-  // can't disambiguate. The $03 ENUM_DEF records the scanner
-  // parsed give us the complete (unit, type, [elements]) tuples
-  // needed to pick the right unit's enum based on the variable
-  // name's trailing unit-suffix convention.
-  //
-  // Only fire for non-local globals where the registry type id
-  // carries the scope-local marker ($1E hi byte). Other paths
-  // already cover regular enums and primitives.
-  if (AType = '') and (not IsLocal) and Assigned(LocalsReader) then
-  begin
-    var GlobIdHere: UInt32 := LocalsReader.FindGlobalTypeIdx(AName);
-    if ((GlobIdHere shr 8) and $FF) = $1E then
-    begin
-      var ScopeName: String := '';
-      var ScopeOrd : Integer := 0;
-      if Length(RawBytes) >= 1 then
-        ScopeOrd := RawBytes[0];
-      // Path A -- strong-form bridge via the variable's stored
-      // scope-local type id. RunPostProcess built a per-id map
-      // from at least one conventionally-named anchor variable
-      // per id, so any variable sharing that id resolves to the
-      // correct EnumDef regardless of whether ITS OWN name
-      // carries a unit hint. This is the principled bridge --
-      // it doesn't rely on name-suffix heuristics on the current
-      // variable name at all.
-      if LocalsReader.TryResolveByScopeLocalTypeId(
-        GlobIdHere, ScopeOrd, ScopeName) then
-      begin
-        LastEnumTypeId := 0;
-        AValue := Format('%s (%d)', [ScopeName, ScopeOrd]);
-        AType  := 'enum';
-        Result := True;
-        Exit;
-      end;
-      // Path B -- name-hint fallback when no anchor was found for
-      // this type id (e.g. every variable of this type has a name
-      // without a unit suffix). Derives a type-name hint from
-      // the variable name and lets TryResolveScopeLocalEnum apply
-      // its EndsWith unit-suffix matcher.
-      var TypeHint: String := DeriveTypeHintFromVariableName(AName);
-      if LocalsReader.TryResolveScopeLocalEnum(
-        AName, ScopeOrd, TypeHint, ScopeName) then
-      begin
-        LastEnumTypeId := 0;
-        AValue := Format('%s (%d)', [ScopeName, ScopeOrd]);
-        AType  := 'enum';
-        Result := True;
-        Exit;
-      end;
     end;
   end;
 
@@ -1926,111 +1892,6 @@ begin
       [AName]);
 end;
 
-function TVariableEvaluator.DeriveTypeHintFromVariableName(const AName: String): String;
-// Heuristic: "GStatusAlpha" -> "TStatus", "FThreadPriority" ->
-// "TThreadPriority", "GMyVar" -> "TMyVar". Returns the empty
-// string when the input is too short to plausibly carry both a
-// type-name root and a unit-suffix segment.
-var
-  Stripped : String;
-  Terminal : String;
-  DotPos   : Integer;
-  I        : Integer;
-  LastUpper: Integer;
-begin
-  Result := '';
-  Terminal := AName;
-  DotPos := Terminal.LastIndexOf('.');
-  if DotPos >= 0 then
-    Terminal := Terminal.Substring(DotPos + 1);
-  Stripped := Terminal;
-  // Strip a leading G or F if followed by an uppercase letter.
-  if (Length(Stripped) > 1) and
-     ((Stripped[1] = 'G') or (Stripped[1] = 'F')) and
-     CharInSet(Stripped[2], ['A'..'Z']) then
-    Stripped := Copy(Stripped, 2, MaxInt);
-  // Strip the trailing camelCase word: find the LAST uppercase
-  // letter and chop from there. This isolates the type-name root
-  // from the unit-suffix that Delphi-convention variable names use
-  // to disambiguate same-named types across sibling units. Only
-  // strip when the leading character is ALSO uppercase (otherwise
-  // we'd erase the entire identifier).
-  LastUpper := -1;
-  for I := Length(Stripped) downto 2 do
-    if CharInSet(Stripped[I], ['A'..'Z']) then
-    begin
-      LastUpper := I;
-      Break;
-    end;
-  if (LastUpper > 1) and (Length(Stripped) - LastUpper >= 1) then
-    Stripped := Copy(Stripped, 1, LastUpper - 1);
-  if (Length(Stripped) >= 2) and CharInSet(Stripped[1], ['A'..'Z']) then
-    Result := 'T' + Stripped;
-end;
-
-function TVariableEvaluator.TryNameBasedEnumLookup(const AName: String;
-  const ARawBytes: TBytes; out AFormatted: String): Boolean;
-// Last-resort enum auto-detect when the field has no usable type
-// metadata. Mirrors Delphi's F<X> -> T<X> naming convention --
-// strips a leading 'F' from the field name and looks up the
-// resulting <c>T&lt;X&gt;</c> in the type-name registry. Only fires
-// when the raw value bytes look like a small enum ordinal (the
-// upper bytes are zero), so cross-unit class fields whose names
-// would coincidentally match an enum-named type don't get
-// misrouted -- the class-pointer probe handles those. When the
-// primary id resolves to several alias secondaries, the call site
-// passes the expected constant-name prefix (derived from the type
-// name via Delphi's PascalCase-acronym convention, e.g.
-// <c>TWindowState</c> -> <c>"ws"</c>) so the lookup picks the
-// right enum's constants out of the ambiguous set.
-var
-  Terminal, Stripped: String;
-  DotPos            : Integer;
-  Candidate         : UInt32;
-  Ordinal           : Integer;
-  EnumName          : String;
-  Prefix            : String;
-  I                 : Integer;
-begin
-  Result     := False;
-  AFormatted := '';
-  if not Assigned(LocalsReader) then Exit;
-  if Length(ARawBytes) < 1 then Exit;
-  // High bytes can legitimately carry data even for enum fields:
-  // when reading 8 bytes from a 1-byte enum field, adjacent fields'
-  // bytes leak in. The class-pointer probe (which ran first) has
-  // already filtered out real class pointers, and the constant
-  // lookup will reject out-of-range ordinals -- so it's safe to
-  // proceed using byte 0 as the candidate ordinal without a
-  // pre-filter on the upper bytes.
-  Terminal := AName;
-  DotPos := Terminal.LastIndexOf('.');
-  if DotPos >= 0 then
-    Terminal := Terminal.Substring(DotPos + 1);
-  Stripped := Terminal;
-  if (Length(Stripped) > 1) and (Stripped[1] = 'F') and
-     CharInSet(Stripped[2], ['A'..'Z']) then
-    Stripped := Copy(Stripped, 2, MaxInt);
-  Candidate := LocalsReader.FindTypeIdByName('T' + Stripped);
-  if Candidate = 0 then Exit;
-  if not LocalsReader.IsEnumTypeId(Candidate) then Exit;
-  Ordinal := ARawBytes[0];
-  // Build the conventional constant-name prefix: take every uppercase
-  // letter of the X in T<X> and lowercase it. TWindowState -> "ws",
-  // TThreadPriority -> "tp", TFontStyle -> "fs". This matches the
-  // Delphi convention where each enum element starts with this
-  // acronym (wsNormal, tpHigher, fsBold).
-  Prefix := '';
-  for I := 1 to Length(Stripped) do
-    if CharInSet(Stripped[I], ['A'..'Z']) then
-      Prefix := Prefix + LowerCase(Stripped[I]);
-  if LocalsReader.TryGetEnumConstantName(Candidate, Ordinal, EnumName, Prefix) then
-  begin
-    AFormatted := Format('%s (%d)', [EnumName, Ordinal]);
-    Result := True;
-  end;
-end;
-
 function TVariableEvaluator.TryProbeClassPointer(const ARawBytes: TBytes;
   out AFormatted: String): Boolean;
 // Treats the first TargetPointerSize bytes as a class-instance
@@ -2166,9 +2027,11 @@ end;
 /// <summary>
 ///   Resolution order for omitted <c>type</c> arguments:
 ///   <list type="number">
-///     <item>Dotted-terminal field with a captured primitive type id
-///       (Integer / Word / Double / string / Bool / Currency /
-///       AnsiString / WideString / ShortString / ...).</item>
+///     <item>Dotted-terminal field: by the type index of its field record
+///       in the numbering of the record's unit -- an enum of that unit's
+///       tables, else the name of the type (FormatterForImportedType);
+///       the captured primitive type id only while that index could not
+///       be resolved.</item>
 ///     <item>Dotted-terminal field whose TypeIdx resolves to a class
 ///       -> <c>"object"</c>.</item>
 ///     <item>Whole-name local: by the name of its imported type when
@@ -2181,7 +2044,8 @@ end;
 /// </summary>
 function TVariableEvaluator.AutoDetectFormatterName(const AName: String; AIsLocal: Boolean;
   AMatchedLocalTypeIdx: UInt32; AMatchedLocalOrigin: TRsmTypeIndexOrigin;
-  const AMatchedLocalTypeName: String; const AMember: TRsmClassMember): String;
+  const AMatchedLocalTypeName: String; AMatchedLocalSourceFileIdx: Integer;
+  const AMember: TRsmClassMember): String;
 
   function ClassLookup(ATypeIdx: UInt32; AUseRegistry: Boolean): String;
   // Returns 'object' when ATypeIdx resolves to a class in FClasses,
@@ -2201,37 +2065,68 @@ function TVariableEvaluator.AutoDetectFormatterName(const AName: String; AIsLoca
       Result := 'object';
   end;
 
-  function EnumLookup(ATypeId: UInt32): String;
-  // Returns 'enum' when the type id was seen in any $25 enum-constant
-  // record. Side effect: stashes the type id on the debugger so the
-  // 'enum' formatter (which gets the same uniform formatter args as
-  // every other formatter and therefore can't take a type-id arg
-  // directly) can resolve the ordinal to its identifier name.
+  function UnitEnumLookup(ASourceFileIdx: Integer; ATypeIdx: UInt32; out ADecided: Boolean): String;
+  // Returns 'enum' when the type index ATypeIdx of the unit
+  // ASourceFileIdx is an enumerated type by that unit's own tables
+  // (TRsmReader.ClassifyEnumTypeIndex), and stashes unit and index for
+  // the 'enum' formatter. ADecided tells whether those tables could
+  // answer at all. There is no other source: a type index means another
+  // type in every unit, so no table of the whole file can be asked with
+  // it (the former file-wide enum tables answered for a foreign type in
+  // nearly every case they were consulted with a unit's index).
   begin
     Result := '';
-    if (ATypeId = 0) or (not Assigned(LocalsReader)) then Exit;
-    if LocalsReader.IsEnumTypeId(ATypeId) then
-    begin
-      LastEnumTypeId := ATypeId;
-      Result := 'enum';
+    ADecided := False;
+    if (ASourceFileIdx < 0) or (ATypeIdx = 0) or (not Assigned(LocalsReader)) then Exit;
+    case LocalsReader.ClassifyEnumTypeIndex(ASourceFileIdx, ATypeIdx) of
+      eaEnum:
+      begin
+        LastEnumTypeId := ATypeIdx;
+        LastEnumSourceFileIdx := ASourceFileIdx;
+        Result := 'enum';
+        ADecided := True;
+      end;
+      eaNotEnum:
+        ADecided := True;
     end;
   end;
 
 var
+  Decided     : Boolean;
   DummySigned : Boolean;
   DummyWidth  : Integer;
   GlobOrigin  : TRsmTypeIndexOrigin;
   GlobTypeIdx : UInt32;
   GlobTypeName: String;
+  MemberOrigin: TRsmTypeIndexOrigin;
+  MemberTypeName: String;
 begin
   Result := '';
-  // Path 1: terminal primitive field captured during the field-scan.
-  if AMember.PrimitiveTypeId <> 0 then
+  // Path 1: terminal field. The type index its field record carries, in
+  // the numbering of the unit the record stands in, decides first: when
+  // that unit's tables know the type as an enum, it is one.
+  MemberOrigin := tioUnknown;
+  if AMember.UnitTypeIdx <> 0 then
+  begin
+    Result := UnitEnumLookup(AMember.SourceFileIdx, AMember.UnitTypeIdx, Decided);
+    if Result <> '' then Exit;
+    // Then the NAME of the field's type, as for a local (Path 3).
+    if Assigned(LocalsReader) then
+      MemberOrigin := LocalsReader.ResolveUnitTypeIndex(AMember.SourceFileIdx,
+        AMember.UnitTypeIdx, MemberTypeName);
+    if MemberOrigin <> tioUnknown then
+    begin
+      Result := FormatterForImportedType(MemberTypeName, DummyWidth, DummySigned);
+      if Result <> '' then Exit;
+    end;
+  end;
+  // The primitive type id captured during the field-scan is keyed like the
+  // fixed table of Path 3 and is only consulted while the field's type
+  // index could not be resolved.
+  if (AMember.PrimitiveTypeId <> 0) and (MemberOrigin = tioUnknown) then
   begin
     if PrimitiveTypeFormatters.TryGetValue(AMember.PrimitiveTypeId, Result) then
       Exit;
-    Result := EnumLookup(AMember.PrimitiveTypeId);
-    if Result <> '' then Exit;
   end;
   // Path 2: terminal class-typed field.
   Result := ClassLookup(AMember.TypeIdx, False);
@@ -2257,7 +2152,8 @@ begin
       if PrimitiveTypeFormatters.TryGetValue(UInt16(AMatchedLocalTypeIdx), Result) then
         Exit;
     end;
-    Result := EnumLookup(AMatchedLocalTypeIdx);
+    // Enum: by the tables of the routine's unit.
+    Result := UnitEnumLookup(AMatchedLocalSourceFileIdx, AMatchedLocalTypeIdx, Decided);
     if Result <> '' then Exit;
     Result := ClassLookup(AMatchedLocalTypeIdx, True);
     if Result <> '' then Exit;
@@ -2282,17 +2178,14 @@ begin
         if PrimitiveTypeFormatters.TryGetValue(UInt16(GlobTypeIdx), Result) then
           Exit;
       end;
-      Result := EnumLookup(GlobTypeIdx);
-      if Result <> '' then Exit;
+      if GlobOrigin <> tioUnknown then
+      begin
+        Result := UnitEnumLookup(LocalsReader.FindGlobalSourceFileIdx(AName), GlobTypeIdx, Decided);
+        if Result <> '' then Exit;
+      end;
       Result := ClassLookup(GlobTypeIdx, True);
     end;
   end;
-
-  // (Path 5 name-based enum resolver lives in
-  // <see cref="TryNameBasedEnumLookup"/> -- invoked from
-  // EvaluateVariable AFTER the class-pointer probe so we don't
-  // misroute a cross-unit class field whose name happens to match
-  // some enum's T-prefix convention.)
 end;
 
 end.

@@ -211,6 +211,16 @@ type
     /// name-based fallback (whose unique-match guard would bail on
     /// member-name collisions like TFW's <c>Land</c>).
     PointerTargetTypeIdx: UInt32;
+    /// The type index the field's <c>$2C</c> record carries, as the raw
+    /// little-endian bytes of its varint (the convention of
+    /// <c>TRsmLocal.TypeIdx</c>). It counts through the types of the unit
+    /// the record stands in, <c>SourceFileIdx</c>; resolve it with
+    /// <c>TRsmReader.ResolveUnitTypeIndex</c>. 0 while no field record was
+    /// linked to the member -- then <c>SourceFileIdx</c> means nothing.
+    UnitTypeIdx  : UInt32;
+    /// Index into <c>TRsmScanner.SourceFiles</c> of the unit the field's
+    /// record stands in. Only valid with <c>UnitTypeIdx &lt;&gt; 0</c>.
+    SourceFileIdx: Integer;
   end;
 
   /// <summary>
@@ -329,6 +339,13 @@ type
     ///   type registry has been scanned.
     /// </summary>
     ParentRawId: UInt32;
+    /// <summary>
+    ///   Size of a record in bytes, as its type information states it; 0
+    ///   for a class. A record whose <see cref="Members"/> list is empty
+    ///   but whose size is not has fields its type information does not
+    ///   list (declared with the type information of fields switched off).
+    /// </summary>
+    Size: UInt32;
   end;
 
   /// <summary>
@@ -420,6 +437,10 @@ type
     /// the imported types; the unit's own types follow. See
     /// DPT.Rsm.Format.md §4.17 "Type index".
     TypeImportOffsets  : TArray<NativeUInt>;
+    /// For each entry of <c>TypeImportOffsets</c> the stream offset of the
+    /// segment header (<c>$64</c> / <c>$65</c>) it stands under. The header
+    /// names the unit the type is imported from.
+    TypeImportSegments : TArray<NativeUInt>;
     /// True when the import block was read to its end, so that an index
     /// above <c>Length(TypeImportOffsets)</c> is known to be one of the
     /// unit's own types. False when the walk met an item it does not
@@ -435,6 +456,16 @@ type
   ///   could not be read that far, or an index the scanner mis-read).
   /// </summary>
   TRsmTypeIndexOrigin = (tioUnknown, tioImported, tioUnitOwn);
+
+  /// <summary>
+  ///   What the per-unit tables say about a type index
+  ///   (<c>TRsmReader.ClassifyEnumTypeIndex</c>): the type's declaration
+  ///   was found and it has named ordinal constants (<c>eaEnum</c>), it was
+  ///   found and has none (<c>eaNotEnum</c>), or its declaration could not
+  ///   be located (<c>eaUnknown</c>) -- only then is a caller left with the
+  ///   file-wide id lookups.
+  /// </summary>
+  TRsmEnumAnswer = (eaUnknown, eaNotEnum, eaEnum);
 
   /// <summary>
   ///   Tag-byte constants used by the RSM symbol-stream scanner. Kept
@@ -466,8 +497,13 @@ type
     /// 2-byte type id immediately after the name.
     TYPE_REGISTRY_TAG = $2A;
     /// Record-name sentinel (precedes every record name in the type
-    /// stream). Classes don't have a sentinel.
+    /// stream): the type kind of the record's type information, tkRecord.
+    /// A class has the kind tkClass ($07) and is found by its trailer.
     RECORD_SENTINEL  = $0E;
+    /// The type kind of a record that declares the operators Initialize /
+    /// Finalize (tkMRecord). The type information behind the name has the
+    /// layout of a record's.
+    MANAGED_RECORD_SENTINEL = $16;
     /// Scope-end marker. Closes a proc scope when SCOPE_END fires
     /// after at least one local-shaped record has been read since
     /// the most recent PROC_TAG.
@@ -483,6 +519,10 @@ type
     ///   <unit-len> <unit-name>
     /// where <max-ord> = element-count - 1.
     ENUM_DEF_TAG     = $03;
+    /// Enumeration definition among a unit's type definitions: storage
+    /// size, type number in the unit, lowest and highest value. Has no
+    /// name; see <c>TRsmScanner.HandleEnumTypeDefRecord</c> for the layout.
+    ENUM_TYPE_DEF_TAG = $43;
     /// Property-declaration record tag (Format-A property). One per
     /// `property &lt;Name&gt;: &lt;Type&gt; read &lt;Field-or-Getter&gt;`
     /// clause. Layout:
@@ -582,34 +622,11 @@ type
     function TryFindByOrdinal(AOrdinal: Integer; out AName: String): Boolean;
   end;
 
-/// <summary>
-///   Builds the conventional Delphi enum-constant name prefix from a
-///   type name: every uppercase letter of the type's name (with any
-///   leading 'T' already stripped) is taken and lowercased. So
-///   <c>WindowState</c> -> <c>"ws"</c>, <c>ThreadPriority</c> ->
-///   <c>"tp"</c>, <c>FontStyle</c> -> <c>"fs"</c>. Matches the
-///   Delphi convention where each enum element starts with this
-///   acronym (wsNormal, tpHigher, fsBold). Used by the name-based
-///   enum resolver to pick the right constant when a primary type id
-///   has been aliased to multiple secondaries.
-/// </summary>
-function BuildPascalAcronym(const AStrippedTypeName: String): String;
-
 implementation
 
 uses
 
   System.SysUtils;
-
-function BuildPascalAcronym(const AStrippedTypeName: String): String;
-var
-  I: Integer;
-begin
-  Result := '';
-  for I := 1 to Length(AStrippedTypeName) do
-    if CharInSet(AStrippedTypeName[I], ['A'..'Z']) then
-      Result := Result + LowerCase(AStrippedTypeName[I]);
-end;
 
 { TRsmEnumDef }
 

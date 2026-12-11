@@ -41,8 +41,11 @@ uses
   DPT.Rsm.Model,
   DPT.Rsm.Reader,
   DPT.Rsm.Scanner,
+  DPT.Td32.Reader,
 
-  Test.DPT.Rsm.SubRecords;
+  Test.DPT.Rsm.SubRecords,
+  Test.DPT.Rsm.UnitEnums,
+  Test.DPT.Td32.Reader;
 
 type
 
@@ -192,14 +195,11 @@ type
     /// <summary>
     ///   §6.19 closure pin: TFormAd.FAd's
     ///   <c>Member.PointerTargetTypeIdx</c> must resolve to the
-    ///   <c>TAd</c> record after the Format-A linker's pointer-alias
-    ///   bridge runs (the <c>BindPointerAliasMembersByNameConvention</c>
-    ///   pass). TFW exposes the §6.19 closure path the small
-    ///   DebugTarget fixture can't: strict-private F-prefix fields
-    ///   on a class have NO <c>$2C</c> record in TFW.rsm, so the
-    ///   binding has to fire via the F-name + matching P-alias
-    ///   convention rather than via the $2C linker. Without the
-    ///   convention bridge, <c>evaluate Self.FAd.Land</c> falls into
+    ///   <c>TAd</c> record. The field has a <c>$2C</c> record like every
+    ///   declared field; its type number, read in the numbering of the
+    ///   declaring unit, is the pointer alias <c>PAd</c>, which the
+    ///   registry binds to <c>TAd</c>. The field's NAME plays no part.
+    ///   Without the binding, <c>evaluate Self.FAd.Land</c> falls into
     ///   the §6.18 name-based record fallback and bails on the
     ///   <c>Land</c>-on-TAd-and-Anschrift-siblings ambiguity.
     /// </summary>
@@ -207,28 +207,20 @@ type
     procedure TestTfwPointerAliasFAdBindsToTAd;
 
     /// <summary>
-    ///   §6.24 closure pin. The heuristic name-convention enum
-    ///   late-binding pass (<c>BindZeroIdFieldsByEnumNameConvention</c>)
-    ///   recovers the enum NAME for record fields the structural decode
-    ///   leaves with no type id. The canonical case is
-    ///   <c>TAd.Land: TLandTyp</c>: no <c>$2C</c> / <c>$67</c> record
-    ///   ties it to its type (§6.20 R6-R9), so before this pass
-    ///   <c>Land.PrimitiveTypeId = 0</c> and <c>evaluate Self.FAd.Land</c>
-    ///   could only surface the raw ordinal (the §6.20 Pfad-2 ceiling).
-    ///   After the pass, <c>Land.PrimitiveTypeId</c> equals
-    ///   <c>TLandTyp</c>'s 2-byte <c>$2A</c> id, <c>IsEnumTypeId</c> is
-    ///   true, and ordinals 0 / 1 resolve to <c>ltInland</c> /
-    ///   <c>ltAusland</c> through the same scope-local bridge the
-    ///   §4.15 / §1E bridges use.
+    ///   §6.24 pin, per unit. <c>TAd.Land: TLandTyp</c> has a
+    ///   <c>$2C</c> field record like every declared field; its type
+    ///   number, read in the numbering of the unit that declares
+    ///   <c>TAd</c>, is <c>TLandTyp</c>, an enumeration whose ordinals
+    ///   0 / 1 are <c>ltInland</c> / <c>ltAusland</c>. No name
+    ///   convention is involved (the former <c>Land -> TLandTyp</c>
+    ///   late-binding pass is gone).
     ///
-    ///   <para>Leakage guard: <c>Land</c>'s immediate neighbour
-    ///   <c>Waehrung</c> (no <c>TWaehrung</c> / <c>TWaehrungTyp</c>
-    ///   enum exists) MUST stay unbound (PrimitiveTypeId 0), and the
-    ///   F-prefix field <c>FAd</c> keeps its §6.19 pointer-target
-    ///   binding rather than being hijacked into an enum.</para>
+    ///   <para>Leakage guard: <c>Land</c>'s neighbour <c>Waehrung</c>
+    ///   must be "no enumeration" by the same tables, and the field
+    ///   <c>TFormAd.FAd</c> keeps its pointer-target binding.</para>
     /// </summary>
     [Test]
-    procedure TestTfwRecordFieldEnumNameConventionBindsLand;
+    procedure TestTfwRecordFieldLandResolvesByUnit;
 
     /// <summary>
     ///   Pin test for §6.4 (originally "elaborate record header,
@@ -251,33 +243,22 @@ type
     procedure TestTfwSimpleRecordHeaderCoversTfwRecords;
 
     /// <summary>
-    ///   §6.9 PIN: enum-typed $2C field bodies that match the
-    ///   same-compilation cross-unit shape ($0C marker before the
-    ///   "$9C $01" reference) must resolve their PrimitiveTypeId
-    ///   to the OWNING-unit's primary via the EnumDecoder's
-    ///   nearest-$2A-offset bridge -- NOT to the bogus 2-byte word
-    ///   read of body bytes +3..+4 (which fabricates a non-
-    ///   existent FieldId from the secondary-LOW byte and the per-
-    ///   record slot index). TUserKonsOutlook.SyncDirection is the
-    ///   canonical probe: its $2A primary is $7B7F (= 31615) for
-    ///   TUserKonsOutlookDirection, and ukodBidirektional is the
-    ///   ordinal-0 member.
+    ///   §6.9 PIN, per unit. The enum-typed fields of
+    ///   <c>TUserKonsOutlook</c> resolve through the type number of
+    ///   their <c>$2C</c> record in the numbering of the declaring
+    ///   unit: <c>SyncDirection</c> is a
+    ///   <c>TUserKonsOutlookDirection</c> whose ordinal 0 is
+    ///   <c>ukodBidirektional</c>, <c>SyncStatus</c> is an enumeration
+    ///   of another type.
     /// </summary>
     /// <remarks>
-    ///   Round 5 of §6.9 tried a naive global LOW-byte map and
-    ///   collapsed three same-LOW-byte enums onto one entry,
-    ///   producing the wrong primary for SyncDirection. Round 6
-    ///   adds the (LowByte, Primary, $2A file offset) triplet to
-    ///   the bridge and picks the entry by argmin(|TagOff -
-    ///   $2A_offset|); same-unit $2A entries are ~1.7 KB away
-    ///   from the field, other same-LOW-byte enums sit megabytes
-    ///   away, so the nearest-offset rule is a per-unit selector
-    ///   by construction. A regression that drops the per-unit
-    ///   scoping trips here as a wrong PrimitiveTypeId on
-    ///   SyncDirection.
+    ///   The earlier rounds of §6.9 guessed the enum from a low byte
+    ///   of the record and the nearest <c>$2A</c> entry by file offset.
+    ///   That bridge is gone; the record's type number answers the
+    ///   question directly.
     /// </remarks>
     [Test]
-    procedure TestTfwEnumTypedFieldResolvesToPrimary;
+    procedure TestTfwEnumTypedFieldResolvesByUnit;
 
     {$IFDEF CPUX64}
     /// <summary>
@@ -368,6 +349,29 @@ type
     /// </summary>
     [Test]
     procedure TestTfwParamTypeNumberIsUnitImportIndex;
+
+    [Test]
+    procedure TestTfwEnumVariablesResolveByUnit;
+
+    /// <summary>
+    ///   §4.9 pin on the large corpus: the type of a field comes from the
+    ///   type number of its <c>$2C</c> record, followed from the unit of
+    ///   the record to the declaring unit of the type. Checked against
+    ///   the TD32 information of the same program (<c>TFW.tds</c>, read
+    ///   by <c>TTd32Reader</c>): for every field whose TD32 type is a
+    ///   record or class of a name that is unique in the TD32 data, the
+    ///   <c>.rsm</c> reader must not name another struct, and it must
+    ///   name the same one for nearly all fields it lists.
+    ///   <para>Named probes are the edges the <c>.rsm</c> was long held
+    ///   not to carry: <c>TComputer.OS</c> is a <c>TComputerOS</c>,
+    ///   <c>TUser.RecHeader</c> a <c>TRecHeader</c>, both declared in
+    ///   another unit than the record that holds them.</para>
+    /// </summary>
+    [Test]
+    procedure TestTfwFieldTypesAgreeWithTd32;
+
+    [Test]
+    procedure TestTfwMemberTypingCoverage;
 
     /// <summary>
     ///   §6.25 CLOSURE PIN (naming-convention phantom drop). The
@@ -508,6 +512,13 @@ type
   end;
 
 implementation
+
+const
+  // Floors of TestTfwMemberTypingCoverage. Measured: 150,983 of 197,833
+  // members (Win32 file) and 150,814 of 197,204 (Win64 file) carry a type
+  // index; 51,548 / 51,523 are typed with a class or record.
+  TfwMemberIndexFloorPercent = 72;
+  TfwMemberStructTypedFloor  = 45000;
 
 // Heavy-fixture corpus location. The TFW / Test.Lib binaries (+ their
 // .map / .rsm sidecars) live in-repo under Projects\DPT\Test\RsmTaifunData
@@ -1000,26 +1011,24 @@ begin
     '§6.42: the colliding record must NOT declare OS, so the guard''s ' +
     '"declares the field?" test drops it and lets the recovery in (2) run');
 
-  // 4. §6.43 (the SECOND defect, in the nested-record re-prime). After
-  //    §6.42 unblocks the first hop, Computer.OS.Name STILL failed while
-  //    Computer.OS.MajorVersion worked: the .OS member carries TypeIdx=0
-  //    (§4.14) and an unresolvable type id ($C94E keys neither the
-  //    registry nor a struct offset), so the walk falls to the §6.36
-  //    size+next-field bridge -- which is AMBIGUOUS for the common leaf
-  //    "Name" (returns -1) but UNIQUE for the rare "MajorVersion". §6.43
-  //    disambiguates by the T<outerStem><member> nested-record name
-  //    convention. Pin both halves.
+  // 4. §6.43 (the nested-record re-prime). The .OS member is typed by
+  //    the type number of its $2C field record, resolved in the unit
+  //    that declares TComputer: it names TComputerOS, so the walk
+  //    re-primes by struct and Computer.OS.Name no longer depends on a
+  //    bridge. The size+next-field bridge stays pinned as what it is: a
+  //    fallback that is AMBIGUOUS for the common leaf "Name" and UNIQUE
+  //    for the rare "MajorVersion" -- which is why Computer.OS.Name
+  //    failed while Computer.OS.MajorVersion worked before the member
+  //    had a type.
   Assert.IsTrue(FReader.FindClassMember('TComputer', 'OS', M),
-    'TComputer.OS member must resolve (its Size drives the §6.36 bridge)');
-  Assert.AreEqual<UInt32>(0, M.TypeIdx,
-    '§6.43: the nested-record member carries TypeIdx=0 (§4.14), so it cannot ' +
-    'be re-primed by id -- the reason the size/name + convention bridges run');
+    'TComputer.OS member must resolve');
+  Assert.AreEqual(TCompOSIdx, FReader.FindStructByTypeIdx(M.TypeIdx),
+    '§6.43: the nested-record member must be typed TComputerOS by its field record');
   Assert.AreEqual(-1, FReader.FindRecordBySizeAndMemberName(M.Size, 'Name'),
     '§6.43: the size+next-field bridge is AMBIGUOUS for "Name" (multiple ' +
-    'same-size records declare it) -- this is what made Computer.OS.Name fail');
+    'same-size records declare it)');
   Assert.IsTrue(FReader.FindRecordBySizeAndMemberName(M.Size, 'MajorVersion') >= 0,
-    '§6.43 control: the same bridge is UNIQUE for the rare leaf "MajorVersion" ' +
-    '-- why Computer.OS.MajorVersion worked while Computer.OS.Name did not');
+    '§6.43 control: the same bridge is UNIQUE for the rare leaf "MajorVersion"');
   // The §6.43 convention target resolves TComputerOS deterministically,
   // independent of the leaf name.
   Assert.AreEqual(FReader.FindClassByName('TComputerOS'),
@@ -1125,15 +1134,15 @@ procedure TRsmTfwTests.TestTfwLocalTypeIndexResolvesViaUnitImports;
       Format('%s: the Tfw.Main.Form number of TComponent also names ' +
              'TComponent in Tfw.Ad.Form', [ATag]));
 
-    // 4. A type the unit declares itself lies behind the imports and has
-    //    no import name.
+    // 4. A type the unit declares itself lies behind the imports; its name
+    //    is the one of the unit's own type-registry entry.
     Assert.IsTrue(FindLocal(AReader, MainProc, 'Self', Loc),
       Format('%s: TFormMain.Create has no Self', [ATag]));
     Assert.AreEqual(Ord(tioUnitOwn),
       Ord(AReader.ResolveProcTypeIndex(MainProc, Loc.TypeIdx, TypeName)),
       Format('%s: Self of TFormMain.Create is not a type of its own unit', [ATag]));
-    Assert.AreEqual('', TypeName,
-      Format('%s: a unit-own type came back with an import name', [ATag]));
+    Assert.AreEqual('TFormMain', TypeName,
+      Format('%s: name of the unit-own type of Self in TFormMain.Create', [ATag]));
 
     // 4b. A class whose number needs two bytes outside the $2E / $2F
     //     marker range: Self of TFormAd.Create. The Win64 file stored only
@@ -1420,19 +1429,19 @@ procedure TRsmTfwTests.TestTfwPointerAliasFAdBindsToTAd;
 //      first-byte filter from 'T' only to 'T' or 'P').
 //   2. FAliasToTargetTypeIdx[PAd_id] = TAd.TypeIdx via the strict
 //      P<X> = ^T<X> name-stripping convention.
-//   3. BindPointerAliasMembersByNameConvention populates
-//      Member.PointerTargetTypeIdx for TFormAd.FAd via the F-name
-//      bridge (FAd has no $2C record in TFW so the $2C-driven path
-//      that closes DebugTarget can't see it).
+//   3. The field linker populates Member.PointerTargetTypeIdx for
+//      TFormAd.FAd from the type number of its $2C record: resolved in
+//      the declaring unit it is PAd, the alias bound in step 2.
 //
 // If this pin fails, the message names which piece broke. The
 // DebugTarget sibling
 // Test.DPT.MCP.Server.TestMcpEvaluateAmbiguousMemberNameDisambiguation
 // covers the $2C path with a poison-sentinel leakage guard.
 var
-  M       : TRsmClassMember;
-  TAdIdx  : Integer;
-  StructIx: Integer;
+  AliasName: String;
+  M        : TRsmClassMember;
+  StructIx : Integer;
+  TAdIdx   : Integer;
 begin
   if ShouldSkip then Exit;
 
@@ -1450,8 +1459,12 @@ begin
     'the §6.19 bridge has nothing to bind.');
   Assert.AreNotEqual<UInt32>(0, M.PointerTargetTypeIdx,
     'TFormAd.FAd.PointerTargetTypeIdx must be populated by the ' +
-    'BindPointerAliasMembersByNameConvention pass (FAd has no ' +
-    '$2C record in TFW, so the $2C-driven path can''t close this).');
+    'type number of its $2C field record (a pointer alias the ' +
+    'registry binds to TAd).');
+  Assert.IsTrue(FReader.ResolveUnitTypeIndex(M.SourceFileIdx, M.UnitTypeIdx,
+    AliasName) <> tioUnknown, 'the type number of TFormAd.FAd must resolve in its unit');
+  Assert.AreEqual('PAd', AliasName,
+    'TFormAd.FAd is declared with the pointer alias PAd');
   StructIx := FReader.FindStructByTypeIdx(M.PointerTargetTypeIdx);
   Assert.AreEqual(TAdIdx, StructIx,
     'TFormAd.FAd.PointerTargetTypeIdx must resolve back to the ' +
@@ -1464,59 +1477,50 @@ begin
     'to the wrong shape.');
 end;
 
-procedure TRsmTfwTests.TestTfwRecordFieldEnumNameConventionBindsLand;
+procedure TRsmTfwTests.TestTfwRecordFieldLandResolvesByUnit;
 var
-  Land    : TRsmClassMember;
-  Waehrung: TRsmClassMember;
-  FAd     : TRsmClassMember;
-  LandTypId: UInt32;
   EName   : String;
+  FAd     : TRsmClassMember;
+  Land    : TRsmClassMember;
+  TypeName: String;
+  Waehrung: TRsmClassMember;
 begin
   if ShouldSkip then Exit;
 
-  LandTypId := FReader.FindTypeIdByName('TLandTyp');
-  Assert.AreNotEqual<UInt32>(0, LandTypId,
-    'TLandTyp must have a $2A registry id for the §6.24 bridge to bind ' +
-    'against. 0 means ScanTypeRegistry regressed or the TFW build dropped ' +
-    'TLandTyp.');
-
-  // Positive: TAd.Land is bound to TLandTyp by name convention.
+  // Positive: TAd.Land is a TLandTyp by the type number of its field
+  // record, read in the numbering of the unit that declares TAd.
   Assert.IsTrue(FReader.FindClassMember('TAd', 'Land', Land),
     'TAd.Land must be discovered as a member.');
-  Assert.AreEqual<UInt16>(UInt16(LandTypId), Land.PrimitiveTypeId,
-    'TAd.Land.PrimitiveTypeId must equal TLandTyp''s 2-byte $2A id after ' +
-    'the §6.24 name-convention bridge (Land -> TLandTyp). 0 means the pass ' +
-    'did not fire; a different value means it bound the wrong enum.');
-  Assert.IsTrue(FReader.IsEnumTypeId(Land.PrimitiveTypeId),
-    'The bound id must be recognised as an enum (registered in the ' +
-    'scope-local map by the §6.24 pass).');
-  Assert.IsTrue(FReader.TryGetEnumConstantName(Land.PrimitiveTypeId, 0, EName)
+  Assert.IsTrue(Land.UnitTypeIdx <> 0,
+    'TAd.Land must carry the type number of its $2C field record.');
+  Assert.IsTrue(FReader.ResolveUnitTypeIndex(Land.SourceFileIdx, Land.UnitTypeIdx,
+    TypeName) <> tioUnknown, 'the type number of TAd.Land must resolve in its unit');
+  Assert.AreEqual('TLandTyp', TypeName);
+  Assert.IsTrue(FReader.ClassifyEnumTypeIndex(Land.SourceFileIdx, Land.UnitTypeIdx) = eaEnum,
+    'TLandTyp must be an enumeration by the tables of its declaring unit.');
+  Assert.IsTrue(FReader.TryGetEnumElementName(Land.SourceFileIdx, Land.UnitTypeIdx, 0, EName)
     and (EName = 'ltInland'),
     'Land ordinal 0 must resolve to ltInland (got "' + EName + '").');
-  Assert.IsTrue(FReader.TryGetEnumConstantName(Land.PrimitiveTypeId, 1, EName)
+  Assert.IsTrue(FReader.TryGetEnumElementName(Land.SourceFileIdx, Land.UnitTypeIdx, 1, EName)
     and (EName = 'ltAusland'),
     'Land ordinal 1 must resolve to ltAusland (got "' + EName + '").');
 
-  // Leakage guard 1: Land's immediate neighbour Waehrung has no
-  // T<Name>/T<Name>Typ enum and MUST stay unbound -- a widening that
-  // over-collects would pull it in.
+  // Leakage guard 1: Land's neighbour Waehrung is no enumeration.
   Assert.IsTrue(FReader.FindClassMember('TAd', 'Waehrung', Waehrung),
     'TAd.Waehrung must be discovered as a member.');
-  Assert.AreEqual<UInt16>(0, Waehrung.PrimitiveTypeId,
-    'TAd.Waehrung (no matching enum name) must stay unbound -- the §6.24 ' +
-    'heuristic must not bind a field whose name has no unique $03 enum.');
-  Assert.IsFalse(FReader.IsEnumTypeId(Waehrung.PrimitiveTypeId),
-    'TAd.Waehrung must not be enum-typed.');
+  Assert.IsTrue(Waehrung.UnitTypeIdx <> 0,
+    'TAd.Waehrung must carry the type number of its $2C field record.');
+  Assert.IsTrue(FReader.ClassifyEnumTypeIndex(Waehrung.SourceFileIdx,
+    Waehrung.UnitTypeIdx) = eaNotEnum, 'TAd.Waehrung must not be enum-typed.');
 
-  // Leakage guard 2: the F-prefix field FAd keeps its §6.19
-  // pointer-target binding; the §6.24 pass must skip F<Upper> names.
+  // Leakage guard 2: the pointer field FAd keeps its pointer-target
+  // binding and is no enumeration.
   Assert.IsTrue(FReader.FindClassMember('TFormAd', 'FAd', FAd),
     'TFormAd.FAd must be discovered (§6.16).');
   Assert.AreNotEqual<UInt32>(0, FAd.PointerTargetTypeIdx,
-    'TFormAd.FAd must keep its §6.19 PointerTargetTypeIdx -- the §6.24 pass ' +
-    'must not touch F-prefix fields.');
-  Assert.AreEqual<UInt16>(0, FAd.PrimitiveTypeId,
-    'TFormAd.FAd must not be given a primitive/enum id by the §6.24 pass.');
+    'TFormAd.FAd must keep its PointerTargetTypeIdx.');
+  Assert.IsTrue(FReader.ClassifyEnumTypeIndex(FAd.SourceFileIdx, FAd.UnitTypeIdx) <> eaEnum,
+    'TFormAd.FAd must not be enum-typed.');
 end;
 
 procedure TRsmTfwTests.TestTfwSimpleRecordHeaderCoversTfwRecords;
@@ -1623,100 +1627,50 @@ begin
   end;
 end;
 
-procedure TRsmTfwTests.TestTfwEnumTypedFieldResolvesToPrimary;
-// §6.9 PIN. See class-level docstring above for the round 6
-// closure rationale.
-const
-  // The probe the round-4 RE pinpointed. Expected primary id is
-  // read from the $2A body's bytes +3..+4 (little-endian word):
-  //   TUserKonsOutlookDirection @ $A8E658B -> primary $7B7F
-  ExpectedSyncDirectionPrimary: UInt16 = $7B7F;
+procedure TRsmTfwTests.TestTfwEnumTypedFieldResolvesByUnit;
+// §6.9 PIN. See the declaration's docstring.
 var
-  ClsIdx   : Integer;
-  Info     : TRsmClassInfo;
-  M        : Integer;
-  Member   : TRsmClassMember;
-  Found    : Boolean;
-  SyncStat : TRsmClassMember;
-  HasSyncSt: Boolean;
+  DirName : String;
+  EName   : String;
+  Member  : TRsmClassMember;
+  StatName: String;
+  SyncStat: TRsmClassMember;
 begin
   if ShouldSkip then Exit;
 
-  ClsIdx := FReader.FindClassByName('TUserKonsOutlook');
-  Assert.IsTrue(ClsIdx >= 0,
-    'TUserKonsOutlook must be discovered as a class -- structural ' +
-    'anchor regressed?');
-  Info := FReader.Classes[ClsIdx];
+  Assert.IsTrue(FReader.FindClassByName('TUserKonsOutlook') >= 0,
+    'TUserKonsOutlook must be discovered as a struct');
+  Assert.IsTrue(FReader.FindClassMember('TUserKonsOutlook', 'SyncDirection', Member),
+    'TUserKonsOutlook.SyncDirection must be present in Members');
+  Assert.IsTrue(FReader.FindClassMember('TUserKonsOutlook', 'SyncStatus', SyncStat),
+    'TUserKonsOutlook.SyncStatus must be present in Members');
 
-  // Diagnostic: print every member's PrimitiveTypeId so a future
-  // regression has the round-6 baseline values in the runner log.
-  Writeln(Format('  §6.9: TUserKonsOutlook members=%d', [Info.Members.Count]));
-  for M := 0 to Info.Members.Count - 1 do
-  begin
-    Member := Info.Members[M];
-    Writeln(Format('    [%d] %-24s off=%d typeIdx=0x%x prim=0x%x',
-      [M, Member.Name, Member.Offset, Member.TypeIdx,
-       Integer(Member.PrimitiveTypeId)]));
-  end;
+  // Core pin: the type number of the field record names the enum type
+  // in the declaring unit, and that unit's tables name its elements.
+  Assert.IsTrue(Member.UnitTypeIdx <> 0,
+    'SyncDirection must carry the type number of its $2C field record');
+  Assert.IsTrue(FReader.ResolveUnitTypeIndex(Member.SourceFileIdx, Member.UnitTypeIdx,
+    DirName) <> tioUnknown, 'the type number of SyncDirection must resolve in its unit');
+  Assert.AreEqual('TUserKonsOutlookDirection', DirName);
+  Assert.IsTrue(FReader.ClassifyEnumTypeIndex(Member.SourceFileIdx, Member.UnitTypeIdx) = eaEnum,
+    'TUserKonsOutlookDirection must be an enumeration');
+  Assert.IsTrue(FReader.TryGetEnumElementName(Member.SourceFileIdx, Member.UnitTypeIdx, 0, EName),
+    'ordinal 0 of TUserKonsOutlookDirection must have a name');
+  Assert.AreEqual('ukodBidirektional', EName);
 
-  Found := False;
-  Member := Default(TRsmClassMember);
-  HasSyncSt := False;
-  SyncStat := Default(TRsmClassMember);
-  for M := 0 to Info.Members.Count - 1 do
-  begin
-    if SameText(Info.Members[M].Name, 'SyncDirection') then
-    begin
-      Member := Info.Members[M];
-      Found := True;
-    end
-    else if SameText(Info.Members[M].Name, 'SyncStatus') then
-    begin
-      SyncStat := Info.Members[M];
-      HasSyncSt := True;
-    end;
-  end;
-  Assert.IsTrue(Found,
-    'TUserKonsOutlook.SyncDirection must be present in Members -- ' +
-    '§6.3 / structural-anchor regressed?');
-
-  // Core pin: PrimitiveTypeId must equal the cross-unit enum's
-  // PRIMARY ($7B7F), not the bogus 2-byte word read of the body's
-  // FieldId slot (the round-5 mis-routes gave $E5FF / $FFF6 here,
-  // the original 2-byte read gave $0D2A which doesn't match any
-  // real type).
-  Assert.AreEqual(UInt32(ExpectedSyncDirectionPrimary), UInt32(Member.PrimitiveTypeId),
-    Format('SyncDirection.PrimitiveTypeId must be $%x ' +
-           '(TUserKonsOutlookDirection''s primary) after the §6.9 ' +
-           'nearest-$2A-offset bridge fired. Got $%x -- either the ' +
-           'bridge didn''t fire (still reading the body''s +3..+4 ' +
-           'word as a 2-byte primary), or the per-unit scoping ' +
-           'collapsed onto a wrong same-LOW-byte enum.',
-      [Integer(ExpectedSyncDirectionPrimary),
-       Integer(Member.PrimitiveTypeId)]));
-
-  // SyncStatus parallel probe: the second enum-typed field in
-  // TUserKonsOutlook (TUserKonsOutlookSyncStatus, $2A body near
-  // $A8E65BC per §6.9 doc). The pre-round-6 2-byte read produced
-  // $0D2C (the spurious FieldId). After the bridge: a non-zero
-  // primary that the EnumDecoder accepted. Without ground truth
-  // for the exact primary we only assert non-zero AND not equal
-  // to the FieldId-fabrication value -- a regression that
-  // re-routes the resolver to the 2-byte read would trip both
-  // arms here.
-  if HasSyncSt then
-  begin
-    Assert.IsTrue(SyncStat.PrimitiveTypeId <> 0,
-      'SyncStatus.PrimitiveTypeId must be non-zero after the §6.9 ' +
-      'bridge resolves it. Zero means neither the bridge nor the ' +
-      '2-byte-read fallback produced an id (corrupt body?).');
-    Assert.AreNotEqual(UInt32($0D2C), UInt32(SyncStat.PrimitiveTypeId),
-      'SyncStatus.PrimitiveTypeId must not equal $0D2C (the pre-' +
-      'round-6 2-byte-read fabrication of the FieldId from the ' +
-      'body''s +3..+4 word). Hitting $0D2C means the bridge regressed.');
-    Writeln(Format('  §6.9: SyncStatus.PrimitiveTypeId=$%x (bridge-resolved)',
-      [Integer(SyncStat.PrimitiveTypeId)]));
-  end;
+  // Parallel probe: the second enum-typed field has another type.
+  Assert.IsTrue(SyncStat.UnitTypeIdx <> 0,
+    'SyncStatus must carry the type number of its $2C field record');
+  Assert.IsTrue(FReader.ResolveUnitTypeIndex(SyncStat.SourceFileIdx, SyncStat.UnitTypeIdx,
+    StatName) <> tioUnknown, 'the type number of SyncStatus must resolve in its unit');
+  Assert.AreNotEqual(DirName, StatName, 'SyncStatus has its own enum type');
+  Assert.IsTrue(FReader.ClassifyEnumTypeIndex(SyncStat.SourceFileIdx,
+    SyncStat.UnitTypeIdx) = eaEnum, StatName + ' must be an enumeration');
+  Assert.IsTrue(FReader.TryGetEnumElementName(SyncStat.SourceFileIdx, SyncStat.UnitTypeIdx,
+    0, EName) and (EName <> 'ukodBidirektional'),
+    'ordinal 0 of ' + StatName + ' must have its own element name');
+  Writeln(Format('  §6.9: SyncDirection: %s, SyncStatus: %s (ordinal 0 = %s)',
+    [DirName, StatName, EName]));
 end;
 
 {$IFDEF CPUX64}
@@ -2273,6 +2227,150 @@ begin
   if not ShouldSkipWin64 then
     Check(FReaderWin64, 'TFW Win64');
   {$ENDIF}
+end;
+
+/// <summary>
+///   Enumerated types by unit on TFW: every parameter and local whose type
+///   name has one enum definition record ($03) resolves each ordinal of
+///   that record to its element name, through the type index of the
+///   variable and the unit of its routine
+///   (Test.DPT.Rsm.UnitEnums.AuditEnumVariables). TFW has some 4,800 units
+///   that each number their types on their own; a lookup that takes the
+///   number as an id for the whole file answers for most of them with
+///   nothing or with the element of another unit's enum.
+/// </summary>
+procedure TRsmTfwTests.TestTfwEnumVariablesResolveByUnit;
+
+  procedure Check(AReader: TRsmReader; const ATag: String);
+  var
+    Audit: TEnumVariableAudit;
+  begin
+    Audit := AuditEnumVariables(AReader);
+    Writeln(Format('  [%s] enum variables: %d parameters and locals of %d (unit, type index) pairs; ' +
+      '%d resolve, %d with another name, %d without a name; %d definition records without a unit, ' +
+      '%d types declared in another unit than the record of their name, %d without an enumeration ' +
+      'definition (other than Boolean types: %s)',
+      [ATag, Audit.Variables, Audit.Types, Audit.Resolved, Audit.Wrong, Audit.Missing, Audit.DefsWithoutUnit,
+       Audit.Elsewhere, Audit.NoDefinition, Audit.NoDefinitionOther]));
+    Assert.IsTrue(Audit.Types > 5000,
+      Format('%s: only %d enum types met in parameters and locals', [ATag, Audit.Types]));
+    Assert.AreEqual(0, Audit.Wrong + Audit.Missing,
+      Format('%s: %d of %d enum types (%d variables) do not resolve to the elements of their definition ' +
+        'record: %d with another name, %d without one; e.g.%s',
+        [ATag, Audit.Wrong + Audit.Missing, Audit.Types, Audit.Variables, Audit.Wrong, Audit.Missing,
+         Audit.Examples]));
+  end;
+
+begin
+  if ShouldSkip then Exit;
+  Check(FReader, 'TFW Win32');
+  {$IFDEF CPUX64}
+  if not ShouldSkipWin64 then
+    Check(FReaderWin64, 'TFW Win64');
+  {$ENDIF}
+end;
+
+/// <summary>
+///   How far the members of TFW's classes and records are typed
+///   (Test.DPT.Rsm.UnitEnums.AuditMemberTyping): by the type index of
+///   their field record ($2C), by a type name, by a class or record. The
+///   numbers are printed; the floors are a tripwire against losing the
+///   field records of a whole kind of struct, as happened when the reader
+///   demanded the closing byte directly behind the owner number.
+///   <para>Two kinds of record the field table decides (Format.md §4.12,
+///   §4.13): a record with the operators Initialize / Finalize is listed
+///   with its fields (TLightweightMREW, TTblQueryEnumerator), and a record
+///   without fields has none -- _TP_WAIT and _TP_POOL used to be listed
+///   with the fields of the record that follows them.</para>
+/// </summary>
+procedure TRsmTfwTests.TestTfwMemberTypingCoverage;
+
+  procedure ExpectRecord(AReader: TRsmReader; const ATag, AName: String; AWithMembers: Boolean);
+  var
+    Idx: Integer;
+  begin
+    Idx := AReader.FindClassByName(AName);
+    Assert.IsTrue(Idx >= 0, Format('%s: %s must be listed', [ATag, AName]));
+    Assert.IsTrue(AReader.Classes[Idx].Kind = skRecord, Format('%s: %s must be a record', [ATag, AName]));
+    Assert.AreEqual(AWithMembers, AReader.Classes[Idx].Members.Count > 0,
+      Format('%s: %s has %d members', [ATag, AName, AReader.Classes[Idx].Members.Count]));
+  end;
+
+  procedure Check(AReader: TRsmReader; const ATag: String);
+  var
+    Audit: TMemberTypingAudit;
+  begin
+    ExpectRecord(AReader, ATag, 'TLightweightMREW', True);
+    ExpectRecord(AReader, ATag, 'TTblQueryEnumerator', True);
+    ExpectRecord(AReader, ATag, '_TP_WAIT', False);
+    ExpectRecord(AReader, ATag, '_TP_POOL', False);
+    Audit := AuditMemberTyping(AReader);
+    Writeln(Format('  [%s] %s', [ATag, Audit.Summary]));
+    Assert.IsTrue(Audit.Members > 100000, Format('%s: only %d members', [ATag, Audit.Members]));
+    Assert.IsTrue(Audit.WithUnitIndex * 100 >= Audit.Members * TfwMemberIndexFloorPercent,
+      Format('%s: %d of %d members carry the type index of a field record, expected at least %d %%',
+        [ATag, Audit.WithUnitIndex, Audit.Members, TfwMemberIndexFloorPercent]));
+    Assert.IsTrue(Audit.StructTyped >= TfwMemberStructTypedFloor,
+      Format('%s: %d members typed with a class or record, expected at least %d',
+        [ATag, Audit.StructTyped, TfwMemberStructTypedFloor]));
+  end;
+
+begin
+  if ShouldSkip then Exit;
+  Check(FReader, 'TFW Win32');
+  {$IFDEF CPUX64}
+  if not ShouldSkipWin64 then
+    Check(FReaderWin64, 'TFW Win64');
+  {$ENDIF}
+end;
+
+procedure TRsmTfwTests.TestTfwFieldTypesAgreeWithTd32;
+var
+  Census : TFieldTypeCensus;
+  Td32   : TTd32Reader;
+  TdsPath: String;
+
+  procedure ExpectEdge(const AStruct, AField, AType: String);
+  var
+    Idx   : Integer;
+    Probe : TRsmClassMember;
+  begin
+    Assert.IsTrue(FReader.FindClassMember(AStruct, AField, Probe),
+      Format('%s.%s must be a member', [AStruct, AField]));
+    Idx := FReader.FindStructByTypeIdx(Probe.TypeIdx);
+    Assert.IsTrue(Idx >= 0, Format('%s.%s must be typed with a struct', [AStruct, AField]));
+    Assert.AreEqual(AType, FReader.Classes[Idx].Name, Format('type of %s.%s', [AStruct, AField]));
+  end;
+
+begin
+  if ShouldSkip then Exit;
+
+  ExpectEdge('TComputer', 'OS', 'TComputerOS');
+  ExpectEdge('TUser', 'RecHeader', 'TRecHeader');
+
+  TdsPath := ChangeFileExt(TfwExePath, '.tds');
+  if not TFile.Exists(TdsPath) then
+  begin
+    Writeln('  WARNING: ' + TdsPath + ' missing; the comparison with TD32 is skipped');
+    Exit;
+  end;
+  Td32 := TTd32Reader.Create;
+  try
+    Td32.LoadFromTdsFile(TdsPath);
+    Assert.IsTrue(Td32.Classes.Count > 0, 'no structs in ' + TdsPath);
+    Census := CompareFieldStructTypes(FReader, Td32);
+    Writeln('  ' + Census.Summary);
+    if Census.Examples <> '' then
+      Writeln('  other struct:' + Census.Examples);
+    if Census.UntypedExamples <> '' then
+      Writeln('  untyped:' + Census.UntypedExamples);
+    if Census.AbsentExamples <> '' then
+      Writeln('  struct not listed:' + Census.AbsentExamples);
+    Assert.IsTrue(Census.Edges > 1000, Format('only %d fields to compare', [Census.Edges]));
+    Assert.AreEqual(0, Census.Wrong, 'fields typed with another struct than TD32 names:' + Census.Examples);
+  finally
+    Td32.Free;
+  end;
 end;
 
 procedure TRsmTfwTests.TestTfwSynthEnumPhantomResidual;

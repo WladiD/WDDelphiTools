@@ -47,10 +47,15 @@ type
     /// What <c>TypeIdx</c> means in the routine's unit: for
     /// <c>tioImported</c> the name of the imported type is in
     /// <c>TypeName</c> (e.g. 'Integer', 'TPoint'), for <c>tioUnitOwn</c>
-    /// it is a type the unit declares itself (no name), and
-    /// <c>tioUnknown</c> when the index could not be resolved.
+    /// it is a type the unit declares itself (<c>TypeName</c> is its
+    /// name, empty for a type without one), and <c>tioUnknown</c> when
+    /// the index could not be resolved.
     TypeOrigin: TRsmTypeIndexOrigin;
     TypeName  : String;
+    /// The unit whose numbering <c>TypeIdx</c> is in (an index into the
+    /// reader's SourceFiles); only meaningful while <c>TypeOrigin</c> is
+    /// not <c>tioUnknown</c>.
+    TypeSourceFileIdx: Integer;
   end;
 
   /// <summary>
@@ -84,6 +89,8 @@ type
     function GetCallResultSlot: UIntPtr;
     function GetLastEnumTypeId: UInt32;
     procedure SetLastEnumTypeId(AValue: UInt32);
+    function GetLastEnumSourceFileIdx: Integer;
+    procedure SetLastEnumSourceFileIdx(AValue: Integer);
     function GetLocalsReader: TRsmReader;
     function GetTd32Reader: TTd32Reader;
     function GetFormatters: IKeyValue<String, TEvaluateFormatter>;
@@ -101,6 +108,10 @@ type
     /// Per-call side channel: the RSM enum type id the auto-detect layer
     /// identified, read by the 'enum' formatter to resolve the constant name.
     property LastEnumTypeId: UInt32 read GetLastEnumTypeId write SetLastEnumTypeId;
+    /// Goes with LastEnumTypeId: the unit in whose numbering that id is a
+    /// type index (TRsmReader.ClassifyEnumTypeIndex); -1 while no enum
+    /// type was identified.
+    property LastEnumSourceFileIdx: Integer read GetLastEnumSourceFileIdx write SetLastEnumSourceFileIdx;
     /// The .rsm symbol reader (always present once debug info is loaded;
     /// drives locals/frames and is the dotted-walk's heuristic FALLBACK).
     property LocalsReader: TRsmReader read GetLocalsReader;

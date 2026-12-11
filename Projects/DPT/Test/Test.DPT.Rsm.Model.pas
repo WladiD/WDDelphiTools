@@ -47,12 +47,6 @@ type
     [Test]
     procedure TestClassInfoMembersList;
 
-    /// PascalCase acronym derivation. This is the prefix the name-
-    /// based enum resolver uses to disambiguate aliased secondaries
-    /// (e.g. TWindowState -> "ws" picks wsNormal over the unrelated
-    /// csNone that shares the same secondary id in TFW).
-    [Test]
-    procedure TestBuildPascalAcronym;
   end;
 
 implementation
@@ -67,7 +61,9 @@ begin
   Assert.AreEqual<Byte>($25, TRsmTag.ENUM_CONST_TAG,   'ENUM_CONST_TAG');
   Assert.AreEqual<Byte>($2A, TRsmTag.TYPE_REGISTRY_TAG,'TYPE_REGISTRY_TAG');
   Assert.AreEqual<Byte>($0E, TRsmTag.RECORD_SENTINEL,  'RECORD_SENTINEL');
+  Assert.AreEqual<Byte>($16, TRsmTag.MANAGED_RECORD_SENTINEL, 'MANAGED_RECORD_SENTINEL');
   Assert.AreEqual<Byte>($63, TRsmTag.SCOPE_END,        'SCOPE_END');
+  Assert.AreEqual<Byte>($43, TRsmTag.ENUM_TYPE_DEF_TAG,'ENUM_TYPE_DEF_TAG');
   Assert.AreEqual<Byte>($64, TRsmTag.UNIT_USE_INTRO,   'UNIT_USE_INTRO');
   Assert.AreEqual<Byte>($65, TRsmTag.USED_UNIT_LIST,   'USED_UNIT_LIST');
   Assert.AreEqual<Byte>($66, TRsmTag.UNIT_USE_TYPE,    'UNIT_USE_TYPE');
@@ -131,22 +127,6 @@ begin
   Assert.AreEqual<Integer>(1, C.Members.Count);
   Assert.AreEqual('FBar', C.Members[0].Name);
   Assert.AreEqual<UInt32>(4, C.Members[0].Offset);
-end;
-
-procedure TTestRsmModel.TestBuildPascalAcronym;
-begin
-  // After the 'T' prefix has been stripped by the caller, the
-  // remaining type name still starts with an uppercase letter --
-  // the helper takes EVERY uppercase letter and lowercases it.
-  Assert.AreEqual('ws', BuildPascalAcronym('WindowState'));
-  Assert.AreEqual('tp', BuildPascalAcronym('ThreadPriority'));
-  Assert.AreEqual('fs', BuildPascalAcronym('FontStyle'));
-  Assert.AreEqual('ls', BuildPascalAcronym('LightStatus'));
-  // Empty string -> empty acronym (no surprises for edge cases).
-  Assert.AreEqual('', BuildPascalAcronym(''));
-  // All-lowercase yields empty (defensive: helper never invents
-  // letters that weren't capitalised in the source name).
-  Assert.AreEqual('', BuildPascalAcronym('foobar'));
 end;
 
 initialization

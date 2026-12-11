@@ -44,8 +44,9 @@ function RsmDwordAtEquals(ABuf: PByte; AOffset: NativeInt;
 
 /// <summary>
 ///   True for bytes that may appear in an RSM identifier (digits,
-///   ASCII letters, plus the qualified-name / generic / linker-alias
-///   punctuation: '.', '_', '$', '@', '&lt;', '&gt;', ',').
+///   ASCII letters, plus the qualified-name / generic / closure /
+///   linker-alias punctuation: '.', '_', '$', '@', '&lt;', '&gt;', ',',
+///   '[', ']').
 /// </summary>
 function RsmIsPrintableAscii(AB: Byte): Boolean; inline;
 
@@ -148,7 +149,9 @@ begin
             (AB = Ord('<')) or
             (AB = Ord('>')) or
             (AB = Ord(',')) or
-            (AB = Ord('@'));
+            (AB = Ord('@')) or
+            (AB = Ord('[')) or
+            (AB = Ord(']'));
 end;
 
 function RsmReadIdentifier(ABuf: PByte; ASz: NativeInt; AOffset: NativeInt;
