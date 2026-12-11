@@ -4181,15 +4181,12 @@ end;
 ///   its OWN entry in <c>TRsmReader.EnumDefs</c>, so three sibling
 ///   units declaring <c>TStatus</c> produce three distinct entries
 ///   instead of collapsing last-wins. The auto-detect path in
-///   <c>TDebugger</c> calls <c>TryResolveScopeLocalEnum</c> for
-///   globals whose registry type id carries the scope-local marker
-///   ($1E hi byte); the resolver picks the right unit by matching
-///   the variable name's TRAILING segment against each registered
-///   unit's trailing-short ("Alpha" matches <c>DebugTarget.EnumAlpha</c>,
-///   etc.). When no unit-suffix match fires (the
-///   <c>GStatusUnq</c> case), the resolver falls back to the
-///   LAST-declared TStatus def -- which matches Delphi's
-///   uses-order "last wins" rule.
+///   <c>TDebugger</c> resolves each global through its type number in
+///   the numbering of the unit the global stands in: the number leads
+///   to the import of the declaring unit, whose own tables name the
+///   elements. The variable's name plays no part; <c>GStatusUnq</c>
+///   gets Gamma's <c>TStatus</c> because that is the type the compiler
+///   bound (uses-order "last wins").
 /// </remarks>
 procedure TMcpServerTests.TestMcpEvaluateCrossUnitEnumWithSameTypeName;
 var
@@ -4229,32 +4226,18 @@ begin
 end;
 
 /// <summary>
-///   Red-test for the "Variable-typeId -> Primary echter Bridge" gap.
+///   Pin for "the variable's type decides, not its name".
 ///   <c>GStatusToggle</c> is declared with the fully-qualified type
 ///   <c>DebugTarget.EnumAlpha.TStatus</c> and initialised to
 ///   <c>saRunning</c> (ord 1) -- so a correct resolution must return
-///   <c>saRunning (1)</c>. The variable's name "GStatusToggle"
-///   derives via <c>DeriveTypeHintFromVariableName</c> to the hint
-///   <c>"TStatus"</c>, but its trailing word "Toggle" matches none
-///   of the registered unit shorts (Alpha / Beta / Gamma), so the
-///   name-suffix heuristic in <c>TryResolveScopeLocalEnum</c>
-///   fails and the fallback last-wins picks the LAST <c>TStatus</c>
-///   def with an element at ord 1.
+///   <c>saRunning (1)</c>. Its name ends in "Toggle", which matches
+///   none of the units (Alpha / Beta / Gamma): a resolver that guesses
+///   the unit from the variable name picks the wrong <c>TStatus</c>.
 /// </summary>
 /// <remarks>
-///   Resolved via the per-typeId bridge built in
-///   <c>BuildScopeLocalTypeIdBridge</c>: <c>GStatusAlpha</c> is
-///   the conventionally-named anchor variable for scope-local
-///   type id <c>0x1E99</c> (it ends with "Alpha"), so the bridge
-///   binds that id to Alpha's EnumDef. <c>GStatusToggle</c>
-///   carries the SAME stored type id (the compiler emits one
-///   scope-local id per (unit, type) pair, not per variable),
-///   so it inherits Alpha's binding via <c>TypeId -> EnumDef</c>
-///   lookup, regardless of its own name lacking a unit suffix.
-///   The name-suffix heuristic in <see cref="TryResolveScope-
-///   LocalEnum"/> remains as a fallback (Path B) for the rare
-///   case where NO variable of a given scope-local id has a
-///   conventionally-named name.
+///   Resolved through the variable's type number in the numbering of
+///   its unit, which leads to the import of
+///   <c>DebugTarget.EnumAlpha</c> and that unit's element table.
 /// </remarks>
 procedure TMcpServerTests.TestMcpEvaluateCrossUnitEnumWithoutUnitSuffixHint;
 var

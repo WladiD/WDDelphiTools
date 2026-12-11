@@ -695,12 +695,21 @@ begin
   if (ASourceFileIdx < 0) or (ASourceFileIdx >= FUnitCount) or (FTypeStart = nil) or (AName = '') then Exit;
   NameUtf8 := UTF8Encode(AName);
   Len := Length(NameUtf8);
-  if Len > 254 then Exit;
+  if (Len < 1) or (Len > 4096) then Exit;
   for var I: Integer := FTypeStart[ASourceFileIdx] to FTypeStart[ASourceFileIdx + 1] - 1 do
   begin
     P := FTypes[I].RecordPos;
-    if (P + 2 + Len > FSz) or ((FBuf + P + 1)^ <> Len) then Continue;
-    if not CompareMem(FBuf + P + 2, Pointer(NameUtf8), Len) then Continue;
+    if Len <= 254 then
+    begin
+      if (P + 2 + Len > FSz) or ((FBuf + P + 1)^ <> Len) then Continue;
+      if not CompareMem(FBuf + P + 2, Pointer(NameUtf8), Len) then Continue;
+    end
+    else
+    begin
+      if (P + 6 + Len > FSz) or ((FBuf + P + 1)^ <> $FF) or
+         (PCardinal(FBuf + P + 2)^ <> Cardinal(Len)) then Continue;
+      if not CompareMem(FBuf + P + 6, Pointer(NameUtf8), Len) then Continue;
+    end;
     if not Result or (FTypes[I].Flags = 0) then
     begin
       AEntry := FTypes[I];

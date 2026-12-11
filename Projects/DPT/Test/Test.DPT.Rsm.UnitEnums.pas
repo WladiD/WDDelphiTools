@@ -41,6 +41,7 @@ uses
   mormot.core.collections,
 
   DPT.Debugger,
+  DPT.MapFileParser,
   DPT.Rsm.Model,
   DPT.Rsm.Reader,
   DPT.Rsm.Scanner,
@@ -82,6 +83,35 @@ type
     Examples       : String;
   end;
 
+  /// <summary>
+  ///   Result of AuditMemberTyping: how far the members of the classes and
+  ///   records of a symbol file are typed.
+  /// </summary>
+  TMemberTypingAudit = record
+    /// Classes and records with at least one member.
+    Structs        : Integer;
+    Members        : Integer;
+    /// Members with the type index of their field record ($2C).
+    WithUnitIndex  : Integer;
+    /// ... whose index resolves to a type name in the record's unit.
+    Named          : Integer;
+    /// Members typed with a class or record.
+    StructTyped    : Integer;
+    /// Members typed as a pointer to a record.
+    PointerTyped   : Integer;
+    /// Structs none of whose members has a type index, and their members.
+    StructsWithout : Integer;
+    MembersInThose : Integer;
+    /// Of those structs: the records, the instantiations of a generic type
+    /// (a name with '<'), and those with a name of more than 40 characters.
+    WithoutRecords : Integer;
+    WithoutGeneric : Integer;
+    WithoutLongName: Integer;
+    /// The first of those structs that are neither generic nor long-named.
+    WithoutExamples: String;
+    function Summary: String;
+  end;
+
   [TestFixture]
   TRsmUnitEnumTests = class
   private
@@ -110,6 +140,15 @@ type
     procedure DoTestDerivedEnumVariablesLive(AUse64Bit: Boolean);
     procedure DoTestWin64FormBitKeepsEntryHead(AUse64Bit: Boolean);
     procedure DoTestScopedEnumFlag(AUse64Bit: Boolean);
+    procedure DoTestEnumFieldsOfOddStructsResolve(AUse64Bit: Boolean);
+    procedure DoTestEnumFieldsOfOddStructsLive(AUse64Bit: Boolean);
+    procedure DoTestFieldRecordItems(AUse64Bit: Boolean);
+    procedure DoTestFieldStructTypes(AUse64Bit: Boolean);
+    procedure DoTestFieldItemsLive(AUse64Bit: Boolean);
+    procedure DoTestBracketedClosureNames(AUse64Bit: Boolean);
+    procedure DoTestMemberTypingCoverage(AUse64Bit: Boolean);
+    procedure DoTestRecordFieldTables(AUse64Bit: Boolean);
+    procedure DoTestRecordFieldTablesLive(AUse64Bit: Boolean);
   public
     [TearDown]
     procedure TearDown;
@@ -139,6 +178,24 @@ type
     procedure TestWin64FormBitKeepsEntryHead32;
     [Test]
     procedure TestScopedEnumFlag32;
+    [Test]
+    procedure TestEnumFieldsOfOddStructsResolve32;
+    [Test]
+    procedure TestEnumFieldsOfOddStructsLive32;
+    [Test]
+    procedure TestFieldRecordItems32;
+    [Test]
+    procedure TestFieldStructTypes32;
+    [Test]
+    procedure TestFieldItemsLive32;
+    [Test]
+    procedure TestBracketedClosureNames32;
+    [Test]
+    procedure TestMemberTypingCoverage32;
+    [Test]
+    procedure TestRecordFieldTables32;
+    [Test]
+    procedure TestRecordFieldTablesLive32;
     {$IFDEF CPUX64}
     [Test]
     procedure TestOwnEnumVariablesResolve64;
@@ -166,19 +223,126 @@ type
     procedure TestWin64FormBitKeepsEntryHead64;
     [Test]
     procedure TestScopedEnumFlag64;
+    [Test]
+    procedure TestEnumFieldsOfOddStructsResolve64;
+    [Test]
+    procedure TestEnumFieldsOfOddStructsLive64;
+    [Test]
+    procedure TestFieldRecordItems64;
+    [Test]
+    procedure TestFieldStructTypes64;
+    [Test]
+    procedure TestFieldItemsLive64;
+    [Test]
+    procedure TestBracketedClosureNames64;
+    [Test]
+    procedure TestMemberTypingCoverage64;
+    [Test]
+    procedure TestRecordFieldTables64;
+    [Test]
+    procedure TestRecordFieldTablesLive64;
+    [Test]
+    procedure TestFrameAllocatedByAddRsp64;
     {$ENDIF}
   end;
 
 function AuditEnumVariables(AReader: TRsmReader; AMaxExamples: Integer = 10): TEnumVariableAudit;
+function AuditMemberTyping(AReader: TRsmReader): TMemberTypingAudit;
 
 implementation
 
 const
   FixtureUnitFile  = 'DebugTarget.UnitEnums.pas';
   FixtureTypesFile = 'DebugTarget.UnitEnums.Types.pas';
+  FixtureFieldsFile = 'DebugTarget.UnitEnums.Fields.pas';
   FixtureUnit      = 'DebugTarget.UnitEnums';
   FixtureTypesUnit = 'DebugTarget.UnitEnums.Types';
   PauseTimeoutMs   = 10000;
+  // Floors of TestMemberTypingCoverage. Measured: 6,113 of 6,573 members
+  // (Win32) and 6,319 of 6,779 (Win64) carry a type index, 93.7 % / 93.6 %
+  // of the indexes resolve to a name, 816 / 848 members are typed with a
+  // class or record.
+  MemberIndexFloorPercent = 88;
+  MemberNamedFloorPercent = 90;
+  MemberStructTypedFloor  = 700;
+
+function TMemberTypingAudit.Summary: String;
+begin
+  Result := Format('%d structs with %d members: %d with the type index of a field record (%d of those ' +
+    'resolve to a type name), %d typed with a class or record, %d as a pointer to a record; ' +
+    '%d structs (%d members) without any type index -- %d of them records, %d instantiations of a ' +
+    'generic type, %d with a name over 40 characters; others e.g.%s',
+    [Structs, Members, WithUnitIndex, Named, StructTyped, PointerTyped, StructsWithout, MembersInThose,
+     WithoutRecords, WithoutGeneric, WithoutLongName, WithoutExamples]);
+end;
+
+/// <summary>
+///   Counts how far the members of the loaded file's classes and records
+///   are typed: by the type index of their field record, by a type name
+///   that index resolves to, by a class or record, by a pointer target.
+/// </summary>
+function AuditMemberTyping(AReader: TRsmReader): TMemberTypingAudit;
+var
+  Any     : Boolean;
+  I       : Integer;
+  M       : Integer;
+  Member  : TRsmClassMember;
+  Members : IList<TRsmClassMember>;
+  Name    : String;
+  Plain   : Integer;
+  Structs : IKeyValue<UInt32, Boolean>;
+  TypeName: String;
+begin
+  Result := Default(TMemberTypingAudit);
+  Plain := 0;
+  // The reader finds a struct by its TypeIdx with a linear search; asked
+  // for every member of a large file that is quadratic.
+  Structs := Collections.NewPlainKeyValue<UInt32, Boolean>;
+  for I := 0 to AReader.Classes.Count - 1 do
+    Structs[AReader.Classes[I].TypeIdx] := True;
+  for I := 0 to AReader.Classes.Count - 1 do
+  begin
+    Members := AReader.Classes[I].Members;
+    if (Members = nil) or (Members.Count = 0) then Continue;
+    Inc(Result.Structs);
+    Inc(Result.Members, Members.Count);
+    Any := False;
+    for M := 0 to Members.Count - 1 do
+    begin
+      Member := Members[M];
+      if Member.UnitTypeIdx <> 0 then
+      begin
+        Any := True;
+        Inc(Result.WithUnitIndex);
+        if (AReader.ResolveUnitTypeIndex(Member.SourceFileIdx, Member.UnitTypeIdx, TypeName) <> tioUnknown) and
+           (TypeName <> '') then
+          Inc(Result.Named);
+      end;
+      if (Member.TypeIdx <> 0) and Structs.ContainsKey(Member.TypeIdx) then
+        Inc(Result.StructTyped);
+      if Member.PointerTargetTypeIdx <> 0 then
+        Inc(Result.PointerTyped);
+    end;
+    if not Any then
+    begin
+      Inc(Result.StructsWithout);
+      Inc(Result.MembersInThose, Members.Count);
+      Name := AReader.Classes[I].Name;
+      if AReader.Classes[I].Kind = skRecord then
+        Inc(Result.WithoutRecords);
+      if Name.Contains('<') then
+        Inc(Result.WithoutGeneric);
+      if Length(Name) > 40 then
+        Inc(Result.WithoutLongName);
+      if (not Name.Contains('<')) and (Length(Name) <= 40) then
+      begin
+        Inc(Plain);
+        if Plain <= 16 then
+          Result.WithoutExamples := Result.WithoutExamples + Format(' %s (%d)', [Name, Members.Count]);
+      end;
+    end;
+  end;
+end;
 
 /// <summary>
 ///   Checks every parameter and local of the loaded file whose type has
@@ -395,7 +559,7 @@ end;
 /// </summary>
 function TRsmUnitEnumTests.MarkerLine(AUse64Bit: Boolean; const AMarker: String; out AUnitFile: String): Integer;
 const
-  Files: array[0..1] of String = (FixtureUnitFile, FixtureTypesFile);
+  Files: array[0..2] of String = (FixtureUnitFile, FixtureTypesFile, FixtureFieldsFile);
 var
   Lines : TStringList;
   Source: String;
@@ -1032,6 +1196,382 @@ begin
   Assert.IsFalse(DefOf('LUeAlias').Scoped, 'TUeColor is not a scoped enum');
 end;
 
+/// <summary>
+///   Fields of enumerated types in structs the field linker used to leave
+///   without the type index of their field record
+///   (DebugTarget.UnitEnums.Fields): a field name of one character and one
+///   of more than 40, a variant part, a class of the implementation
+///   section, a record nested in a class. The member must carry the type
+///   index of its unit, and that index must give the element name.
+/// </summary>
+procedure TRsmUnitEnumTests.DoTestEnumFieldsOfOddStructsResolve(AUse64Bit: Boolean);
+var
+  Failures: String;
+
+  procedure ExpectMember(const AStructNames: array of String; const AFieldName: String; AOrdinal: Integer;
+    const AElement: String);
+  var
+    Found  : Boolean;
+    Member : TRsmClassMember;
+    Name   : String;
+    Struct : String;
+  begin
+    Found := False;
+    for Struct in AStructNames do
+      if FReader.FindClassMember(Struct, AFieldName, Member) then
+      begin
+        Found := True;
+        Break;
+      end;
+    if not Found then
+      Failures := Failures + Format(' %s.%s: no such member;', [AStructNames[0], AFieldName])
+    else if Member.UnitTypeIdx = 0 then
+      Failures := Failures + Format(' %s.%s: no type index of its unit;', [Struct, AFieldName])
+    else if not FReader.TryGetEnumElementName(Member.SourceFileIdx, Member.UnitTypeIdx, AOrdinal, Name) then
+      Failures := Failures + Format(' %s.%s: type index $%x of unit %d has no element %d;',
+        [Struct, AFieldName, Member.UnitTypeIdx, Member.SourceFileIdx, AOrdinal])
+    else if Name <> AElement then
+      Failures := Failures + Format(' %s.%s: element %d is %s, expected %s;',
+        [Struct, AFieldName, AOrdinal, Name, AElement]);
+  end;
+
+begin
+  LoadReader(AUse64Bit);
+  Failures := '';
+  ExpectMember(['TUefShort'], 'C', 1, 'ueGreen');
+  ExpectMember(['TUefLong'], 'UefAFieldNameThatIsLongerThanFortyCharactersInTotal', 2, 'ueBlue');
+  ExpectMember(['TUefOuter'], 'UefAsColor', 2, 'ueBlue');
+  ExpectMember(['TUefPlain'], 'FUefKind', 2, 'uefkTwo');
+  ExpectMember(['TUefNested.TItem', 'TItem'], 'UefItemLevel', 40, 'uelMid');
+  Assert.AreEqual('', Failures, 'fields without a resolving type index:' + Failures);
+end;
+
+/// <summary>
+///   The same fields, and those of an anonymous record type and of generic
+///   instantiations, evaluated in a running fixture.
+/// </summary>
+procedure TRsmUnitEnumTests.DoTestEnumFieldsOfOddStructsLive(AUse64Bit: Boolean);
+var
+  Debugger: TDebugger;
+  Failures: String;
+
+  procedure Expect(const AName, AExpected: String);
+  var
+    EvalHint : String;
+    EvalType : String;
+    EvalValue: String;
+  begin
+    EvalType := '';
+    if not Debugger.EvaluateVariable(AName, EvalType, EvalValue, EvalHint) then
+      Failures := Failures + Format(' %s: failed (%s);', [AName, EvalHint])
+    else if EvalValue <> AExpected then
+      Failures := Failures + Format(' %s: %s, expected %s;', [AName, EvalValue, AExpected]);
+  end;
+
+begin
+  Failures := '';
+  Debugger := StartSession(AUse64Bit, ['fields']);
+  try
+    WaitForMarker(Debugger, AUse64Bit, 'fields');
+    Expect('LUefShort.C', 'ueGreen (1)');
+    Expect('GUefShort.C', 'ueGreen (1)');
+    Expect('LUefLong.UefAFieldNameThatIsLongerThanFortyCharactersInTotal', 'ueBlue (2)');
+    Expect('LUefOuter.UefAsColor', 'ueBlue (2)');
+    Expect('LUefOuter.UefInner.UefInnerColor', 'ueGreen (1)');
+    Expect('LUefItem.UefItemLevel', 'uelMid (40)');
+    Expect('LUefPlain.FUefKind', 'uefkTwo (2)');
+    Expect('LUefNested.FUefItem.UefItemLevel', 'uelMid (40)');
+    Expect('LUefBox.UefBoxColor', 'ueBlue (2)');
+    Expect('LUefHolder.FUefHolderKind', 'uefkOne (1)');
+  finally
+    Debugger.Free;
+  end;
+  Assert.AreEqual('', Failures, 'fields that do not show their element:' + Failures);
+end;
+
+/// <summary>
+///   A field record is a list of items behind its head (Format.md §4.9):
+///   the declaration item, and optionally an attribute, a hint directive
+///   with or without a message, a documentation comment, the declared
+///   alias type and a type named in text. A reader that expects the
+///   record to end right behind the declaration item loses every such
+///   field -- and with it, because unconfirmed members of a class are
+///   pruned, real members. TUefItems declares one field of each kind, each
+///   followed by a field of an enum type.
+///   <para>The members themselves come from the field table of the type
+///   (Format.md §4.13 / §4.14), where an attribute makes the entry longer
+///   and the visibility of a field is a byte in front of its name:
+///   TUefGuarded is a record with a private field, a field with an
+///   attribute and a method.</para>
+///   <para>Leakage guard: each struct has exactly its declared members, in
+///   the declared order, and the non-enum fields are no enumerations.</para>
+/// </summary>
+procedure TRsmUnitEnumTests.DoTestFieldRecordItems(AUse64Bit: Boolean);
+type
+  TExpectedField = record
+    Name    : String;
+    TypeName: String;
+    Ordinal : Integer;
+    Element : String;
+  end;
+const
+  Guarded: array [0..3] of TExpectedField = (
+    (Name: 'UefHidden';  TypeName: 'TUeColor'; Ordinal: 2;  Element: 'ueBlue'),
+    (Name: 'UefShown';   TypeName: 'Integer';  Ordinal: -1; Element: ''),
+    (Name: 'UefWatched'; TypeName: 'Integer';  Ordinal: -1; Element: ''),
+    (Name: 'UefAfter';   TypeName: 'TUefKind'; Ordinal: 2;  Element: 'uefkTwo'));
+  Items: array [0..9] of TExpectedField = (
+    (Name: 'FUefVolatile';   TypeName: 'Integer';   Ordinal: -1; Element: ''),
+    (Name: 'FUefAfterAttr';  TypeName: 'TUefKind';  Ordinal: 2;  Element: 'uefkTwo'),
+    (Name: 'FUefOld';        TypeName: 'TUeColor';  Ordinal: 1;  Element: 'ueGreen'),
+    (Name: 'FUefAfterOld';   TypeName: 'TUefKind';  Ordinal: 1;  Element: 'uefkOne'),
+    (Name: 'FUefPlatform';   TypeName: 'TUeColor';  Ordinal: 2;  Element: 'ueBlue'),
+    (Name: 'FUefAlias';      TypeName: 'Integer';   Ordinal: -1; Element: ''),
+    (Name: 'FUefDocumented'; TypeName: 'TUeLevel';  Ordinal: 40; Element: 'uelMid'),
+    (Name: 'FUefBytes';      TypeName: 'TBytes';    Ordinal: -1; Element: ''),
+    (Name: 'FUefText';       TypeName: 'PAnsiChar'; Ordinal: -1; Element: ''),
+    (Name: 'FUefLast';       TypeName: 'TUefKind';  Ordinal: 0;  Element: 'uefkNone'));
+var
+  Failures: String;
+
+  procedure Check(const AStruct: String; const AFields: array of TExpectedField);
+  var
+    ClsIdx    : Integer;
+    Element   : String;
+    I         : Integer;
+    LastOffset: Integer;
+    Member    : TRsmClassMember;
+    TypeName  : String;
+  begin
+    ClsIdx := FReader.FindClassByName(AStruct);
+    Assert.IsTrue(ClsIdx >= 0, AStruct + ' not discovered');
+    LastOffset := -1;
+    for I := Low(AFields) to High(AFields) do
+    begin
+      if not FReader.FindClassMember(AStruct, AFields[I].Name, Member) then
+      begin
+        Failures := Failures + Format(' %s.%s: no such member;', [AStruct, AFields[I].Name]);
+        Continue;
+      end;
+      if Integer(Member.Offset) <= LastOffset then
+        Failures := Failures + Format(' %s.%s: offset %d not behind %d;',
+          [AStruct, AFields[I].Name, Member.Offset, LastOffset]);
+      LastOffset := Member.Offset;
+      if Member.UnitTypeIdx = 0 then
+      begin
+        Failures := Failures + Format(' %s.%s: no type index of its unit;', [AStruct, AFields[I].Name]);
+        Continue;
+      end;
+      TypeName := '';
+      FReader.ResolveUnitTypeIndex(Member.SourceFileIdx, Member.UnitTypeIdx, TypeName);
+      if TypeName <> AFields[I].TypeName then
+        Failures := Failures + Format(' %s.%s: type %s, expected %s;',
+          [AStruct, AFields[I].Name, TypeName, AFields[I].TypeName]);
+      if AFields[I].Element = '' then
+      begin
+        if FReader.ClassifyEnumTypeIndex(Member.SourceFileIdx, Member.UnitTypeIdx) = eaEnum then
+          Failures := Failures + Format(' %s.%s: taken for an enumeration;', [AStruct, AFields[I].Name]);
+      end
+      else if not FReader.TryGetEnumElementName(Member.SourceFileIdx, Member.UnitTypeIdx, AFields[I].Ordinal,
+                Element) then
+        Failures := Failures + Format(' %s.%s: no element %d;', [AStruct, AFields[I].Name, AFields[I].Ordinal])
+      else if Element <> AFields[I].Element then
+        Failures := Failures + Format(' %s.%s: element %d is %s, expected %s;',
+          [AStruct, AFields[I].Name, AFields[I].Ordinal, Element, AFields[I].Element]);
+    end;
+    if FReader.Classes[ClsIdx].Members.Count <> Length(AFields) then
+      Failures := Failures + Format(' %s: %d members, declared %d;',
+        [AStruct, FReader.Classes[ClsIdx].Members.Count, Length(AFields)]);
+  end;
+
+begin
+  LoadReader(AUse64Bit);
+  Failures := '';
+  Check('TUefItems', Items);
+  Check('TUefGuarded', Guarded);
+  Assert.AreEqual('', Failures, 'fields and their records:' + Failures);
+end;
+
+/// <summary>
+///   The type of a field is the type number of its field record, followed
+///   from the unit of the record to the declaration of the type (Format.md
+///   §4.9): a record by value, a record through a pointer alias -- found
+///   by the NAME OF THE TYPE, the field is not named after it --, and a
+///   class.
+///   <para>Leakage guard: the Integer field next to them names no struct.</para>
+/// </summary>
+procedure TRsmUnitEnumTests.DoTestFieldStructTypes(AUse64Bit: Boolean);
+var
+  Member: TRsmClassMember;
+  Target: Integer;
+begin
+  LoadReader(AUse64Bit);
+
+  Assert.IsTrue(FReader.FindClassMember('TUefTyped', 'UefHead', Member), 'TUefTyped.UefHead');
+  Target := FReader.FindStructByTypeIdx(Member.TypeIdx);
+  Assert.IsTrue(Target >= 0, 'TUefTyped.UefHead must be typed with a struct');
+  Assert.AreEqual('TUefShort', FReader.Classes[Target].Name, 'type of TUefTyped.UefHead');
+  Assert.AreEqual<UInt32>(0, Member.PointerTargetTypeIdx, 'UefHead is no pointer');
+
+  Assert.IsTrue(FReader.FindClassMember('TUefTyped', 'UefLink', Member), 'TUefTyped.UefLink');
+  Assert.AreEqual<UInt32>(0, Member.TypeIdx, 'UefLink holds a pointer, not the record');
+  Target := FReader.FindStructByTypeIdx(Member.PointerTargetTypeIdx);
+  Assert.IsTrue(Target >= 0, 'TUefTyped.UefLink must name the record it points to');
+  Assert.AreEqual('TUefShort', FReader.Classes[Target].Name, 'target of TUefTyped.UefLink');
+
+  Assert.IsTrue(FReader.FindClassMember('TUefTyped', 'UefOwner', Member), 'TUefTyped.UefOwner');
+  Target := FReader.FindStructByTypeIdx(Member.TypeIdx);
+  Assert.IsTrue(Target >= 0, 'TUefTyped.UefOwner must be typed with a struct');
+  Assert.AreEqual('TUefPlain', FReader.Classes[Target].Name, 'type of TUefTyped.UefOwner');
+  Assert.IsTrue(FReader.Classes[Target].Kind = skClass, 'TUefPlain is a class');
+
+  Assert.IsTrue(FReader.FindClassMember('TUefTyped', 'UefCount', Member), 'TUefTyped.UefCount');
+  Assert.AreEqual<UInt32>(0, Member.TypeIdx, 'UefCount is an Integer, no struct');
+  Assert.AreEqual<UInt32>(0, Member.PointerTargetTypeIdx, 'UefCount is an Integer, no pointer to a struct');
+end;
+
+/// <summary>
+///   The fields of TUefItems and TUefTyped, evaluated in a running fixture.
+/// </summary>
+procedure TRsmUnitEnumTests.DoTestFieldItemsLive(AUse64Bit: Boolean);
+var
+  Debugger: TDebugger;
+  Failures: String;
+
+  procedure Expect(const AName, AExpected: String);
+  var
+    EvalHint : String;
+    EvalType : String;
+    EvalValue: String;
+  begin
+    EvalType := '';
+    if not Debugger.EvaluateVariable(AName, EvalType, EvalValue, EvalHint) then
+      Failures := Failures + Format(' %s: failed (%s);', [AName, EvalHint])
+    else if (EvalValue <> AExpected) and (EvalValue.Split([' '])[0] <> AExpected) then
+      Failures := Failures + Format(' %s: %s, expected %s;', [AName, EvalValue, AExpected]);
+  end;
+
+begin
+  Failures := '';
+  Debugger := StartSession(AUse64Bit, ['items']);
+  try
+    WaitForMarker(Debugger, AUse64Bit, 'items');
+    Expect('LUefItems.FUefVolatile', '20');
+    Expect('LUefItems.FUefAfterAttr', 'uefkOne (1)');
+    Expect('LUefItems.FUefOld', 'ueGreen (1)');
+    Expect('LUefItems.FUefAfterOld', 'uefkTwo (2)');
+    Expect('LUefItems.FUefPlatform', 'ueBlue (2)');
+    Expect('LUefItems.FUefAlias', '21');
+    Expect('LUefItems.FUefDocumented', 'uelMid (40)');
+    Expect('LUefItems.FUefLast', 'uefkOne (1)');
+    Expect('LUefTyped.UefHead.C', 'ueGreen (1)');
+    Expect('LUefTyped.UefLink.C', 'ueBlue (2)');
+    Expect('LUefTyped.UefOwner.FUefKind', 'uefkTwo (2)');
+    Expect('LUefTyped.UefCount', '23');
+    Expect('LUefGuarded.UefHidden', 'ueBlue (2)');
+    Expect('LUefGuarded.UefShown', '24');
+    Expect('LUefGuarded.UefWatched', '25');
+    Expect('LUefGuarded.UefAfter', 'uefkTwo (2)');
+  finally
+    Debugger.Free;
+  end;
+  Assert.AreEqual('', Failures, 'fields that do not show their value:' + Failures);
+end;
+
+/// <summary>
+///   The compiler writes a number in square brackets into the names of
+///   the closures of a routine: the anonymous methods of the two
+///   UefOverload routines are both the routine
+///   <c>UefOverload[0]$ActRec.$0$Body</c> (the run-time library has other
+///   numbers, e.g. <c>TVirtualInterface.Create[1]$ActRec</c>). A name
+///   alphabet without the brackets drops these routines, and a stop inside
+///   one has no routine to belong to.
+///   <para>Checked against the .map: at the address of each body the map
+///   names the same routine. Leakage guard: the two bodies are distinct
+///   routines of the fixture unit.</para>
+/// </summary>
+procedure TRsmUnitEnumTests.DoTestBracketedClosureNames(AUse64Bit: Boolean);
+const
+  BodyName = 'UefOverload[0]$ActRec.$0$Body';
+  UnitName = 'DebugTarget.UnitEnums.Fields';
+var
+  Anchor: Integer;
+  Bodies: TArray<Integer>;
+  Delta : Int64;
+  I     : Integer;
+  Map   : TMapFileParser;
+  MapVa : UInt64;
+begin
+  LoadReader(AUse64Bit);
+  Bodies := nil;
+  for I := 0 to FReader.Procs.Count - 1 do
+    if FReader.Procs[I].Name = BodyName then
+      Bodies := Bodies + [I];
+  Assert.AreEqual(2, Integer(Length(Bodies)), 'closure bodies of the two UefOverload routines');
+  Assert.AreNotEqual<NativeUInt>(FReader.Procs[Bodies[0]].SegmentOffset, FReader.Procs[Bodies[1]].SegmentOffset,
+    'the two bodies are two routines');
+
+  Map := TMapFileParser.Create(ChangeFileExt(ResolveExePath(AUse64Bit), '.map'));
+  try
+    // The shared distance between the reader's addresses and the map's,
+    // taken from a routine of the same unit whose name is unique.
+    Anchor := FReader.FindProcByName('UnitEnumFieldsProbe');
+    Assert.IsTrue(Anchor >= 0, 'UnitEnumFieldsProbe not found');
+    MapVa := Map.VAFromUnitAndProcName(UnitName, 'UnitEnumFieldsProbe');
+    Assert.IsTrue(MapVa <> 0, 'UnitEnumFieldsProbe not found in the .map');
+    Delta := Int64(MapVa) - Int64(FReader.Procs[Anchor].SegmentOffset);
+    for I in Bodies do
+    begin
+      Assert.AreEqual(UnitName, FReader.DeclaringUnitOfProc(I), 'unit of the closure body');
+      Assert.AreEqual(UnitName + '.' + BodyName,
+        Map.ProcNameFromAddr(UInt64(Int64(FReader.Procs[I].SegmentOffset) + Delta)),
+        'the .map must name the closure body at the address the reader gives it');
+    end;
+  finally
+    Map.Free;
+  end;
+end;
+
+{$IFDEF CPUX64}
+/// <summary>
+///   dcc64 allocates a frame of exactly 128 bytes with
+///   <c>add rsp,-128</c> (<c>48 83 C4 80</c>): 128 does not fit the signed
+///   byte of <c>sub rsp,imm8</c>, -128 does. The frame logic has to read
+///   that form like the <c>sub</c> it stands for. UefFields has such a
+///   frame; the first assertion says so, so that a fixture change which
+///   moves the frame size shows up here and not as a silent loss of the
+///   case.
+/// </summary>
+procedure TRsmUnitEnumTests.TestFrameAllocatedByAddRsp64;
+var
+  Code    : TBytes;
+  Debugger: TDebugger;
+  Found   : Boolean;
+  I       : Integer;
+  Info    : TStackFrameInfo;
+begin
+  Debugger := StartSession(True, ['fields']);
+  try
+    WaitForMarker(Debugger, True, 'fields');
+    Info := Debugger.GetStackFrameInfo(Debugger.LastThreadHit);
+    Assert.IsTrue(Info.ProcedureName.Contains('UefFields'), 'stopped in ' + Info.ProcedureName);
+    Code := Debugger.ReadProcessMemory(Info.StartAddress, 24);
+    Found := False;
+    for I := 0 to Length(Code) - 4 do
+      if (Code[I] = $48) and (Code[I + 1] = $83) and (Code[I + 2] = $C4) and (Code[I + 3] = $80) then
+        Found := True;
+    Assert.IsTrue(Found,
+      'fixture precondition: the prologue of UefFields no longer holds "add rsp,-128"; ' +
+      'give the routine a 128-byte frame again');
+    Assert.AreEqual(128, Info.LocalSize, 'frame size read from "add rsp,-128"');
+    Assert.AreEqual('10', Evaluate(Debugger, 'ASeed').Split([' '])[0], 'parameter of a routine with that frame');
+    Assert.AreEqual('ueGreen (1)', Evaluate(Debugger, 'LUefShort.C'), 'local of a routine with that frame');
+  finally
+    Debugger.Free;
+  end;
+end;
+{$ENDIF}
+
 procedure TRsmUnitEnumTests.TestDerivedEnumVariablesLive32;
 begin
   DoTestDerivedEnumVariablesLive(False);
@@ -1050,6 +1590,252 @@ end;
 procedure TRsmUnitEnumTests.TestEnumVariablesLive32;
 begin
   DoTestEnumVariablesLive(False);
+end;
+
+procedure TRsmUnitEnumTests.TestEnumFieldsOfOddStructsResolve32;
+begin
+  DoTestEnumFieldsOfOddStructsResolve(False);
+end;
+
+procedure TRsmUnitEnumTests.TestEnumFieldsOfOddStructsLive32;
+begin
+  DoTestEnumFieldsOfOddStructsLive(False);
+end;
+
+procedure TRsmUnitEnumTests.TestFieldRecordItems32;
+begin
+  DoTestFieldRecordItems(False);
+end;
+
+procedure TRsmUnitEnumTests.TestFieldStructTypes32;
+begin
+  DoTestFieldStructTypes(False);
+end;
+
+procedure TRsmUnitEnumTests.TestFieldItemsLive32;
+begin
+  DoTestFieldItemsLive(False);
+end;
+
+procedure TRsmUnitEnumTests.TestBracketedClosureNames32;
+begin
+  DoTestBracketedClosureNames(False);
+end;
+
+/// <summary>
+///   How far the members of the whole fixture file are typed. The numbers
+///   are printed; the floors are a tripwire against losing the field
+///   records of a struct kind again (a reader that demanded the closing
+///   byte directly behind the owner number lost every record with a
+///   message, an attribute or a further item, and with them the members).
+/// </summary>
+procedure TRsmUnitEnumTests.DoTestMemberTypingCoverage(AUse64Bit: Boolean);
+var
+  Audit: TMemberTypingAudit;
+begin
+  LoadReader(AUse64Bit);
+  Audit := AuditMemberTyping(FReader);
+  Writeln('  ' + Audit.Summary);
+  Assert.IsTrue(Audit.Members > 3000, Format('only %d members', [Audit.Members]));
+  Assert.IsTrue(Audit.WithUnitIndex * 100 >= Audit.Members * MemberIndexFloorPercent,
+    Format('%d of %d members carry the type index of a field record, expected at least %d %%',
+      [Audit.WithUnitIndex, Audit.Members, MemberIndexFloorPercent]));
+  Assert.IsTrue(Audit.Named * 100 >= Audit.WithUnitIndex * MemberNamedFloorPercent,
+    Format('%d of %d type indexes resolve to a name, expected at least %d %%',
+      [Audit.Named, Audit.WithUnitIndex, MemberNamedFloorPercent]));
+  Assert.IsTrue(Audit.StructTyped >= MemberStructTypedFloor,
+    Format('%d members typed with a class or record, expected at least %d',
+      [Audit.StructTyped, MemberStructTypedFloor]));
+end;
+
+procedure TRsmUnitEnumTests.TestMemberTypingCoverage32;
+begin
+  DoTestMemberTypingCoverage(False);
+end;
+
+/// <summary>
+///   The members of a record come from the field table of its type
+///   information when there is one, and from its field records when there
+///   is none (Format.md §4.13):
+///   <para>TUefEmpty has no fields. Its table has the count 0; the fields
+///   of TUefAfterEmpty, whose type information follows directly, are not
+///   its fields.</para>
+///   <para>TUefManaged declares the operators Initialize and Finalize. Its
+///   type information has the kind of a managed record instead of that of
+///   a record and is read the same way.</para>
+///   <para>TUefBare and TUefBareClass are declared with the type
+///   information of fields switched off: the table of the record has the
+///   count 0 although it has three fields, the class has none. Their
+///   members are taken from the field records, with the offsets a record
+///   of the same layout with type information has (TUefBareTwin).
+///   TUefAfterBare, which follows TUefBare, keeps exactly its own.</para>
+///   <para>The run-time library writes the type name of a System type
+///   that begins with an underscore with an at-sign instead
+///   (<c>@CACHE_DESCRIPTOR</c>); the field records of such a record still
+///   belong to it, and a field of that type is typed with it.</para>
+/// </summary>
+procedure TRsmUnitEnumTests.DoTestRecordFieldTables(AUse64Bit: Boolean);
+var
+  Failures: String;
+
+  function MemberNames(const AStruct: String): String;
+  var
+    Idx: Integer;
+    M  : Integer;
+  begin
+    Idx := FReader.FindClassByName(AStruct);
+    if Idx < 0 then Exit('<no struct>');
+    Result := '';
+    for M := 0 to FReader.Classes[Idx].Members.Count - 1 do
+    begin
+      if Result <> '' then
+        Result := Result + ',';
+      Result := Result + FReader.Classes[Idx].Members[M].Name;
+    end;
+  end;
+
+  procedure ExpectMembers(const AStruct, AExpected: String);
+  var
+    Actual: String;
+  begin
+    Actual := MemberNames(AStruct);
+    if Actual <> AExpected then
+      Failures := Failures + Format(' %s: members "%s", expected "%s";', [AStruct, Actual, AExpected]);
+  end;
+
+  procedure ExpectEnum(const AStruct, AFieldName: String; AOrdinal: Integer; const AElement: String);
+  var
+    Member: TRsmClassMember;
+    Name  : String;
+  begin
+    if not FReader.FindClassMember(AStruct, AFieldName, Member) then
+      Failures := Failures + Format(' %s.%s: no such member;', [AStruct, AFieldName])
+    else if Member.UnitTypeIdx = 0 then
+      Failures := Failures + Format(' %s.%s: no type index of its unit;', [AStruct, AFieldName])
+    else if not FReader.TryGetEnumElementName(Member.SourceFileIdx, Member.UnitTypeIdx, AOrdinal, Name) or
+            (Name <> AElement) then
+      Failures := Failures + Format(' %s.%s: element %d is "%s", expected %s;',
+        [AStruct, AFieldName, AOrdinal, Name, AElement]);
+  end;
+
+  procedure ExpectStruct(const AStruct, AFieldName, ATypeName: String);
+  var
+    Member: TRsmClassMember;
+    Target: Integer;
+  begin
+    if not FReader.FindClassMember(AStruct, AFieldName, Member) then
+    begin
+      Failures := Failures + Format(' %s.%s: no such member;', [AStruct, AFieldName]);
+      Exit;
+    end;
+    Target := FReader.FindStructByTypeIdx(Member.TypeIdx);
+    if Target < 0 then
+      Failures := Failures + Format(' %s.%s: not typed with a struct, expected %s;',
+        [AStruct, AFieldName, ATypeName])
+    else if FReader.Classes[Target].Name <> ATypeName then
+      Failures := Failures + Format(' %s.%s: typed with %s, expected %s;',
+        [AStruct, AFieldName, FReader.Classes[Target].Name, ATypeName]);
+  end;
+
+  procedure ExpectOffsetOfTwin(const AStruct, ATwin, AFieldName: String);
+  var
+    Member: TRsmClassMember;
+    Twin  : TRsmClassMember;
+  begin
+    if not FReader.FindClassMember(ATwin, AFieldName, Twin) then
+      Failures := Failures + Format(' %s.%s: no such member;', [ATwin, AFieldName])
+    else if not FReader.FindClassMember(AStruct, AFieldName, Member) then
+      Failures := Failures + Format(' %s.%s: no such member;', [AStruct, AFieldName])
+    else if Member.Offset <> Twin.Offset then
+      Failures := Failures + Format(' %s.%s: offset %d, %s has it at %d;',
+        [AStruct, AFieldName, Member.Offset, ATwin, Twin.Offset]);
+  end;
+
+var
+  Idx: Integer;
+begin
+  LoadReader(AUse64Bit);
+  Failures := '';
+
+  ExpectMembers('TUefEmpty', '');
+  ExpectMembers('TUefAfterEmpty', 'UefAeColor,UefAeCount');
+
+  ExpectMembers('TUefManaged', 'UefMgColor,UefMgCount');
+  ExpectEnum('TUefManaged', 'UefMgColor', 2, 'ueBlue');
+  Idx := FReader.FindClassByName('TUefManaged');
+  if (Idx >= 0) and (FReader.Classes[Idx].Kind <> skRecord) then
+    Failures := Failures + ' TUefManaged: not a record;';
+
+  ExpectMembers('TUefBareTwin', 'UefBareColor,UefBareCount,UefBareHead');
+  ExpectMembers('TUefBare', 'UefBareColor,UefBareCount,UefBareHead');
+  ExpectOffsetOfTwin('TUefBare', 'TUefBareTwin', 'UefBareColor');
+  ExpectOffsetOfTwin('TUefBare', 'TUefBareTwin', 'UefBareCount');
+  ExpectOffsetOfTwin('TUefBare', 'TUefBareTwin', 'UefBareHead');
+  ExpectEnum('TUefBare', 'UefBareColor', 2, 'ueBlue');
+  ExpectStruct('TUefBare', 'UefBareHead', 'TUefShort');
+  ExpectMembers('TUefAfterBare', 'UefAbColor,UefAbCount');
+
+  ExpectMembers('TUefBareClass', 'FUefBareKind,FUefBareCount');
+  ExpectEnum('TUefBareClass', 'FUefBareKind', 2, 'uefkTwo');
+
+  ExpectEnum('_CACHE_DESCRIPTOR', '_Type', 2, 'CacheData');
+  ExpectStruct('_SYSTEM_LOGICAL_PROCESSOR_INFORMATION', 'Cache', '_CACHE_DESCRIPTOR');
+
+  Assert.AreEqual('', Failures, 'record field tables:' + Failures);
+end;
+
+/// <summary>
+///   The fields of the UefTables locals, evaluated in a running fixture:
+///   the values prove the offsets the members got.
+/// </summary>
+procedure TRsmUnitEnumTests.DoTestRecordFieldTablesLive(AUse64Bit: Boolean);
+var
+  Debugger: TDebugger;
+  Failures: String;
+
+  procedure Expect(const AName, AExpected: String);
+  var
+    EvalHint : String;
+    EvalType : String;
+    EvalValue: String;
+  begin
+    EvalType := '';
+    if not Debugger.EvaluateVariable(AName, EvalType, EvalValue, EvalHint) then
+      Failures := Failures + Format(' %s: failed (%s);', [AName, EvalHint])
+    else if (EvalValue <> AExpected) and (EvalValue.Split([' '])[0] <> AExpected) then
+      Failures := Failures + Format(' %s: %s, expected %s;', [AName, EvalValue, AExpected]);
+  end;
+
+begin
+  Failures := '';
+  Debugger := StartSession(AUse64Bit, ['tables']);
+  try
+    WaitForMarker(Debugger, AUse64Bit, 'tables');
+    Expect('LUefAfterEmpty.UefAeColor', 'ueGreen (1)');
+    Expect('LUefAfterEmpty.UefAeCount', '30');
+    Expect('LUefManaged.UefMgColor', 'ueBlue (2)');
+    Expect('LUefManaged.UefMgCount', '34');
+    Expect('LUefBare.UefBareColor', 'ueBlue (2)');
+    Expect('LUefBare.UefBareCount', '31');
+    Expect('LUefBare.UefBareHead.N', '32');
+    Expect('LUefBare.UefBareHead.C', 'ueGreen (1)');
+    Expect('LUefAfterBare.UefAbCount', '33');
+    Expect('LUefBareClass.FUefBareKind', 'uefkTwo (2)');
+    Expect('LUefBareClass.FUefBareCount', '35');
+  finally
+    Debugger.Free;
+  end;
+  Assert.AreEqual('', Failures, 'fields that do not show their value:' + Failures);
+end;
+
+procedure TRsmUnitEnumTests.TestRecordFieldTables32;
+begin
+  DoTestRecordFieldTables(False);
+end;
+
+procedure TRsmUnitEnumTests.TestRecordFieldTablesLive32;
+begin
+  DoTestRecordFieldTablesLive(False);
 end;
 
 {$IFDEF CPUX64}
@@ -1111,6 +1897,51 @@ end;
 procedure TRsmUnitEnumTests.TestScopedEnumFlag64;
 begin
   DoTestScopedEnumFlag(True);
+end;
+
+procedure TRsmUnitEnumTests.TestEnumFieldsOfOddStructsResolve64;
+begin
+  DoTestEnumFieldsOfOddStructsResolve(True);
+end;
+
+procedure TRsmUnitEnumTests.TestEnumFieldsOfOddStructsLive64;
+begin
+  DoTestEnumFieldsOfOddStructsLive(True);
+end;
+
+procedure TRsmUnitEnumTests.TestFieldRecordItems64;
+begin
+  DoTestFieldRecordItems(True);
+end;
+
+procedure TRsmUnitEnumTests.TestFieldStructTypes64;
+begin
+  DoTestFieldStructTypes(True);
+end;
+
+procedure TRsmUnitEnumTests.TestFieldItemsLive64;
+begin
+  DoTestFieldItemsLive(True);
+end;
+
+procedure TRsmUnitEnumTests.TestBracketedClosureNames64;
+begin
+  DoTestBracketedClosureNames(True);
+end;
+
+procedure TRsmUnitEnumTests.TestMemberTypingCoverage64;
+begin
+  DoTestMemberTypingCoverage(True);
+end;
+
+procedure TRsmUnitEnumTests.TestRecordFieldTables64;
+begin
+  DoTestRecordFieldTables(True);
+end;
+
+procedure TRsmUnitEnumTests.TestRecordFieldTablesLive64;
+begin
+  DoTestRecordFieldTablesLive(True);
 end;
 
 procedure TRsmUnitEnumTests.TestEnumVariablesLive64;

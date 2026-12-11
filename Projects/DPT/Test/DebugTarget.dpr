@@ -398,7 +398,7 @@ end;
 //     "fukActive (1)". Mirrors UserKonsOutlook.SyncStatus.
 type
   // Red-herring enums anchored with a direct $25 record so
-  // TryGetEnumConstantName succeeds. Constants use unique
+  // their element names resolve. Constants use unique
   // prefixes so wrong-enum results are distinguishable from
   // right-enum results in the test assertion.
   TSyncDirection   = (sdAlpha, sdBeta, sdGamma);
@@ -1080,11 +1080,11 @@ begin
 end;
 // §6.47 fixture: a TGUID stack local. TGUID is an RTL packed record
 // (16 bytes: D1:LongWord; D2,D3:Word; D4:array[0..7] of Byte). Its $20
-// local record encodes a type id that must NOT be classified as an enum
-// by IsEnumTypeId -- the live `evaluate` mis-typed the whole-name local
+// local record encodes a type number that must NOT be classified as an
+// enumeration -- the live `evaluate` mis-typed the whole-name local
 // as "enum: <unknown> (16)" (reading just the first byte 0x10 as an
-// ordinal). The pin reads GuidLocal's TypeIdx and asserts IsEnumTypeId
-// is False so AutoDetectFormatterName's Path-3 enum branch does not fire.
+// ordinal). The pin asks the reader for GuidLocal's type in the unit of
+// the routine and asserts that it is no enumeration.
 procedure GuidLocalProbe;
 var
   GuidLocal: TGUID;

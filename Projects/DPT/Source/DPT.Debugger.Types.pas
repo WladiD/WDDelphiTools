@@ -109,8 +109,8 @@ type
     /// identified, read by the 'enum' formatter to resolve the constant name.
     property LastEnumTypeId: UInt32 read GetLastEnumTypeId write SetLastEnumTypeId;
     /// Goes with LastEnumTypeId: the unit in whose numbering that id is a
-    /// type index (TRsmReader.ClassifyEnumTypeIndex), or -1 when it is an
-    /// id of the file-wide tables (TRsmReader.IsEnumTypeId).
+    /// type index (TRsmReader.ClassifyEnumTypeIndex); -1 while no enum
+    /// type was identified.
     property LastEnumSourceFileIdx: Integer read GetLastEnumSourceFileIdx write SetLastEnumSourceFileIdx;
     /// The .rsm symbol reader (always present once debug info is loaded;
     /// drives locals/frames and is the dotted-walk's heuristic FALLBACK).

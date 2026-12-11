@@ -71,8 +71,7 @@ After the symbol-stream walk completes, the scanner runs
 `TRsmStructDiscoverer.Run` (class / record discovery, Format-B field
 walks) and the reader's post-process passes
 (`TRsmFormatALinker.Run` → `TRsmClassParentDeriver.Run` →
-`TRsmCrossUnitParentResolver.Run` → `TRsmScopeLocalEnumBridge.Run` →
-`TRsmFieldAliasEnumBridge.Run` → `TRsmPropertyLinker.Run`).
+`TRsmCrossUnitParentResolver.Run` → `TRsmPropertyLinker.Run`).
 
 ---
 
@@ -164,8 +163,8 @@ acts as a kind discriminator:
 The parameter, local and unit-variable handlers of the scanner used to
 decide between a 1-byte and a 2-byte id by this byte; they read the id
 as the varint it is now (§4.2 "Sub-record grammar"), and so does the
-`$25` constant handler (§4.6.1). Two consumers still test for `$1E`
-(§6.62).
+`$25` constant handler (§4.6.1). The last two consumers that tested for
+`$1E` are removed (§5.3).
 
 > **The width is the varint's, not a kind marker, and the number is a
 > per-unit type index.** A 2-byte id `Lo Hi` with an odd `Lo` is the
@@ -186,7 +185,7 @@ as the varint it is now (§4.2 "Sub-record grammar"), and so does the
 > DebugTarget.SubRecords declared its 200 padding types in its
 > interface, the program imported them, `TInner` moved from `$2Exx` to
 > `71 31`, and every gate and pin test then keyed on `$2E` failed
-> (§6.62).
+> (§4.20).
 
 The well-known compiler-built-in primitive ids — `Integer = $03FD`,
 `Word = $0415`, `Double = $041D`, etc. — are documented as a comment on
@@ -461,7 +460,7 @@ attributes and result type by their grammar and compares the owner
 varint with the number of the class's `$2A` entry in the program's
 table — for a plain procedure (owner 0), two methods, a constructor and
 a function. No byte value is asserted, so the pin holds whatever the
-program imports (it searched for the byte `$2E` before; §6.62).
+program imports (it searched for the byte `$2E` before; §4.20).
 
 Two cautions follow. The byte patterns `… 11 2E <owner>` / `… 3D 2E
 <owner>` are properties of **DebugTarget.dpr's own index range**, not of
@@ -1345,10 +1344,9 @@ but emitted no local/param record to flip `FScanSeenLocalSinceProc`.
 > import `PComplexRec` from DebugTarget.ComplexRec, and `AdrLoc`'s
 > `A5 1E` is 1961, `TXAdresse` from DebugTarget.RecTypes (of 2,958
 > imports; the program's own types follow, `GGlobalLight`'s `AD 2E` is
-> 2987). What the `TRsmScopeLocalEnumBridge` post-pass relies
-> on stays true for that reason — all variables of one `(unit, type)`
-> pair carry the same number — but its `$1E` gate is the same kind of
-> range coincidence as `$2E` (§6.62).
+> 2987). All variables of one `(unit, type)` pair carry the same number;
+> the removed scope-local enum bridge gated on the `$1E`, the same kind
+> of range coincidence as `$2E` (§5.3).
 
 #### VA slot encoding
 
@@ -1643,8 +1641,8 @@ Per-element ordinals for sparse enums arrive through the `$25` channel
 instead, where the program-local form's `body[7] >> 1` already
 recovers the explicit ordinal. The consequence is that
 `TRsmReader.EnumDefs` does NOT list sparse enums; consumers that walk
-the element list directly will miss them, while those that look up by
-`(typeId, ordinal)` via `TryGetEnumConstantName` keep working. A
+the element list directly will miss them, while a lookup by unit, type
+index and ordinal (`TryGetEnumElementName`, §4.20) finds them. A
 synthetic `EnumDef` could be built from the buffered `$25` records
 the way the same-comp cross-unit case does (see §5.1) — the scanner
 already has all the pieces, only the synthesis step is missing —
@@ -1797,8 +1795,8 @@ such name that no discovered class already claims — appended to
 skRecord-only offset/owner indices stay valid), registered in
 `FClassByName`, and mapped into `FRsmTypeIdToClassIdx` under its id
 (only when that id is free). The synthesized entry carries a **non-nil
-empty** `Members` list (`TRsmClassParentDeriver` / `TRsmFieldAliasEnumBridge`
-read `Members.Count` unconditionally) and zero parent id, so every
+empty** `Members` list (`TRsmClassParentDeriver` reads `Members.Count`
+unconditionally) and zero parent id, so every
 `Kind = skClass` / `Kind = skRecord` consumer branch skips it — an
 interface is neither formatted as `'object'` (§4.16 `ClassLookup`) nor
 record-hopped into (the §6.36 mis-typing hazard cannot reach an
@@ -1898,281 +1896,294 @@ re-walks; harmless under tight shape checks).
    above and §6.25). Pinned by
    [Test.DPT.Rsm.Scanner.TestEnumDefsNotOverCollected32](../Test/Test.DPT.Rsm.Scanner.pas).
 
-### 4.9 `$2C` Format-A field record (no separate `TRsmTag` constant)
+### 4.9 `$2C` field record (no separate `TRsmTag` constant)
 
-The Format-A field records are the **second source** of class / record
-member information (Format-B is the structural discoverer in
-`TRsmStructDiscoverer`). The Format-A linker reads them after the
-scanner completes.
+One record per field of a class or record, in the block of the unit that
+declares the struct. It is the **typed** source of member information:
+name, type number, offset and the struct the field belongs to. (The
+other source, the field tables of §4.13 / §4.14, gives names and offsets
+only.) [`TRsmFormatALinker.LinkFieldsFromFormatA`](DPT.Rsm.FormatALinker.pas)
+reads the records after the scanner and the struct discoverer are done.
 
-```
-[FF]?  $2C  <NL: u8>  <Name>  $00 <scope> $00  <field-id-lo>  <field-id-hi>
-  <variable body>
-$07 $00 $00 $08  <parent-id-lo>  <parent-id-hi>
-```
-
-* The optional `$FF` prefix marks a continuation block (a non-first
-  field in a block).
-* `NL` ∈ `[2, 40]`. The 3 bytes at offset `NL+2`..`NL+4` (i.e.
-  `After+0..+2`) are the validation anchor. **§6.33: the anchor is
-  `$00 <scope> $00`, NOT the fixed `$00 $02 $00` it was long believed
-  to be.** `After+0` and `After+2` are reliably `$00`; the middle byte
-  `After+1` is a per-binary / per-scope discriminator that is `$02`
-  only on the small single-unit DebugTarget fixture and takes other
-  small values on multi-unit binaries (`$00` for DebugTarget's own
-  property-backing `FBackingStr`, `$10` for Test.Lib's
-  `CJwksValidator` string fields, `$14`, …). The linker validates the
-  two zero bytes only; constraining the middle byte to `$02` silently
-  dropped every field record outside that one shape.
-* The end-of-record marker `$07 $00 $00 $08` is searched in a bounded
-  window `[After+5, After+30]`.
-* The 2 bytes following the terminator are the **parent record id**
-  (encoding-specific, see below).
-
-**The same record by its grammar.** Read with varints, the record is
-(both platforms, every field record of the fixture units looked at):
+#### The record
 
 ```
-$2C  <NL>  <Name>  $00 <flags> $00  <type: varint>  <offset: varint>
-     $9C  ( $01 <symbol: varint>  |  $09 <symbol: varint> … )  $07 $00 $00 $08  <owner: varint>  $FF
+$2C  <NL: 1..254>  <Name>  $00 <flags> $00  <type: varint>  <offset: varint>
+     $9C  <item> ...  $FF
+
+item:
+  $01 <sym>  <decl flags: varint>  <owner: varint>  [<message>]  [<attribute>]
+  $09 <sym>  <varint>
+  $08 <sym>  <len: varint>  <bytes>
+  $17 <sym>  $02 <type: varint> $00
+           | $14 <len: varint> <bytes> $00
+           | $0C <byte> <zero-terminated text>
 ```
 
-`type` and `owner` are type numbers of the unit the record stands in
-(§4.17 "Type index"): the field's type and the class or record it
-belongs to. The "field id" above is the first two bytes of the type
-number, the "2 × offset" of the body shapes below is the offset varint,
-the "parent record id" is the owner number, and the optional `$FF`
-"prefix" is the byte that closes the previous record's `$9C` list.
-`flags` is the member byte also found on constants declared inside a
-type (§4.6.1).
+All numbers are prefix varints (§2).
 
-The linker's passes still work on the 2-byte readings described below.
-Next to them, [`TRsmFormatALinker.StampUnitTypeIndex`](DPT.Rsm.FormatALinker.pas)
-stores what the grammar gives: the raw bytes of the type number in
-`TRsmClassMember.UnitTypeIdx` and the record's unit in
-`SourceFileIdx`. The class is found through the **owner number**, not
-through the parent-id heuristics:
-[`TRsmReader.FieldRecordOwner`](DPT.Rsm.Reader.pas) takes the name of
-the `$2A` entry with that number in the record's unit and looks the
-class up by it (for a nested type also by the part behind the last
-dot). A member that already has an index keeps it. The enum lookup of
-§4.20 is the consumer; pinned by
-`Test.DPT.Rsm.UnitEnums.TestEnumFieldsResolve32/64`.
+* `type` — the field's type, a type number of the unit the record stands
+  in (§4.17 "Type index").
+* `offset` — the field's offset in the instance or record.
+* `flags` — the member byte also found on constants declared inside a
+  type (§4.6.1). `$02` on the fixture program's plain fields, `$00` for a
+  property-backing field, `$10`, `$14` and others on larger programs
+  (§6.33); only the two zero bytes around it are checked.
+* `sym` — the field's own symbol number in its unit; every item of one
+  record repeats it.
+* **`$01` — the declaration.** `owner` is the type number, in the same
+  unit, of the class or record the field belongs to. `decl flags` has bit
+  23 set in every record seen (`07 00 00 08` is the 4-byte varint of
+  `$00800000`, the "end marker" of earlier descriptions).
+  * Bit 0 — `deprecated`. The message follows the owner as
+    `<len: varint> <bytes>`.
+  * Bit 1 — `platform`. Nothing follows.
+  * Bit 31 (a 5-byte varint, `0F 00 00 80 8x`) — the field has an
+    attribute. Behind the owner (and the message) follows
+    `$02 <attribute type: varint> $00 <constructor: varint> $00`. Read
+    only in this form, for an attribute without constructor arguments;
+    with arguments more bytes follow that are not decoded (§6.69).
+* **`$17 $02` — the declared type** when it is an alias of the type the
+  record's `type` names: `FOwningThread: TThreadID` has `type` 9 and the
+  item names 875 = `TThreadID`; an `Integer` field has the item with the
+  number of `Integer`.
+* **`$17 $14` / `$17 $0C`** — the type as text for the C++ header
+  generator: `System::AnsiChar`, `char *` (`$14`), `TBytes
+  System.SysUtils` (`$0C`).
+* **`$08`** — text: the lines of a documentation comment (`///`) on the
+  field; also seen with the content `NEXTGEN`.
+* **`$09`** — one varint, the same value for all fields of one struct or
+  group of structs (20, 75, 76, 371 … in the fixture). Meaning unknown
+  (§6.69).
 
-#### Parent id encoding
+The items come in any order (`01`; `17:02 01`; `01 09`; `09 01`;
+`09 01 17:02`; `08 01`; …). In the Win32 fixture file: 3,213 records
+with `01` alone, 2,895 `17:02 01`, 313 `01 09`, 135 `09 01 17:02`, 99
+`09 01`, 79 with an attribute, 71 `17:02 01 09`, 12 `17:14 01`, 9
+`17:0C 01`, 8 `08 01`, 5 with `platform`. Of 353,719 candidates in
+TFW.rsm (`$2C`, a name, `$00 x $00`, two varints, `$9C`) 353,667 read to
+their `$FF` with this grammar; the remaining 52 carry an attribute with
+constructor arguments.
 
-Two encodings are observed:
+Sample — `TUefItems.FUefOld: TUeColor deprecated 'use FUefAfterOld'`:
+after the name (Win32 fixture) `00 02 00 28 12 9C 01 55 03 17 00 00 08
+4C 20 'use FUefAfterOld' FF`: type 20, offset 9, symbol `55 03`, decl
+flags `17 00 00 08` = `$00800001`, owner 38, message length 16.
 
-* **Wide encoding** (`parent-hi != $FF`): a 2-byte id. **Usually** a
-  "real" RSM primary that appears in the `$2A` registry, which the
-  linker resolves via `FindClassIdxForRawId` (the
-  `FRsmTypeIdToClassIdx` map populated by `ScanTypeRegistry`).
-  **§6.33 caveat: this is NOT always a global registry primary.** On
-  the large Test.Lib corpus the wide parent id can be a *unit-local*
-  2-byte id that collides across many unrelated types — id `$0391`
-  alone is reused by ~18 distinct `$2A` names (`TKey`, `TEvent`,
-  `TButtonDisplay`, …) at different file offsets, and is the parent id
-  of `CJwksValidator`'s field records even though `CJwksValidator`'s
-  own `$2A` registry id is `$8297`. When the wide parent id is a
-  colliding unit-local id, `FindClassIdxForRawId` last-wins to the
-  wrong (or no) class. The member-name-set fallback below recovers
-  these.
-* **Narrow encoding** (`parent-hi == $FF`): the parent id is a
-  **unit-local** byte (`parent-lo`). These collide across units, so the
-  linker falls back to a **block-owner index** that pairs each $2C
-  block's start offset with the owning record found via the source-
-  declaration order in the same unit. See
-  [DPT.Rsm.FormatALinker.pas `BuildBlockOwnerIndex`](DPT.Rsm.FormatALinker.pas).
-  This bridge is critical for the TFW corpus where unit-local id `$44`
-  is `TUserKonsOutlook` in one unit and an unrelated class in another.
-  **The block-owner index covers only narrow-encoded blocks paired
-  with `$0E` record markers (records, not classes); §6.33's
-  wide-encoded class blocks are not covered.**
+[`TRsmFormatALinker.TryReadFieldRecord`](DPT.Rsm.FormatALinker.pas) reads
+a candidate by this grammar. It demands the two zero bytes, a non-zero
+type number of at most four bytes, the `$9C`, the same symbol number in
+every item and exactly one declaration with bit 23. It stops at the
+first item it cannot read; the record counts when the declaration was
+read before that point, and the hunt for the next `$2C` continues behind
+the last item read. Requiring `$FF` directly behind the owner, as an
+intermediate version did, rejects every record with a message, an
+attribute or an item behind the declaration — about 12 % of TFW's
+records.
 
-  The block-owner pairing is a heuristic: it assumes the unit's `$0E`
-  record markers appear in the same source-declaration order as the
-  `$2C` field blocks. The §6.9 round-6 closure (FieldId → Enum bridge)
-  validated this on every enum-typed `$2C` field in TFW
-  (TUserKonsOutlook's 12 fields paired correctly, plus the broader
-  scan over 113 `$2C` records via the LOW-byte → primary lookup), so
-  no observed failure remains across the DebugTarget + TFW corpus.
-  If a future fixture exposes an out-of-order unit, the §6.9 enum
-  bridge's nearest-offset disambiguation provides the safety net.
+> **Earlier readings.** The record was first described with fixed
+> widths: a "field id" of two bytes (the first two bytes of the type
+> varint — for a one-byte type number the second byte is the offset
+> varint, "2 × offset"), a "terminator" `07 00 00 08` searched in a
+> window (the decl flags), a "parent id" of two bytes behind it (the
+> first two bytes of the owner varint — the "narrow encoding" with
+> `$FF` as second byte is a one-byte owner followed by the closing
+> `$FF`) and an optional `$FF` "prefix" (the previous record's closing
+> byte). Section references to §6.33 and §6.9 elsewhere in this document
+> use those terms.
 
-#### Body shapes — field type information
+#### Whose field: the owner
 
-`BodyLen = EndOff - After` (i.e. distance from the anchor to the
-terminator). The linker discriminates the body shapes in
-[DPT.Rsm.FormatALinker.pas `LinkFieldsFromFormatA`](DPT.Rsm.FormatALinker.pas):
+[`TRsmReader.FieldRecordOwner`](DPT.Rsm.Reader.pas) is asked for every
+record (`TRsmFormatALinker.OnFieldOwner`). It finds the unit the record
+stands in (`TRsmScanner.FindSourceFileAt`), takes the `$2A` entry with
+the owner number in that unit's type table (§4.20) and looks for a
+discovered struct of that name **inside the unit's byte range**
+([`FindStructInRangeByUnitTypeName`](DPT.Rsm.Reader.pas): the name as it
+stands; without a leading `.`, `{Unit}` or `@`; the part behind the last
+dot outside `<…>` / `(…)` for a nested type). The answer is one of
+(`TRsmFieldOwnerKind`):
 
-| Body shape           | Description                                                                          |
-|----------------------|--------------------------------------------------------------------------------------|
-| `BodyLen == 14`      | Numeric primitive (Integer, Word, Byte, Int64, UnicodeString, Single, Double, Extended). `PrimitiveTypeId` = 2 bytes at `EndOff - 5` (e.g. `$0401` UnicodeString, `$03FD` Integer). |
-| `BodyLen == 15`      | Numeric primitive with extra leading byte (Boolean `$0425`, Currency `$0429`, ...). Same recovery rule. |
-| `BodyLen == 9` + `$9C $01` at `After+5..+6` | Managed reference primitive. `PrimitiveTypeId` = the **single byte** at `After+3` (§6.33). |
-| `BodyLen >= 10` + `$9C $01` at `After+6..+7` | Enum-typed field (compact form). See enum bridge below. |
-| `BodyLen >= 11` + `$9C $01` at `After+7..+8` | Enum-typed field at parent offset ≥ 256 (extra separator). See enum bridge below. |
+| Kind | Meaning | What the linker does |
+|------|---------|----------------------|
+| `fokResolved` | the owner is this discovered struct | the record belongs to it |
+| `fokNamedNoStruct` | the unit names a type with that number, but no discovered struct of the unit has the name | the record is **skipped** — no other rule may hand it to a neighbour |
+| `fokUnnamed` | the unit is known but has no `$2A` entry with that number (a compiler-made type without a registry head) | fallback below |
+| `fokUnknown` | the unit is not known, or its import list is not read completely | fallback below |
 
-##### §6.33: the body=9 managed-reference single-byte id
+Fallback for the last two: the first two bytes at the owner are looked
+up as a file-wide registry id (`FindClassIdxForRawId`), then the
+block-owner index ([`BuildBlockOwnerIndex`](DPT.Rsm.FormatALinker.pas),
+which pairs a unit's field blocks with its `$0E` record sentinels in
+declaration order) is asked. Both answers are dropped when the unit is
+known and the struct they name lies in another unit. These are the
+rules the linker had before it read the owner number; file-wide 2-byte
+ids collide between units (`$0391` is 18 different types in Test.Lib,
+§6.33), which is why they come last and are confined to the unit.
 
-The body=9 managed-reference form was long mis-read as a 2-byte id
-`After+3 | (After+4 shl 8)`. That is **wrong**: only `After+3` is the
-type id, and it lives in the compiler's **single-byte** primitive id
-space (the same space the `$21` local and `$27` global records use):
+`fokNamedNoStruct` has two causes: the struct was not discovered, or it
+was discovered under its name **in another unit** — the discoverer
+keeps one struct per name for the whole file (§6.67).
 
-| `After+3` | Managed type             |
-|-----------|--------------------------|
-| `$04`     | `string` / UnicodeString |
-| `$0C`     | `ShortString`            |
-| `$1C`     | `AnsiString`             |
-| `$1E`     | `WideString`             |
+The unit System writes the registry name of an interface type that
+begins with an underscore with an at-sign instead: type 326 of System is
+`@CACHE_DESCRIPTOR` (and its aliases `CACHE_DESCRIPTOR`,
+`TCacheDescriptor` with the same number), `_ShortStr` is `@ShortStr`.
+The type information keeps the source name `_CACHE_DESCRIPTOR`, so
+`FindStructInRangeByUnitTypeName` reads a leading `@` as `_` first.
+Types of the implementation section (`_CopyRecordProcType`) and of other
+units (`Winapi.Windows._LIST_ENTRY`) keep the underscore in the registry.
 
-`After+4` is **2 × the field's instance offset** — a positional byte,
-not a type-id high byte. Proven across 7 fixtures: DebugTarget
-`TPrimitives.FAnsi@0 → $00`, `FWide@4 → $08`, `FShort@8 → $10`; and
-Test.Lib `CJwksValidator` strings at offsets 8/12/16/20 →
-`$10/$18/$20/$28`. The old read therefore baked the field offset into
-the id — the table entries `$001C`/`$081E`/`$100C` "worked" only
-because DebugTarget's `FAnsi`/`FWide`/`FShort` happen to sit at
-offsets 0/4/8. The same managed type at any other offset produced an
-unmapped id (e.g. Test.Lib's `string` fields → `$1004`/`$1804`/
-`$2004`/`$2804`), so `AutoDetectFormatterName` Path 1 missed and bare
-`evaluate` failed. The linker now stores `After+3` alone and the
-evaluator's primitive-formatter table keys the managed types on the
-single bytes above. The body=9 shape is also recognised **before** the
-`FindClassIdxForRawId(FieldId)` / pointer-alias lookups, because its
-`FieldId` (`After+3..+4` = `(type-id-low, 2×offset)`) is not a registry
-id and could spuriously hit a class on a large binary. Pinned by
-[Test.DPT.Rsm.Reader.TestManagedStringFieldIdsOffsetIndependent32](../Test/Test.DPT.Rsm.Reader.pas)
-(DebugTarget) and the shape by
-[Test.DPT.Rsm.Taifun.TestExpectedTenantIdFieldRecordShapePinned](../Test/Test.DPT.Rsm.Taifun.pas)
-(Test.Lib).
+#### Members from the field records
 
-When the `FieldId` resolves to a known class/record (via
-`FindClassIdxForRawId`), `Member.TypeIdx` is set to the discovered
-class's `TypeIdx`. Otherwise `Member.PrimitiveTypeId` is populated
-through one of the body-shape rules above. **Members not confirmed by
-any Format-A record are pruned by `PruneSpuriousMembers`** to remove
-Format-B over-collection from the backward window scan (a class with
-*no* confirmed member is left untouched, not erased).
+A struct the discoverer registered **without a single field** takes its
+members from its field records
+([`TRsmFormatALinker.AddMemberFromFieldRecord`](DPT.Rsm.FormatALinker.pas),
+decided once at the start of `LinkFieldsFromFormatA`): a class or record
+declared with the type information of fields switched off
+(`{$RTTI EXPLICIT FIELDS([])}`, §4.13) has no field table, while its
+field records name every field with type and offset. Name and `offset`
+of the record become the member; the sizes are the distances between
+the offsets afterwards (`DeriveMemberSizes`). The `offset` of a field
+record is the offset the type information gives — compared for the
+records of the fixture with at least three fields whose field list
+occurs once: 112 of 113 (Win32) and 111 of 112 (Win64) agree on every
+field, the remaining one is the definition of a generic type
+(`TValueMDataImpl<T>`) matched against an instantiation. For a class it
+counts from the start of the instance (`TUefPlain.FUefKind` 4 / 8).
 
-#### §6.33-C: member-name-set attribution for colliding wide blocks
+Members are added only for the owner kind `fokResolved`, only to a
+struct that had no member at all (a record additionally needs a size
+above 0, and the offset must lie inside it), and only when no member of
+that name exists. A record without fields has the size 0; a class
+without fields of its own has no field records.
 
-When the wide parent id is a *unit-local colliding* id (above), neither
-the registry path nor the block-owner index (narrow / `$0E`-record
-only) can name the owning class, so the block's fields are left
-unlinked. `BindUnresolvedWideBlocksByMemberNameSet`
-([DPT.Rsm.FormatALinker.pas](DPT.Rsm.FormatALinker.pas)) recovers them
-after `PruneSpuriousMembers`:
+#### Typing the member
 
-1. Index every discovered class/record by its **sorted** member-name
-   set (sorting makes the match independent of the block's stream order
-   vs the discoverer's offset order), tracking a collision count.
-2. Walk the byte stream grouping `$2C` records into contiguous **blocks**
-   (a block starts at a `$2C` *not* preceded by the `$FF` continuation
-   marker and runs through the `$FF $2C` records that follow).
-3. For a block whose sorted field-name set **uniquely** (collision
-   count = 1) matches a class that is **currently fully unlinked**,
-   attribute each record's primitive type to the matching member by
-   name. Ambiguous (>1 class shares the set) and no-match blocks are
-   skipped — the uniqueness + already-unlinked guards make the pass
-   never disturb anything the registry / block-owner paths resolved.
+In the owner, the first member of that name without a type is filled:
 
-The set is the disambiguator the colliding parent id cannot provide:
-`CJwksValidator`'s
-`FCache|FExpectedAudience|FExpectedIssuer|FExpectedProductId|FExpectedTenantId`
-is unique among 14 405 classes. On Test.Lib this attributes ~2 769
-otherwise-unlinkable classes; cost is one extra `$2C` walk + the index,
-~430 ms on the 814 MB TFW (`LinkMemberTypeIdsFromFormatA` phase 2.3 →
-2.8 s, budget 25 s). **Scope limit:** only the unambiguous primitive
-shapes are recovered (body=9 single byte at `After+3`; body=14/15 from
-the tail). The marker@+6/+7 enum/class shapes are skipped because their
-`FieldId` is the same unreliable unit-local id — see the §6.34-closed
-note below. Pinned by
+1. `SourceFileIdx` and `UnitTypeIdx` (the raw bytes of the type varint)
+   are stored whenever the unit is known. Every per-unit lookup starts
+   from these two (§4.20).
+2. [`TRsmReader.FieldRecordType`](DPT.Rsm.Reader.pas)
+   (`TRsmFormatALinker.OnFieldType`) follows the type number to the
+   declaration (`ResolveTypeDefinition`, §4.20: own type, or through the
+   unit's import list to the declaring unit) and looks for a discovered
+   struct of the declared name in the **declaring** unit's byte range.
+   * A struct: `Member.TypeIdx` is that struct. This is the edge from a
+     field to the class or record it holds — inline record, object
+     reference, same unit or another one.
+   * No struct, but the name is a pointer alias bound to its record
+     (`FAliasToTargetTypeIdx`, the `P<X> = ^T<X>` rule of §6.19):
+     `Member.PointerTargetTypeIdx`. The alias is looked up by its name
+     in a file-wide map (§6.70).
+   * Anything else declared: no struct type. The file-wide registry is
+     **not** asked — the same bytes mean another type in every unit.
+3. Only when the type could not be followed (unit unknown, declaration
+   not located): the first two bytes of the type number against the
+   file-wide registry and the alias map, as before.
+4. `Member.PrimitiveTypeId`, the key of the evaluator's fixed formatter
+   table, is taken from three byte shapes that fit the main program's
+   records: the low byte of a one-byte type number when the declaration
+   follows directly (`$04` string, `$0C` ShortString, `$1C` AnsiString,
+   `$1E` WideString — §6.33), and the two bytes of the `$17 $02` item's
+   type number when the record is 14 or 15 bytes long up to the decl
+   flags (`$03FD` Integer, `$0401` UnicodeString, `$0425` Boolean,
+   `$0429` Currency, …). The evaluator uses it only for a field whose
+   type number resolves to no name (§4.20 consumer note).
+
+A record's member is also marked **confirmed**.
+[`PruneSpuriousMembers`](DPT.Rsm.FormatALinker.pas) then drops from every
+class with at least one confirmed member the members no record
+confirmed (the class field scan of §4.14 over-collects). Records are not
+pruned, and a class without any confirmed member is left as it is.
+
+> **The field → type edge is in the `.rsm`.** Earlier versions of this
+> document (§6.34, §6.45) concluded that the type of a field declared in
+> another unit "is not statically recoverable": the two bytes read as a
+> field id matched no registry id, differed per parent for the same
+> type, and no per-unit numbering was known. All three observations
+> follow from the number being an index into the unit's type list:
+> `TComputer.OS` is type *n* of `TComputer`'s unit, and import *n* of
+> that unit names `TComputerOS`. Pinned on the fixture
+> (`TXAdresse.Anschrift → TXAnschrift`, `TComplexRec.CxR1 → TCxRec1`,
+> `TWithHeader.WhdrHeader → TWhdrHeader` in
+> `Test.DPT.Td32.Reader.Td32AndRsmResolveCrossUnitMemberTypeEdge`, where
+> the TD32 reader gives the same answers) and on TFW (`TComputer.OS →
+> TComputerOS`, `TUser.RecHeader → TRecHeader` in
+> `TestTfwFieldTypesAgreeWithTd32`; `TComputerOS` in
+> `TestComputerLocalRecordBridgePreconditions`). The comparison with
+> TD32 over whole files is in §6.45, the coverage counts in §6.67.
+
+#### §6.33-C: member-name-set attribution
+
+A block of records whose owner could not be named by any rule above is
+still attributed when its field-name **set** matches exactly one
+discovered struct that has no typed member yet.
+[`BindUnresolvedWideBlocksByMemberNameSet`](DPT.Rsm.FormatALinker.pas)
+runs after the prune:
+
+1. Every struct without any typed member is indexed by its sorted
+   member-name set, once for the whole file and once per unit, with a
+   collision count.
+2. The records are grouped into blocks (a block starts at a record not
+   directly preceded by a record's closing `$FF`).
+3. A block whose name set matches exactly one such struct gives each
+   matching member the record's unit type index (when struct and block
+   are in the same unit) and the `PrimitiveTypeId` of step 4 above.
+   Ambiguous and unmatched blocks are skipped.
+
+On Test.Lib this was the only way to the fields of `CJwksValidator`
+(name set `FCache|FExpectedAudience|FExpectedIssuer|FExpectedProductId|
+FExpectedTenantId`, unique among 14,405 classes) while the owner was read
+as a colliding 2-byte id. Pinned by
 [Test.DPT.Rsm.Taifun.TestWideBlockNameSetBindsCJwksValidatorStrings](../Test/Test.DPT.Rsm.Taifun.pas)
-(CJwksValidator strings → `$04`; leakage guard: class-typed `FCache`
-stays unstamped).
+and the record shape by
+[TestExpectedTenantIdFieldRecordShapePinned](../Test/Test.DPT.Rsm.Taifun.pas)
+(both need the Test.Lib corpus); the managed-string ids by
+[Test.DPT.Rsm.Reader.TestManagedStringFieldIdsOffsetIndependent32](../Test/Test.DPT.Rsm.Reader.pas).
+How many blocks still reach this pass now that the owner number is read
+has not been counted (§6.67).
 
-##### §6.34 (closed — design limit): enum/class-typed fields of colliding-parent convention classes
+#### Fields without a record: `F<X>` → `P<X>`
 
-The §6.33-C pass recovers only the **primitive** members of a name-set-
-matched class. The **marker@+6/+7 records whose `byte+5 != $0C`** —
-class-typed fields (`CJwksValidator.FCache`), window handles, `Boolean`s,
-plain integers — are left unstamped because their field-type `FieldId`
-(`After+3..+4`, with the 2× instance offset at `+5`) is a **per-unit
-local reference, not a `$2A` registry primary** — the field-side analogue
-of the §6.27 / §4.2 local/param per-proc-ref design limit (which has
-since been refuted for parameters and locals: the number is the unit's
-type index, §4.2; whether that holds for these fields is the open
-question of §6.58). Three
-resolution leads were refuted on Test.Lib (diagnostics removed after the
-finding):
+[`BindPointerAliasMembersByNameConvention`](DPT.Rsm.FormatALinker.pas)
+is the last pass. A member that has no type of any kind **and no unit
+type index** (so no field record was read for it), and whose name is
+`F` + an upper-case letter, gets `PointerTargetTypeIdx` when a pointer
+alias `P<rest>` exists and is bound to `T<rest>`. It is a naming
+convention kept for members the record pass does not reach; a member
+with a record is typed by its declared type (`TFormAd.FAd: PAd` in TFW
+— `TestTfwPointerAliasFAdBindsToTAd` asserts the type name `PAd`).
 
-* **§6.9 nearest-LOW-byte enum bridge** — fires only on the `byte+5 = $0C`
-  same-comp form; these records are `byte+5 != $0C` and dominated by
-  non-enums (`Boolean` `byte+3=$02`, `TStrings` refs `$DA`, handles `$80`),
-  so the bridge neither applies nor would be safe if forced.
-* **Global registry uniqueness** — of 17 923 such records in name-set-
-  matched blocks, only 14 % carry a globally-unique id and **those resolve
-  to garbage** unrelated types (`TVarData.VDate`'s id → `TKeyValuePair`,
-  `FCache`'s `$0659` → `TEnumerator`); 35 % carry an id absent from the
-  registry, 51 % a colliding one.
-* **File-offset proximity** (the §6.10 block-owner idea applied to the
-  field type) — for `FCache`'s records the file-nearest `$2A` with the
-  matching id sits **5–79 MB away** (or is absent, 7/19), never in the
-  field's own unit; and 3 204 colliding ids have a different-named `$2A`
-  within 100 KB, so unit-scale proximity cannot disambiguate either.
+#### Pins
 
-So the field type is **not statically recoverable** from the `.rsm` for
-these records. Consequence: the fields remain evaluable with an explicit
-`type=`, and for **class-typed** fields the **live VMT** of the instance
-is the authoritative type source at runtime (§4.2) — the static reader /
-viewer can only show them un-typed. An **enum-typed** field of such a
-class has no VMT to consult and so needs the explicit `type=`. This is a
-design limit, not a decodable gap; the surviving §6.33-C leakage guard
-(`FCache` stays unstamped) ensures these records are never *mis*-attributed.
+* `Test.DPT.Rsm.UnitEnums.TestRecordFieldTables32/64` — `TUefBare` and
+  `TUefBareClass` (declared with `$RTTI EXPLICIT FIELDS([])`) get their
+  members from the field records, at the offsets of `TUefBareTwin`, typed
+  like any member; `TUefAfterBare`, which follows `TUefBare`, keeps
+  exactly its own two (leakage guard). `_CACHE_DESCRIPTOR._Type` and
+  `_SYSTEM_LOGICAL_PROCESSOR_INFORMATION.Cache` pin the at-sign name.
+  `TestRecordFieldTablesLive32/64` reads the values in a running fixture.
 
-#### Enum-typed field bridge (LOW-byte + nearest-offset)
+[Test.DPT.Rsm.UnitEnums](../Test/Test.DPT.Rsm.UnitEnums.pas), fixture
+unit `DebugTarget.UnitEnums.Fields`:
 
-For the two enum-typed body shapes above, the linker checks
-`byte(After+5) = $0C` (the same-compilation cross-unit marker — the
-two-byte-offset separator the compiler emits for these fields). When
-the marker matches, the body's byte `After+3` carries only the **LOW
-byte of the secondary enum id** (NOT a 2-byte primary). The linker
-then calls
-`TRsmEnumDecoder.FindNearestPrimaryByLowByte(low, TagOff, primary)`
-which looks up the LOW byte in `FLowByteEnumRefs` (populated by §4.8
-job 2 above) and picks the entry with the smallest
-`|TagOff - RegistryOffset|`. The nearest-offset rule is a per-unit
-selector by construction: same-unit `$2A` enum entries sit within tens
-of KB of the field block, cross-unit entries with the same LOW byte
-sit megabytes away. `Member.PrimitiveTypeId` is set to the resolved
-primary.
+* `TestFieldRecordItems32/64` — `TUefItems` declares one field per item
+  form: `[Volatile]`, `deprecated` with a message, `platform`, an alias
+  type, a documentation comment, `TBytes`, `PAnsiChar`. All ten members
+  are present with their type names and ascending offsets, the field
+  **behind** each special one included, and the count is exact (leakage
+  guard: nothing from the neighbouring types).
+* `TestFieldStructTypes32/64` — an inline record, a pointer to a record,
+  an object reference and an `Integer`: struct, pointer target, struct,
+  and no struct.
+* `TestEnumFieldsOfOddStructsResolve32/64` — fields of a generic class,
+  a nested class, an anonymous record, a record with more than 32
+  fields and a class with a 128-byte name.
+* `TestFieldItemsLive32/64`, `TestEnumFieldsOfOddStructsLive32/64` —
+  the same through `evaluate` in the running fixture.
 
-When the `$0C` marker is absent (program-local enums, cross-unit RTL
-enums whose typeId IS the primary, non-enum primitives that happen to
-hit the BodyLen>=10 path), the linker falls back to the original
-2-byte read of `After+3..+4`. This preserves historical behaviour for
-everything except the same-comp cross-unit enum-typed field case
-that §6.9 round-4 isolated.
-
-Sample (`TUserKonsOutlook.SyncDirection` in TFW.rsm, TagOff `$A8E6C35`):
-
-```
-$2C body: 00 02 00 2A 0D 0C 9C 01 C9 02 07 00 00 08
-                   ^^ +3 = LOW byte $2A
-                      ^^ +4 = per-record slot index (ignored)
-                         ^^ +5 = $0C marker (same-comp cross-unit)
-                            ^^^^^ +6..+7 = $9C $01 enum reference
-
-FindNearestPrimaryByLowByte($2A, $A8E6C35, primary):
-  scans FLowByteEnumRefs[$2A] (1399 entries in TFW), nearest is
-  TUserKonsOutlookDirection's $2A at $A8E658B (distance ~$6AA),
-  returns primary $7B7F. PrimitiveTypeId := $7B7F.
-```
-
-The pin lives at
-[Test.DPT.Rsm.Taifun.TRsmTfwTests.TestTfwEnumTypedFieldResolvesToPrimary](../Test/Test.DPT.Rsm.Taifun.pas).
 
 ### 4.10 `$63` SCOPE_END
 
@@ -2302,103 +2313,115 @@ parent** (e.g. user class inheriting `TComponent`); same-unit
 inheritance leaves these zero and is resolved by
 `TRsmClassParentDeriver`'s layout heuristic.
 
-### 4.12 `$0E` record sentinel (no length-prefixed body)
+### 4.12 `$0E` / `$16` record sentinel (no length-prefixed body)
 
 ```
-$0E  <NL: u8>  <RecordName>  ... (record fields follow via Format-B)
+$0E  <NL: u8>  <RecordName>  <type information of the record, §4.13>
+$16  <NL: u8>  <RecordName>  <the same, for a record with the operators Initialize / Finalize>
 ```
+
+The byte and the name are the head of the record's run-time type
+information (`TTypeInfo`: kind, name): `$0E` is the type kind
+`tkRecord`, `$16` is `tkMRecord`, the kind of a record that declares the
+operators `Initialize` / `Finalize` ("managed record"). `$07` in the
+class trailer (§4.11) is `tkClass`.
 
 Recognised by `TRsmStructDiscoverer.Run` when the byte before a
-length-prefixed identifier is `$0E` (the `$0E` itself is the
-structural anchor the §6.31 convention-free gate keys on — no first-letter
-assumption). Records have NO trailer pattern; the `$0E` sentinel alone
-identifies them.
+length-prefixed identifier is one of the two
+(`TRsmTag.RECORD_SENTINEL`, `TRsmTag.MANAGED_RECORD_SENTINEL`; the byte
+is the structural anchor the §6.31 convention-free gate keys on — no
+first-letter assumption). Records have NO trailer pattern. The sentinel
+alone is weak — the byte also occurs as a length or inside other data —
+so a record is only registered when the bytes behind the name read as a
+field table (§4.13).
 
-### 4.13 Format-B field record (for records, between record name and class trailer)
+Before `$16` was accepted, managed records were not listed at all
+(`TLightweightMREW`; TFW has 9 of them, e.g. `TTblQueryEnumerator`).
+Pin: `TUefManaged` in `Test.DPT.Rsm.UnitEnums.TestRecordFieldTables32/64`
+(members, enum type of a member, kind `skRecord`) and
+`TestRecordFieldTablesLive32/64`.
 
-Each field record after a `$0E`-anchored name has the shape:
+### 4.13 Field table of a record (type information behind the record name)
 
-```
-$02  <NL: u8>  <FieldName>
-$02 $00  <last-flag>  $00 $00 $00          (6-byte typeinfo prefix)
-[<offset>: 4 or 12 bytes per platform]
-```
-
-The 6-byte structural anchor `$02 $00 <last-flag> $00 $00 $00` (where
-`last-flag ∈ {$00, $02}`) replaces an older "field-name must start
-with F" heuristic. See `RsmIsValidFieldTypeinfoPrefix` in
-[DPT.Rsm.BufferIO.pas](DPT.Rsm.BufferIO.pas).
-
-* `last-flag == $00`: non-terminal field.
-* `last-flag == $02`: terminal field (record ends here).
-
-For non-terminal fields, the next-field's byte offset within the
-record is encoded as:
-
-* **Win32**: `<DWORD next-offset>` immediately after the 6-byte
-  typeinfo (i.e. at `TypeinfoEnd + 0..+3`). The byte at
-  `TypeinfoEnd + 4` is `$02` (the next field's tag).
-* **Win64**: 4 zero pad bytes + `<DWORD next-offset>` + 4 zero pad
-  bytes. The next-offset DWORD sits at `TypeinfoEnd + 4..+7`. The byte
-  at `TypeinfoEnd + 4` is `$00` (start of the zero pad).
-
-The walker uses the byte at `TypeinfoEnd + 4` as the layout selector:
-`$02` → Win32, anything else → Win64. See
-[StructDiscoverer.pas:457-471](DPT.Rsm.StructDiscoverer.pas#L457-L471).
-
-Field 0's offset is hard-coded to 0; subsequent offsets come from each
-prior field's next-offset DWORD.
-
-**First-field locator**: the bytes between the record-name and the
-first field tag form a header whose simple shape (mapped below)
-covers **every record observed in the DebugTarget + TFW corpus**,
-including TAppCaps which an earlier hypothesis singled out as
-needing a separate "elaborate" form. The §6.4 pin
-([Test.DPT.Rsm.Taifun.TestTfwSimpleRecordHeaderCoversTfwRecords](../Test/Test.DPT.Rsm.Taifun.pas))
-verifies that the gap between PStart and the first valid `$02`-
-prefixed field record is exactly `17 + N * 8` (Win32) for the
-interface-scope records the §6.3 work also exercised. The walker
-still scans up to 4 KB forward rather than jumping to the predicted
-offset because the strict typeinfo anchor gives "right first field
-or no match" detection essentially for free; on the entire corpus
-the scan terminates on the very first iteration.
-
-**Simple-shape record header**. Starting at `RecordNameOff + 1 +
-NL + 4` (right after the record-name's size DWORD):
+Behind the name the symbol file holds the record part of the run-time
+type information (`TTypeData` of `tkRecord`), with every pointer the
+linker would fill in left zero:
 
 ```
-byte 0          : managed-field count (N)
-                  = number of fields that carry RTTI managed payload
-                    (string / dynarray / interface / Variant / WideString)
-bytes 1..(K-1)  : zero pad
-bytes K..(K+N*W-1) : per managed field — N entries of width W
-byte (K+N*W)    : zero separator
-byte (K+N*W+1)  : zero
-byte (K+N*W+1+1) : field count (number of declared fields)
-trailing pad    : zero bytes to the end of the header
+<size: u32>
+<managed count: u32>  { <type ref: ptr = 0>  <offset: ptr-sized> }      fields the compiler must finalise
+<operator count: u8>  { <operator: ptr = 0> }                           0 for a plain record, 4 for TLightweightMREW / TUefManaged
+<field count: u32>
+{ <type ref: ptr = 0>  <offset: ptr-sized>  <visibility: u8>  <NL>  <name>  <attribute data> }
+<attribute data of the record>
+<method count: u16> ...
 ```
 
-Platform-specific constants:
+* `ptr` is 4 bytes in a Win32 file and 8 in a Win64 file. The width is
+  not stored; [`TryReadRecordFieldTable`](DPT.Rsm.StructDiscoverer.pas)
+  tries 4, then 8, and a width counts only if every entry reads cleanly
+  with it (zero type reference, an offset inside the record, a
+  visibility of 0..3, a printable name, well-formed attribute data) and
+  the attribute data of the record follows the last entry.
+* `visibility`: 0 private (also strict private), 1 protected, 2 public,
+  3 published.
+* `attribute data` (`TAttrData`): a 16-bit length that counts itself,
+  then per attribute `<attribute type: ptr = 0> <constructor: ptr = 0>
+  <argument length: u16> <arguments>`. No attribute: `02 00`
+  ([`AttributeDataLength`](DPT.Rsm.StructDiscoverer.pas)).
+* Every field has its own offset. The size of a member is the distance
+  to the next higher offset; the last one reaches to `size`. Fields of a
+  variant part share an offset and keep the size 0.
 
-| Platform | K (leading pad block) | W (bytes per managed entry) | Trailing pad | Header total length |
-|----------|----------------------|------------------------------|--------------|---------------------|
-| Win32    | 5                    | 8 (4-byte offset + 4-byte typeinfo placeholder, always zero in observed corpus) | 11 | `17 + N * 8`  |
-| Win64    | 5                    | 16 (4-byte offset + 12-byte typeinfo placeholder, always zero in observed corpus) | 19 | `25 + N * 16` |
+**Field count 0** has two meanings, told apart by `size`:
 
-(For `N = 0`, the K leading pad and the per-entry block collapse so
-the field-count byte sits at position 5, with the trailing zero pad
-running to byte 16 / 24. The simple shape's "managed entry" lists the
-byte offsets of fields the GC must visit when the record is finalised
-— see `TPair.FLabel` at off 4 / 8, `TPrimitives.{FAnsi,FWide}` at
-off 0,4 / 0,8 etc.)
+* `size = 0` — a record without fields (`_TP_WAIT`, `TUefEmpty`).
+* `size > 0` — a record declared with the type information of fields
+  switched off (`{$RTTI EXPLICIT FIELDS([])}`): `TUefBare` has the size
+  16 and no table. Its fields are in the field records only (§4.9,
+  "Members from the field records").
 
-The field-count byte is the most useful piece for sanity-checking the
-forward walker's output: if `Discoverer.Members.Count` disagrees with
-the header's declared field count, a field record was missed or an
-extra phantom was admitted. The walker currently doesn't enforce this
-cross-check; the lock-in is in
-[Test.DPT.Rsm.Scanner.TestSimpleRecordHeaderFieldCount32/64](../Test/Test.DPT.Rsm.Scanner.pas)
-which reads the header bytes directly.
+Both are registered with an empty member list and `TRsmClassInfo.Size`.
+
+Counted over every `$0E` / `$16` byte followed by a name of struct-name
+characters (first occurrence per name):
+
+| File | table with fields | count 0 | no table |
+|------|-------------------|---------|----------|
+| DebugTarget Win32 | 1,017 + 2 (`$16`) | 18 | 13 + 4 |
+| DebugTarget Win64 | 1,033 + 2 | 17 | 1 + 8 |
+| TFW Win32 | 10,339 + 9 | 13,738 | 336 + 200 |
+| TFW Win64 | 10,320 + 9 | 13,770 | 174 + 235 |
+
+Every candidate without a table is a coincidence (`Ym`, `Winapi.PropSys`
+behind a length byte `$0E`, pieces of mangled names); no record needs
+another reading. The 13,738 records of TFW with the count 0 are almost
+all instantiations of generic collection types declared with the type
+information switched off (`TIteratorBlock<…>.TItem`,
+`TCollectionThunks<…>`, `THashMapInnerCollection<…>.TEnumerator`).
+
+> **What this replaced.** The table was first read as a pattern:
+> `$02 <NL> <name> $02 $00 <last-flag> $00 $00 $00` per field (the
+> visibility byte `$02` of a public field, the name, the attribute data
+> `02 00`, and the zero type reference of the next entry — or, at the
+> last field, the attribute data of the record and the method count),
+> the "next offset" behind it (the offset of the next entry), found by
+> scanning up to 4 KB forward from the name, and a "simple-shape header"
+> of `17 + N * 8` / `25 + N * 16` bytes (size, managed count and
+> entries, operator count, field count, the first entry's type
+> reference and offset). That walk only saw public fields without
+> attributes, and for a record with the field count 0 it ran on into
+> the type information of the **next** record and registered that
+> record's fields under the first one's name. It is removed.
+> `RsmIsValidFieldTypeinfoPrefix` (the 6 bytes behind a field name)
+> remains in [DPT.Rsm.BufferIO.pas](DPT.Rsm.BufferIO.pas) for the tests
+> that pin those bytes
+> ([TestTfwSimpleRecordHeaderCoversTfwRecords](../Test/Test.DPT.Rsm.Taifun.pas),
+> [TestSimpleRecordHeaderFieldCount32/64](../Test/Test.DPT.Rsm.Scanner.pas)).
+
+Pins: `Test.DPT.Rsm.UnitEnums.TestRecordFieldTables32/64` — `TUefEmpty`
+has no members and `TUefAfterEmpty` exactly its two; `TUefGuarded`
+(private field, attribute, method) in `TestFieldRecordItems32/64`.
 
 ### 4.14 Format-B field record (for classes, between fields and class trailer)
 
@@ -2429,18 +2452,37 @@ live `evaluate("Self.FAd")` failure on `Tfw.Ad.Form:2274`; pinned by
 resolves at `0x0C5C`, with a leakage guard asserting the neighbouring
 `TAdPriorityInfo.FPriorityInfoGUID` does not bleed in).
 
-**Structural anchor**: the 4 bytes immediately after `<field-name>`
-must form `$02 $00 <section-flag> $00`. Byte +2 acts as a section /
-visibility marker (§6.14 closure, pinned by
-`TestVisibilityMarkerTaxonomy32` against a TNoFPrefixHost fixture
-that declares one field per visibility section):
+**What the entries are**: the class's extended field table of the
+run-time type information (`TVmtFieldExEntry`), pointers left zero:
 
-| Value | Visibility section of this field                                                       |
-|-------|----------------------------------------------------------------------------------------|
-| $00   | Terminal record (last field of class) OR private field                                 |
-| $01   | strict private / protected                                                              |
-| $02   | strict protected / public (in non-$M+ classes; the linker collapses both into $02)     |
-| $03   | public (in $M+ classes only -- a `published` section anywhere in the class flips $M+)  |
+```
+<visibility: u8>  <type ref: ptr = 0>  <offset: u32>  <NL>  <field-name>  <attribute data>
+```
+
+`visibility` and `attribute data` are as in §4.13 (0 private, 1
+protected, 2 public, 3 published; `02 00` without attributes).
+
+**Structural anchor**: the 4 bytes immediately after `<field-name>`
+must form `$02 $00 <x> $00` — the attribute data `02 00` of this entry,
+then the **visibility byte of the next entry** and the first byte of its
+type reference. Byte +2 was first taken for a marker of the field
+itself; it is the next field's visibility, and the field's own stands
+in front of its entry. `TestVisibilityMarkerTaxonomy32` reads both for
+the fields of `TNoFPrefixHost` (one per visibility section, in
+declaration order private, strict private, protected, protected,
+strict protected, public, published):
+
+| Field | own visibility (byte in front of the entry) | byte +2 behind the name |
+|-------|---------------------------------------------|-------------------------|
+| private, strict private | 0 | visibility of the following field |
+| protected, strict protected | 1 | " |
+| public | 2 | " |
+| published | 3 | " |
+| last field of the class | as declared | 0 or 2 — first byte of what follows the table |
+
+The earlier table ("`$00` terminal or private, `$01` strict private /
+protected, `$02` strict protected / public, `$03` public in `$M+`
+classes") was this column shifted by one field.
 
 The walker predicate accepts `byte+2 in [$00..$0F]` -- looser than
 the observed set so future visibility additions (interface fields,
@@ -2493,6 +2535,16 @@ confirmed (see §4.9 and
 > (The decode is recorded as knowledge by the pin above; the negative is
 > the reason this heuristic window stays.)
 
+> **Superseded in part (§4.9).** The two notes below describe the reader
+> before the field records were read by their grammar. A field of a
+> record has a field record like a field of a class; its type number is
+> followed to the declaration of the type, so a record-typed field gets
+> `Member.TypeIdx` and a pointer-alias field `PointerTargetTypeIdx`
+> wherever the owner of the record resolves (fixture: 405 of 405 fields
+> that TD32 types with a uniquely named struct and the reader lists). The name-based
+> fallbacks described here still exist in the evaluator and are reached
+> only by members that stayed untyped.
+>
 > **Consumer note — `Member.TypeIdx = 0` is the common case for
 > record-typed fields.** The Format-A linker populates
 > `Member.TypeIdx` for class-typed fields that resolve to a
@@ -2717,74 +2769,33 @@ investigated closure path either (i) over-collects on the
 DebugTarget tight-pair fixtures, or (ii) requires a field-offset
 source that the `$2C` body shape does not currently carry.
 
-### 4.15 Per-binary RTL type alias → enum bridge (`F`/`A`-prefix naming bridge)
+### 4.15 Per-binary RTL type alias → enum bridge (removed)
 
-Cross-unit RTL types (System.Classes.TThreadPriority, Base.Kons.Common.Typ.TKonsCommonTyp, etc.) get a per-binary alias id allocated by the linker. The alias appears as the typeId in `$21` REGVAR records, `$22` PARAM records, and the FieldId slot of `$2C` field records — but has **no entry in the `$2A` type registry**:
+Until the field records were read by their grammar (§4.9), a field's
+enumeration was found by naming rules: `TRsmFieldAliasEnumBridge` (unit
+DPT.Rsm.FieldAliasEnumBridge) stripped an `F` or `A` from the field
+name, put a `T` in front and looked for an enumeration of that name
+(`FPriority` → `TThreadPriority` needed a further rule), then tried the
+field name with a suffix taken from the unit name (`TAd.Land` →
+`TLandTyp`)
+and an acronym of the unit name. A hit was entered into a file-wide
+map from the 2-byte id of the field to the enumeration
+(`FScopeLocalTypeIdToEnumDef`), which `IsEnumTypeId` /
+`TryGetEnumConstantName` answered from.
 
-* TThreadPriority's `$2A` primary is `$3370`, but its per-binary register-param alias in DebugTarget.rsm is `$0671`
-* `$0671` happens to resolve via the registry to the unrelated TWordArray
-* TKonsCommonTyp's per-binary alias in TFW.rsm is `$18`, which collides with TSatz33's primary `$0018`
+All of it is removed. A member carries the type index of its field
+record and the unit it counts in (`TRsmClassMember.UnitTypeIdx`,
+`SourceFileIdx`); `ClassifyEnumTypeIndex` and `TryGetEnumElementName`
+(§4.20) answer from the declaration of the type. The fields the rules
+were written for are pinned on that path:
+`Test.DPT.Rsm.LocalsReader.TestThreadPriorityFieldResolvesByUnit32`
+(`TThread.FPriority`) and, on TFW,
+`Test.DPT.Rsm.Taifun.TestTfwRecordFieldLandResolvesByUnit`
+(`TAd.Land` → `TLandTyp`).
 
-The bridge from the alias to the actual enum element list is recovered from Delphi's identifier-naming conventions. Implemented by
-[TRsmFieldAliasEnumBridge](DPT.Rsm.FieldAliasEnumBridge.pas), which runs
-as a post-process pass after the Format-A linker populates
-`Member.PrimitiveTypeId` for every `$2C` field:
-
-1. **Pass 1 — class fields.** For every class member with `PrimitiveTypeId != 0`:
-    * If the member name starts with `F`, strip the leading `F` and prepend `T` to get a candidate type name (`FThreadPriority → TThreadPriority`)
-    * If that candidate matches the `TypeName` of any `$03` ENUM_DEF, register `(PrimitiveTypeId → EnumDef)` in the `FScopeLocalTypeIdToEnumDef` map (the same map the `$1E`-marker scope-local enum bridge uses)
-2. **Pass 2 — procedure parameters.** For every procedure local with `TypeIdx != 0`:
-    * If the name starts with `A` (Delphi argument convention), apply the same `A<Name> → T<Name>` mapping and register if the EnumDef name matches (`AKonsCommonTyp → TKonsCommonTyp`)
-
-After this pass:
-
-* `TRsmReader.IsEnumTypeId(alias)` recognises the alias as enum-typed
-* `TRsmReader.TryGetEnumConstantName(alias, ordinal, out name)` delegates to `TryResolveByScopeLocalTypeId`, returning the element name from the cached EnumDef
-
-The bridge is purely **name-based** so it fires only when at least one F-prefixed field or A-prefixed parameter exists for the type in the binary. RTL enum types with neither convention applied (e.g. record fields named just `Typ` and never passed as a register/stack parameter with an A-prefix) still won't auto-detect — they require either a code path that exercises them through a Pass-1 or Pass-2 site, OR an explicit `type=int` argument to `evaluate`. Pinned by
-[Test.DPT.Rsm.LocalsReader.TestFieldAliasEnumBridgeResolvesTThreadPriority32](../Test/Test.DPT.Rsm.LocalsReader.pas)
-which asserts `IsEnumTypeId($0671) = True` and resolves ordinals
-0 / 4 / 6 to `tpIdle` / `tpHigher` / `tpTimeCritical`.
-
-#### Pass 3 — zero-id record/class fields by enum name convention (§6.24 closure)
-
-Passes 1–2 above bridge fields/params that **already carry** a non-zero alias id. A different shape exists in TFW: a record field that **no structural channel ties to its type at all** — the canonical case is `TAd.Land: TLandTyp`, a strict-private field on a plain record. Such a member arrives with `PrimitiveTypeId = TypeIdx = PointerTargetTypeIdx = 0`, and an exhaustive search established that **no purely-structural decode can recover its type** (the conclusions that retired the original `$67`-decode gap):
-
-* there is **no `$2C` field record** binding `Land` to a type id, and **no `$67` use-site** that identifies the *owning field* — the `$67 'ltInland'` use-sites are back-references to the canonical `$25` enum block (their linker token equals the canonical block's, byte-identical across every importer — §4.17), so they carry the enum identity but not *which* class's `Land` field is being read;
-* the importing-unit attribution (§4.17 `$70`/`SourceFiles`) is too coarse — 68 distinct importer scopes use `TLandTyp`, so "unit X imports TLandTyp" cannot single out `TAd.Land`;
-* `TAd` is a plain record with **no accessor proc** (`TAd.SetLand` etc. do not exist in TFW), so there is no `$28` proc whose parameter signature could carry the type either.
-
-So the enum **name** is unrecoverable structurally; a name convention is the only remaining signal.
-
-`BindZeroIdFieldsByEnumNameConvention` recovers the enum **name** via the only remaining signal — Delphi's identifier convention that a field `<X>` of an enum type is usually named after that type (`<X>` → `T<X>`, or `T<X>Typ` in TFW's suffix convention). It is a **last-resort heuristic**, gated hard so it never invents a phantom binding. For every class/record member it fires only when ALL hold:
-
-* `PrimitiveTypeId`, `TypeIdx`, `PointerTargetTypeIdx` are **all zero** — never clobber a structural binding;
-* the name does **not** match the `F<Upper>` field convention (those are Pass 1 / the §6.19 pointer-alias bridge's territory);
-* **exactly one** of `{T<X>, T<X>Typ}` resolves to a genuine, **non-synthesised `$03` `ENUM_DEF`** (a synthesised def may be a §6.25 phantom; the `$03` requirement is the "is it really an enum" oracle);
-* that enum type name is **unique** among the `$03` defs (two sibling units declaring the same enum name is ambiguous — the pass does not guess a unit);
-* the enum has a non-zero `$2A` registry id (looked up via `FTypeIdByName`).
-
-On a hit it sets `Member.PrimitiveTypeId` to the enum's 2-byte `$2A` id (`RawIdKey` is always ≤ 16 bits) and registers `(id → EnumDef)` in the same `FScopeLocalTypeIdToEnumDef` map Passes 1–2 use, so `TRsmReader.IsEnumTypeId` and `TryGetEnumConstantName` resolve it through the established path and the evaluator's `AutoDetectFormatterName` Path 1 picks `'enum'`. Pinned against TFW by
-[Test.DPT.Rsm.Taifun.TestTfwRecordFieldEnumNameConventionBindsLand](../Test/Test.DPT.Rsm.Taifun.pas)
-(`TAd.Land` → `TLandTyp`, ordinals 0 / 1 → `ltInland` / `ltAusland`; leakage guards: neighbour `TAd.Waehrung` stays unbound, F-prefix `TFormAd.FAd` keeps its §6.19 pointer-target) and against the clean DebugTarget fixture by
-[Test.DPT.Rsm.Reader.TestRecordFieldEnumNameConventionDoesNotPhantomBind32](../Test/Test.DPT.Rsm.Reader.pas)
-(no `TMixedInt` enum exists, so `TMixedRec.FMixedInt` stays non-enum; TLightStatus still resolves). The TFW heuristic also legitimately binds sibling domain enums on the same convention (`TAd.Lng`, `TAd.Lf`, `TAd.LicenseKind`).
-
-> **Complementary fallback (the raw-ordinal ceiling).** When Pass 3
-> does NOT fire — a record-field terminal whose name has no unique
-> `$03` enum match — the dotted-walk evaluator still must not mislabel
-> it. `EvaluateVariable` (the discrimination just before
-> `BuildAutoDetectHint`, via the nested `TerminalMemberResolvesToClass`
-> helper and the `DottedTerminalIsRecordField` flag) emits the raw
-> bytes **as `int`** for a terminal reached through the *record-hop*
-> branch that carries no type metadata
-> (`PointerTargetTypeIdx = 0`, `TypeIdx` not a class, `PrimitiveTypeId
-> = 0`), instead of the misleading "possible nil class pointer" hint
-> (which is kept only when the terminal could genuinely be a class
-> reference — `TypeIdx` resolves to an `skClass`, or it was reached
-> through the class-hop branch where nil is a legitimate nil object).
-> So a structurally-untyped `Self.FAd.Land` that Pass 3 cannot name
-> still reads as its ordinal (`0`), never as a phantom nil pointer.
+The pointer-alias rule `F<X>` → `P<X>`
+(`BindPointerAliasMembersByNameConvention`) still exists for members
+without a field record; see §4.9.
 
 ### 4.16 `$31` PROPERTY_TAG — property declaration
 
@@ -3705,7 +3716,7 @@ unit's numbering, as the records carry it:
   unit, number there, and name.
 * [`TRsmReader.ClassifyEnumTypeIndex`](DPT.Rsm.Reader.pas) — `eaEnum`,
   `eaNotEnum`, or `eaUnknown` when the declaration cannot be located.
-  Only for `eaUnknown` may a caller fall back to the file-wide tables.
+  There is no other source to ask for `eaUnknown`.
 * [`TRsmReader.TryGetEnumTypeDef`](DPT.Rsm.Reader.pas) — size and value
   range.
 * [`TRsmReader.TryGetEnumElementName`](DPT.Rsm.Reader.pas) — the
@@ -3724,33 +3735,42 @@ Format-A linker stamps from the field record (§4.9).
 
 > **Consumer note.** [DPT.Debugger.Evaluate.pas `AutoDetectFormatterName`](DPT.Debugger.Evaluate.pas)
 > asks the unit's tables first for a field, a whole-name local and a
+> asks the unit's tables for a field, a whole-name local and a
 > unit-level variable (`UnitEnumLookup`). `eaEnum` selects the `enum`
-> formatter; `eaNotEnum` also **decides** — the file-wide `EnumLookup`
-> is then not asked, because it would take the index for an id of the
-> whole file and answer for some other type (the collision the §6.47
-> guard was written against; that guard now only runs for an answer
-> from the file-wide tables). [`TDebugger.FormatEnum`](DPT.Debugger.pas)
+> formatter; nothing else does. [`TDebugger.FormatEnum`](DPT.Debugger.pas)
 > reads exactly the definition's size, sign-extends when the lowest
 > value is negative, and prints `Name (ordinal)`, or `<unknown>
-> (ordinal)` for a value without a constant. Without a unit it probes
-> the widths against the file-wide tables as before.
+> (ordinal)` for a value without a constant.
 
-#### The file-wide tables that remain
+#### The file-wide tables: removed from the readers
 
-`TRsmEnumDecoder`, `IsEnumTypeId`, `TryGetEnumConstantName`, the
-scope-local and field-alias bridges (§4.15, §5.1, §5.3) still key a
-type by the raw bytes of a number, as if it were one id for the file.
-They are the fallback for `eaUnknown` and the source of
-`TRsmReader.EnumDefs`. Two things changed for them:
+Before, a second path keyed a type by the raw bytes of a number, as if
+it were one id for the file: `TRsmReader.IsEnumTypeId` /
+`TryGetEnumConstantName`, the scope-local bridge (§5.3), the field-alias
+bridge (§4.15) and three fallbacks in the evaluator (`EnumLookup`,
+`TryNameBasedEnumLookup`, width probing in `FormatEnum`). Measured
+before the removal, with the fallback calls logged:
 
-* The enumerations of the **program file** are entered after the scan
-  by [`TRsmScanner.PublishProgramEnums`](DPT.Rsm.Scanner.pas), from the
-  program's `$43` definitions. Before, the constant handler entered a
-  `$0A` constant whose 2-byte type number had the second byte `$2E`
-  (§4.6.1) — a rule that held the element names of DebugTarget.dpr and
-  of no program with another import count.
-* Which constants of form `$8A` reach them is unchanged (§4.6.2 to
-  §4.6.4).
+* The debugger suite on both platforms reached none of the three
+  evaluator fallbacks (0 calls).
+* In TFW the unit tables left `eaUnknown` for 1,243 of 1,083,507
+  parameters and locals and 7 of 58,358 unit-level variables; the ones
+  looked at are arrays and procedural types.
+* Asked with a unit's type number, `IsEnumTypeId` said "enum" for
+  935,786 TFW locals; for 916,638 of them the unit's tables say it is
+  none. The lookup answered for a foreign type in nearly every case it
+  was consulted.
+
+`TRsmEnumDecoder` still builds its id tables (`EnumTypeIds`,
+`EnumConstNames`, `CrossUnitEnumIds`, `EnumAliasesByPrimary`); nothing
+outside the tests reads them (§6.68). It remains the source of
+`TRsmReader.EnumDefs`, which RsmDesk lists and the audits compare
+against. The enumerations of the **program file** are entered there
+after the scan by [`TRsmScanner.PublishProgramEnums`](DPT.Rsm.Scanner.pas),
+from the program's `$43` definitions. Before, the constant handler
+entered a `$0A` constant whose 2-byte type number had the second byte
+`$2E` (§4.6.1) — a rule that held the element names of DebugTarget.dpr
+and of no program with another import count.
 
 #### Pins
 
@@ -3783,6 +3803,11 @@ near 2944):
 * `TestEnumVariablesLive32/64`, `TestDerivedEnumVariablesLive32/64` —
   `evaluate` and `get_locals` in a running fixture.
 * `TestWin64FormBitKeepsEntryHead32/64` — see above.
+* `TestMemberTypingCoverage32/64` — how far the members of the whole
+  file are typed, with floors. Win32 fixture: 1,364 structs with 6,573
+  members, 6,113 with the type index of a field record (5,730 resolve
+  to a type name), 816 typed with a class or record, 112 as a pointer
+  to a record.
 
 On the large corpus
 `Test.DPT.Rsm.Taifun.TRsmTfwTests.TestTfwEnumVariablesResolveByUnit`
@@ -3800,9 +3825,8 @@ Win32 file.
 
 ### 5.1 Enum constant flow (`$25` → `$2A` flush)
 
-> This section is about the **file-wide** tables. A lookup that knows
-> the unit of its type index does not go through them (§4.20); they
-> remain the answer for the readers without a unit and the source of
+> This section is about the **file-wide** tables of `TRsmEnumDecoder`.
+> No reader asks them any more (§4.20, §6.68); they remain the source of
 > `EnumDefs`. The "program-local" row below is no longer written by the
 > constant handler: `PublishProgramEnums` enters the program's
 > enumerations after the scan (§4.6.1).
@@ -3811,7 +3835,7 @@ Three pipelines, depending on the `$25` form:
 
 | `$25` form         | Immediate action                                | Resolver use                                            |
 |--------------------|-------------------------------------------------|---------------------------------------------------------|
-| Program-local      | `FEnumConstNames[typeId:ord] := name`           | Direct `TryGetEnumConstantName(typeId, ord)`            |
+| Program-local      | `FEnumConstNames[typeId:ord] := name`           | none (formerly `TryGetEnumConstantName(typeId, ord)`)   |
 | Cross-unit RTL     | Same as above PLUS `FCrossUnitEnumIds[id] := True` | Direct lookup; primary id is unique cross-unit          |
 | Same-comp cross-unit | Buffered in `FPendingConstants`                | Flushed when matching `$2A` arrives; keyed by primary id |
 
@@ -3865,27 +3889,17 @@ reference. Three complementary passes derive it:
    `FRsmTypeIdToClassIdx` (built by `TRsmFormatALinker.ScanTypeRegistry`)
    and set `ParentName` from the matching class's name.
 
-### 5.3 Scope-local enum bridge
+### 5.3 Scope-local enum bridge (removed)
 
-Globals whose stored type id has hi-byte `$1E` carry a scope-local
-enum alias. `TRsmScopeLocalEnumBridge.Run` walks every global name,
-looks at the type id's hi byte, and for each `$1E` id:
-
-* Extracts the variable's name's trailing segment after the last `.`,
-  then strips a leading `Enum` / `Module` / `Unit` / `Mod` prefix to
-  get the conventional unit-short (e.g. `DebugTarget.EnumAlpha` →
-  `Alpha`).
-* Finds the `TRsmEnumDef` whose unit's trailing-short matches the end
-  of the variable name (case-insensitive). The longest match wins.
-* Stores the binding in `FScopeLocalTypeIdToEnumDef[typeId] := defIdx`.
-
-Once bound, any variable carrying that scope-local id can be resolved
-via `TRsmReader.TryResolveByScopeLocalTypeId(typeId, ordinal)` —
-including variables whose own names give no unit hint at all.
-
-The weaker fallback `TRsmReader.TryResolveScopeLocalEnum` uses the same
-unit-suffix matching but operates on the variable name directly, with
-a last-resort "uses-order last wins" pass when no unit hint applies.
+`TRsmScopeLocalEnumBridge` (unit DPT.Rsm.ScopeLocalEnumBridge) bound a
+unit-level variable whose 2-byte type number had the second byte `$1E`
+to an enumeration by the variable's name (`G<X>` → `T<X>`, with a
+suffix match as the weaker rule) and stored the pair in
+`FScopeLocalTypeIdToEnumDef`. The `$1E` was the range 3840..3967 of
+the number in one program's numbering, not a marker (§4.4). Variables,
+parameters and locals get their enumeration from the unit's tables
+(§4.20); the bridge, its map and the reader functions
+`TryResolveByScopeLocalTypeId` / `TryResolveScopeLocalEnum` are gone.
 
 ---
 
@@ -4106,7 +4120,7 @@ enum survives, including the dangerous all-caps `TZO`
 [Test.DPT.Rsm.Taifun.TestTfwSynthEnumPhantomResidual](../Test/Test.DPT.Rsm.Taifun.pas)
 (asserts the representative phantoms are gone, that NO surviving synth
 def still matches a dropped convention, and the leakage guards above);
-`TestTfwRecordFieldEnumNameConventionBindsLand` /
+`TestTfwRecordFieldLandResolvesByUnit` /
 `TestTfwEnumTypedFieldResolvesToPrimary` confirm real enum binding is
 unaffected.
 
@@ -4210,7 +4224,9 @@ leakage/non-vacuity: a cross-unit homonym still survives).
 > bridge (`BindZeroIdFieldsByEnumNameConvention`), binds TFW's
 > `TAd.Land → TLandTyp` (and sibling domain enums) by name convention
 > under hard leakage guards, and is pinned by
-> `TestTfwRecordFieldEnumNameConventionBindsLand` +
+> `TestTfwRecordFieldEnumNameConventionBindsLand` (now
+> `TestTfwRecordFieldLandResolvesByUnit`; the convention bridge itself is
+> removed, §4.15) +
 > `TestRecordFieldEnumNameConventionDoesNotPhantomBind32`. §6.23 was the `$28` marker middle-bytes
 > investigation — opened and closed in a single Round-1,
 > decoded-but-not-useful, the `$9C` primitive-prefix
@@ -5103,78 +5119,64 @@ after). The §6.43 residual applies unchanged: bare `evaluate` (no
 `type=`) of a record member still hits the §6.24-family auto-formatter
 gap; `type=int` is the workaround.
 
-### 6.45 The `.rsm` cannot carry the cross-unit nested-record member→type edge — it lives in TD32/`.tds`, read by `DPT.Td32.Reader` (`DESIGN LIMIT` + external resolution)
+### 6.45 "The `.rsm` cannot carry the cross-unit member→type edge" — REFUTED; the edge is the type number of the field record
 
-The §6.36/§6.41/§6.43/§6.44 closures are all NAME conventions
-(`T<localName>`, `T<outerStem><member>`, `T<member>`) plus the §6.36
-size+next-field bridge. They take `.rsm`-only nested-record resolution to
-its **ceiling**, but they are heuristics that fail on any project whose
-types are not named by the `T<X>` convention. A multi-round byte-level
-investigation established **why** no convention-free `.rsm` decode exists
-and **where** the authoritative edge actually lives.
+This entry claimed, after several rounds on TFW, that a `$2C` field
+record does not say which record a field of a cross-unit record type
+is, that the edge lives only in TD32, and that the `T<X>` name
+conventions of §6.36 / §6.41 / §6.43 / §6.44 were the ceiling of what
+the `.rsm` allows. It is wrong. The edge is in the field record; §4.9
+("Typing the member") describes it:
 
-**The `.rsm` (`$2C`) genuinely does not encode the cross-unit member→type
-edge.** The discriminator is the sub-record's `$2A` body flag (§4.8):
-* **Same-compilation records (`$20`/`$00`):** the `$2C` field-id at
-  `After+3..+4` **equals** the sub-record's `$2A` registry primary, so the
-  existing `LinkFieldsFromFormatA` → `FindClassIdxForRawId` path resolves
-  `Member.TypeIdx` directly (DebugTarget `TWithHeader.WhdrHeader` → `$2E85`
-  = `TWhdrHeader`, verified live).
-* **Cross-unit / precompiled-DCU records (`$A8`/`$88`):** the `$2C`
-  field-id is a **parent-relative POSITIONAL value**, not the registry
-  primary, so `Member.TypeIdx` stays 0. TFW byte-proof: `TComputer.OS`
-  field-id `$C94E` ≠ `TComputerOS` primary `$AE30`; the SAME target type
-  `TRecHeader` yields a *different* field-id per parent
-  (`TComputer.RecHeader=$2A`, `TUser.RecHeader=$3C`) — a position, not an
-  identity. `FindStructByTypeIdx(0)` then mis-lands on whatever record
-  carries `TypeIdx=0`.
+* The "field id" at `After+3..+4` is the **type number** of the field
+  as a varint, counted through the types of the record's unit: first
+  the unit's import list in order, then its own types (§4.17, §4.20).
+* For a type of the same compilation unit that number happens to be the
+  one its `$2A` entry carries, which is why the old lookup worked there
+  (`TWithHeader.WhdrHeader`). For an imported type it is the position in
+  the import list — "a parent-relative positional value" was the right
+  observation and the wrong conclusion. `TRecHeader` has another number
+  in every unit that imports it (`$2A` for `TComputer.RecHeader`, `$3C`
+  for `TUser.RecHeader`) because each unit has its own import list.
+* "There is no per-unit numeric id and no import-by-id table": the
+  import list (`$64` / `$66` / `$67`) **is** that table; an import's id
+  is its position. `ResolveTypeDefinition` follows the number to the
+  declaring unit and the name there.
 
-**Leads refuted (do NOT re-walk — all byte-checked on TFW.rsm):**
-* global low-byte + nearest-`$2A`-offset decode: **0/18** (the `+3` low
-  byte is a positional field index; the post-`$9C01` 2-byte value is a
-  per-unit record counter `base+4·index`; neither is a type id);
-* the parent record's own `$2A` body does **not** enumerate its members;
-* the `$66` import-ref 4-byte LinkToken (§4.17) is name-keyed and
-  **absent** from the member's `$2C` body;
-* unit-scoping narrows but does not resolve: same-unit
-  declaration-adjacency + slot-size is only 4/6 (intra-unit size
-  collisions); cross-unit `$66` membership confirms reachability but
-  cannot pick *which* member binds to a type;
-* there is **no per-unit numeric id** (the `$70` 4-byte token is the
-  build-wide link timestamp `$5CD96D42`, identical across units) and **no
-  `$35` import-by-id table** — the uses-block is purely the §4.17
-  `$64`/`$66`/`$67` name-keyed import list.
+`TRsmReader.FieldRecordType` does this for every field record, and the
+struct of that name inside the declaring unit's byte range becomes
+`Member.TypeIdx`. Measured against TD32 as the reference (every field
+TD32 types with a class or record whose name is unique in the file):
 
-Consistent with the §4.2 per-proc-ref limit and §6.34: the `.rsm` is a
-**reduced** sidecar. The Delphi IDE resolves these member types from its
-**local DCU/type database** (it compiled the project) and uses the `.rsm`
-only for the address↔symbol mapping of the remote process — context a
-`.rsm`+`.exe`-only tool like DPT does not have.
+| File | compared | same struct | other struct | untyped | member not listed | struct not listed |
+|------|----------|-------------|--------------|---------|-------------------|-------------------|
+| DebugTarget Win32 (same build) | 406 | 405 | 0 | 0 | 0 | 1 |
+| TFW (`.rsm` of June, `.tds` of October) | 7,483 | 7,149 | 0 | 15 | 19 | 300 |
 
-**Where the edge lives + the resolution.** The authoritative member→type
-graph is the **TD32/CodeView** debug info (`LF_STRUCTURE`/`LF_CLASS`/
-`LF_FIELDLIST`/`LF_MEMBER`, each member carrying a real 16-bit
-type-index). dcc32 emits it embedded in the EXE (`-V`) **or** as a
-detachable `<project>.tds` sidecar (`-VT` — a Delphi output, despite
-docwiki labelling `-VT` "C++ only"); `-VR` (the `.rsm`) is independent and
-coexists. [`DPT.Td32.Reader.TTd32Reader`](DPT.Td32.Reader.pas) (recovered
-from history; the TD32 peer of `TRsmReader`, same
-`FindClassByName`/`FindClassMember`/`FindStructByTypeIdx` API) parses both
-the embedded stream (`LoadFromFile`, FB09 scan from offset 256) and a
-standalone `.tds` (`LoadFromTdsFile`, scan from 0) and resolves the
-cross-unit edge the `.rsm` cannot. Proven on DebugTarget AND on the real
-**357 MB `TFW.tds`** (`-VT` build): `TComputer.OS → TComputerOS`,
-`TUser.RecHeader → TRecHeader`, load ~0.6 s on Win64 (no OOM); the `.tds`
-(357 MB) is smaller than the `.rsm` (811 MB) and ~38× faster to load.
-Pinned by [`Test.DPT.Td32.Reader`](../Test/Test.DPT.Td32.Reader.pas)
-(embedded + standalone `.tds`, RSM head-to-head) and
-[`Test.DPT.Td32.Tfw`](../Test/Test.DPT.Td32.Tfw.pas) (the TFW-scale gate).
+No field is typed with another struct than TD32 names. The one struct
+of the fixture the comparison does not find is a difference of
+spelling in the test helper (TD32 `System_@SYSTEM_LOGICAL_PROCESSOR_INFORMATION`).
+TFW's untyped fields are of generic record instantiations
+(`Spring.Event<T>`, `Nullable<T>`, `TRange<Integer>`) and of a few
+records the discoverer keeps under another unit's struct of the same
+name (§6.67); its unlisted structs are mostly generic instantiations.
+16,115 further fields were left out because the struct's name is not
+unique in TD32.
 
-**Status:** the §6.43/§6.44 name conventions remain the best-effort
-**fallback** for `.rsm`-only targets. For builds that emit TD32 (`-V` or
-`-VT`), `DPT.Td32.Reader` is the convention-free, project-independent
-source. Follow-up DONE in §6.46: `DPT.Td32.Reader` is now wired into the
-live evaluate path as the preferred reader, `.rsm` as fallback.
+Pins: `Test.DPT.Td32.Reader.RsmFieldStructTypesAgreeWithTd32OnTheFixture`
+(none other, none untyped), `Td32AndRsmResolveCrossUnitMemberTypeEdge`
+(the three named edges, now resolved by both readers),
+`Test.DPT.Rsm.Taifun.TestTfwFieldTypesAgreeWithTd32`
+(`TComputer.OS → TComputerOS`, `TUser.RecHeader → TRecHeader` on the
+`.rsm` alone; the whole-file comparison runs when a `TFW.tds` lies next
+to the fixture files, which is not the case in the repository's test
+data).
+
+**What stays.** TD32 is still the preferred reader of the dotted walk
+when the binary has it (§6.46): it also types scalars, and it does not
+depend on the struct discovery. The name conventions remain in the
+evaluator as the path for members that stayed untyped; whether any
+field of the test corpora still reaches them has not been counted.
 
 ### 6.46 TD32 wired in as the PREFERRED dotted-walk reader, `.rsm` the fallback — CLOSED (consumer-side)
 
@@ -5256,7 +5258,10 @@ type `$55385`) is not a scalar primitive, so bare auto-detect falls through to
 still fully convention-free.
 
 **Proven (reader-level, real `TFW.tds`, 357 MB, ~1 s load, 62 582 structs).**
-[`Test.DPT.Td32.Tfw`](../Test/Test.DPT.Td32.Tfw.pas): the pointer-to-record
+`Test.DPT.Td32.Tfw` (a test unit that is no longer in the repository; the
+TFW comparison of the two readers is now
+`Test.DPT.Rsm.Taifun.TestTfwFieldTypesAgreeWithTd32`, and the `.rsm`
+reader types `TComputer.OS` as well, §6.45): the pointer-to-record
 local `Computer: PComputer ($CB834)` decodes to `TComputer` convention-free;
 `TComputer.OS → TComputerOS`, `TUser.RecHeader → TRecHeader`,
 `TComputerOS.MajorVersion` carries CodeView scalar id `$75` (`T_UINT4` →
@@ -5359,6 +5364,13 @@ auto-detect. Pinned by `TestMcpEvaluateGuidLocalAutoDetectedViaTd32`
 (`Test.DPT.MCP.Server.pas`, gated on the DebugTarget `.tds`). When no TD32 is
 present the value-corroboration guard above still removes the bogus enum and the
 hint fallback fires.
+
+**Later change.** The value-corroboration guard is removed together
+with the file-wide enum lookup it guarded (§4.20). `'enum'` is now only
+chosen by the tables of the local's unit, which answer `eaNotEnum` for a
+`TGUID` local, and the local's type number is read as the varint it is
+(§4.2), not as a truncated id — the collision cannot arise.
+`TestGuidLocalNotEnum32/64` still pins the outcome.
 
 ### 6.49 Proc code size is in the record but extents are still estimated (`unused`)
 
@@ -5532,15 +5544,13 @@ old footing:
   recovery binds to their records by field names, are declared as
   `PKonsMis` and `PComputer` — the import list names the pointer type
   directly.
-* **Fields: everything but the enum decision.** A field's
-  `UnitTypeIdx` (§4.9) is asked only whether the type is an enumeration.
-  Its formatter for a built-in type still comes from `PrimitiveTypeId`
-  through the fixed table `FPrimitiveTypeFormatters`, which is keyed by
-  raw numbers and therefore right for a unit only as far as its import
-  list starts like the program's; resolving the index to the type name,
-  as for locals (§4.17 consumer note), is the replacement. A member no
-  `$2C` record was matched to has no `UnitTypeIdx` and keeps the
-  file-wide tables.
+* **Fields** use the index for all three decisions now: enumeration,
+  class or record (`Member.TypeIdx` / `PointerTargetTypeIdx`, set by the
+  linker from the declaration the index leads to, §4.9) and the
+  formatter of a built-in type by its name. `PrimitiveTypeId` and the
+  fixed table `FPrimitiveTypeFormatters` are consulted only for a field
+  whose index could not be resolved to a name. A member no `$2C` record
+  was matched to has no `UnitTypeIdx` and nothing to go by (§6.67).
 * `get_locals` over MCP does not report the type name it now has.
 
 ### 6.59 TD32 does not type every whole-name local (`UNCERTAIN`)
@@ -5615,85 +5625,6 @@ location they give is not, or not correctly, turned into a value:
   and are not identified (the floating-point stack and EBP are the
   candidates); Win64 16 and above are XMM registers, which `TRegisters`
   does not carry. A local or parameter kept there has no value.
-
-### 6.62 `$1E` second-byte gates, and the file-wide enum lookup as a fallback nothing reaches (`UNCERTAIN`)
-
-[DPT.Rsm.ScopeLocalEnumBridge.pas `Run`](DPT.Rsm.ScopeLocalEnumBridge.pas),
-[DPT.Debugger.Evaluate.pas `TVariableEvaluator.Evaluate`](DPT.Debugger.Evaluate.pas)
-— this entry was about readers that pick out "the program's own types"
-by the second byte of a 2-byte type number (`$2E` for the numbers 2944
-.. 3007, `$2F` for 3008 .. 3071, `$1E` for 1920 .. 1983; §2, §4.5). A
-unit's own types are numbered behind its imports, so such a gate fits
-one import count and no other.
-
-**Closed part.** The `$2E` gate of the `$25` constant handler is gone:
-enum elements are kept per unit and type number (§4.6.1, §4.20). The
-reproduction recipe — move the 200 padding types of
-DebugTarget.SubRecords into its **interface** section, so that the
-program imports them and its own types move from `$2Exx` to `$31xx` —
-failed 14 tests of the Win32 suite before (element names missing,
-`evaluate` showing `int`, a property with the getter of another unit;
-that last one is §4.16). After the change four still failed, all of them
-pins that searched for the byte `$2E` themselves
-(`Test2ATypeRegistryFlagIsBodyShapeNotKind32`,
-`TestRecordRttiFlagDiscriminator32`,
-`TestTypeRegistryWideBodyHoldsRttiVA32`,
-`TestProcMarkerOwnerRefDecodes32`); they find their entries by name in
-the program's type table now. With the recipe applied the complete suite
-passes on both platforms. The fixture unit keeps its types in the
-implementation section; the recipe stays the way to check a gate of this
-kind.
-
-**Still open** — two places test for `$1E`:
-
-* `TRsmScopeLocalEnumBridge.Run` looks only at unit-level variables whose
-  type number has two bytes with `$1E` second, and binds such a number
-  to the `$03` definition of the unit whose short name the variable's
-  name ends with (§5.3).
-* `TVariableEvaluator.Evaluate` enters the scope-local resolver
-  (`TryResolveByScopeLocalTypeId`, then the name-suffix match) under the
-  same test.
-
-They are part of a larger question: the evaluator still has three
-fallbacks into the **file-wide** enum tables — `EnumLookup`
-(`IsEnumTypeId` on a raw number), `TryNameBasedEnumLookup` (the
-`F<X>` → `T<X>` convention) and the scope-local resolver — behind the
-per-unit lookup. Measured with a temporary log at the three sites and a
-control line in `UnitEnumLookup`:
-
-* **Fixture.** In the complete debugger suite no lookup reaches any of
-  the three (0 log lines; the control line fired 64 times on Win32 and
-  97 times on Win64). With the three sites
-  switched off the suite passes unchanged on both platforms. For every
-  local, parameter and unit-level variable of DebugTarget.rsm the
-  per-unit lookup decides (0 `eaUnknown`).
-* **TFW (Win32).** Undecided are 68 of 972,980 typed locals and
-  parameters and 7 of 58,358 unit-level variables; the ones looked at
-  are arrays and procedural types (`TFile.WriteAllLines`' `Contents`,
-  `TBindingExpression.SetOutputs`' `ValueFunc`) — the file-wide table
-  calls them enums, wrongly.
-* **Why the tables must not be asked when the unit lookup answers.** Fed
-  with a unit's type number, `IsEnumTypeId` says "enum" for 935,786
-  locals of TFW; for 916,638 of them the unit's own tables say it is
-  none.
-* **Fields** are the exception: 29,233 of 166,274 members in TFW (568
-  of about 6,200 in the fixture) have no field record of their own
-  struct and so no per-unit index (§6.67). For those the file-wide
-  tables are the only source; they call 319 of them enums, and the ones
-  looked at are none (`TSingleRec.Module`, `_TResStringInitTable.Table`,
-  `TDWordFiller.Msg`).
-
-So the fallbacks do no measurable good and, where they fire, likely
-harm. What removing them takes: the three evaluator sites,
-`TRsmReader.IsEnumTypeId` / `TryGetEnumConstantName` /
-`TryResolveByScopeLocalTypeId`, `TRsmScopeLocalEnumBridge`,
-`TRsmFieldAliasEnumBridge`, the id tables of `TRsmEnumDecoder` and the
-§6.47 guard — with them three naming conventions and §6.25. The list of
-`$03` definitions (`EnumDefs`) stays: RsmDesk shows it and the audits
-compare against it. In the way are the pin tests of the old API (about
-70 references in five test units), which have to be rewritten against
-the per-unit lookup or dropped with the code they pin, and the fields of
-§6.67, which should get their index first.
 
 ### 6.63 `$2A` registry entries have the variable-record head — the file-wide reader reads the link token as the id (`GAP`)
 
@@ -5831,36 +5762,132 @@ known, tag by tag.
 
 ### 6.67 Members without a field record of their struct (`UNCERTAIN`)
 
-[DPT.Rsm.FormatALinker.pas `StampUnitTypeIndex`](DPT.Rsm.FormatALinker.pas),
+[DPT.Rsm.FormatALinker.pas `LinkFieldsFromFormatA`, `StampMemberUnitTypeIndex`](DPT.Rsm.FormatALinker.pas),
 [DPT.Rsm.Reader.pas `FieldRecordOwner`](DPT.Rsm.Reader.pas),
-[DPT.Rsm.StructDiscoverer.pas `Run`](DPT.Rsm.StructDiscoverer.pas) — a
-`$2C` field record names its struct by the owner number (§4.9). A member
-gets its per-unit type index from the record whose owner resolves to the
-struct the member is listed in. Members left without one: 568 in 133 of
-1,166 structs of DebugTarget.rsm (Win32; 523 in 129 on Win64) and 29,233
-in 3,958 of 20,358 structs of TFW (25,726 in classes, 3,507 in records);
-in most of these structs **every** member lacks it (24,599 of the
-29,233).
+[DPT.Rsm.StructDiscoverer.pas `Run`, `ScanFieldsBackwardFromClassName`](DPT.Rsm.StructDiscoverer.pas)
+— a `$2C` field record names its struct by the owner number (§4.9). A
+member gets its per-unit type index from the record whose owner resolves
+to the struct the member is listed in. Where that stands
+(`Test.DPT.Rsm.UnitEnums.AuditMemberTyping`; structs with at least one
+member):
 
-A sample says many of them are not members of that struct at all:
-`TSingleRec` is listed with `OuterContext`, `ExcFrame`, `InitTable`,
-`InitCount`, `Module`, `DLLSaveEBP` (the fields of `TInitContext`),
-`TMonitor` with `ElementCount`, `LowBound`, `_TP_WAIT` and its
-siblings with `StackReserve`, `StackCommit`, and every
-`TList<…>` instantiation with `FItems`, `FCount`, `FTypeInfo`,
-`FNotify`, `FCompare` (the fields of `TListHelper`). The discoverer
-attributed a neighbour's fields to them; the owner number would have
-said so. Others look real and still have no index (`TExecutable` of
-mormot.core.os, all 10 members; closure classes `…$ActRec`) — there the
-owner lookup by name may be what fails.
+| File | structs | members | with type index | typed with a struct | structs without any index (members) |
+|------|---------|---------|-----------------|---------------------|-------------------------------------|
+| DebugTarget Win32 | 1,364 | 6,573 | 6,113 | 816 | 173 (460) |
+| DebugTarget Win64 | 1,380 | 6,779 | 6,319 | 848 | 173 (460) |
+| TFW Win32 | 32,711 | 197,833 | 150,983 | 51,548 | 12,730 (46,624) |
+| TFW Win64 | 32,675 | 197,204 | 150,814 | 51,523 | 12,707 (46,168) |
 
-Not examined further. Two things follow if the sample holds: the owner
-number is a check on the discoverer's attribution (a member whose record
-names another struct is wrong where it is), and it is the way to build
-the member lists in the first place, without the window scans of §4.13 /
-§4.14. Next step: for each struct compare the member list with the field
-records whose owner is its number, on the fixture, where the source is
-at hand.
+(When this entry was opened: 136,922 of 157,874 TFW members with an
+index, 2,555 typed with a struct.) Of TFW's 12,730 structs without any
+index 10,952 are instantiations of generic types and 2,102 are records.
+
+Closed since: records with a message, attribute or further item in
+their field record; one-character and long field names; struct names
+over 40 characters; records with more than 32 fields; System types
+whose registry name starts with `@` for `_`; records with the field
+count 0, which were listed with the fields of the **next** record
+(`_TP_WAIT` with `StackReserve`, `StackCommit`; in TFW 13,738 records,
+§4.13); managed records, which were not listed (§4.12); structs
+declared without type information of fields, which now take their
+members from the field records (§4.9).
+
+Open, in the order of what they cost:
+
+1. **Owner numbers without a registry entry.** The instantiation of a
+   generic type is a type of the unit that instantiates it, with a
+   number but no `$2A` head there (`fokUnnamed`). Its field records
+   then go through the old fallbacks (file-wide 2-byte id, block-owner
+   pairing by position), which mostly find nothing. This is the bulk of
+   the table's last column, and it also keeps the 13,738 TFW records
+   without a field table memberless: members are only added for
+   `fokResolved`. What is needed is number → name for a unit's own
+   types that have no `$2A` entry — the undecoded type-definition
+   section of the unit (§6.66) is where to look.
+2. **Classes that list a neighbour's fields.** The fields of a class
+   are still collected by a backward scan over a window (§4.14, §6.71).
+   `TList<…>` instantiations are listed with `FItems`, `FCount`,
+   `FTypeInfo`, `FNotify`, `FCompare` (the fields of `TListHelper`),
+   `TSingleRec` was listed with those of `TInitContext`. The owner
+   number of the field records says whose they are; a member whose
+   record names another struct is wrong where it is. Not used as a
+   check yet.
+3. **One struct per name for the whole file.** `FindClassIdxByName` in
+   the discoverer keeps the first struct of a name. A second one in
+   another unit (`_CACHE_DESCRIPTOR` of System and of Winapi.Windows)
+   is not listed; its field records answer `fokNamedNoStruct` and are
+   skipped, and a field of that type stays untyped.
+4. **Closure classes** (`LocaleFileExists$ActRec`,
+   `UefOverload[0]$ActRec`): listed with members, none of which has a
+   field record that resolves. Not looked at.
+
+How many members still get their type from the name-set pass
+(`BindUnresolvedWideBlocksByMemberNameSet`) or the `F<X>` → `P<X>`
+convention has not been counted.
+
+### 6.68 File-wide enum id tables of `TRsmEnumDecoder` (`unused`)
+
+[DPT.Rsm.EnumDecoder.pas](DPT.Rsm.EnumDecoder.pas),
+[DPT.Rsm.Scanner.pas `PublishProgramEnums`](DPT.Rsm.Scanner.pas) —
+`EnumTypeIds`, `EnumConstNames`, `CrossUnitEnumIds` and
+`EnumAliasesByPrimary` key a type by the raw bytes of its number and
+are filled on every load. Since `IsEnumTypeId` /
+`TryGetEnumConstantName` were removed (§4.20) only tests read them
+(the §6.25 pending-buffer pins among them). `EnumDefs`, which the same
+unit produces, is used (RsmDesk, the audits). Removing the tables means
+separating them from the `$2A` flush that synthesises `EnumDefs`
+(§5.1) and rewriting those pins; not done.
+
+### 6.69 Undecoded parts of the `$2C` field record (`GAP`)
+
+[DPT.Rsm.FormatALinker.pas `TryReadFieldRecord`](DPT.Rsm.FormatALinker.pas)
+— see §4.9 for the grammar. Not decoded:
+
+* the `$09` item: one varint, the same value for the fields of one
+  struct or group of structs (`UefBareCount` of the fixture: 17);
+* an attribute **with constructor arguments** — the reader stops behind
+  the owner; 52 of 353,719 TFW records;
+* decl-flag bits other than 0 (`deprecated`), 1 (`platform`), 23 (always
+  set) and 31 (attribute);
+* the second byte behind the name (`$02` in every sample, called
+  `flags` in the grammar).
+
+### 6.70 A pointer alias is looked up by its bare name (`UNCERTAIN`)
+
+[DPT.Rsm.FormatALinker.pas `LinkFieldsFromFormatA`, `ScanTypeRegistry`](DPT.Rsm.FormatALinker.pas)
+— a field whose type is a pointer alias (`UefLink: PUefShort`) gets
+`PointerTargetTypeIdx` by the **name** of the alias in `FTypeIdByName`
+and from there through `FAliasToTargetTypeIdx`, the map
+`ScanTypeRegistry` fills by the `P<X>` → `T<X>` naming rule. Both maps
+are file-wide and keep the last entry of a name, so two units with a
+`PItem` share one target, and a pointer type not named after its
+target has none. The declaration of the alias is known by unit and
+number (`ResolveTypeDefinition`); what is missing is the target type
+of a pointer type's definition (§6.66).
+
+### 6.71 The field table of a class is found by a window scan (`UNCERTAIN`)
+
+[DPT.Rsm.StructDiscoverer.pas `ScanFieldsBackwardFromClassName`](DPT.Rsm.StructDiscoverer.pas)
+— the entries of a class's field table are known (§4.14,
+`TVmtFieldExEntry`), but the table is not read from its start: the
+scan walks backward from the class name over up to 64 KB and collects
+what looks like an entry, and `PruneSpuriousMembers` drops what no
+field record confirms. A class without a table (declared with
+`$RTTI EXPLICIT FIELDS([])`, or without fields of its own) can collect
+entries of a neighbour when nothing confirms any member (§6.67 item
+2). The record side of this is closed (§4.13); for classes the count
+and the start of the table still have to be located (the class's type
+information precedes the name: `TVmtFieldTable` with a count, then the
+extended entries).
+
+### 6.72 The number in square brackets of a closure name (`GAP`)
+
+`UefOverload[0]$ActRec`, `TVirtualInterface.Create[1]$ActRec` — the
+compiler writes a number in brackets into the name of a routine's
+closure class and bodies. Both overloads of `UefOverload` have `[0]`,
+so it is not the overload index. The characters are accepted in names
+(`RsmIsPrintableAscii`, pinned by `TestBracketedClosureNames32/64`);
+what the number counts is not known.
 
 ---
 
@@ -5880,15 +5907,12 @@ at hand.
    `FilterPhantomEnumDefs` (drops synthesized phantom `EnumDef`s — those
    named after a VMT `skClass`, following a non-enum naming convention,
    sharing a `$03` def's `(name, unit)`, or fully covered by a single
-   authoritative `$03` enum — §6.25. Runs **first** because the enum bridges below
-   store indices into `EnumDefs`, so deleting entries afterwards would
-   invalidate them — `FClasses` and the `$03`-sourced defs are already
-   populated by step 4) →
-   `TRsmFormatALinker.Run` →
+   authoritative `$03` enum — §6.25; `FClasses` and the `$03`-sourced defs
+   are already populated by step 4) →
+   `TRsmFormatALinker.Run` (type registry, field records incl. members
+   from field records, prune, name-set and pointer-alias passes — §4.9) →
    `TRsmClassParentDeriver.Run` →
    `TRsmCrossUnitParentResolver.Run` →
-   `TRsmScopeLocalEnumBridge.Run` →
-   `TRsmFieldAliasEnumBridge.Run` →
    `TRsmPropertyLinker.Run`.
 6. Reports each phase via `OnPhase: TProc<String>` when assigned.
 
@@ -5909,21 +5933,20 @@ uniformly without nil checks.
 | Field on `TRsmReader` / `TRsmScanner` | Source pass                       | Key                                     | Value                          |
 |--------------------------------------|-----------------------------------|-----------------------------------------|--------------------------------|
 | `Procs: IList<TRsmProc>`             | `HandleProcRecord`; `Locals` by `HandleParamRecord` / `HandleLocalRecord` | (index)       | `TRsmProc { Name, SegmentOffset, Size, Locals }`; a local is `TRsmLocal { Name, Kind, Form, TypeIdx, BpOffset, RegParamIdx, CpuRegIndex, StreamOffset }` |
-| `Classes: IList<TRsmClassInfo>`      | `TRsmStructDiscoverer.Run`        | (index)                                 | `TRsmClassInfo { Name, TypeIdx, Kind, Members, ParentName, ParentRawId }` |
+| `Classes: IList<TRsmClassInfo>`      | `TRsmStructDiscoverer.Run`        | (index)                                 | `TRsmClassInfo { Name, TypeIdx, Kind, Members, ParentName, ParentRawId, Size }`; a member is `TRsmClassMember { Name, Offset, Size, TypeIdx, PointerTargetTypeIdx, PrimitiveTypeId, UnitTypeIdx, SourceFileIdx }` |
 | `ProcByName`                         | `HandleProcRecord`                | lower(name) + lower(stripped `@`)       | `Procs` index                  |
 | `ClassByName`                        | `TRsmStructDiscoverer.Run`        | lower(name)                             | `Classes` index                |
 | `GlobalByName`                       | `$20` + `$27` (`PublishUnitVariable`; frame locals of proc scopes included, §4.4) | lower(name)   | raw bytes of the type-index varint (per unit) |
 | `GlobalFileOffset`                   | same as above                     | lower(name)                             | byte offset of the `$20`/`$27` record |
 | `GlobalSourceFileIdx`                | same as above                     | lower(name)                             | `SourceFiles` index of the unit whose numbering the type index uses |
 | `GlobalVa`                           | same as above, records with a static address | lower(name)                  | absolute VA (Win32) or RVA-from-image-base (Win64) |
-| `EnumConstNames`                     | `$25` handlers + `$2A` flush      | `"<typeId>:<ordinal>"`                  | enum-constant identifier name  |
-| `EnumTypeIds`                        | `$25` handlers + `$2A` flush      | 2-byte type id                          | True                           |
+| `EnumConstNames` (no reader, §6.68)  | `$25` handlers + `$2A` flush      | `"<typeId>:<ordinal>"`                  | enum-constant identifier name  |
+| `EnumTypeIds` (no reader, §6.68)     | `$25` handlers + `$2A` flush      | 2-byte type id                          | True                           |
 | `CrossUnitEnumIds`                   | cross-unit `$25` forms            | 2-byte secondary id                     | True                           |
 | `EnumAliasesByPrimary`               | `$2A` bridge                      | primary 2-byte id                       | `IList<UInt32>` of secondaries |
 | `EnumDefs`                           | `$03` + `$2A` synthesis           | (index)                                 | `TRsmEnumDef { TypeName, UnitName, Elements }` |
 | `FRsmTypeIdToClassIdx` (reader)      | `TRsmFormatALinker.ScanTypeRegistry` | 2-byte primary id                       | `Classes` index                |
 | `FTypeIdByName` (reader)             | same                              | lower(type name)                        | 2-byte primary id              |
-| `FScopeLocalTypeIdToEnumDef` (reader)| `TRsmScopeLocalEnumBridge.Run`    | scope-local 2-byte id (`$1E` hi byte)   | `EnumDefs` index               |
 | `UnitTypes` (scanner) — type entries | `HandleUnitTypeEntry` (§4.20)     | (source file, type number); also by link token and by name | `TRsmUnitTypeEntry { Number, Token, Form, Flags, RecordPos }` |
 | `UnitTypes` — ordinal constants      | `HandleEnumConstantRecord` (§4.6.1) | (source file, type number, value)     | position of the `$25` record (the name is read from there) |
 | `UnitTypes` — enumeration definitions| `HandleEnumTypeDefRecord`, kept by `TRsmUnitTypes.Seal` (§4.20) | (source file, type number) | `TRsmUnitEnumDef { OwnerNumber, MinValue, MaxValue, Size, Scoped }` |
@@ -5945,7 +5968,6 @@ uniformly without nil checks.
 | `$2A` + `$2C` linker (Format-A)    | [DPT.Rsm.FormatALinker.pas](DPT.Rsm.FormatALinker.pas) |
 | Same-unit inheritance (layout)     | [DPT.Rsm.ClassParentDeriver.pas](DPT.Rsm.ClassParentDeriver.pas) |
 | Cross-unit inheritance (type-id)   | [DPT.Rsm.CrossUnitParentResolver.pas](DPT.Rsm.CrossUnitParentResolver.pas) |
-| Scope-local enum bridge            | [DPT.Rsm.ScopeLocalEnumBridge.pas](DPT.Rsm.ScopeLocalEnumBridge.pas) |
 | Public facade                      | [DPT.Rsm.Reader.pas](DPT.Rsm.Reader.pas) |
 | Scanner-only contract tests        | [Test.DPT.Rsm.Scanner.pas](../Test/Test.DPT.Rsm.Scanner.pas) |
 | Reader facade contract tests       | [Test.DPT.Rsm.Reader.pas](../Test/Test.DPT.Rsm.Reader.pas) |

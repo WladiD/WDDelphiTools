@@ -65,18 +65,21 @@ move the coverage forward. Look for:
 - Unused payload fields (the `$27` 4-byte VA, the `$25` cross-unit
   RTL 4-byte RVA — both are present in the byte stream but the decoder
   walks past them).
-- Heuristic windows that "happen to work" (the 4 KB record-header scan
-  in `ScanFieldsForwardFromRecordName`, the 8 KB class-trailer scan,
-  the 64 KB backward field window). Each is a stand-in for an
-  un-decoded length field; finding the real length closes a gap.
+- Heuristic windows that "happen to work" (the 16 KB class-trailer scan,
+  the 64 KB backward field window of classes). Each is a stand-in for an
+  un-decoded length field; finding the real length closes a gap. (The
+  4 KB record-header scan is gone: a record's fields are read from the
+  field table of its type information, §4.13.)
 - Failing cases. When a user reports "evaluate failed on X", that's a
   free shape investigation — chase it.
 
 #### Retiring naming-convention crutches (and the perf trap)
 
 The reader still leans on Delphi naming conventions in a few places —
-the `IsPrintableAscii` identifier charset and the §4.15 `F<X>`/`T<X>`
-field-alias bridges are the survivors. The user wants these crutches
+the `IsPrintableAscii` identifier charset, the `F<X>` → `P<X>`
+pointer-alias rule for members without a field record (§4.9) and the
+evaluator's `T<X>` fallbacks (§6.41–§6.44) are the survivors; the §4.15
+field-alias enum bridges and the §5.3 scope-local bridge are removed. The user wants these crutches
 **retired incrementally** (the `'T'`-prefix class-discovery gate was the
 first to go; §6.31). Two hard-won rules for the next one:
 
@@ -863,7 +866,7 @@ Class trailer / record sentinel discovery:
 [DPT.Rsm.StructDiscoverer.pas](../../../Projects/DPT/Source/DPT.Rsm.StructDiscoverer.pas) — `ScanFieldsBackwardFromClassName` (classes) and `ScanFieldsForwardFromRecordName` (records), driven by `Run`.
 
 Post-process pipeline (reader-orchestrated):
-[DPT.Rsm.Reader.pas](../../../Projects/DPT/Source/DPT.Rsm.Reader.pas) — `RunPostProcess` enumerates the passes in the exact order they fire (`FormatALinker.Run`, then the parent-derivation, cross-unit, scope-local-enum, field-alias-enum, and property-linker passes).
+[DPT.Rsm.Reader.pas](../../../Projects/DPT/Source/DPT.Rsm.Reader.pas) — `RunPostProcess` enumerates the passes in the exact order they fire (`FormatALinker.Run`, then the parent-derivation, cross-unit and property-linker passes).
 
 Tag constants:
 [DPT.Rsm.Model.pas](../../../Projects/DPT/Source/DPT.Rsm.Model.pas) — `TRsmTag` record (`PROC_TAG`, `PARAM_TAG`, `TYPE_REGISTRY_TAG`, `SCOPE_END`, …).
@@ -874,28 +877,26 @@ auto-resolve in `evaluate`" work, e.g. §6.24):
 [DPT.Rsm.Debugger.pas → `DPT.Debugger.pas`](../../../Projects/DPT/Source/DPT.Debugger.pas):
 - `EvaluateVariable` runs the dotted walk to a terminal `Member`, then
   (when no explicit `type=`) calls `AutoDetectFormatterName(Member)`.
-- `AutoDetectFormatterName` tries, in order: **Path 1** `Member.PrimitiveTypeId`
-  → primitive-formatter table, else `EnumLookup`; **Path 2** `Member.TypeIdx`
-  → `ClassLookup` (`'object'`); **Path 3** whole-name local's `TypeIdx`.
-- `EnumLookup(id)` returns `'enum'` iff `FLocalsReader.IsEnumTypeId(id)`,
-  stashing `FLastEnumTypeId`; the `'enum'` formatter then resolves the
-  name via `TryGetEnumConstantName(FLastEnumTypeId, ord)`.
-- `IsEnumTypeId` / `TryGetEnumConstantName` both consult
-  `FScopeLocalTypeIdToEnumDef` (the shared map the `$1E` scope-local,
-  F-prefix `TRsmFieldAliasEnumBridge`, and §6.24 name-convention bridges
-  all write to). **So: to make a bare `evaluate X.Y` resolve an enum,
-  set `Member.PrimitiveTypeId` to the enum's `$2A` id AND register that
-  id → EnumDef index in `FScopeLocalTypeIdToEnumDef`** — Path 1 picks it
-  up before the §6.20 Pfad-2 raw-`int` fallback fires.
-- **Ahead of all of that sits the per-unit lookup (§4.20):**
-  `UnitEnumLookup` asks `TRsmReader.ClassifyEnumTypeIndex(unit, type
-  index)` for a field (`Member.SourceFileIdx` / `UnitTypeIdx`), a local
-  or parameter (the routine's unit) and a unit-level variable. `eaEnum`
-  and `eaNotEnum` are final; only `eaUnknown` falls through to the
-  file-wide tables above. An enum that does not resolve is first a
-  question to that path — is the unit known, is the type's `$2A` entry in
-  the unit's table, did its `$43` definition survive `Seal` — and not a
-  reason for another bridge.
+- `AutoDetectFormatterName` goes by the **type index of the unit**
+  (§4.17, §4.20): for a field `Member.SourceFileIdx` / `UnitTypeIdx`
+  (stamped from the `$2C` field record, §4.9), for a local or parameter
+  the routine's unit, for a unit-level variable its unit. The index is
+  followed to the declaration of the type; its name picks the formatter
+  of a built-in type, `Member.TypeIdx` / `PointerTargetTypeIdx` (set by
+  the linker from the same index) say class or record.
+- Enumerations: `UnitEnumLookup` asks
+  `TRsmReader.ClassifyEnumTypeIndex(unit, type index)`. Only `eaEnum`
+  selects the `'enum'` formatter, which reads the definition
+  (`TryGetEnumTypeDef`) and the element name (`TryGetEnumElementName`).
+  **There is no file-wide enum lookup any more** — `IsEnumTypeId`,
+  `TryGetEnumConstantName`, the scope-local and field-alias bridges and
+  their id map are removed (§4.15, §4.20, §5.3). An enum that does not
+  resolve is a question to the per-unit path — is the unit known, is the
+  type's `$2A` entry in the unit's table, did its `$43` definition
+  survive `Seal`, does the member have a field record whose owner
+  resolves (§4.9) — and not a reason for another bridge.
+- `Member.PrimitiveTypeId` and the fixed formatter table are consulted
+  only for a field whose type index could not be resolved to a name.
 
 Test fixtures:
 - `DebugTarget.dpr` — small, fully controlled. Extend this when you

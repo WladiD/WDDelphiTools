@@ -48,6 +48,7 @@ uses
 
   DebugTarget.EnumAlpha,
   DebugTarget.EnumBeta,
+  DebugTarget.UnitEnums.Fields,
   DebugTarget.UnitEnums.Types;
 
 type
@@ -164,6 +165,8 @@ begin
   finally
     Host.Free;
   end;
+  // Fields of enumerated types in structs of odd shapes (its own unit).
+  UnitEnumFieldsProbe;
   Writeln('UeDone ', GUeSink, ' ', Ord(GUeHidden), ' ', Ord(GUeColor)); Flush(Output);
 end;
 

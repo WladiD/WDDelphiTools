@@ -27,8 +27,6 @@ uses
   DPT.Rsm.FormatALinker,
   DPT.Rsm.ClassParentDeriver,
   DPT.Rsm.CrossUnitParentResolver,
-  DPT.Rsm.ScopeLocalEnumBridge,
-  DPT.Rsm.FieldAliasEnumBridge,
   DPT.Rsm.PropertyLinker,
   DPT.Rsm.UnitTypes;
 
@@ -53,23 +51,9 @@ type
     /// global's encoded type id would never find the right struct.
     FRsmTypeIdToClassIdx : IKeyValue<UInt32, Integer>;
     /// Lowercased type-name -> primary 2-byte type id, populated by
-    /// ScanTypeRegistry from $2A entries. Used by the name-based
-    /// enum resolver: a field <c>F&lt;X&gt;</c> whose owning class
-    /// doesn't carry a usable Format-A type id can fall back to
-    /// looking up the enum named <c>T&lt;X&gt;</c> here, then
-    /// formatting the value through the standard enum path.
+    /// ScanTypeRegistry from $2A entries. The field linker looks up
+    /// pointer aliases (<c>P&lt;X&gt;</c>) in it.
     FTypeIdByName        : IKeyValue<String, UInt32>;
-    /// Maps a scope-local enum type id (hi-byte $1E, allocated
-    /// per-(unit, type) pair by the Delphi compiler when same-
-    /// compilation cross-unit enums are referenced) directly to an
-    /// index into <see cref="EnumDefs"/>. Two variables of the same
-    /// EnumAlpha.TStatus share the SAME scope-local type id, so a
-    /// single anchor variable whose name carries a unit-suffix hint
-    /// is enough to bridge ALL variables of that scope-local id to
-    /// the correct EnumDef -- including variables whose own name
-    /// gives no unit hint. Populated by BuildScopeLocalTypeIdBridge
-    /// during RunPostProcess.
-    FScopeLocalTypeIdToEnumDef: IKeyValue<UInt32, Integer>;
     /// Second-pass linker that walks the byte stream for Format-A
     /// records ($2A type-registry + $2C field) and patches each
     /// class member's TypeIdx / PrimitiveTypeId. Counterpart to the
@@ -82,18 +66,6 @@ type
     /// Cross-unit inheritance fallback (resolves ParentRawId via the
     /// FormatA type-id map).
     FCrossUnitParentResolver  : TRsmCrossUnitParentResolver;
-    /// Strong-form bridge from scope-local enum type ids to EnumDef.
-    FScopeLocalEnumBridge     : TRsmScopeLocalEnumBridge;
-    /// §6.15 closure: F-prefix field-name bridge that maps per-binary
-    /// cross-unit RTL type aliases (used in $21/$22 param records and
-    /// $2C field records, with arbitrary Hi bytes like $06 / $08 /
-    /// $0A / ...) to the corresponding EnumDef via class members whose
-    /// names follow the conventional <c>F&lt;TypeName&gt;</c>
-    /// naming pattern. Populates the same
-    /// <see cref="FScopeLocalTypeIdToEnumDef"/> map the $1E-marker
-    /// bridge uses, so IsEnumTypeId and TryGetEnumConstantName get
-    /// the new entries transparently.
-    FFieldAliasEnumBridge     : TRsmFieldAliasEnumBridge;
     /// §4.16 property-record linker: walks <c>$31</c> records, parses
     /// each property declaration, attributes it to the owning class
     /// via byte-offset proximity, and bridges field-backed properties
@@ -108,13 +80,20 @@ type
     /// FieldRecordOwner's memory of its last answer: field records of one
     /// class follow each other, so unit and owner rarely change.
     FFieldOwnerClass          : Integer;
+    FFieldOwnerKind           : TRsmFieldOwnerKind;
     FFieldOwnerNumber         : UInt32;
     FFieldOwnerUnit           : Integer;
     FFieldUnitEnd             : NativeUInt;
     FFieldUnitStart           : NativeUInt;
     function  DecodeTypeIndex(ATypeIdx: UInt32; out ANumber: UInt32): Boolean;
     function  FieldRecordOwner(ARecordPos: NativeUInt; AOwnerNumber: UInt32;
-      out ASourceFileIdx: Integer): Integer;
+      out ASourceFileIdx, AClassIdx: Integer): TRsmFieldOwnerKind;
+    function  FieldRecordType(ASourceFileIdx: Integer; AUnitTypeIdx: UInt32;
+      out AStructIdx: Integer; out ATypeName: String): Boolean;
+    function  FindStructInRangeByUnitTypeName(const AName: String;
+      AMinOff, AMaxOff: NativeUInt): Integer;
+    procedure GetSourceFileRange(ASourceFileIdx: Integer;
+      out AStartOff, AEndOff: NativeUInt);
     function  FollowTypeNumber(ASourceFileIdx: Integer; ANumber: UInt32;
       out ADefSourceFileIdx: Integer; out ADefNumber: UInt32): Boolean;
     function  GetOnPhase: TProc<String>;
@@ -141,16 +120,14 @@ type
     function  FindGlobalTypeIdx(const AName: String): UInt32;
     function  TryGetGlobalVa(const AName: String; out AVa: UInt32): Boolean;
     function  FindClassIdxByRsmTypeId(ARsmId: UInt32): Integer;
-    function  IsEnumTypeId(ATypeId: UInt32): Boolean;
     function  FindTypeIdByName(const AName: String): UInt32;
-    function  TryGetEnumConstantName(ATypeId: UInt32; AOrdinal: Integer;
-      out AName: String; const AExpectedPrefix: String = ''): Boolean;
     function  FindRecordsByMemberName(const AFieldName: String): TArray<Integer>;
     function  FindRecordBySizeAndMemberName(ARecordSize: UInt32;
       const AFieldName: String): Integer;
     function  FindBestRecordForGlobalAndField(const AGlobalName,
       AFieldName: String): Integer;
     function  FindStructByTypeIdx(ATypeIdx: UInt32): Integer;
+    function  FindStructByUnitTypeIndex(ASourceFileIdx: Integer; ATypeIdx: UInt32): Integer;
     function  FindClassMember(const AClassName, AFieldName: String;
       out AMember: TRsmClassMember): Boolean;
     /// <summary>
@@ -176,11 +153,6 @@ type
     function  IsRecordTypeIdx(ATypeIdx: UInt32): Boolean;
     procedure RecomputeProcSizes;
 
-    function  TryResolveScopeLocalEnum(const AVariableName: String;
-      AOrdinal: Integer; const AExpectedType: String;
-      out AName: String): Boolean;
-    function  TryResolveByScopeLocalTypeId(ATypeId: UInt32;
-      AOrdinal: Integer; out AName: String): Boolean;
     property  Procs: IList<TRsmProc> read GetProcs;
     property  Classes: IList<TRsmClassInfo> read GetClasses;
     /// <summary>
@@ -318,21 +290,15 @@ begin
   FScanner                   := TRsmScanner.Create;
   FRsmTypeIdToClassIdx       := Collections.NewPlainKeyValue<UInt32, Integer>;
   FTypeIdByName              := Collections.NewPlainKeyValue<String, UInt32>;
-  FScopeLocalTypeIdToEnumDef := Collections.NewPlainKeyValue<UInt32, Integer>;
   FTypeDefCache              := Collections.NewPlainKeyValue<UInt64, UInt64>;
   FFormatALinker             := TRsmFormatALinker.Create(
     FScanner.Classes, FScanner.ClassByName,
-    FRsmTypeIdToClassIdx, FTypeIdByName,
-    FScanner.EnumDecoder);
+    FRsmTypeIdToClassIdx, FTypeIdByName);
   FFormatALinker.OnFieldOwner := FieldRecordOwner;
+  FFormatALinker.OnFieldType := FieldRecordType;
   FClassParentDeriver        := TRsmClassParentDeriver.Create(FScanner.Classes);
   FCrossUnitParentResolver   := TRsmCrossUnitParentResolver.Create(
     FScanner.Classes, FRsmTypeIdToClassIdx);
-  FScopeLocalEnumBridge      := TRsmScopeLocalEnumBridge.Create(
-    FScanner.GlobalByName, FScanner.EnumDefs, FScopeLocalTypeIdToEnumDef);
-  FFieldAliasEnumBridge      := TRsmFieldAliasEnumBridge.Create(
-    FScanner.Classes, FScanner.Procs, FScanner.EnumDefs,
-    FScopeLocalTypeIdToEnumDef, FTypeIdByName);
   FPropertyLinker            := TRsmPropertyLinker.Create(
     FScanner.Classes, FScanner.ClassByName, FRsmTypeIdToClassIdx);
 end;
@@ -340,8 +306,6 @@ end;
 destructor TRsmReader.Destroy;
 begin
   FPropertyLinker.Free;
-  FFieldAliasEnumBridge.Free;
-  FScopeLocalEnumBridge.Free;
   FCrossUnitParentResolver.Free;
   FClassParentDeriver.Free;
   FFormatALinker.Free;
@@ -580,40 +544,143 @@ begin
 end;
 
 /// <summary>
-///   TRsmFieldOwnerFunc of the field linker: the class or record whose
-///   type number is <paramref name="AOwnerNumber"/> in the unit the field
-///   record at <paramref name="ARecordPos"/> stands in, as an index into
-///   Classes; -1 when the unit has no record, its numbering is not
-///   known, or no class of the type's name was discovered. The unit's
-///   type-registry entry gives the name; a nested type is entered with
-///   its qualified name, the class list may know it by the last part.
+///   Byte range <c>[AStartOff, AEndOff)</c> of unit
+///   <paramref name="ASourceFileIdx"/> in the symbol stream.
+/// </summary>
+procedure TRsmReader.GetSourceFileRange(ASourceFileIdx: Integer;
+  out AStartOff, AEndOff: NativeUInt);
+var
+  SrcFiles: IList<TRsmSourceFile>;
+begin
+  SrcFiles := FScanner.SourceFiles;
+  if (SrcFiles = nil) or (ASourceFileIdx < 0) or (ASourceFileIdx >= SrcFiles.Count) then
+  begin
+    AStartOff := 1;
+    AEndOff := 0;
+    Exit;
+  end;
+  AStartOff := SrcFiles[ASourceFileIdx].StartOffset;
+  if ASourceFileIdx + 1 < SrcFiles.Count then
+    AEndOff := SrcFiles[ASourceFileIdx + 1].StartOffset
+  else
+    AEndOff := High(NativeUInt);
+end;
+
+/// <summary>
+///   Matches a <c>$2A</c> type-registry name against the discovered
+///   <c>Classes</c> whose stream anchor (<c>TypeIdx</c>) lies inside
+///   <c>[AMinOff, AMaxOff)</c>. Tries the verbatim name first, then strips
+///   leading <c>.</c> / <c>{Unit}</c> / <c>@</c> prefixes (generic
+///   instantiations such as
+///   <c>{DebugTarget.UnitEnums.Fields}TUefHolder&lt;System.Integer&gt;</c>
+///   are discovered without the unit prefix), and finally tries the
+///   unqualified tail behind the last top-level dot outside
+///   <c>&lt;...&gt;</c> / <c>(...)</c> (nested types discovered by short
+///   name). A leading <c>@</c> is first read as the underscore it stands
+///   for: the unit System writes the registry name of an interface type
+///   that begins with an underscore with an at-sign
+///   (<c>@CACHE_DESCRIPTOR</c> for <c>_CACHE_DESCRIPTOR</c>), while the
+///   type information keeps the source name.
+///   Requiring the struct to lie in the unit's own stream range
+///   prevents same-named types in other units (<c>TItem</c>,
+///   <c>TEnumerator</c>) from colliding.
+/// </summary>
+function TRsmReader.FindStructInRangeByUnitTypeName(const AName: String;
+  AMinOff, AMaxOff: NativeUInt): Integer;
+
+  function MatchInRange(const ACandidate: String): Integer;
+  var
+    Off: NativeUInt;
+  begin
+    if ACandidate = '' then Exit(-1);
+    Result := FindClassByName(ACandidate);
+    if Result >= 0 then
+    begin
+      Off := FScanner.Classes[Result].TypeIdx;
+      if (Off < AMinOff) or (Off >= AMaxOff) then
+        Result := -1;
+    end;
+  end;
+
+var
+  CloseBrace: Integer;
+  Clean     : String;
+  Depth     : Integer;
+  I         : Integer;
+  TopDot    : Integer;
+begin
+  Result := MatchInRange(AName);
+  if Result >= 0 then Exit;
+
+  Clean := AName;
+  if Clean.StartsWith('.') then
+    Clean := Clean.Substring(1);
+  if Clean.StartsWith('{') then
+  begin
+    CloseBrace := Clean.IndexOf('}');
+    if CloseBrace >= 0 then
+      Clean := Clean.Substring(CloseBrace + 1);
+  end;
+  if Clean.StartsWith('@') then
+  begin
+    Result := MatchInRange('_' + Clean.Substring(1));
+    if Result >= 0 then Exit;
+    Clean := Clean.Substring(1);
+  end;
+
+  if Clean <> AName then
+  begin
+    Result := MatchInRange(Clean);
+    if Result >= 0 then Exit;
+  end;
+
+  Depth := 0;
+  TopDot := -1;
+  for I := 1 to Length(Clean) do
+    case Clean[I] of
+      '<', '(': Inc(Depth);
+      '>', ')': if Depth > 0 then Dec(Depth);
+      '.':      if Depth = 0 then TopDot := I - 1;
+    end;
+  if TopDot >= 0 then
+    Result := MatchInRange(Clean.Substring(TopDot + 1));
+end;
+
+/// <summary>
+///   TRsmFieldOwnerFunc of the field linker: classifies and resolves the
+///   class or record whose type number is <paramref name="AOwnerNumber"/>
+///   in the unit the field record at <paramref name="ARecordPos"/> stands
+///   in. When <paramref name="AOwnerNumber"/> is 0, reports only
+///   <paramref name="ASourceFileIdx"/> for <paramref name="ARecordPos"/>.
 /// </summary>
 function TRsmReader.FieldRecordOwner(ARecordPos: NativeUInt; AOwnerNumber: UInt32;
-  out ASourceFileIdx: Integer): Integer;
+  out ASourceFileIdx, AClassIdx: Integer): TRsmFieldOwnerKind;
 var
-  Dot     : Integer;
   Entry   : TRsmUnitTypeEntry;
   Name    : String;
   SrcFiles: IList<TRsmSourceFile>;
 begin
+  AClassIdx := -1;
   if (FFieldOwnerUnit < -1) or (ARecordPos < FFieldUnitStart) or (ARecordPos >= FFieldUnitEnd) then
   begin
     SrcFiles := FScanner.SourceFiles;
     FFieldOwnerUnit := FScanner.FindSourceFileAt(ARecordPos);
     FFieldOwnerNumber := 0;
+    FFieldOwnerClass := -1;
+    FFieldOwnerKind := fokUnknown;
     if FFieldOwnerUnit < 0 then
-      FFieldUnitStart := 0
+    begin
+      FFieldUnitStart := 0;
+      FFieldUnitEnd := 0;
+    end
     else
-      FFieldUnitStart := SrcFiles[FFieldOwnerUnit].StartOffset;
-    if FFieldOwnerUnit + 1 < SrcFiles.Count then
-      FFieldUnitEnd := SrcFiles[FFieldOwnerUnit + 1].StartOffset
-    else
-      FFieldUnitEnd := High(NativeUInt);
-    if (FFieldOwnerUnit >= 0) and not SrcFiles[FFieldOwnerUnit].TypeImportsComplete then
+      GetSourceFileRange(FFieldOwnerUnit, FFieldUnitStart, FFieldUnitEnd);
+    if (FFieldOwnerUnit >= 0) and (SrcFiles <> nil) and
+       not SrcFiles[FFieldOwnerUnit].TypeImportsComplete then
       FFieldOwnerUnit := -1;
   end;
   ASourceFileIdx := FFieldOwnerUnit;
-  if FFieldOwnerUnit < 0 then Exit(-1);
+  if (FFieldOwnerUnit < 0) or (AOwnerNumber = 0) then Exit(fokUnknown);
   if AOwnerNumber <> FFieldOwnerNumber then
   begin
     FFieldOwnerNumber := AOwnerNumber;
@@ -621,16 +688,55 @@ begin
     if FScanner.UnitTypes.FindType(FFieldOwnerUnit, AOwnerNumber, Entry) then
     begin
       Name := FScanner.UnitTypes.NameAt(Entry.RecordPos);
-      FFieldOwnerClass := FindClassByName(Name);
-      if FFieldOwnerClass < 0 then
-      begin
-        Dot := Name.LastIndexOf('.');
-        if Dot >= 0 then
-          FFieldOwnerClass := FindClassByName(Name.Substring(Dot + 1));
-      end;
-    end;
+      FFieldOwnerClass := FindStructInRangeByUnitTypeName(
+        Name, FFieldUnitStart, FFieldUnitEnd);
+      if FFieldOwnerClass >= 0 then
+        FFieldOwnerKind := fokResolved
+      else
+        FFieldOwnerKind := fokNamedNoStruct;
+    end
+    else
+      FFieldOwnerKind := fokUnnamed;
   end;
-  Result := FFieldOwnerClass;
+  AClassIdx := FFieldOwnerClass;
+  Result := FFieldOwnerKind;
+end;
+
+/// <summary>
+///   TRsmFieldTypeFunc of the field linker: follows the type index
+///   <paramref name="AUnitTypeIdx"/> of the unit
+///   <paramref name="ASourceFileIdx"/> to the declaration of the type and
+///   reports its name there and, when it is a discovered class or record
+///   of the declaring unit, that struct. False when the declaration cannot
+///   be located (<c>ResolveTypeDefinition</c>).
+/// </summary>
+function TRsmReader.FieldRecordType(ASourceFileIdx: Integer; AUnitTypeIdx: UInt32;
+  out AStructIdx: Integer; out ATypeName: String): Boolean;
+var
+  DefEnd   : NativeUInt;
+  DefNumber: UInt32;
+  DefStart : NativeUInt;
+  DefUnit  : Integer;
+begin
+  AStructIdx := -1;
+  Result := ResolveTypeDefinition(ASourceFileIdx, AUnitTypeIdx, DefUnit, DefNumber, ATypeName) and
+    (DefUnit >= 0);
+  if (not Result) or (ATypeName = '') then Exit;
+  GetSourceFileRange(DefUnit, DefStart, DefEnd);
+  AStructIdx := FindStructInRangeByUnitTypeName(ATypeName, DefStart, DefEnd);
+end;
+
+/// <summary>
+///   Resolves the per-unit type index <paramref name="ATypeIdx"/> of unit
+///   <paramref name="ASourceFileIdx"/> to its discovered struct index in
+///   <see cref="Classes"/> (-1 when the type is not a discovered struct in
+///   its declaring unit, e.g. a primitive, pointer alias, or enum).
+/// </summary>
+function TRsmReader.FindStructByUnitTypeIndex(ASourceFileIdx: Integer; ATypeIdx: UInt32): Integer;
+var
+  TypeName: String;
+begin
+  FieldRecordType(ASourceFileIdx, ATypeIdx, Result, TypeName);
 end;
 
 /// <summary>
@@ -810,8 +916,7 @@ end;
 ///   <paramref name="ASourceFileIdx"/> is an enumerated type: the unit
 ///   that declares the type has an enumeration definition for it
 ///   (<c>TRsmUnitTypes.FindEnumDef</c>). <c>eaUnknown</c> when the
-///   declaration cannot be located -- then, and only then, a caller may
-///   fall back to the file-wide tables (<c>IsEnumTypeId</c>).
+///   declaration cannot be located; there is no other table to ask then.
 /// </summary>
 function TRsmReader.ClassifyEnumTypeIndex(ASourceFileIdx: Integer; ATypeIdx: UInt32): TRsmEnumAnswer;
 var
@@ -886,153 +991,6 @@ begin
   Result := DeclaringUnitOfProc(Idx);
 end;
 
-/// <summary>
-///   Resolves an enum-typed variable's ordinal value to the
-///   identifier name of the matching element, using the
-///   <see cref="EnumDefs"/> registry plus a name-hint heuristic
-///   for picking the right (unit, type) pair when the variable's
-///   stored type id is scope-local and does not match any of the
-///   registered enum primaries.
-/// </summary>
-/// <param name="AVariableName">
-///   Name of the variable being evaluated. When the variable name
-///   ends in a substring that matches one of the registered units'
-///   trailing segment (case-insensitive, e.g. "Alpha" matches
-///   <c>DebugTarget.EnumAlpha</c>), only that unit's enum of the
-///   given type name is considered -- this disambiguates sibling-
-///   unit enums that share the same type name. When no unit hint
-///   matches, all (type-name = <c>AExpectedType</c>) entries
-///   compete and the LAST-declared one wins (Delphi's uses-order
-///   "last wins" rule for unqualified type references).
-/// </param>
-/// <param name="AExpectedType">
-///   Optional type name hint (e.g. "TStatus"). When empty, every
-///   parsed enum def is searched -- expensive on large binaries
-///   and prone to false matches, so callers should supply a hint
-///   whenever they can derive one from the variable's RSM
-///   metadata.
-/// </param>
-function TRsmReader.TryResolveScopeLocalEnum(const AVariableName: String;
-  AOrdinal: Integer; const AExpectedType: String;
-  out AName: String): Boolean;
-// Disambiguates same-name enums declared in sibling units. Walks
-// FScanner.EnumDefs (the $03 ENUM_DEF records) and picks the entry
-// whose (UnitName, TypeName) matches:
-//   1. TypeName equals AExpectedType (case-insensitive). When the
-//      caller omits the hint, every def matches and the unit-suffix
-//      filter alone has to disambiguate.
-//   2. AVariableName contains a substring of the unit's TRAILING
-//      segment (the part after the last '.'), case-insensitive.
-//      For unit "DebugTarget.EnumAlpha" the trailing segment is
-//      "EnumAlpha"; we also try the version with a common prefix
-//      stripped ("Alpha") since the user-facing convention rarely
-//      duplicates the "Enum" / "Module" / "Unit" boilerplate in
-//      variable names.
-//
-// When multiple defs match, the LAST-encountered one wins (Delphi's
-// uses-order "last wins" rule for unqualified type references). When
-// no def matches by unit hint but at least one matches by type name
-// alone, that fallback path also picks the last-encountered def.
-var
-  I       : Integer;
-  Defs    : IList<TRsmEnumDef>;
-  Def     : TRsmEnumDef;
-  Best    : Integer;
-  BestSh  : Integer;
-  LowerVar: String;
-
-  function UnitTrailingShort(const AUnitName: String): String;
-  // Returns "Alpha" for "DebugTarget.EnumAlpha", "Status" for
-  // "Tpm.Cap.UnitStatus", etc. Strips through the last '.' and a
-  // single optional common prefix ("Enum" / "Module" / "Unit") to
-  // produce the substring most likely to appear in a variable name
-  // that references this unit's types.
-  const
-    StripPrefixes: array[0..3] of String = ('Enum', 'Module', 'Unit', 'Mod');
-  var
-    DotPos : Integer;
-    Tail   : String;
-    PI     : Integer;
-  begin
-    DotPos := AUnitName.LastIndexOf('.');
-    if DotPos >= 0 then
-      Tail := AUnitName.Substring(DotPos + 1)
-    else
-      Tail := AUnitName;
-    for PI := 0 to High(StripPrefixes) do
-      if StartsText(StripPrefixes[PI], Tail) and
-         (Length(Tail) > Length(StripPrefixes[PI])) then
-      begin
-        Tail := Copy(Tail, Length(StripPrefixes[PI]) + 1, MaxInt);
-        Break;
-      end;
-    Result := Tail;
-  end;
-
-begin
-  AName  := '';
-  Result := False;
-  Defs := FScanner.EnumDefs;
-  if Defs.Count = 0 then Exit;
-  LowerVar := LowerCase(AVariableName);
-
-  // First pass: prefer entries whose unit trailing-short appears in
-  // the variable name (the strong disambiguator).
-  Best   := -1;
-  BestSh := 0;
-  for I := 0 to Defs.Count - 1 do
-  begin
-    Def := Defs[I];
-    if (AExpectedType <> '') and not SameText(Def.TypeName, AExpectedType) then
-      Continue;
-    var CandName: String;
-    if not Def.TryFindByOrdinal(AOrdinal, CandName) then
-      Continue;
-    var ShortName: String := UnitTrailingShort(Def.UnitName);
-    if (ShortName <> '') and (Length(ShortName) >= 2) and
-       LowerVar.EndsWith(LowerCase(ShortName)) then
-    begin
-      // EndsWith (not Contains) keeps the heuristic tight. The
-      // common Delphi convention is "G<TypeNameLessT><UnitTail>" for
-      // globals or "F<TypeNameLessT><UnitTail>" for fields -- the
-      // unit-trailing-short lands at the END of the identifier, not
-      // somewhere in the middle.
-      //
-      // Prefer longer matches if multiple unit shorts share a tail
-      // (e.g. "AlphaTwo" beats "Alpha" if both happen to match);
-      // on ties the last-declared wins (Delphi's "uses last wins").
-      if Length(ShortName) >= BestSh then
-      begin
-        Best   := I;
-        BestSh := Length(ShortName);
-        AName  := CandName;
-      end;
-    end;
-  end;
-  if Best >= 0 then
-  begin
-    Result := True;
-    Exit;
-  end;
-
-  // Fallback: no unit-suffix hint matched. Pick the LAST def whose
-  // type-name and ordinal range are compatible -- this matches
-  // Delphi's uses-order "last wins" for unqualified type references.
-  Best := -1;
-  for I := 0 to Defs.Count - 1 do
-  begin
-    Def := Defs[I];
-    if (AExpectedType <> '') and not SameText(Def.TypeName, AExpectedType) then
-      Continue;
-    var CandName: String;
-    if not Def.TryFindByOrdinal(AOrdinal, CandName) then
-      Continue;
-    Best  := I;
-    AName := CandName;
-  end;
-  Result := Best >= 0;
-end;
-
 procedure TRsmReader.LoadFromFile(const AExePath: String);
 begin
   FScanner.LoadFromFile(AExePath);
@@ -1064,17 +1022,13 @@ var
 begin
   FRsmTypeIdToClassIdx.Clear;
   FTypeIdByName.Clear;
-  FScopeLocalTypeIdToEnumDef.Clear;
   FTypeDefCache.Clear;
   if (FScanner.Buf = nil) or (FScanner.Sz < 8) then Exit;
   ReportPhase := FScanner.OnPhase;
-  // §6.25 R1: drop phantom synthesised EnumDefs. MUST run FIRST -- the
-  // scope-local and field-alias enum bridges below store INDICES into
-  // EnumDefs, so deleting entries after they run would invalidate those
-  // indices (observed: tpHigher / cross-unit TStatus resolved to the
-  // wrong element). The scanner already populated EnumDefs (both $03 and
-  // synthesised) and FClasses inside FScanner.LoadFromFile, and no
-  // post-process pass adds EnumDefs, so filtering here is complete.
+  // §6.25 R1: drop phantom synthesised EnumDefs. The scanner already
+  // populated EnumDefs (both $03 and synthesised) and FClasses inside
+  // FScanner.LoadFromFile, and no post-process pass adds EnumDefs, so
+  // filtering here is complete.
   FilterPhantomEnumDefs;
   Report('FilterPhantomEnumDefs');
   FFieldOwnerUnit := -2;   // FieldRecordOwner: nothing remembered yet
@@ -1084,15 +1038,7 @@ begin
   Report('DeriveClassParents');
   FCrossUnitParentResolver.Run;
   Report('ResolveParentNamesFromTypeIds');
-  FScopeLocalEnumBridge.Run;
-  Report('BuildScopeLocalTypeIdBridge');
-  // §6.15: must run AFTER FFormatALinker so class members carry
-  // their PrimitiveTypeId. Also after FScopeLocalEnumBridge so the
-  // $1E-marker bridge gets first claim on any aliases it can cover.
-  FFieldAliasEnumBridge.Run;
-  Report('BuildFieldAliasEnumBridge');
-  // §4.16: $31 property records. Independent of the bridge passes,
-  // depends only on the FClasses list having been populated by the
+  // §4.16: $31 property records. Depends only on the FClasses list having been populated by the
   // scanner. Bridges field-backed properties to their underlying
   // $2C field via the body+7..+8 alias-id match.
   var UnitStarts: TArray<NativeUInt>;
@@ -1326,29 +1272,6 @@ begin
 end;
 
 /// <summary>
-///   Direct bridge from a variable's stored scope-local enum
-///   type id to an element name -- the strong-form resolver
-///   that doesn't depend on the variable's own name carrying a
-///   unit suffix. Built by
-///   <see cref="BuildScopeLocalTypeIdBridge"/> via at least one
-///   anchor variable per scope-local id. Returns False when no
-///   bridge entry exists for <paramref name="ATypeId"/> or the
-///   ordinal sits in an enum gap; callers should fall back to
-///   <see cref="TryResolveScopeLocalEnum"/> in that case.
-/// </summary>
-function TRsmReader.TryResolveByScopeLocalTypeId(ATypeId: UInt32;
-  AOrdinal: Integer; out AName: String): Boolean;
-var
-  DefIdx: Integer;
-begin
-  AName  := '';
-  Result := False;
-  if not FScopeLocalTypeIdToEnumDef.TryGetValue(ATypeId, DefIdx) then Exit;
-  if (DefIdx < 0) or (DefIdx >= FScanner.EnumDefs.Count) then Exit;
-  Result := FScanner.EnumDefs[DefIdx].TryFindByOrdinal(AOrdinal, AName);
-end;
-
-/// <summary>
 ///   Recompute the Size field of every proc as the gap to the
 ///   next proc by SegmentOffset. Callers may patch each proc's
 ///   SegmentOffset from a side channel (e.g. the .map file)
@@ -1447,109 +1370,15 @@ begin
 end;
 
 /// <summary>
-///   Returns True when <paramref name="ATypeId"/> was seen in any
-///   $25 enum-constant record -- i.e. the type id designates an
-///   enumerated type. Used by auto-detection to pick the enum
-///   formatter for enum-typed locals / globals / dotted-terminal
-///   fields whose <c>Member.PrimitiveTypeId</c> carries the same
-///   2-byte id.
-/// </summary>
-function TRsmReader.IsEnumTypeId(ATypeId: UInt32): Boolean;
-begin
-  if ATypeId = 0 then Exit(False);
-  // Direct hit via the scanner's $25 enum-constant channel.
-  if FScanner.EnumTypeIds.ContainsKey(ATypeId) then Exit(True);
-  // §6.15: scope-local + field-alias bridges share the same map.
-  // An entry there means we've bridged the alias to an EnumDef even
-  // when no $25 record registered the id directly.
-  Result := FScopeLocalTypeIdToEnumDef.ContainsKey(ATypeId);
-end;
-
-/// <summary>
 ///   Resolves a type name (case-insensitive) to the 2-byte
 ///   primary type id captured from its <c>$2A</c> registry entry.
-///   Returns 0 when the name isn't registered. Combine with
-///   <see cref="IsEnumTypeId"/> to confirm the resolved id
-///   belongs to an enum.
+///   Returns 0 when the name isn't registered. The id is the raw one of
+///   the whole file, not a type index of a unit.
 /// </summary>
 function TRsmReader.FindTypeIdByName(const AName: String): UInt32;
 begin
   if not FTypeIdByName.TryGetValue(LowerCase(AName), Result) then
     Result := 0;
-end;
-
-/// <summary>
-///   Resolves an enum (<c>ATypeId</c>, <c>AOrdinal</c>) pair to
-///   the enum-constant's identifier name. Returns False when the
-///   pair is not registered (either the type isn't an enum or
-///   the ordinal is outside the declared element range).
-/// </summary>
-/// <param name="AExpectedPrefix">
-///   When the primary id is aliased to multiple secondaries
-///   (the same primary appears in several $2A entries), pick
-///   the candidate whose constant name starts with this
-///   prefix. Empty string disables prefix filtering and
-///   re-applies the safer "ambiguous -> fail" behavior.
-/// </param>
-function TRsmReader.TryGetEnumConstantName(ATypeId: UInt32;
-  AOrdinal: Integer; out AName: String; const AExpectedPrefix: String): Boolean;
-var
-  AliasList: IList<UInt32>;
-  OrdStr   : String;
-  I        : Integer;
-  Candidate: String;
-begin
-  AName  := '';
-  Result := False;
-  if ATypeId = 0 then Exit;
-  OrdStr := ':' + IntToStr(AOrdinal);
-  // First try the input id directly -- the $25 record may have
-  // registered constants under it.
-  if FScanner.EnumConstNames.TryGetValue(IntToStr(ATypeId) + OrdStr, AName) then
-    Exit(True);
-  // §6.15: try the scope-local / field-alias bridge before the
-  // $2A-alias chain. When this map carries the id, we have a
-  // direct EnumDef pointer and can read the element name without
-  // walking the alias list.
-  if TryResolveByScopeLocalTypeId(ATypeId, AOrdinal, AName) then
-    Exit(True);
-  if not FScanner.EnumAliasesByPrimary.TryGetValue(ATypeId, AliasList) then
-    Exit;
-  // The compiler emits multiple secondary ids per $2A entry; only one
-  // (or some) actually carries the $25-registered constants for this
-  // primary, others may belong to UNRELATED enums whose ids happened
-  // to appear in this entry's body. When the caller supplies an
-  // expected prefix (derived from the enum's type name via Delphi's
-  // PascalCase-acronym convention, e.g. TWindowState -> "ws"),
-  // return the first candidate whose name starts with that prefix.
-  // Without a prefix hint, fall back to the safer "all agree or
-  // fail" rule that prevents misleading wrong-name results.
-  if AExpectedPrefix <> '' then
-  begin
-    for I := 0 to AliasList.Count - 1 do
-      if FScanner.EnumConstNames.TryGetValue(
-        IntToStr(AliasList[I]) + OrdStr, Candidate) then
-        if StartsText(AExpectedPrefix, Candidate) then
-        begin
-          AName  := Candidate;
-          Result := True;
-          Exit;
-        end;
-    Exit;
-  end;
-  for I := 0 to AliasList.Count - 1 do
-    if FScanner.EnumConstNames.TryGetValue(
-      IntToStr(AliasList[I]) + OrdStr, Candidate) then
-    begin
-      if AName = '' then
-        AName := Candidate
-      else if AName <> Candidate then
-      begin
-        AName  := '';
-        Exit(False);
-      end;
-    end;
-  Result := AName <> '';
 end;
 
 /// <summary>

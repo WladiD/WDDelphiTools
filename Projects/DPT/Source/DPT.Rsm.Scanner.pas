@@ -203,7 +203,6 @@ type
     function  GetCrossUnitEnumIds: IKeyValue<UInt32, Boolean>;
     function  GetEnumAliasesByPrimary: IKeyValue<UInt32, IList<UInt32>>;
     function  GetEnumDefs: IList<TRsmEnumDef>;
-    function  GetEnumDecoder: TRsmEnumDecoder;
     procedure ReportPhase(const APhase: String); inline;
     function  DecodeProcAddrPayload(AStartOff: NativeInt): NativeUInt;
     function  IsProcPayloadHeaderAt(AOffset: NativeInt): Boolean;
@@ -355,12 +354,6 @@ type
     property CrossUnitEnumIds   : IKeyValue<UInt32, Boolean> read GetCrossUnitEnumIds;
     property EnumAliasesByPrimary: IKeyValue<UInt32, IList<UInt32>> read GetEnumAliasesByPrimary;
     property EnumDefs            : IList<TRsmEnumDef> read GetEnumDefs;
-    /// Direct access to the enum-decoder instance. Exposed so the
-    /// Format-A linker can call <c>FindNearestPrimaryByLowByte</c>
-    /// during §6.9 enum-typed $2C field linking; the existing
-    /// per-collection getters return read-only views, but the
-    /// nearest-offset lookup is a method, not a collection.
-    property EnumDecoder         : TRsmEnumDecoder read GetEnumDecoder;
   end;
 
 implementation
@@ -435,11 +428,6 @@ end;
 function TRsmScanner.GetEnumDefs: IList<TRsmEnumDef>;
 begin
   Result := FEnumDecoder.EnumDefs;
-end;
-
-function TRsmScanner.GetEnumDecoder: TRsmEnumDecoder;
-begin
-  Result := FEnumDecoder;
 end;
 
 procedure TRsmScanner.ReportPhase(const APhase: String);
@@ -1378,11 +1366,12 @@ end;
 
 /// <summary>
 ///   Enters the enumerations the program (or package) file itself declares
-///   into the file-wide tables of FEnumDecoder, for the readers that have
-///   no unit to ask with (IsEnumTypeId, TryGetEnumConstantName and the
-///   bridges built on them). Those tables key a type by the raw bytes of
-///   its type number, which is a number of one unit only; the program is
-///   the unit whose numbers they were built for. What counts as an
+///   into the file-wide tables of FEnumDecoder (EnumTypeIds,
+///   EnumConstNames). Those tables key a type by the raw bytes of its type
+///   number, which is a number of one unit only; the program is the unit
+///   whose numbers they were built for. No reader asks them any more --
+///   enums are resolved per unit (TRsmUnitTypes) -- they remain as scanner
+///   output (Format.md §6.68). What counts as an
 ///   enumeration is decided by the unit's enumeration definitions ($43),
 ///   not by the range the number falls in. Runs after FUnitTypes.Seal.
 /// </summary>
@@ -1463,28 +1452,78 @@ const
   // real entry, which makes them the filter against chance hits.
   FORM_UNKNOWN_BITS = $07;
   MEMBER_FLAG_MASK  = $36;
+
+  function IsTypeEntryAscii(AB: Byte): Boolean; inline;
+  begin
+    Result := RsmIsPrintableAscii(AB) or
+      (AB = Ord(':')) or (AB = Ord('{')) or (AB = Ord('}')) or
+      (AB = Ord('`')) or (AB = Ord('(')) or (AB = Ord(')'));
+  end;
+
 var
   B      : Byte;
   Entry  : TRsmUnitTypeEntry;
   HeadOff: NativeInt;
-  NameLen: Byte;
+  I      : Integer;
+  NameLen: Integer;
+  NameOff: NativeInt;
   Number : UInt64;
   NumLen : Integer;
   NumOff : NativeInt;
+  RawLen : Byte;
 begin
   if FCurrentSourceFileIdx < 0 then Exit;
-  NameLen := ByteAt(P + 1);
-  if (NameLen < 1) or (NameLen = $FF) then Exit;
-  HeadOff := P + 2 + NameLen;
+  RawLen := ByteAt(P + 1);
+  if RawLen = 0 then Exit;
+  if RawLen = $FF then
+  begin
+    if P + 6 >= FSz then Exit;
+    NameLen := Integer(DwordAt(P + 2));
+    if (NameLen < 255) or (NameLen > 4096) then Exit;
+    NameOff := P + 6;
+  end
+  else
+  begin
+    NameLen := RawLen;
+    NameOff := P + 2;
+  end;
+  HeadOff := NameOff + NameLen;
   if HeadOff + 8 >= FSz then Exit;
   Entry.Form := ByteAt(HeadOff);
   if (Entry.Form and FORM_UNKNOWN_BITS) <> 0 then Exit;
   Entry.Flags := ByteAt(HeadOff + 1);
   if ((Entry.Flags and not MEMBER_FLAG_MASK) <> 0) or (ByteAt(HeadOff + 2) <> $00) then Exit;
-  for var I: Integer := 0 to NameLen - 1 do
+  I := 0;
+  while I < NameLen do
   begin
-    B := ByteAt(P + 2 + I);
-    if (B < $80) and not RsmIsPrintableAscii(B) then Exit;
+    B := ByteAt(NameOff + I);
+    if B < $80 then
+    begin
+      if not IsTypeEntryAscii(B) then Exit;
+      Inc(I);
+    end
+    else if (B >= $C2) and (B <= $DF) then
+    begin
+      if (I + 1 >= NameLen) or ((ByteAt(NameOff + I + 1) and $C0) <> $80) then Exit;
+      Inc(I, 2);
+    end
+    else if (B >= $E0) and (B <= $EF) then
+    begin
+      if (I + 2 >= NameLen) or
+         ((ByteAt(NameOff + I + 1) and $C0) <> $80) or
+         ((ByteAt(NameOff + I + 2) and $C0) <> $80) then Exit;
+      Inc(I, 3);
+    end
+    else if (B >= $F0) and (B <= $F4) then
+    begin
+      if (I + 3 >= NameLen) or
+         ((ByteAt(NameOff + I + 1) and $C0) <> $80) or
+         ((ByteAt(NameOff + I + 2) and $C0) <> $80) or
+         ((ByteAt(NameOff + I + 3) and $C0) <> $80) then Exit;
+      Inc(I, 4);
+    end
+    else
+      Exit;
   end;
   NumOff := HeadOff + 3;
   Entry.HasToken := (Entry.Form and FORM_HAS_TOKEN) <> 0;
@@ -1812,13 +1851,8 @@ begin
         UnitNameSparse := GateName;
     end;
   end;
-  // Pass P (the $2A tag's file offset) so the EnumDecoder can
-  // record it alongside the primary id for the §6.9 nearest-offset
-  // bridge. The cast to UInt32 truncates on the (currently
-  // hypothetical) >4 GB-buffer case; RSM sidecars even on TFW-class
-  // binaries land at ~1 GB, so the upper bits are unused.
   FEnumDecoder.RecordTypeRegistry(Primary, SecCandidate, Name,
-    UnitNameSparse, UInt32(P));
+    UnitNameSparse);
 end;
 
 function TRsmScanner.HandleUnitUseIntroRecord(var P: NativeInt): Boolean;

@@ -41,6 +41,7 @@
         <DCCReference Include="DebugTarget.SharedHdr.pas"/>
         <DCCReference Include="DebugTarget.SubRecords.pas"/>
         <DCCReference Include="DebugTarget.UnitEnums.pas"/>
+        <DCCReference Include="DebugTarget.UnitEnums.Fields.pas"/>
         <DCCReference Include="DebugTarget.UnitEnums.Types.pas"/>
         <BuildConfiguration Include="Debug">
             <Key>Cfg_2</Key>

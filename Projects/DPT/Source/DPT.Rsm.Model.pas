@@ -339,6 +339,13 @@ type
     ///   type registry has been scanned.
     /// </summary>
     ParentRawId: UInt32;
+    /// <summary>
+    ///   Size of a record in bytes, as its type information states it; 0
+    ///   for a class. A record whose <see cref="Members"/> list is empty
+    ///   but whose size is not has fields its type information does not
+    ///   list (declared with the type information of fields switched off).
+    /// </summary>
+    Size: UInt32;
   end;
 
   /// <summary>
@@ -490,8 +497,13 @@ type
     /// 2-byte type id immediately after the name.
     TYPE_REGISTRY_TAG = $2A;
     /// Record-name sentinel (precedes every record name in the type
-    /// stream). Classes don't have a sentinel.
+    /// stream): the type kind of the record's type information, tkRecord.
+    /// A class has the kind tkClass ($07) and is found by its trailer.
     RECORD_SENTINEL  = $0E;
+    /// The type kind of a record that declares the operators Initialize /
+    /// Finalize (tkMRecord). The type information behind the name has the
+    /// layout of a record's.
+    MANAGED_RECORD_SENTINEL = $16;
     /// Scope-end marker. Closes a proc scope when SCOPE_END fires
     /// after at least one local-shaped record has been read since
     /// the most recent PROC_TAG.
@@ -610,34 +622,11 @@ type
     function TryFindByOrdinal(AOrdinal: Integer; out AName: String): Boolean;
   end;
 
-/// <summary>
-///   Builds the conventional Delphi enum-constant name prefix from a
-///   type name: every uppercase letter of the type's name (with any
-///   leading 'T' already stripped) is taken and lowercased. So
-///   <c>WindowState</c> -> <c>"ws"</c>, <c>ThreadPriority</c> ->
-///   <c>"tp"</c>, <c>FontStyle</c> -> <c>"fs"</c>. Matches the
-///   Delphi convention where each enum element starts with this
-///   acronym (wsNormal, tpHigher, fsBold). Used by the name-based
-///   enum resolver to pick the right constant when a primary type id
-///   has been aliased to multiple secondaries.
-/// </summary>
-function BuildPascalAcronym(const AStrippedTypeName: String): String;
-
 implementation
 
 uses
 
   System.SysUtils;
-
-function BuildPascalAcronym(const AStrippedTypeName: String): String;
-var
-  I: Integer;
-begin
-  Result := '';
-  for I := 1 to Length(AStrippedTypeName) do
-    if CharInSet(AStrippedTypeName[I], ['A'..'Z']) then
-      Result := Result + LowerCase(AStrippedTypeName[I]);
-end;
 
 { TRsmEnumDef }
 

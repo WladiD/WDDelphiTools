@@ -286,8 +286,9 @@ type
     /// existing $25 program-local channel and decode correctly today
     /// (seAlpha=1, seBeta=5, seGamma=11 for TSparseEnum). The
     /// consequence is that <c>EnumDefs</c> does not list TSparseEnum;
-    /// callers must use <c>TryGetEnumConstantName</c> or another
-    /// resolver path that doesn't rely on the EnumDef list.
+    /// callers must use <c>TRsmReader.TryGetEnumElementName</c>, which
+    /// reads the elements from the unit's own constants, not from the
+    /// EnumDef list.
     [Test]
     procedure TestSparseEnumResolvesViaEnumConstNames32;
 
@@ -1698,25 +1699,36 @@ procedure TRsmScannerTests.TestVisibilityMarkerTaxonomy32;
 // visibility section (private, strict private, protected×2, strict
 // protected, public, published). All seven fields must appear in
 // the discovered members list after the walker predicate widened
-// from [$00..$02] to [$00..$0F]. The marker byte +2 of each field's
-// anchor is also pinned against the observed taxonomy so a future
-// Delphi linker change that re-numbers visibilities surfaces here
-// as a regression.
+// from [$00..$02] to [$00..$0F].
+//
+// The entries are those of the class's extended field table (run-time
+// type information):
+//   <visibility: u8> <type ref: ptr> <offset: u32> <NL> <name> <attribute data>
+// The byte in FRONT of an entry is the field's own visibility: 0 private
+// (strict or not), 1 protected (strict or not), 2 public, 3 published.
+// The "marker" two bytes behind a name, which the walker's anchor checks,
+// is the visibility byte of the NEXT entry (behind the attribute data
+// `02 00` of a field without attributes); behind the last field it is
+// what follows the table. Both are pinned, so a linker change that
+// re-numbers visibilities surfaces here.
 type
   TProbe = record
     Name           : String;
-    ExpectedMarker : Byte;  // anchor byte +2
+    OwnVisibility  : Byte;  // the byte in front of the entry
+    ExpectedMarker : Byte;  // anchor byte +2 = visibility of the next entry
     SectionKind    : String; // documentation only
   end;
 const
+  // Win32 file: a type reference is 4 bytes.
+  PtrSize = 4;
   Probes: array[0..6] of TProbe = (
-    (Name: 'PrivateInt';         ExpectedMarker: $00; SectionKind: 'private'),
-    (Name: 'StrictPrivateInt';   ExpectedMarker: $01; SectionKind: 'strict private'),
-    (Name: 'PlainInt';           ExpectedMarker: $01; SectionKind: 'protected'),
-    (Name: 'PlainLabel';         ExpectedMarker: $01; SectionKind: 'protected (last in section)'),
-    (Name: 'StrictProtectedInt'; ExpectedMarker: $02; SectionKind: 'strict protected'),
-    (Name: 'PublicInt';          ExpectedMarker: $03; SectionKind: 'public ($M+ class)'),
-    (Name: 'PublishedObj';       ExpectedMarker: $00; SectionKind: 'published (terminal)'));
+    (Name: 'PrivateInt';         OwnVisibility: 0; ExpectedMarker: $00; SectionKind: 'private'),
+    (Name: 'StrictPrivateInt';   OwnVisibility: 0; ExpectedMarker: $01; SectionKind: 'strict private'),
+    (Name: 'PlainInt';           OwnVisibility: 1; ExpectedMarker: $01; SectionKind: 'protected'),
+    (Name: 'PlainLabel';         OwnVisibility: 1; ExpectedMarker: $01; SectionKind: 'protected (last in section)'),
+    (Name: 'StrictProtectedInt'; OwnVisibility: 1; ExpectedMarker: $02; SectionKind: 'strict protected'),
+    (Name: 'PublicInt';          OwnVisibility: 2; ExpectedMarker: $03; SectionKind: 'public'),
+    (Name: 'PublishedObj';       OwnVisibility: 3; ExpectedMarker: $00; SectionKind: 'published (last field)'));
 var
   S       : TRsmScanner;
   ClassIdx: Integer;
@@ -1725,12 +1737,11 @@ var
   Has     : Boolean;
 
   function ProbeMarkerInByteStream(const AName: String;
-    var AMarker: Byte): Boolean;
+    var AMarker, AOwnVisibility: Byte): Boolean;
   // Walk the byte stream for the structural pattern
-  //   <DWORD-off> <NL> <name> $02 $00 <marker> $00
-  // and return the marker byte. Used to assert the on-wire byte +2
-  // matches the discovered member's section, independently of the
-  // walker's internal logic.
+  //   <visibility> <type ref> <DWORD-off> <NL> <name> $02 $00 <marker> $00
+  // and return the marker byte and the entry's own visibility byte,
+  // independently of the walker's internal logic.
   var
     P, EndP, NL: NativeInt;
     FoundName  : String;
@@ -1757,6 +1768,7 @@ var
            SameText(FoundName, AName) then
         begin
           AMarker := S.ByteAt(P + 1 + NL + 2);
+          AOwnVisibility := S.ByteAt(P - 4 - PtrSize - 1);
           Exit(True);
         end;
       end;
@@ -1766,6 +1778,7 @@ var
 
 var
   ActualMarker: Byte;
+  ActualOwn   : Byte;
 begin
   S := TRsmScanner.Create;
   try
@@ -1792,9 +1805,12 @@ begin
                'closure widened in.',
           [Probes[I].Name, Probes[I].SectionKind]));
 
-      Assert.IsTrue(ProbeMarkerInByteStream(Probes[I].Name, ActualMarker),
+      Assert.IsTrue(ProbeMarkerInByteStream(Probes[I].Name, ActualMarker, ActualOwn),
         Format('Probe %s field-record not found in byte stream',
           [Probes[I].Name]));
+      Assert.AreEqual<Byte>(Probes[I].OwnVisibility, ActualOwn,
+        Format('Probe %s (%s): visibility byte in front of the entry',
+          [Probes[I].Name, Probes[I].SectionKind]));
       Assert.AreEqual<Byte>(Probes[I].ExpectedMarker, ActualMarker,
         Format('Probe %s (%s) marker mismatch: expected $%.2X, got $%.2X. ' +
                'A change here means the Delphi linker re-numbered ' +

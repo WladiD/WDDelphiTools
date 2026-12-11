@@ -9,9 +9,9 @@ unit DPT.Rsm.StructDiscoverer;
 // Discovers class + record declarations in the RSM (CSH7) byte stream
 // and parses their member fields. Pulled out of DPT.Rsm.Scanner so the
 // "second pass" -- scanning the file byte-by-byte looking for the
-// duplicate-name class trailer (Win32 / Win64 layouts) and the $0E
-// record sentinel, then walking each struct's fields -- has a single
-// home, separate from the symbol-stream walker.
+// duplicate-name class trailer (Win32 / Win64 layouts) and the $0E /
+// $16 record sentinel, then walking each struct's fields -- has a
+// single home, separate from the symbol-stream walker.
 //
 // The scanner owns the FClasses / FClassByName containers and passes
 // them in at construction; this class writes into them. Buffer access
@@ -47,8 +47,12 @@ type
     function  DwordAtEquals(AOffset: NativeInt;
       AB0, AB1, AB2, AB3: Byte): Boolean; inline;
     function  IsPrintableAscii(AB: Byte): Boolean; inline;
+    function  IsStructNameChar(AB: Byte): Boolean; inline;
     function  ReadIdentifier(AOffset: NativeInt; out AName: String): Boolean; inline;
-    function  IsValidFieldTypeinfoPrefix(AOffset: NativeInt): Boolean; inline;
+    function  ReadStructName(AOffset: NativeInt; out AName: String): Boolean;
+    function  AttributeDataLength(AOffset: NativeInt): Integer;
+    function  TryReadRecordFieldTable(AOffset: NativeInt; out AFields: TArray<TRsmClassMember>;
+      out ARecordSize: UInt32): Boolean;
     function  FindClassIdxByName(const AName: String): Integer;
     procedure ScanFieldsBackwardFromClassName(AClassNameOff: NativeInt;
       AKind: TRsmStructKind; const AClassName: String;
@@ -109,16 +113,205 @@ begin
   Result := RsmIsPrintableAscii(AB);
 end;
 
+/// <summary>
+///   Characters that occur in class and record names in the $07 trailer and
+///   $0E sentinel streams: regular RSM identifier characters plus ':'
+///   (anonymous record types such as <c>:TUefOuter.:1</c>) and '`'
+///   (generic definitions).
+/// </summary>
+function TRsmStructDiscoverer.IsStructNameChar(AB: Byte): Boolean;
+begin
+  Result := RsmIsPrintableAscii(AB) or (AB = Ord(':')) or (AB = Ord('`'));
+end;
+
 function TRsmStructDiscoverer.ReadIdentifier(AOffset: NativeInt;
   out AName: String): Boolean;
 begin
   Result := RsmReadIdentifier(FBuf, FSz, AOffset, AName);
 end;
 
-function TRsmStructDiscoverer.IsValidFieldTypeinfoPrefix(
-  AOffset: NativeInt): Boolean;
+/// <summary>
+///   Reads a length-prefixed struct name of length 2..254 validated with
+///   <see cref="IsStructNameChar"/>.
+/// </summary>
+function TRsmStructDiscoverer.ReadStructName(AOffset: NativeInt;
+  out AName: String): Boolean;
+var
+  Buf2: TBytes;
+  I, L: Integer;
 begin
-  Result := RsmIsValidFieldTypeinfoPrefix(FBuf, FSz, AOffset);
+  Result := False;
+  AName := '';
+  if (AOffset < 0) or (AOffset >= FSz) then Exit;
+  L := ByteAt(AOffset);
+  if (L < 2) or (L > 254) or (AOffset + 1 + L > FSz) then Exit;
+  for I := 0 to L - 1 do
+    if not IsStructNameChar(ByteAt(AOffset + 1 + I)) then Exit;
+  SetLength(Buf2, L);
+  Move((FBuf + AOffset + 1)^, Buf2[0], L);
+  AName := TEncoding.ANSI.GetString(Buf2);
+  Result := True;
+end;
+
+/// <summary>
+///   Length of the attribute data that closes a field entry of a type's
+///   field table, 0 when the bytes at <paramref name="AOffset"/> are none.
+///   The data is the run-time type information's <c>TAttrData</c>: a
+///   16-bit length that counts itself, then one entry per attribute --
+///   two pointers (attribute type, constructor), a 16-bit argument length
+///   and that many argument bytes. A field without attributes has the
+///   length 2. The pointers are filled in by the linker; in the symbol
+///   file they are zero, which is what a longer run is recognised by. The
+///   pointer width (4 or 8 bytes) is whichever makes the entries end
+///   exactly at the stated length.
+/// </summary>
+function TRsmStructDiscoverer.AttributeDataLength(AOffset: NativeInt): Integer;
+const
+  // An attribute with constructor arguments carries their bytes; a string
+  // argument can be long. Far above anything seen, small enough to keep a
+  // misread length from walking through the file.
+  MaxLen = 8192;
+var
+  ArgLen : Integer;
+  EndQ   : NativeInt;
+  I      : Integer;
+  Len    : Integer;
+  Ok     : Boolean;
+  PtrSize: Integer;
+  Q      : NativeInt;
+begin
+  Result := 0;
+  if (AOffset < 0) or (AOffset + 2 > FSz) then Exit;
+  Len := ByteAt(AOffset) or (Integer(ByteAt(AOffset + 1)) shl 8);
+  if Len = 2 then Exit(2);
+  // The shortest entry: two 4-byte pointers and the argument length.
+  if (Len < 12) or (Len > MaxLen) or (AOffset + Len > FSz) then Exit;
+  if DwordAt(AOffset + 2) <> 0 then Exit;
+  EndQ := AOffset + Len;
+  PtrSize := 4;
+  while PtrSize <= 8 do
+  begin
+    Q := AOffset + 2;
+    Ok := True;
+    while Ok and (Q < EndQ) do
+    begin
+      if Q + 2 * PtrSize + 2 > EndQ then
+        Ok := False
+      else
+      begin
+        for I := 0 to (PtrSize div 2) - 1 do
+          if DwordAt(Q + 4 * I) <> 0 then
+            Ok := False;
+        ArgLen := ByteAt(Q + 2 * PtrSize) or (Integer(ByteAt(Q + 2 * PtrSize + 1)) shl 8);
+        Inc(Q, 2 * PtrSize + 2 + ArgLen);
+      end;
+    end;
+    if Ok and (Q = EndQ) then Exit(Len);
+    PtrSize := PtrSize * 2;
+  end;
+end;
+
+/// <summary>
+///   Reads the field table of a record by its layout. Behind the record's
+///   name the symbol file holds the record part of the run-time type
+///   information (<c>TTypeData</c> of <c>tkRecord</c>):
+///   <code>
+///   &lt;size: u32&gt; &lt;managed count: u32&gt; { &lt;type ref: ptr&gt; &lt;offset: ptr-sized&gt; }
+///   &lt;operator count: u8&gt; { &lt;operator: ptr&gt; }
+///   &lt;field count: u32&gt;
+///   { &lt;type ref: ptr&gt; &lt;offset: ptr-sized&gt; &lt;visibility: u8&gt; &lt;NL&gt; &lt;name&gt; &lt;attribute data&gt; }
+///   &lt;attribute data of the record&gt;
+///   </code>
+///   <paramref name="AOffset"/> is the offset of the size. Every field has
+///   its own offset and its visibility (0 private, 1 protected, 2 public,
+///   3 published); the type references are pointers the linker fills in,
+///   zero in the symbol file. The pointer width is not stored: 4 is tried,
+///   then 8, and a width counts only if every entry of the table reads
+///   cleanly with it (zero type reference, an offset inside the record, a
+///   printable name, well-formed attribute data) and the attribute data
+///   of the record follows the last entry.
+///   <para>The field count is 0 for a record without fields and for a
+///   record declared with the type information of fields switched off
+///   (<c>$RTTI EXPLICIT FIELDS([])</c>); the size tells the two apart.</para>
+///   <para>False when neither width fits: the bytes are no type
+///   information of a record. On success <paramref name="AFields"/> holds
+///   name and offset of each field in declaration order.</para>
+/// </summary>
+function TRsmStructDiscoverer.TryReadRecordFieldTable(AOffset: NativeInt;
+  out AFields: TArray<TRsmClassMember>; out ARecordSize: UInt32): Boolean;
+const
+  MaxFields  = 65535;
+  MaxManaged = 65535;
+var
+  AttrLen : Integer;
+  Count   : UInt32;
+  FldOff  : UInt32;
+  I       : Integer;
+  Managed : UInt32;
+  Name    : String;
+  Ok      : Boolean;
+  PtrSize : Integer;
+  Q       : NativeInt;
+begin
+  Result := False;
+  AFields := nil;
+  ARecordSize := 0;
+  if (AOffset < 0) or (AOffset + 13 > FSz) then Exit;
+  ARecordSize := DwordAt(AOffset);
+  Managed := DwordAt(AOffset + 4);
+  if Managed > MaxManaged then Exit;
+  PtrSize := 4;
+  while PtrSize <= 8 do
+  begin
+    Ok := False;
+    Q := AOffset + 8 + NativeInt(Managed) * 2 * PtrSize;
+    if Q + 5 <= FSz then
+    begin
+      // Operator slots: one pointer each.
+      Inc(Q, 1 + NativeInt(ByteAt(Q)) * PtrSize);
+      if Q + 4 <= FSz then
+      begin
+        Count := DwordAt(Q);
+        Inc(Q, 4);
+        Ok := Count <= MaxFields;
+      end;
+    end;
+    if Ok then
+    begin
+      SetLength(AFields, Count);
+      for I := 0 to Integer(Count) - 1 do
+      begin
+        if Q + 2 * PtrSize + 2 > FSz then
+        begin
+          Ok := False;
+          Break;
+        end;
+        FldOff := DwordAt(Q + PtrSize);
+        if (DwordAt(Q) <> 0) or (FldOff > ARecordSize) or
+           ((PtrSize = 8) and ((DwordAt(Q + 4) <> 0) or (DwordAt(Q + 12) <> 0))) or
+           (ByteAt(Q + 2 * PtrSize) > 3) or
+           not RsmReadIdentifier(FBuf, FSz, Q + 2 * PtrSize + 1, 254, Name) then
+        begin
+          Ok := False;
+          Break;
+        end;
+        Inc(Q, 2 * PtrSize + 2 + ByteAt(Q + 2 * PtrSize + 1));
+        AttrLen := AttributeDataLength(Q);
+        if AttrLen = 0 then
+        begin
+          Ok := False;
+          Break;
+        end;
+        Inc(Q, AttrLen);
+        AFields[I] := Default(TRsmClassMember);
+        AFields[I].Name := Name;
+        AFields[I].Offset := FldOff;
+      end;
+    end;
+    if Ok and (AttributeDataLength(Q) <> 0) then Exit(True);
+    PtrSize := PtrSize * 2;
+  end;
+  AFields := nil;
 end;
 
 function TRsmStructDiscoverer.FindClassIdxByName(const AName: String): Integer;
@@ -181,6 +374,7 @@ type
     Name   : String;
   end;
 var
+  AttrLen  : Integer;
   Cands    : array[0..MaxFields - 1] of TCandidate;
   Count    : Integer;
   StartOff : NativeInt;
@@ -222,30 +416,20 @@ begin
       Continue;
     end;
     NameLen := ByteAt(P + 4);
-    if (NameLen < 1) or (NameLen > 40) then
-    begin
-      Inc(P);
-      Continue;
-    end;
-    if not ReadIdentifier(P + 4, Name) then
+    if (NameLen < 1) or (NameLen > 254) then
     begin
       Inc(P);
       Continue;
     end;
     // Structural anchor: every real class-field record is followed
     // immediately by a 4-byte typeinfo prefix `$02 $00 <section-flag>
-    // $00`. The third byte is a section/visibility marker. Full
-    // taxonomy (§6.14 closure, pinned by
-    // TestVisibilityMarkerTaxonomy32):
-    //   $00 = terminal record in the field section (last field, or
-    //         last field of a class with no further sections)
-    //   $01 = strict private / protected next-field
-    //   $02 = strict protected / public next-field (in non-$M+
-    //         classes; default-visibility fields in TInner /
-    //         TDerived land here)
-    //   $03 = public next-field in a $M+ class (e.g.
-    //         TNoFPrefixHost.PublicInt sits inside a class that
-    //         got $M+ flipped on via its `published` section)
+    // $00`. Check the anchor BEFORE allocating a String via
+    // RsmReadIdentifier so random offsets in the 64 KB window never
+    // pay heap allocations.
+    // The marker is the visibility byte of the NEXT entry of the field
+    // table (pinned by TestVisibilityMarkerTaxonomy32): 0 private, 1
+    // protected, 2 public, 3 published, strict or not; behind the last
+    // field it is what follows the table.
     // The walker accepts marker in [$00..$0F]; the predicate is
     // intentionally looser than the observed set because the linker
     // may introduce additional markers for visibilities we haven't
@@ -256,16 +440,38 @@ begin
     // This anchor is far more selective than the previous Name[1]='F'
     // heuristic and admits classes whose fields don't follow the
     // conventional F-prefix (e.g. DebugTarget's TNoFPrefixHost, or
-    // real-world TFW-style CamelCase fields). The 6-byte anchor the
-    // forward record-field walker uses (RsmIsValidFieldTypeinfoPrefix)
-    // would be tighter but breaks on the terminal field of a class
+    // real-world TFW-style CamelCase fields). The 6-byte anchor
+    // RsmIsValidFieldTypeinfoPrefix (the attribute data of an entry plus
+    // the type reference of the next one) would be tighter but breaks on
+    // the terminal field of a class
     // that declares methods (e.g. TDerived.FDerivedLabel), where
     // byte +4 of the typeinfo is non-zero.
-    if (P + 4 + 1 + NameLen + 3 >= FSz) or
-       (ByteAt(P + 4 + 1 + NameLen)     <> $02) or
-       (ByteAt(P + 4 + 1 + NameLen + 1) <> $00) or
-       (ByteAt(P + 4 + 1 + NameLen + 2) > $0F) or
-       (ByteAt(P + 4 + 1 + NameLen + 3) <> $00) then
+    //
+    // What the anchor is: the entries are those of the class's extended
+    // field table (run-time type information, TVmtFieldExEntry):
+    //   <visibility: u8> <type ref: ptr> <offset: u32> <NL> <name> <attribute data>
+    // "$02 $00" is the attribute data of a field without attributes (a
+    // 16-bit length that counts itself), the marker is the visibility of
+    // the NEXT entry and the zero behind it the first byte of that entry's
+    // type reference, a pointer the linker fills in. A field WITH
+    // attributes has longer attribute data (AttributeDataLength); the
+    // same two bytes follow it.
+    if P + 4 + 1 + NameLen + 3 >= FSz then
+    begin
+      Inc(P);
+      Continue;
+    end;
+    AttrLen := 2;
+    if (ByteAt(P + 4 + 1 + NameLen) <> $02) or (ByteAt(P + 4 + 1 + NameLen + 1) <> $00) then
+      AttrLen := AttributeDataLength(P + 4 + 1 + NameLen);
+    if (AttrLen = 0) or (P + 4 + 1 + NameLen + AttrLen + 1 >= FSz) or
+       (ByteAt(P + 4 + 1 + NameLen + AttrLen) > $0F) or
+       (ByteAt(P + 4 + 1 + NameLen + AttrLen + 1) <> $00) then
+    begin
+      Inc(P);
+      Continue;
+    end;
+    if not RsmReadIdentifier(FBuf, FSz, P + 4, 254, Name) then
     begin
       Inc(P);
       Continue;
@@ -331,159 +537,29 @@ begin
   FClasses.Add(Info);
 end;
 
+/// <summary>
+///   Registers the record whose name stands at
+///   <paramref name="ARecordNameOff"/> with the fields of its type
+///   information (<see cref="TryReadRecordFieldTable"/>). Nothing is
+///   registered when the bytes behind the name are no field table: the
+///   sentinel byte in front of the name was a coincidence.
+///   <para>A record whose table has the count 0 is registered with an empty
+///   member list. Its fields, if it has any, are in the field records
+///   only; the field linker adds them.</para>
+/// </summary>
 procedure TRsmStructDiscoverer.ScanFieldsForwardFromRecordName(
   ARecordNameOff: NativeInt; const ARecordName: String);
-// Records emit their fields after the name in declaration order.
-// Each field record consists of:
-//
-//   <$02> <namelen> <name>                  (tag + length-prefixed name)
-//   <$02 $00 <last-flag> $00 $00 $00>       (6-byte type-info; last-flag
-//                                            is $00 for non-terminal
-//                                            fields, $02 for the last)
-//
-// Non-terminal fields are followed by a next-field-offset DWORD
-// that gives the byte offset of the following field within the
-// record. The offset's exact position varies by platform:
-//
-//   * Win32: <DWORD next-offset> immediately after the typeinfo
-//     (4 bytes after typeinfo end).
-//   * Win64: <4 zero bytes> <DWORD next-offset> <4 zero bytes>
-//     (12 bytes after typeinfo end). The leading zero pad means
-//     a quick check on byte+4 lets us pick the right layout: $02
-//     there is the next field's tag (Win32 layout); zero is
-//     padding (Win64 layout, real offset four bytes further on).
-//
-// Field 0 starts at offset 0; subsequent fields start at the
-// next-offset emitted by the prior field. The last field has the
-// $02 last-flag and is followed by either nothing (managed
-// record) or a small trailer (unmanaged); the walker stops as
-// soon as the last-flag fires.
-const
-  MaxFields = 32;
 var
-  Cands       : array[0..MaxFields - 1] of TRsmClassMember;
-  Offsets     : array[0..MaxFields] of UInt32;
-  Count       : Integer;
-  NL          : Integer;
-  PStart      : NativeInt;
-  PScan       : NativeInt;
-  P           : NativeInt;
-  NameLen     : Byte;
-  Name        : String;
-  LastFlag    : Byte;
-  NextOff     : UInt32;
-  IsLast      : Boolean;
-  I           : Integer;
-  Info        : TRsmClassInfo;
-  List        : IList<TRsmClassMember>;
-  Member      : TRsmClassMember;
-  FoundFirst  : Boolean;
-  RecordSize  : UInt32;
+  Cands     : TArray<TRsmClassMember>;
+  Count     : Integer;
+  I         : Integer;
+  Info      : TRsmClassInfo;
+  List      : IList<TRsmClassMember>;
+  Member    : TRsmClassMember;
+  RecordSize: UInt32;
 begin
-  NL := Length(ARecordName);
-  if ARecordNameOff + 1 + NL + 4 > FSz then Exit;
-  // The 4-byte LE DWORD between the record name and the field-record
-  // stream is the record's total byte size (§6.13 closure -- used to
-  // derive the terminal field's Size by subtracting its offset).
-  RecordSize := DwordAt(ARecordNameOff + 1 + NL);
-  PStart := ARecordNameOff + 1 + NL + 4;
-
-  // The header between the size DWORD and the first field tag uses
-  // the SIMPLE shape mapped in DPT.Rsm.Format.md §4.13: byte 0 =
-  // managed-field count (N), byte 5+N*K = declared field count,
-  // total length = 17 + N*8 on Win32 / 25 + N*16 on Win64.
-  // The "elaborate ~500-byte header" hypothesis that previously
-  // motivated the 4 KB scan window is **refuted** -- the §6.4
-  // diagnostic (Test.DPT.Rsm.Taifun.TestTfwSimpleRecordHeaderCovers
-  // TfwRecords) verified that even TFW's TAppCaps fits the simple
-  // shape exactly (gap = 33 bytes = 17 + 2*8 for managed=2, with
-  // member[0]="AddDict" landing precisely at PStart+33).
-  //
-  // We still scan rather than jumping to the predicted offset,
-  // because the strict typeinfo-prefix anchor gives us "right
-  // first field or no match" detection essentially for free: a
-  // STRUCTURAL match on the 6 bytes after the field name
-  //     $02 $00 <last-flag> $00 $00 $00          (last-flag in {$00, $02})
-  // is far more selective than any first-character rule could
-  // be, and DOES NOT depend on Delphi house style (so records
-  // whose fields don't start with 'F' -- TFW's TAppCaps.DbKindName,
-  // TMdt.Id, ... -- get parsed correctly).
-  // The 4 KB window is kept as a safety margin against any
-  // unforeseen header variants; on the entire DebugTarget + TFW
-  // corpus it resolves on the very first iteration.
-  FoundFirst := False;
-  P := PStart;
-  PScan := PStart + 4096;
-  if PScan > FSz - 8 then PScan := FSz - 8;
-  while P < PScan do
-  begin
-    if (ByteAt(P) = $02) then
-    begin
-      NameLen := ByteAt(P + 1);
-      if (NameLen >= 1) and (NameLen <= 40) and
-         ReadIdentifier(P + 1, Name) and
-         IsValidFieldTypeinfoPrefix(P + 2 + Length(Name)) then
-      begin
-        FoundFirst := True;
-        Break;
-      end;
-    end;
-    Inc(P);
-  end;
-  if not FoundFirst then Exit;
-
-  // Walk the field list. Each iteration advances P past the
-  // current field's complete encoding (tag + name + 6-byte
-  // typeinfo + optional 4-byte next-offset). The same structural
-  // typeinfo-prefix anchor used in the first-field search above
-  // gates every subsequent field too, so we never have to
-  // depend on the field name's first character.
-  Count := 0;
-  Offsets[0] := 0;
-  while (P + 8 < FSz) and (Count < MaxFields) do
-  begin
-    if ByteAt(P) <> $02 then Break;
-    NameLen := ByteAt(P + 1);
-    if (NameLen < 1) or (NameLen > 40) then Break;
-    if not ReadIdentifier(P + 1, Name) then Break;
-    if not IsValidFieldTypeinfoPrefix(P + 2 + Length(Name)) then Break;
-
-    // 6-byte typeinfo follows the name; byte 2 is the last-flag.
-    if P + 2 + Length(Name) + 6 > FSz then Break;
-    LastFlag := ByteAt(P + 2 + Length(Name) + 2);
-    IsLast := (LastFlag = $02);
-
-    Cands[Count].Name    := Name;
-    Cands[Count].Offset  := Offsets[Count];
-    Cands[Count].TypeIdx := 0;
-    Inc(Count);
-
-    if IsLast then Break;
-
-    // Pick the next-offset DWORD location based on the layout
-    // hint: Win32 has it directly after the typeinfo, Win64 puts
-    // 4 zero pad bytes first. byte_at(typeinfo_end + 4) = $02
-    // means the next field tag follows immediately, so we're
-    // looking at the Win32 layout; anything else means Win64.
-    var TypeinfoEnd: NativeInt := P + 2 + Length(Name) + 6;
-    if TypeinfoEnd + 8 > FSz then Break;
-    var Tag4: Byte := ByteAt(TypeinfoEnd + 4);
-    if Tag4 = $02 then
-    begin
-      NextOff := DwordAt(TypeinfoEnd);
-      Offsets[Count] := NextOff;
-      P := TypeinfoEnd + 4;
-    end
-    else
-    begin
-      if TypeinfoEnd + 12 > FSz then Break;
-      NextOff := DwordAt(TypeinfoEnd + 4);
-      Offsets[Count] := NextOff;
-      P := TypeinfoEnd + 12;
-    end;
-  end;
-
-  if Count = 0 then Exit;
+  if not TryReadRecordFieldTable(ARecordNameOff + 1 + Length(ARecordName), Cands, RecordSize) then Exit;
+  Count := Length(Cands);
 
   List := Collections.NewPlainList<TRsmClassMember>;
   for I := 0 to Count - 1 do
@@ -500,18 +576,12 @@ begin
     // letting EvaluateVariable fall back to the user-requested type
     // width.
     //
-    // For the LAST member (no successor), §6.13 closure: use the
-    // record's total byte size (from the 4-byte DWORD between the
-    // record name and the field-record stream) to compute
-    // `Size = RecordSize - Member.Offset`. This recovers the
-    // terminal field's width for the common non-variant case
-    // without forcing the evaluator's type-fallback path. Variant
-    // overlays still fall through to Size = 0 (they have a
-    // sibling at the same offset, so the (I + 1 < Count) branch
-    // doesn't fire and we'd hit the I + 1 == Count branch -- but
-    // the sibling's Cands[I+1].Offset equals Cands[I].Offset so
-    // the first arm doesn't take it. Only TRUE terminal fields
-    // benefit; variants stay safe.
+    // For the LAST member (no successor) the record's total byte size
+    // gives `Size = RecordSize - Member.Offset`. This recovers the
+    // terminal field's width for the common non-variant case. Variant
+    // overlays still fall through to Size = 0 (they have a sibling at
+    // the same offset, so the first arm doesn't take it). Only TRUE
+    // terminal fields benefit; variants stay safe.
     if (I + 1 < Count) and (Cands[I + 1].Offset > Cands[I].Offset) then
       Member.Size := Cands[I + 1].Offset - Cands[I].Offset
     else if (I + 1 = Count) and (RecordSize > Cands[I].Offset) then
@@ -526,6 +596,7 @@ begin
   Info.TypeIdx := UInt32(ARecordNameOff);
   Info.Kind    := skRecord;
   Info.Members := List;
+  Info.Size    := RecordSize;
   FClassByName[LowerCase(ARecordName)] := FClasses.Count;
   FClasses.Add(Info);
 end;
@@ -543,13 +614,14 @@ procedure TRsmStructDiscoverer.Run(ABuf: PByte; ASz: NativeInt);
 //     duplicated length-prefixed name with a $07 tag between is
 //     the stable part across both platforms.
 //
-//   * Record sentinel: $0E <NL> <name>
-//     The $0E byte precedes every record name in the type stream;
-//     classes don't have a sentinel.
+//   * Record sentinel: $0E <NL> <name>, or $16 <NL> <name> for a record
+//     that declares the operators Initialize / Finalize.
+//     The byte is the type kind of the record's type information
+//     (tkRecord / tkMRecord) and precedes every record name in the type
+//     stream; a class has the kind $07 and is found by its trailer.
 //
-// Each detected struct is parsed by the existing field walker
-// (backward window for classes, forward walk with explicit
-// next-offset DWORDs for records). Duplicate names that happen
+// Each detected struct is parsed by its field walker (backward window
+// for classes, the field table of the type information for records). Duplicate names that happen
 // to match more than once (e.g. the same class name copied into
 // multiple sub-streams) are filtered by checking the existing
 // class index before re-adding.
@@ -565,6 +637,20 @@ var
   // thing the expensive forward-scan ever runs against.
   TrailerStarts: array of NativeInt;
   TrailerCount : Integer;
+  // Sorted positions of the length byte of every class name LONGER than
+  // ShortNameMax that can pass one of the class checks of the main loop
+  // (see CollectLongClassCandidates). The main loop tests a long name
+  // only at these positions and behind a record sentinel.
+  LongCands    : array of NativeInt;
+  LongCount    : Integer;
+  LongIdx      : Integer;
+const
+  // Names up to this length are probed at every byte position, as before
+  // the length limit was lifted to 254. Longer names (generic
+  // instantiations, nested and anonymous types) go through LongCands:
+  // probing them per position costs four far reads for ~84 % of all byte
+  // positions and doubled the phase on TFW.
+  ShortNameMax = 40;
 
   // Compare two length-prefixed names without materializing
   // either into a String. ASecondStart points at the second
@@ -602,7 +688,7 @@ var
   //   * the class trailer marker $07 (Win32 NameEnd+4 / Win64 NameEnd+8),
   //   * the method-bearing-class header (three high zero bytes at
   //     NameEnd+2..4), or
-  //   * the record $0E sentinel immediately before the length byte.
+  //   * the record sentinel ($0E, $16) immediately before the length byte.
   // Each anchor is ~1/256-rare, so the printable scan still runs seldom,
   // yet the gate is fully name-convention-free (any prefix, any case).
   // The caller re-validates each anchor precisely (exact trailer +
@@ -610,6 +696,11 @@ var
   // String allocation still waits until that exact match -- so this
   // necessary-but-not-sufficient pre-gate cannot admit false defs, only
   // (rarely) waste a printable scan.
+  function IsRecordSentinel(AB: Byte): Boolean; inline;
+  begin
+    Result := (AB = TRsmTag.RECORD_SENTINEL) or (AB = TRsmTag.MANAGED_RECORD_SENTINEL);
+  end;
+
   function IsClassNameCandidate(AOff: NativeInt; AL: Byte): Boolean;
   var
     I       : Integer;
@@ -623,10 +714,10 @@ var
       ((NameEnd + 8 < FSz) and (ByteAt(NameEnd + 8) = $07)) or
       ((NameEnd + 4 < FSz) and (ByteAt(NameEnd + 2) = 0) and
        (ByteAt(NameEnd + 3) = 0) and (ByteAt(NameEnd + 4) = 0)) or
-      ((AOff > 0) and (ByteAt(AOff - 1) = TRsmTag.RECORD_SENTINEL))
+      ((AOff > 0) and IsRecordSentinel(ByteAt(AOff - 1)))
     ) then Exit;
     for I := 0 to AL - 1 do
-      if not IsPrintableAscii(ByteAt(AOff + 1 + I)) then Exit;
+      if not IsStructNameChar(ByteAt(AOff + 1 + I)) then Exit;
     Result := True;
   end;
 
@@ -732,6 +823,83 @@ var
     end;
   end;
 
+  procedure AddLongCand(APos: NativeInt);
+  begin
+    if LongCount = Length(LongCands) then
+      SetLength(LongCands, Length(LongCands) * 2);
+    LongCands[LongCount] := APos;
+    Inc(LongCount);
+  end;
+
+  // Collects every position at which a class name longer than
+  // ShortNameMax can satisfy one of the three class checks of the main
+  // loop. All three need a $07 tag followed by the duplicate name:
+  //   * tight Win32 / Win64: the $07 sits 4 / 8 bytes behind the name, so
+  //     the name starts at a fixed distance before the tag;
+  //   * method-bearing class: FindClassTrailerWithin only ever matches a
+  //     precomputed trailer marker within 16 KB behind the name, so every
+  //     occurrence of the name in the 16 KB before a marker is collected.
+  // The result is a superset of the positions the checks accept; the
+  // main loop still runs the unchanged checks on each of them.
+  procedure CollectLongClassCandidates;
+  const
+    MethodWindow = 16384; // must match the FindClassTrailerWithin call
+  var
+    Cand   : NativeInt;
+    DupOff : NativeInt;
+    I, W   : Integer;
+    M      : NativeInt;
+    NL     : Byte;
+    Q      : NativeInt;
+    QEnd   : NativeInt;
+    Rel    : PtrInt;
+    X      : NativeInt;
+  begin
+    LongCount := 0;
+    SetLength(LongCands, 1024);
+    // Tight forms: one direct probe per $07 byte and distance.
+    X := 0;
+    while X + 2 < FSz do
+    begin
+      Rel := ByteScanIndex(mormot.core.base.PByteArray(FBuf + X), FSz - X - 2, $07);
+      if Rel < 0 then Break;
+      Inc(X, Rel);
+      NL := ByteAt(X + 1);
+      if (NL > ShortNameMax) and (NL <= 254) and (X + 2 + NL <= FSz) then
+        for I := 0 to 1 do
+        begin
+          Cand := X - 4 * (I + 1) - NL - 1;
+          if (Cand >= 1) and (ByteAt(Cand) = NL) and
+             SecondNameMatchesBytes(X + 1, Cand + 1, NL) then
+            AddLongCand(Cand);
+        end;
+      Inc(X);
+    end;
+    // Method-bearing form: names in the window before each marker.
+    for W := 0 to TrailerCount - 1 do
+    begin
+      M := TrailerStarts[W];
+      if ByteAt(M) = $04 then DupOff := M + 5 else DupOff := M + 9;
+      if DupOff + 1 >= FSz then Continue;
+      NL := ByteAt(DupOff);
+      if (NL <= ShortNameMax) or (NL > 254) or (DupOff + 1 + NL > FSz) then Continue;
+      QEnd := M - 1 - NL;            // last start whose name ends at M
+      Q := QEnd - MethodWindow;
+      if Q < 1 then Q := 1;
+      while Q <= QEnd do
+      begin
+        Rel := ByteScanIndex(mormot.core.base.PByteArray(FBuf + Q), QEnd - Q + 1, NL);
+        if Rel < 0 then Break;
+        Inc(Q, Rel);
+        if SecondNameMatchesBytes(DupOff, Q + 1, NL) then
+          AddLongCand(Q);
+        Inc(Q);
+      end;
+    end;
+    if LongCount > 1 then
+      QuickSortPtrInt(PPtrIntArray(@LongCands[0]), 0, LongCount - 1);
+  end;
+
 begin
   FBuf := ABuf;
   FSz  := ASz;
@@ -753,34 +921,58 @@ begin
   // read per position -- $04 / $08 short-circuit) lets HasTrailerInRange
   // fast-reject the method-class candidates that the convention-free name
   // gate now admits (§6.31) without each paying the 16 KB forward scan.
+  // The pass jumps from $07 tag to $07 tag (ByteScanIndex) and checks
+  // the bytes before each one, so the positions come out sorted:
+  //   Win32 trailer  04 00 00 00 07            marker = tag - 4
+  //   Win64 trailer  08 00 00 00 00 00 00 00 07  marker = tag - 8
+  // No tag can match both: the Win32 form needs $04 at tag - 4, the
+  // Win64 form $00.
   TrailerCount := 0;
   SetLength(TrailerStarts, 1024);
-  P := 0;
-  while P + 9 < FSz do
+  P := 4;
+  while P < FSz do
   begin
-    // Marker prefixes matched as 32-bit loads (vs byte-by-byte), with the
-    // bytes spelled out so the check reads as its own doc:
-    //   Win32 trailer  04 00 00 00 07
-    //   Win64 trailer  08 00 00 00 00 00 00 00 07
-    var IsMarker: Boolean :=
-      (DwordAtEquals(P, $04, $00, $00, $00) and (ByteAt(P + 4) = $07)) or
-      (DwordAtEquals(P, $08, $00, $00, $00) and
-       DwordAtEquals(P + 4, $00, $00, $00, $00) and (ByteAt(P + 8) = $07));
-    if IsMarker then
+    var TagRel: PtrInt := ByteScanIndex(mormot.core.base.PByteArray(FBuf + P), FSz - P, $07);
+    if TagRel < 0 then Break;
+    Inc(P, TagRel);
+    var Marker: NativeInt := -1;
+    if DwordAtEquals(P - 4, $04, $00, $00, $00) then
+      Marker := P - 4
+    else if (P >= 8) and DwordAtEquals(P - 4, $00, $00, $00, $00) and
+            DwordAtEquals(P - 8, $08, $00, $00, $00) then
+      Marker := P - 8;
+    // Same upper bound as the former per-position loop (P + 9 < FSz).
+    if (Marker >= 0) and (Marker + 9 < FSz) then
     begin
       if TrailerCount = Length(TrailerStarts) then
         SetLength(TrailerStarts, Length(TrailerStarts) * 2);
-      TrailerStarts[TrailerCount] := P;
+      TrailerStarts[TrailerCount] := Marker;
       Inc(TrailerCount);
     end;
     Inc(P);
   end;
+  CollectLongClassCandidates;
 
+  LongIdx := 0;
   P := 1;
   while P + 24 < FSz do
   begin
     L := ByteAt(P);
-    if (L >= 2) and (L <= 40) and IsClassNameCandidate(P, L) then
+    if L > ShortNameMax then
+    begin
+      // Long name: only behind a record sentinel or at a collected class
+      // position. Everything else cannot pass a check below.
+      while (LongIdx < LongCount) and (LongCands[LongIdx] < P) do
+        Inc(LongIdx);
+      if (L > 254) or
+         ((not IsRecordSentinel(ByteAt(P - 1))) and
+          ((LongIdx >= LongCount) or (LongCands[LongIdx] <> P))) then
+      begin
+        Inc(P);
+        Continue;
+      end;
+    end;
+    if (L >= 2) and IsClassNameCandidate(P, L) then
     begin
       var NameStart: NativeInt := P + 1;
       var NameEnd  : NativeInt := P + 1 + L;
@@ -833,7 +1025,7 @@ begin
 
       if IsClass then
       begin
-        if ReadIdentifier(P, Name) and (FindClassIdxByName(Name) < 0) then
+        if ReadStructName(P, Name) and (FindClassIdxByName(Name) < 0) then
         begin
           // Cap the backward field-scan at the previous class's
           // anchor position so a tightly-packed sibling (e.g.
@@ -864,10 +1056,10 @@ begin
           end;
         end;
       end
-      else if (P > 0) and (ByteAt(P - 1) = TRsmTag.RECORD_SENTINEL) then
+      else if (P > 0) and IsRecordSentinel(ByteAt(P - 1)) then
       begin
-        // Record probe: $0E sentinel right before the name.
-        if ReadIdentifier(P, Name) and (FindClassIdxByName(Name) < 0) then
+        // Record probe: $0E / $16 sentinel right before the name.
+        if ReadStructName(P, Name) and (FindClassIdxByName(Name) < 0) then
           ScanFieldsForwardFromRecordName(P, Name);
       end;
     end;
