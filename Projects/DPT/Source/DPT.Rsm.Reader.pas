@@ -249,6 +249,15 @@ type
     function  FindGlobalSourceFileIdx(const AName: String): Integer;
     function  ResolveGlobalTypeIndex(const AName: String; out ATypeIdx: UInt32;
       out ATypeName: String): TRsmTypeIndexOrigin;
+    function  GetUnitVariables: IList<TRsmUnitVariable>;
+    /// The variables declared at unit level, in stream order.
+    property  UnitVariables: IList<TRsmUnitVariable> read GetUnitVariables;
+    function  FindUnitVariable(const AName: String; AFromSourceFileIdx: Integer;
+      out AVariable: TRsmUnitVariable; out ACandidates: TArray<String>;
+      AFromProcOffset: NativeUInt = 0): TRsmUnitVariableMatch;
+    function  SplitUnitVariablePrefix(const AName: String; AFromSourceFileIdx: Integer;
+      out AVariablePart, ARest: String): Boolean;
+    function  DescribeUnitType(ASourceFileIdx: Integer; ATypeIdx: UInt32): TRsmTypeDescription;
     function  ResolveTypeDefinition(ASourceFileIdx: Integer; ATypeIdx: UInt32;
       out ADefSourceFileIdx: Integer; out ADefTypeNumber: UInt32;
       out ATypeName: String): Boolean;
@@ -853,40 +862,292 @@ begin
 end;
 
 /// <summary>
-///   The unit the record of the unit-level variable
-///   <paramref name="AName"/> stands in, as an index into SourceFiles;
-///   -1 when the name is unknown or its unit has no record. This is the
-///   unit in whose numbering the variable's type index counts.
+///   The unit that declares the unit-level variable
+///   <paramref name="AName"/> (bare or qualified with its unit), as an
+///   index into SourceFiles; -1 when no unit or more than one unit
+///   declares the name, or its unit has no record. This is the unit in
+///   whose numbering the variable's type index counts. A caller that
+///   knows where in the program the name is used asks
+///   <c>FindUnitVariable</c> instead.
 /// </summary>
 function TRsmReader.FindGlobalSourceFileIdx(const AName: String): Integer;
+var
+  Candidates: TArray<String>;
+  Variable  : TRsmUnitVariable;
 begin
-  if not FScanner.GlobalSourceFileIdx.TryGetValue(LowerCase(AName), Result) then
-    Result := -1;
+  Result := -1;
+  if FindUnitVariable(AName, -1, Variable, Candidates) = uvmFound then
+    Result := Variable.SourceFileIdx;
 end;
 
 /// <summary>
-///   The type of the unit-level variable <paramref name="AName"/>: its
-///   type index (0 when the name is unknown) and what the index means in
-///   the unit the variable's record stands in. The index of a variable is
-///   as local to its unit as that of a parameter; the same number is
-///   another type in the next unit.
+///   The type of the unit-level variable <paramref name="AName"/> (bare or
+///   qualified with its unit): its type index and what the index means in
+///   the unit that declares the variable. The index of a variable is as
+///   local to its unit as that of a parameter; the same number is another
+///   type in the next unit. The index is 0 when no unit declares the name
+///   or more than one does; see <c>FindUnitVariable</c>.
 /// </summary>
 function TRsmReader.ResolveGlobalTypeIndex(const AName: String; out ATypeIdx: UInt32;
   out ATypeName: String): TRsmTypeIndexOrigin;
 var
-  Key       : String;
-  SrcFileIdx: Integer;
+  Candidates: TArray<String>;
+  Variable  : TRsmUnitVariable;
 begin
   Result := tioUnknown;
   ATypeName := '';
-  Key := LowerCase(AName);
-  if not FScanner.GlobalByName.TryGetValue(Key, ATypeIdx) then
+  ATypeIdx := 0;
+  if FindUnitVariable(AName, -1, Variable, Candidates) <> uvmFound then Exit;
+  ATypeIdx := Variable.TypeIdx;
+  Result := ResolveUnitTypeIndex(Variable.SourceFileIdx, ATypeIdx, ATypeName);
+end;
+
+function TRsmReader.GetUnitVariables: IList<TRsmUnitVariable>;
+begin
+  Result := FScanner.UnitVariables;
+end;
+
+/// <summary>
+///   Which unit-level variable the name <paramref name="AName"/> means
+///   when it is used in the unit <paramref name="AFromSourceFileIdx"/>
+///   (-1: no particular unit).
+///
+///   A name qualified with a unit (<c>Unit.Name</c>, the unit name being
+///   everything in front of the last dot) means the variable of that unit.
+///   A bare name is looked up the way the source would bind it, as far as
+///   the file tells:
+///   <list type="number">
+///     <item>the variable the unit itself declares;</item>
+///     <item>the variable the unit imports under that name -- its import
+///       block names the symbol under the unit that declares it;</item>
+///     <item>the variable of the only unit that declares the name.</item>
+///   </list>
+///   When several units declare the name and neither of the first two
+///   steps picks one, the result is <c>uvmAmbiguous</c> and
+///   <paramref name="ACandidates"/> lists the qualified names.
+///
+///   A typed constant local to a routine has a record of its own
+///   (<c>TRsmUnitVariable.OwnerNumber</c>). Within its unit the name means
+///   the constant of the routine <paramref name="AFromProcOffset"/>
+///   (<c>TRsmProc.StreamOffset</c>, 0: no particular routine), else the
+///   unit-level variable, and only when the unit has neither the first
+///   constant of that name local to another routine -- which the source
+///   could not name from there, but a debugger may show. Outside its unit
+///   such a constant is no candidate while any unit declares the name at
+///   unit level.
+/// </summary>
+function TRsmReader.FindUnitVariable(const AName: String; AFromSourceFileIdx: Integer;
+  out AVariable: TRsmUnitVariable; out ACandidates: TArray<String>;
+  AFromProcOffset: NativeUInt): TRsmUnitVariableMatch;
+var
+  AllHits   : TArray<Integer>;
+  BareName  : String;
+  DotPos    : Integer;
+  Hits      : TArray<Integer>;
+  I         : Integer;
+  Idx       : Integer;
+  SrcFiles  : IList<TRsmSourceFile>;
+  UnitIdx   : Integer;
+  Variables : IList<TRsmUnitVariable>;
+
+  function UnitNameOf(ASourceFileIdx: Integer): String;
   begin
-    ATypeIdx := 0;
+    if (SrcFiles <> nil) and (ASourceFileIdx >= 0) and (ASourceFileIdx < SrcFiles.Count) then
+      Result := SrcFiles[ASourceFileIdx].UnitName
+    else
+      Result := '';
+  end;
+
+  // The variable the name means in the unit AUnitIdx, among all records
+  // of the name (ordered last to first): the constant local to the
+  // routine asked from, else the first unit-level one in stream order,
+  // else -- only with AOtherRoutines -- the first constant local to
+  // another routine.
+  function PickOfUnit(AUnitIdx: Integer; AOtherRoutines: Boolean): Boolean;
+  var
+    K        : Integer;
+    OtherProc: Integer;
+    UnitLevel: Integer;
+  begin
+    OtherProc := -1;
+    UnitLevel := -1;
+    for K := High(AllHits) downto 0 do
+    begin
+      if Variables[AllHits[K]].SourceFileIdx <> AUnitIdx then Continue;
+      if Variables[AllHits[K]].OwnerNumber = 0 then
+      begin
+        if UnitLevel < 0 then
+          UnitLevel := AllHits[K];
+      end
+      else if (AFromProcOffset <> 0) and
+              (Variables[AllHits[K]].ScopeProcOffset = AFromProcOffset) then
+      begin
+        AVariable := Variables[AllHits[K]];
+        Exit(True);
+      end
+      else if OtherProc < 0 then
+        OtherProc := AllHits[K];
+    end;
+    if (UnitLevel < 0) and AOtherRoutines then
+      UnitLevel := OtherProc;
+    Result := UnitLevel >= 0;
+    if Result then
+      AVariable := Variables[UnitLevel];
+  end;
+
+begin
+  Result := uvmNone;
+  AVariable := Default(TRsmUnitVariable);
+  AVariable.SourceFileIdx := -1;
+  AVariable.PrevSameName := -1;
+  ACandidates := nil;
+  Variables := FScanner.UnitVariables;
+  SrcFiles := FScanner.SourceFiles;
+  if (Variables = nil) or (AName = '') then Exit;
+
+  BareName := AName;
+  UnitIdx := -1;
+  DotPos := AName.LastIndexOf('.');
+  if DotPos >= 0 then
+  begin
+    UnitIdx := FScanner.FindSourceFileByUnitName(AName.Substring(0, DotPos));
+    if UnitIdx < 0 then Exit;
+    BareName := AName.Substring(DotPos + 1);
+  end;
+
+  Idx := FScanner.LastUnitVariableNamed(BareName);
+  while Idx >= 0 do
+  begin
+    AllHits := AllHits + [Idx];
+    if Variables[Idx].OwnerNumber = 0 then
+      Hits := Hits + [Idx];
+    Idx := Variables[Idx].PrevSameName;
+  end;
+  if Length(AllHits) = 0 then Exit;
+  // Across units only the unit-level declarations count, unless the name
+  // exists as a constant local to routines only.
+  if Length(Hits) = 0 then
+    Hits := AllHits;
+
+  if DotPos >= 0 then
+  begin
+    if PickOfUnit(UnitIdx, True) then
+      Result := uvmFound;
     Exit;
   end;
-  if not FScanner.GlobalSourceFileIdx.TryGetValue(Key, SrcFileIdx) then Exit;
-  Result := ResolveUnitTypeIndex(SrcFileIdx, ATypeIdx, ATypeName);
+
+  // 1. Declared by the unit the name is used in.
+  if (AFromSourceFileIdx >= 0) and PickOfUnit(AFromSourceFileIdx, False) then
+    Exit(uvmFound);
+  // 2. Imported by that unit.
+  if AFromSourceFileIdx >= 0 then
+    for I := High(Hits) downto 0 do
+    begin
+      UnitIdx := Variables[Hits[I]].SourceFileIdx;
+      if (UnitIdx >= 0) and SameText(
+           FScanner.SymbolImportUnit(AFromSourceFileIdx, Variables[Hits[I]].Name),
+           UnitNameOf(UnitIdx)) and PickOfUnit(UnitIdx, False) then
+        Exit(uvmFound);
+    end;
+  // 3. Declared by one unit only.
+  UnitIdx := Variables[Hits[0]].SourceFileIdx;
+  for I := 1 to High(Hits) do
+    if Variables[Hits[I]].SourceFileIdx <> UnitIdx then
+    begin
+      Result := uvmAmbiguous;
+      Break;
+    end;
+  if Result <> uvmAmbiguous then
+  begin
+    PickOfUnit(UnitIdx, True);
+    Exit(uvmFound);
+  end;
+  for I := High(Hits) downto 0 do
+  begin
+    var Qualified: String := UnitNameOf(Variables[Hits[I]].SourceFileIdx) + '.' + Variables[Hits[I]].Name;
+    var Known: Boolean := False;
+    for var Seen in ACandidates do
+      if SameText(Seen, Qualified) then
+        Known := True;
+    if not Known then
+      ACandidates := ACandidates + [Qualified];
+  end;
+end;
+
+/// <summary>
+///   Splits a dotted expression that begins with a unit-qualified variable
+///   (<c>Unit.Name.Field.Field</c>) into the qualified variable and the
+///   rest behind it. The longest leading part that names a variable of a
+///   unit wins, so a unit whose name itself has dots is read whole. False
+///   when no leading part with at least one dot is such a variable -- the
+///   expression then starts with a bare name.
+/// </summary>
+function TRsmReader.SplitUnitVariablePrefix(const AName: String; AFromSourceFileIdx: Integer;
+  out AVariablePart, ARest: String): Boolean;
+var
+  Candidates: TArray<String>;
+  DotPos    : Integer;
+  Variable  : TRsmUnitVariable;
+begin
+  Result := False;
+  AVariablePart := '';
+  ARest := '';
+  DotPos := AName.LastIndexOf('.');
+  while DotPos > 0 do
+  begin
+    AVariablePart := AName.Substring(0, DotPos);
+    if AVariablePart.Contains('.') and
+       (FindUnitVariable(AVariablePart, AFromSourceFileIdx, Variable, Candidates) = uvmFound) then
+    begin
+      ARest := AName.Substring(DotPos + 1);
+      Exit(True);
+    end;
+    DotPos := AName.LastIndexOf('.', DotPos - 1);
+  end;
+  AVariablePart := '';
+end;
+
+/// <summary>
+///   What the type index <paramref name="ATypeIdx"/> of the unit
+///   <paramref name="ASourceFileIdx"/> stands for: its name, the unit that
+///   declares it and, when the type is a class or record discovered in
+///   that unit, the struct. For a pointer type named after its record
+///   (<c>PX = ^TX</c>, the record declared in the same unit as the
+///   pointer type) the record is reported as the pointer's target; the
+///   definition of a pointer type, which names its target type by number,
+///   is not read (DPT.Rsm.Format.md §6.70).
+/// </summary>
+function TRsmReader.DescribeUnitType(ASourceFileIdx: Integer; ATypeIdx: UInt32): TRsmTypeDescription;
+var
+  DefEnd   : NativeUInt;
+  DefName  : String;
+  DefNumber: UInt32;
+  DefStart : NativeUInt;
+  DefUnit  : Integer;
+  TargetIdx: Integer;
+begin
+  Result := Default(TRsmTypeDescription);
+  Result.DefSourceFileIdx := -1;
+  Result.StructIdx := -1;
+  Result.PointerTargetIdx := -1;
+  Result.Origin := ResolveUnitTypeIndex(ASourceFileIdx, ATypeIdx, Result.TypeName);
+  if Result.Origin = tioUnknown then Exit;
+  if not (ResolveTypeDefinition(ASourceFileIdx, ATypeIdx, DefUnit, DefNumber, DefName) and
+          (DefUnit >= 0)) then Exit;
+  Result.Located := True;
+  Result.DefSourceFileIdx := DefUnit;
+  if DefName = '' then Exit;
+  if Result.TypeName = '' then
+    Result.TypeName := DefName;
+  GetSourceFileRange(DefUnit, DefStart, DefEnd);
+  Result.StructIdx := FindStructInRangeByUnitTypeName(DefName, DefStart, DefEnd);
+  if (Result.StructIdx < 0) and (Length(DefName) >= 2) and (DefName[1] = 'P') and
+     CharInSet(DefName[2], ['A'..'Z']) then
+  begin
+    TargetIdx := FindStructInRangeByUnitTypeName('T' + DefName.Substring(1), DefStart, DefEnd);
+    if (TargetIdx >= 0) and (FScanner.Classes[TargetIdx].Kind = skRecord) then
+      Result.PointerTargetIdx := TargetIdx;
+  end;
 end;
 
 /// <summary>

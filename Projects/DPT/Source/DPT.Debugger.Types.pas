@@ -146,6 +146,17 @@ type
       const AName: String; out ATypeIdx: UInt32): Boolean;
     /// Resolve a global symbol name to its live address.
     function GetAddressFromSymbol(const ASymbolName: string): Pointer;
+    /// The unit of the routine the thread is paused in, as an index into
+    /// the reader's SourceFiles; -1 when the routine or its unit is not
+    /// known.
+    function GetPausedSourceFileIdx(AThreadHandle: THandle): Integer;
+    /// Which unit-level variable AName means in the routine the thread is
+    /// paused in (TRsmReader.FindUnitVariable), and its live address (nil
+    /// for a variable without one). AHint says what to do when the name is
+    /// ambiguous or the variable has no address.
+    function ResolveUnitVariable(AThreadHandle: THandle; const AName: String;
+      out AVariable: TRsmUnitVariable; out AAddress: Pointer;
+      out AHint: String): TRsmUnitVariableMatch;
     /// Resolve a published/extended-RTTI property on the live instance
     /// (field-backed, static getter, or virtual getter). §6.37 / §6.38.
     function TryResolveRttiProperty(AObjPtr: UIntPtr; const APropName: String;
@@ -158,11 +169,11 @@ type
     /// injection) and return its ordinal/string @Result. §6.37.
     function CallTargetFunction(AGetterAddr, ASelf: UIntPtr;
       AStringResult: Boolean; out AOrdinal: UInt64): Boolean;
-    /// True (with the record's type name) when AName is a record-typed
-    /// local or global; drives EvaluateVariable's record-terminal hint.
-    function TryGetRecordTerminalName(const AName: String; AIsLocal: Boolean;
-      AMatchedLocalTypeIdx: UInt32; out ARecTypeName: String;
-      out AClsIdx: Integer): Boolean;
+    /// True (with the record's type name) when the type index ATypeIdx of
+    /// the unit ASourceFileIdx is a record; drives EvaluateVariable's
+    /// record-terminal hint. AConfirmed: the unit's own tables say so.
+    function TryGetRecordTerminalName(ASourceFileIdx: Integer; ATypeIdx: UInt32;
+      out ARecTypeName: String; out AClsIdx: Integer; out AConfirmed: Boolean): Boolean;
   end;
 
 implementation

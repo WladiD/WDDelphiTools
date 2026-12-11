@@ -668,6 +668,24 @@ begin
             // LocalC = $DEADBEEF -> first 4 LE bytes "EF BE AD DE"
             Assert.IsTrue(HexValues.Values['LocalC'].ToUpper.StartsWith('EF BE AD DE'),
               'LocalC hex must start with "EF BE AD DE", got: ' + HexValues.Values['LocalC']);
+            // The declared type of each local, by the name it has in the
+            // routine's unit (DPT.Rsm.Format.md, type index of a unit).
+            for I := 0 to Locals.Count - 1 do
+            begin
+              var LocalObj: TJSONObject := Locals.Items[I] as TJSONObject;
+              var LocalName: String := LocalObj.GetValue('name').Value;
+              var Expected: String := '';
+              if LocalName = 'LocalA' then
+                Expected := 'Integer'
+              else if LocalName = 'LocalB' then
+                Expected := 'Int64'
+              else if LocalName = 'LocalC' then
+                Expected := 'Cardinal';
+              if Expected = '' then
+                Continue;
+              Assert.IsNotNull(LocalObj.GetValue('type'), LocalName + ': no "type" in get_locals');
+              Assert.AreEqual(Expected, LocalObj.GetValue('type').Value, 'type of ' + LocalName);
+            end;
           finally
             HexValues.Free;
             Names.Free;
@@ -2908,31 +2926,22 @@ begin
       'AdrLoc.Anschrift.Ort must read "Berlin" (nested record offset 61), ' +
       'got: ' + Line);
 
-    // No-type (auto-detect) contract for these cross-unit record fields:
-    // the RSM carries no primitive type id for record-field/record-local
-    // terminals (verified byte-level -- the field record's typeinfo is
-    // <02 00 flag 00 00 00> + the size DWORD, no type), so auto-detect
-    // cannot infer "shortstring" -- explicit type= is required (documented
-    // design limit, DPT.Rsm.Format.md §4.14 + §6.36). The CORRECT honest
-    // behavior is to DECLINE (bare AdrLoc, an unresolvable alias id),
-    // NOT to fabricate a wrong record type the way §6.36 manifestation A
-    // does for interface locals. Pin that: bare AdrLoc must report a
-    // could-not-auto-type / Failed message and must NOT name a record.
+    // No-type (auto-detect) contract for the bare local: its type index,
+    // read in the numbering of the routine's unit, is the import
+    // "TXAdresse" (DPT.Rsm.Format.md §4.17 "Type index"), so the local is
+    // shown as that record -- the type the fixture declares it with
+    // (AdrLoc: TXAdresse). This used to be pinned as a decline: the number
+    // was taken for a file-wide id, which names nothing or another unit's
+    // type (the §6.36-A false-positive trap). The leakage guard is the
+    // neighbouring record of the same unit, which the local is NOT.
     Line := Fixture.EvalAuto('AdrLoc');
-    Assert.IsTrue(Line.Contains('could not be auto-typed') or
-                  Line.Contains('Failed to evaluate'),
-      'bare AdrLoc (no type) must decline with a helpful message rather ' +
-      'than fabricate a type, got: ' + Line);
-    Assert.IsFalse(Line.Contains('TXAdresse') or Line.Contains('TXAnschrift'),
-      'bare AdrLoc must NOT confidently name a record type (no metadata to ' +
-      'do so -- the §6.36-A false-positive trap), got: ' + Line);
-    // The failure must be self-recovering: the resolved bytes are inline
-    // (the walk already located the field) and a concrete type= retry is
-    // named, so the agent needs no second call to get the data.
-    Assert.IsTrue(Line.Contains('Resolved bytes'),
-      'decline must carry the resolved bytes inline, got: ' + Line);
-    Assert.IsTrue(Line.Contains('type='),
-      'decline must name a concrete type= to retry, got: ' + Line);
+    Assert.IsTrue(Line.Contains('record TXAdresse'),
+      'bare AdrLoc (no type) must be shown as the record it is declared ' +
+      'as, got: ' + Line);
+    Assert.IsFalse(Line.Contains('TXAnschrift'),
+      'bare AdrLoc must not be named after the nested record, got: ' + Line);
+    Assert.IsFalse(Line.Contains('Failed to evaluate'),
+      'bare AdrLoc must not fail, got: ' + Line);
   finally
     Fixture.Free;
   end;
@@ -3754,16 +3763,17 @@ begin
     Assert.IsTrue(Line.Contains('TStringList @ '),
       'auto-detect must format GGlobalObject as object "TStringList @ <hex>", got: ' + Line);
 
-    // Nil class pointer: auto-detection cannot disambiguate "nil
-    // object" from "Integer 0" without type info, so the probe
-    // declines. The failure message must surface the AHint suggesting
-    // explicit types instead of bailing with an opaque "Failed".
+    // Nil class pointer: the slot's content cannot tell "nil object"
+    // from "Integer 0", but the variable's declaration can -- its type
+    // index is the import "TObject", a class (DPT.Rsm.Format.md §4.17
+    // "Type index"). It is shown as a nil object; before, the probe of
+    // the content declined and asked for an explicit type.
     Line := Fixture.EvalAuto('GGlobalNilObject');
-    Assert.IsTrue(Line.Contains('Failed to evaluate variable') and
-                  Line.Contains('type=object') and
-                  Line.Contains('nil pointer'),
-      'auto-detect failure on a nil class global must include the ' +
-      'type-suggestion hint, got: ' + Line);
+    Assert.IsTrue(Line.Contains('(object)') and Line.Contains('nil'),
+      'a nil class global must be shown as a nil object by its ' +
+      'declared type, got: ' + Line);
+    Assert.IsFalse(Line.Contains('Failed to evaluate'),
+      'a nil class global must not fail, got: ' + Line);
   finally
     Fixture.Free;
   end;

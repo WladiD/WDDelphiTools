@@ -1255,12 +1255,14 @@ Concrete Win32 evidence (`DebugTarget.InlineVarLocalsProcedure`):
 > resolve (verified live).
 
 Also: every `$20` record of a proc scope is additionally published
-into the by-name maps of unit-level variables (`FGlobalByName`,
-`FGlobalFileOffset`, `FGlobalSourceFileIdx`;
-[`PublishUnitVariable`](DPT.Rsm.Scanner.pas)), frame locals included.
-That is deliberate, not a leftover of the days when a local could not
-be told from a unit-level variable: the evaluator's recoveries for
-record-typed locals (§6.41 / §6.42) look the local up there.
+into the by-name maps (`FGlobalByName`, `FGlobalFileOffset`,
+`FGlobalSourceFileIdx`; [`PublishUnitVariable`](DPT.Rsm.Scanner.pas)),
+frame locals included. These maps are what is left of the days when a
+local could not be told from a unit-level variable; the evaluator's
+older recoveries for record-typed locals (§6.41 / §6.42) look a local up
+there, and they are reached only for a variable whose type declaration
+cannot be located ("Which variable a name means" below). The list of
+unit-level variables takes none of these records.
 
 #### Unit-level variable
 
@@ -1295,11 +1297,10 @@ keyed by the lower-case name:
 | `FGlobalSourceFileIdx` | the unit (index into `SourceFiles`) whose numbering the type index uses |
 | `FGlobalVa` | the address, when the record has one (§4.5 for what the value is per platform) |
 
-[`TRsmReader.ResolveGlobalTypeIndex`](DPT.Rsm.Reader.pas) resolves the
-type of a variable through its unit's import list (§4.17 "Type index").
-The names are not qualified, so two units that each declare a variable
-of the same name overwrite each other's entries, and so does a frame
-local of that name (§6.58).
+The names in these maps are not qualified, so two units that each
+declare a variable of the same name overwrite each other's entries, and
+so does a frame local of that name. No consumer decides by them which
+variable a name means any more; that is the list below.
 
 Before the common reader, this handler read `66 00 00`, two type bytes
 and a 4-byte address; a variable with a 1-byte type number was shifted
@@ -1309,6 +1310,100 @@ token) was not read.
 Pinned by `Test.DPT.Rsm.SubRecords.TestUnitLevelVariableAddresses32/64`
 (addresses against the `.map`, 1-byte and 2-byte type numbers) and
 `…TestUnitLevelVariablesLive32/64`.
+
+#### The list of variables with static storage
+
+`TRsmScanner.UnitVariables` / `TRsmReader.UnitVariables`
+(`TRsmUnitVariable`) holds one entry per record **with a static
+address**, in stream order: name, the unit the record stands in
+(`SourceFileIdx`, whose numbering `TypeIdx` uses), the record's position,
+its address, and the index of the previous entry of the same name
+(`PrevSameName`; `LastUnitVariableNamed` starts the chain). No entry
+replaces another.
+
+The static address is the criterion, not "outside a proc scope". Records
+with the local tag stand outside every proc scope for another reason
+too: the linker keeps the locals of a routine it removed, without the
+routine. In the Win32 fixture roughly 9,400 `$20` / `$27` records stand
+outside a proc scope and fewer than 500 of them have an address (most of
+the rest repeat a name within their unit — `Result`, `I`, `Self` …). A unit-level variable
+the linker removed has no address either and is not listed; its record
+cannot be told from such a local.
+
+The address is the variable's own (§4.5 "VA slot encoding"). Measured
+against the `.map` by `AuditTypeIndexConsumers`
+([Test.DPT.Rsm.TypeIndex.pas](../Test/Test.DPT.Rsm.TypeIndex.pas)):
+every unit-level variable whose qualified name the `.map` lists sits at
+one of the addresses listed for that name — fixture 453 of 453 (Win32)
+and 464 of 464 (Win64), TFW 16,454 of 16,454 and 17,543 of 17,543. The
+`.map` lists a qualified name more than once (a routine and a constant
+of one name, the compiler's nameless `..` symbols, typed constants of
+one name in different routines), which is why
+`TMapFileParser.VAsFromUnitAndProcName` returns all of them. The
+debugger therefore takes the address from the record
+([DPT.Debugger.pas `UnitVariableAddress`](DPT.Debugger.pas): Win64
+`image base + value`; Win32 `value − preferred image base + image
+base`, the preferred base read from the executable's PE header) and
+asks the `.map` only when that header could not be read.
+
+A typed constant declared inside a routine has static storage as well
+and is in the list, marked by `OwnerNumber` (§4.5 "Typed constant local
+to a routine").
+
+#### Which variable a name means
+
+[`TRsmReader.FindUnitVariable`](DPT.Rsm.Reader.pas) answers for a name
+used in a unit (and, optionally, in a routine of it), the way the source
+would bind it as far as the file tells:
+
+1. `Unit.Name` — everything in front of the last dot is the unit — is
+   the variable of that unit, or none.
+2. A bare name is the typed constant local to the routine asked from,
+   else the unit-level variable the unit itself declares.
+3. Else the variable the unit **imports**: its import block names the
+   symbol in a `$67` entry under the segment of the unit that declares
+   it ([`TRsmScanner.SymbolImportUnit`](DPT.Rsm.Scanner.pas), §4.17).
+4. Else the variable of the only unit that declares the name. Several
+   units and nothing that picks one: `uvmAmbiguous`, with the qualified
+   names as candidates.
+
+A constant local to a routine is no candidate outside its unit while
+any unit declares the name at unit level, and inside its unit it ranks
+behind the unit-level variable unless the question comes from its own
+routine. A name that exists only as such a constant is still found (the
+first one of the unit): the source could not name it from another
+routine, a debugger may show it.
+
+`FindGlobalSourceFileIdx` and `ResolveGlobalTypeIndex` answer through
+the same lookup without a unit, so they report nothing for a name
+several units declare.
+
+> **Consumer note.** [DPT.Debugger.pas `ResolveUnitVariable`](DPT.Debugger.pas)
+> asks with the unit and the routine the thread is paused in
+> (`GetPausedRoutine`). [DPT.Debugger.Evaluate.pas `Evaluate`](DPT.Debugger.Evaluate.pas)
+> uses it for a whole name that is no local and for the first segment of
+> a field chain; `SplitUnitVariablePrefix` finds the qualified variable
+> in front of a chain (`DebugTarget.TypeIndex.GTiPair.TiRight` — the
+> unit name has dots of its own). An ambiguous name fails with the
+> candidates in the hint instead of showing one of the variables. A
+> local without an address is not looked up as a variable, and neither
+> is the first segment of a chain that starts with a local. Only a name
+> the list does not know at all goes to the `.map`
+> (`GetAddressFromSymbol`). Before, the by-name maps answered:
+> `evaluate GTiShared` in DebugTarget.TypeIndex showed the `string` of
+> DebugTarget.TypeIndex.Other, and `TiTotal` — a frame local of one
+> routine, a unit-level enum variable of the other unit — was typed by
+> whichever record came last.
+
+Pinned by `Test.DPT.Rsm.TypeIndex.TestUnitVariableLookup32/64` (each of
+the four steps, the candidates of an ambiguous name, a frame local that
+is no candidate, the `$67` import of a variable and of a routine),
+`…TestSameNamedUnitVariablesLive32/64`,
+`…TestFrameLocalsOfOtherRoutinesLive32/64`,
+`…TestTypeIndexAudit32/64`, and on the large corpus
+`Test.DPT.Rsm.Taifun.TRsmTfwTests.TestTfwTypeIndexConsumers` (TFW Win32:
+17,283 variables, 359 names declared by several units covering 1,090
+variables).
 
 ### 4.5 `$27` GLOBAL_PRIM_TAG — initialised unit-level variable / typed constant
 
@@ -1328,6 +1423,67 @@ against `$4F28xx` in the Win32 fixture).
 Decoded by [`HandleGlobalPrimRecord`](DPT.Rsm.Scanner.pas), which
 publishes the variable exactly as the `$20` form does (§4.4
 "Unit-level variable").
+
+#### Typed constant local to a routine
+
+A typed constant declared inside a routine is a `$27` record too — it
+has static storage — but it does not stand among the unit's variables.
+The declarations made inside a routine stand **in front of** that
+routine's proc record, in a bracket, each followed by an attribute
+record that says where it belongs:
+
+```
+$6A                                             ; declarations inside a routine
+  $27 <NL> <Name> <body>                        ; typed constant
+  $9C  [$01 <number> <varint> [<varint>]]       ; attribute record
+       $11 <number> <owner>  $FF                ;   "declared inside <owner>"
+  ...                                           ; local types, nested routines
+$6B
+$9E <owner>                                     ; number of the next declaration
+$28 <NL> <RoutineName> ...                      ; the routine
+```
+
+* `<number>` and `<owner>` are numbers of declarations, counted within
+  the unit: `<number>` is the constant's own, `<owner>` the routine's.
+  In the `$9C` record they are unsigned prefix varints; the operand of
+  `$9E` is a **signed** one (76 is `98` in the item and `31 01` behind
+  `$9E`).
+* The `$11` item is the only item of the record or follows one `$01`
+  item for the same declaration, which carries one or two more varints
+  that are not decoded (§6.73).
+* A unit-level variable has no such record behind it.
+* Nested routines stand between the constants and the routine, each
+  with its own proc record and, behind its scope, a `$9C $11 <number>
+  <owner> $FF` of its own. So the proc record that follows a constant is
+  **not** necessarily its routine: `Format`, a constant of the nested
+  `AppendNumber` in `System.SysUtils.DateTimeToString`, is followed by
+  `$6B $28 'AppendChars'` and `'AppendString'` before `$9E 25 3B $28
+  'AppendNumber'`. Only the number says which routine it is.
+
+```
+63 6A 27 06 'TiKept' 66 00 00 02 47 E2 EC 04  9C 11 96 98 FF  6B  9E 31 01  28 0C 'TiConstFirst' ...
+                                  └ $4ECE24 ┘       └75┘└76┘          └ 76 ┘
+```
+
+[`ReadDeclaredInsideTrailer`](DPT.Rsm.Scanner.pas) reads the item and
+stores the owner in `TRsmUnitVariable.OwnerNumber` (0 for a unit-level
+variable); [`ClaimRoutineConstants`](DPT.Rsm.Scanner.pas) gives the
+waiting constants of that number to the proc record that `$9E <owner>`
+announces (`ScopeProcOffset` = the routine's `TRsmProc.StreamOffset`).
+A proc record without a `$9E` in front of it claims nothing.
+
+Measured (`AuditTypeIndexConsumers`): fixture Win32 33 constants, all
+with their routine; Win64 40 of 40; TFW 820 of 824 (Win32) and 870 of
+874 (Win64). The four without a routine belong to routines the reader
+has no proc for (§6.73, §6.74). In every file all of them sit at one of
+the addresses the `.map` lists under `Unit.Name`.
+
+Pinned by `Test.DPT.Rsm.TypeIndex.TestRoutineLocalConstants32/64` (two
+routines with a constant of one name, a routine and the routine nested
+in it — the leakage guard for "the next proc record" —, a constant named
+like a unit-level variable of another unit, and the unit-level variables
+in front of a unit's first routine, which belong to none) and
+`…TestRoutineLocalConstantsLive32/64`.
 
 Important: this branch does **not** gate on `not FScanInProc`. The tag
 never stands for a frame local, and early-region globals (`GGlobalInt`,
@@ -3293,9 +3449,31 @@ The System unit has a source-file record like every other unit (§4.18);
 its import list is empty, so every number in it is one of its own
 types.
 [`TRsmReader.ResolveGlobalTypeIndex`](DPT.Rsm.Reader.pas) does the same
-for a unit-level variable, through the unit its record stands in
-(`GlobalSourceFileIdx`, §4.4 "Unit-level variable"); both go through
+for a unit-level variable, through the unit its record stands in (§4.4
+"The list of variables with static storage"); both go through
 `ResolveUnitTypeIndex`.
+
+[`TRsmReader.DescribeUnitType`](DPT.Rsm.Reader.pas) carries an index to
+what the debugger acts on (`TRsmTypeDescription`): the type's name, the
+unit that declares it (`ResolveTypeDefinition`), the class or record
+discovered **in that unit's range** under that name (`StructIdx`), and
+for a pointer type named after its record — `PX = ^TX`, both in the
+declaring unit — that record (`PointerTargetIdx`). The naming rule
+stands in for the pointer type's definition, which names its target by
+number and is not read (§6.70). `Located` says whether the declaration
+was reached at all; only when it was not may a caller fall back to the
+file-wide id routes.
+
+The **symbols** of a block answer one more question: from which unit a
+unit takes a variable or routine. A `$67 <Name>` entry stands under the
+segment of the unit that declares the symbol, so
+[`TRsmScanner.SymbolImportUnit`](DPT.Rsm.Scanner.pas) walks the block
+(`WalkImportBlock`, the walk of `CollectTypeImports`) to the first `$67`
+entry of exactly that name and returns the segment's unit. A unit that
+does not refer to the symbol has no entry: DebugTarget.TypeIndex reads
+`DebugTarget.TypeIndex.Other.GTiPicked` and has `$67 'GTiPicked'` under
+that unit's segment, although DebugTarget.TypeIndex.Third declares a
+`GTiPicked` as well and is used by it too.
 
 A type declared as `T = type Integer` is not a type of its own in this
 numbering: it takes a `$6E` entry named after its base type in the
@@ -3337,7 +3515,50 @@ bound of 99 %), `…TestTfwParamTypeNumberIsUnitImportIndex` (the number
 decoded and looked up in the import list by the test itself) and
 `Test.DPT.Rsm.SubRecords.TestUnitLevelVariablesLive32/64` (unit-level
 variables: string, an `Integer` alias with a 2-byte number, `ShortInt`
-−5). Open ends: §6.56, §6.58.
+−5). `DescribeUnitType` is pinned by
+`Test.DPT.Rsm.TypeIndex.TestDeclaredTypeOfVariables32/64` (record, class
+and enum of another unit, a record of the unit itself, `PTioPoint` with
+its record, `TTioPointRef = ^TTioPoint` without one) and on TFW by
+`…TestTfwTypeIndexConsumers` (`KonsMis: PKonsMis` → `TKonsMis`,
+`Computer: PComputer` → `TComputer`; of 17,283 unit-level variables
+every type declaration is located, of 973,614 parameters and locals all
+but 50). Open ends: §6.56, §6.58.
+
+> **Consumer note — the first segment of a field chain.**
+> [DPT.Debugger.Evaluate.pas `Evaluate`](DPT.Debugger.Evaluate.pas) asks
+> `DescribeUnitType` before anything else, for a local with the unit of
+> its routine and for a unit-level variable with the unit that declares
+> it:
+>
+> * a record that declares the next segment — the variable is that
+>   record, inline;
+> * a pointer to such a record — the slot holds the record's address
+>   (`"X" is nil.` when it holds none);
+> * a class — the class hop, by the live VMT.
+>
+> For the first two the VMT of the slot's content is **not** probed.
+> The probe (§6.32) reads the first pointer-sized bytes as an instance
+> pointer, and a record whose first field is an object reference
+> (`TTiHolder.TiShape`) starts with a valid one, so `LTiHolder.TiCount`
+> was looked up in the class of that field. A pointer to a record whose
+> first field is a small integer made that integer the "VMT":
+> `GTiPtr.TioX` raised an integer overflow in `ReadClassNameFromVMT`
+> (the class-name slot lies below the VMT address; a value below that
+> distance is rejected now).
+>
+> The file-wide routes — `FindClassIdxByRsmTypeId` on the raw number,
+> the by-name map, `FindBestRecordForGlobalAndField`, the `T<localName>`
+> bridge, the unique field name (§6.36, §6.41, §6.42) — run only while
+> the declaration was **not located**, or was located but is no struct
+> the reader discovered. Once it is located, the number is known to
+> mean that type, and a hit for it in the registry of the whole file is
+> another unit's type.
+>
+> A whole name is typed the same way
+> (`AutoDetectFormatterName`, `TryGetRecordTerminalName`): a declared
+> record is shown as `record T …` before the slot is probed for a class
+> pointer, a declared class as an object. `get_locals` over MCP reports
+> the type name of each local it has one for (`"type"`).
 
 Decoders live in
 [`TRsmScanner.HandleUnitUseIntroRecord`](DPT.Rsm.Scanner.pas) (the
@@ -4913,6 +5134,13 @@ warns against. Closure needs a stable Test.Lib build where line breakpoints fire
 
 ### 6.41 Pointer-to-cross-unit-record `var`-block LOCAL: alias TypeIdx unbound to the record layout — CLOSED (consumer-side `T<localName>` bridge)
 
+> **Later finding.** The local's declared type is in the file: its type
+> index, read in the numbering of its unit, is the import `PKonsMis`,
+> and `TRsmReader.DescribeUnitType` leads from there to `TKonsMis` (§4.17
+> consumer note "the first segment of a field chain"). The walk asks
+> that first; the `T<localName>` bridge described here is reached only
+> for a local whose type declaration cannot be located.
+
 [DPT.Debugger.pas `EvaluateVariable`](DPT.Debugger.pas) (dotted-walk
 first-hop priming). Surfaced
 by the live realtest after §6.40 closed: in TFW's `CKonsMisDict.DataLoad`
@@ -4995,6 +5223,13 @@ record-member-primitive-type binding, tracked separately; `type=shortstring`
 is the workaround.
 
 ### 6.42 Pointer-to-record `var`-block LOCAL: GLOBAL-republished alias re-collides without the §6.41 discard — CLOSED (consumer-side)
+
+> **Later finding.** `Computer` is declared `PComputer`; the walk now
+> takes `TComputer` from that declaration (§4.17 consumer note "the
+> first segment of a field chain") and looks into the by-name map only
+> for a local whose type declaration cannot be located. The collision
+> described here is what the raw number does when it is taken for a
+> file-wide id.
 
 [DPT.Debugger.Evaluate.pas `Evaluate`](DPT.Debugger.Evaluate.pas)
 (dotted-walk first-hop priming). Surfaced by the realtest on
@@ -5511,47 +5746,41 @@ the record names the argument slot".)
 
 ### 6.58 Type index: what the consumers do not use yet (`UNCERTAIN`)
 
-[DPT.Rsm.Reader.pas `ResolveProcTypeIndex`, `ClassifyEnumTypeIndex`](DPT.Rsm.Reader.pas),
-[DPT.Debugger.Evaluate.pas `AutoDetectFormatterName`](DPT.Debugger.Evaluate.pas)
-— the per-unit index (§4.17 "Type index", §4.20) now decides three
-things: the formatter of a whole-name local or unit-level variable with
-an imported built-in type, the name of a unit's own type, and "is it an
-enumeration, and what is the element called" for locals, parameters,
-unit-level variables and the fields of classes and records. Still on the
-old footing:
+[DPT.Rsm.Reader.pas `DescribeUnitType`, `FindUnitVariable`](DPT.Rsm.Reader.pas),
+[DPT.Debugger.Evaluate.pas `Evaluate`, `AutoDetectFormatterName`](DPT.Debugger.Evaluate.pas)
+— the per-unit index (§4.17 "Type index", §4.20) decides the formatter
+of a built-in type, "is it an enumeration", the record or class a
+variable is declared as, and — with the list of §4.4 — which variable a
+name means. Still on the old footing:
 
-* **Class lookup and the dotted walk's priming.** `ClassLookup` →
-  `FindClassIdxByRsmTypeId` and the priming of the first hop still
-  compare the raw number across all units, which is very likely the root
-  of the §6.36 / §6.41 / §6.42 / §6.47 collisions. What the join needs is
-  there: `ResolveUnitTypeIndex` names a unit's own type,
-  `ResolveTypeDefinition` follows an import to the declaring unit.
-  Looking the class up by that name (and unit) should replace the
-  guards.
-* The **by-name maps of unit-level variables** (`GlobalByName` and its
-  siblings, §4.4) are keyed by the bare name. A second unit's variable
-  of the same name, or a frame local of that name (they are republished
-  there for the §6.41 / §6.42 recoveries), replaces the entry, type
-  number, unit and address together — so `evaluate` of such a name can
-  show another unit's variable. Keying by unit needs the evaluator to
-  know the unit of the paused routine, which `TRsmProc.SourceFileIdx`
-  provides.
-* An **imported class or record** is known by name (`TypeName`) but only
-  the built-in types and the enumerations are acted on; resolving the
-  name through `FindClassByName` is the obvious next consumer. TFW shows
-  what it would replace: the locals `KonsMis` of `CKonsMisDict.DataLoad`
-  and `Computer` of `CComputerDict.DataLoad`, which the §6.41 / §6.42
-  recovery binds to their records by field names, are declared as
-  `PKonsMis` and `PComputer` — the import list names the pointer type
-  directly.
-* **Fields** use the index for all three decisions now: enumeration,
-  class or record (`Member.TypeIdx` / `PointerTargetTypeIdx`, set by the
+* **The file-wide routes are still there.** `FindClassIdxByRsmTypeId`
+  on the raw number, the by-name maps (`GlobalByName`, §4.4),
+  `FindBestRecordForGlobalAndField`, the `T<localName>` bridge and the
+  unique-field-name rule run for a first segment whose declaration is
+  not located, or is located but names no struct the reader discovered
+  (a generic instantiation, §6.67; a pointer type not named after its
+  record, §6.70). In TFW the declaration of 50 of 973,614 parameters
+  and locals is not located; how often the second case occurs, and
+  whether any expression still needs one of these routes, is not
+  counted. The frame locals are published into the by-name maps only
+  for them.
+* **Fields** use the index for all three decisions: enumeration, class
+  or record (`Member.TypeIdx` / `PointerTargetTypeIdx`, set by the
   linker from the declaration the index leads to, §4.9) and the
   formatter of a built-in type by its name. `PrimitiveTypeId` and the
   fixed table `FPrimitiveTypeFormatters` are consulted only for a field
   whose index could not be resolved to a name. A member no `$2C` record
-  was matched to has no `UnitTypeIdx` and nothing to go by (§6.67).
-* `get_locals` over MCP does not report the type name it now has.
+  was matched to has no `UnitTypeIdx` and nothing to go by (§6.67). The
+  class hop of a field chain still goes by the live VMT alone; the
+  declared class of the field is not compared with it.
+* A **pointer type** leads to its record only by the `PX` / `TX` naming
+  rule within the declaring unit; `TTioPointRef = ^TTioPoint` has no
+  target (§6.70).
+* A name that is **a typed constant local to another routine** of the
+  paused routine's unit is shown (the first one of that name) although
+  the source could not name it there; two routines with a constant of
+  one name cannot be told apart from a third (§4.4 "Which variable a
+  name means").
 
 ### 6.59 TD32 does not type every whole-name local (`UNCERTAIN`)
 
@@ -5865,6 +6094,24 @@ target has none. The declaration of the alias is known by unit and
 number (`ResolveTypeDefinition`); what is missing is the target type
 of a pointer type's definition (§6.66).
 
+`TRsmReader.DescribeUnitType` — the route of variables, parameters and
+locals — applies the same naming rule, but within the unit that declares
+the pointer type (`PointerTargetIdx`), so two units' `PItem` do not
+share a target there. A pointer type not named after its record has
+none there either (`TTioPointRef = ^TTioPoint`, pinned as such by
+`Test.DPT.Rsm.TypeIndex.TestDeclaredTypeOfVariables32/64`).
+
+What the definition looks like, from the section of
+DebugTarget.TypeIndex.Other (seen, not decoded): a pointer type is
+
+```
+$45  <varint>  <size>  <number of the type>  <owner>  <number of the target type>  $00
+```
+
+with the target as a type number of the unit — the record's, whatever
+the two are called. Reading it needs the walk of §6.66, because a
+definition does not carry the type number it defines.
+
 ### 6.71 The field table of a class is found by a window scan (`UNCERTAIN`)
 
 [DPT.Rsm.StructDiscoverer.pas `ScanFieldsBackwardFromClassName`](DPT.Rsm.StructDiscoverer.pas)
@@ -5888,6 +6135,66 @@ closure class and bodies. Both overloads of `UefOverload` have `[0]`,
 so it is not the overload index. The characters are accepted in names
 (`RsmIsPrintableAscii`, pinned by `TestBracketedClosureNames32/64`);
 what the number counts is not known.
+
+### 6.73 Declaration numbers, the `$9C` attribute record and `$9E` (`GAP`)
+
+[DPT.Rsm.Scanner.pas `ReadDeclaredInsideTrailer`, `ClaimRoutineConstants`](DPT.Rsm.Scanner.pas)
+— every declaration of a unit has a number, counted within the unit.
+The reader uses these numbers for one thing, giving a typed constant to
+its routine (§4.5 "Typed constant local to a routine"), and reads just
+enough for it:
+
+* **`$9E <signed varint>`** sets the number of the next declaration
+  where it does not simply follow the previous one. It is read only
+  directly in front of a proc record, and only while constants are
+  waiting. `$9E FE` (−1) stands inside proc records in front of the
+  parameters; what it means there is not known. A proc record without a
+  `$9E` in front of it has the number that follows the previous
+  declaration's, which the reader does not count — so `TRsmProc` has no
+  number, and a routine can only be found by number when a `$9E`
+  announces it.
+* **`$9C <items> $FF`** is an attribute record. Read: the item `$11
+  <number> <owner>` ("declared inside"), alone or behind one item `$01
+  <number> <varint> [<varint>]` — `9C 01 6D 44 07 00 00 08 2D 05 11 6D 44
+  71 44 FF` behind `Sizes` of `TRttiFloatType.GetTypeSize`; the first
+  varint is `07 00 00 08` or `07 00 00 80` in every sample, the second
+  is absent behind the latter. Seen and not read: items `$04`, `$17`
+  (behind locals, §4.2), `$20`; the same record in import blocks (§6.56)
+  and behind `$25` constants (§6.65).
+* A **nested routine** has the `$11` item too, behind its scope (`63 9C
+  11 9D 32 35 32 FF` — a routine numbered 3239 inside 3213, which `$9E 35
+  32` then announces as `InternalFloatToText`). The parent of a nested
+  routine is therefore in the file; no consumer reads it (the debugger
+  cannot show the locals of the enclosing routine).
+* **`$6A` / `$6B`** bracket the declarations made inside a routine;
+  they are not read (the items alone decide), and what else `$6B`
+  introduces is open (§6.66).
+* Four constants of TFW stay without a routine: three belong to
+  operator routines (§6.74), one to `TIESlippyMap.Create`, of which the
+  file has only address-less records (the linker removed it, the
+  constant stayed).
+
+Next step: count the declarations of DebugTarget.TypeIndex from its
+source-file record on and find which records take a number, so that a
+proc record can be numbered without a `$9E`.
+
+### 6.74 Operator routines are not read: `&` is not an identifier character (`GAP`)
+
+[DPT.Rsm.BufferIO.pas `RsmIsPrintableAscii`](DPT.Rsm.BufferIO.pas),
+[DPT.Rsm.Scanner.pas `HandleProcRecord`](DPT.Rsm.Scanner.pas) — the
+proc record of a class operator is named with an ampersand: `28 1D
+'TTextFormatFlags.&op_Implicit' A0 00 00 …` (TFW, Vcl.Graphics). The
+identifier alphabet has no `&`, so the record is rejected and the
+routine is in no list: no locals and no parameters when the debugger is
+paused in an operator, and the PC is attributed to the routine in front
+of it. Found through the constants `CFlags` of
+`TTextFormatFlags.&op_Implicit` and of two operators of
+`TStyleElementEdges` (Vcl.Themes), which find no routine (§6.73); how
+many operator routines a file has is not counted. Widening the alphabet
+touches every reader of a name, so it needs the count of new candidates
+per record kind and the load time on TFW; accepting `&` in the name of
+a proc record only (the header check behind the name is the anchor
+there) is the narrower step.
 
 ---
 
@@ -5936,6 +6243,7 @@ uniformly without nil checks.
 | `Classes: IList<TRsmClassInfo>`      | `TRsmStructDiscoverer.Run`        | (index)                                 | `TRsmClassInfo { Name, TypeIdx, Kind, Members, ParentName, ParentRawId, Size }`; a member is `TRsmClassMember { Name, Offset, Size, TypeIdx, PointerTargetTypeIdx, PrimitiveTypeId, UnitTypeIdx, SourceFileIdx }` |
 | `ProcByName`                         | `HandleProcRecord`                | lower(name) + lower(stripped `@`)       | `Procs` index                  |
 | `ClassByName`                        | `TRsmStructDiscoverer.Run`        | lower(name)                             | `Classes` index                |
+| `UnitVariables: IList<TRsmUnitVariable>` | `$20` + `$27` records with a static address (`PublishUnitVariable`, §4.4); routine of a local constant by `ClaimRoutineConstants` (§4.5) | (index); by name through `LastUnitVariableNamed` + `PrevSameName` | `TRsmUnitVariable { Name, SourceFileIdx, TypeIdx, RecordPos, Address, PrevSameName, OwnerNumber, ScopeProcOffset }` |
 | `GlobalByName`                       | `$20` + `$27` (`PublishUnitVariable`; frame locals of proc scopes included, §4.4) | lower(name)   | raw bytes of the type-index varint (per unit) |
 | `GlobalFileOffset`                   | same as above                     | lower(name)                             | byte offset of the `$20`/`$27` record |
 | `GlobalSourceFileIdx`                | same as above                     | lower(name)                             | `SourceFiles` index of the unit whose numbering the type index uses |
@@ -5951,7 +6259,7 @@ uniformly without nil checks.
 | `UnitTypes` — ordinal constants      | `HandleEnumConstantRecord` (§4.6.1) | (source file, type number, value)     | position of the `$25` record (the name is read from there) |
 | `UnitTypes` — enumeration definitions| `HandleEnumTypeDefRecord`, kept by `TRsmUnitTypes.Seal` (§4.20) | (source file, type number) | `TRsmUnitEnumDef { OwnerNumber, MinValue, MaxValue, Size, Scoped }` |
 | `UnitUseSegments`                    | `HandleUnitUseIntroRecord` (§4.17)| (index)                                 | `TRsmUnitUseSegment { UnitName, StartOffset, SourceFileIdx, Refs }` |
-| `SourceFiles`                        | `HandleSourceFileIntroRecord` (§4.17)| (index, deduped by unit name)        | `TRsmSourceFile { SourceFile, UnitName, StartOffset, LinkToken, TypeImportOffsets, TypeImportsComplete }` — the importing unit a segment's `SourceFileIdx` points at; the type-import offsets are the unit's type-index space (`CollectTypeImports`, §4.17 "Type index") |
+| `SourceFiles`                        | `HandleSourceFileIntroRecord` (§4.17)| (index, deduped by unit name)        | `TRsmSourceFile { SourceFile, UnitName, StartOffset, LinkToken, ImportBlockOffset, TypeImportOffsets, TypeImportsComplete }` — the importing unit a segment's `SourceFileIdx` points at; the type-import offsets are the unit's type-index space (`CollectTypeImports`, §4.17 "Type index") |
 
 ---
 

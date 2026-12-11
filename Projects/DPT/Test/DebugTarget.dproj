@@ -40,6 +40,9 @@
         <DCCReference Include="DebugTarget.Issue21.pas"/>
         <DCCReference Include="DebugTarget.SharedHdr.pas"/>
         <DCCReference Include="DebugTarget.SubRecords.pas"/>
+        <DCCReference Include="DebugTarget.TypeIndex.pas"/>
+        <DCCReference Include="DebugTarget.TypeIndex.Other.pas"/>
+        <DCCReference Include="DebugTarget.TypeIndex.Third.pas"/>
         <DCCReference Include="DebugTarget.UnitEnums.pas"/>
         <DCCReference Include="DebugTarget.UnitEnums.Fields.pas"/>
         <DCCReference Include="DebugTarget.UnitEnums.Types.pas"/>
