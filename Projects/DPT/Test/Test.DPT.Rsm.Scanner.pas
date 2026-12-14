@@ -22,6 +22,24 @@ uses
 
 type
 
+  /// What a walk over the unit boundaries of a symbol file found
+  /// (AuditModuleChain): the count of units the header gives, the
+  /// boundaries in file order, the steps taken, how many of them were
+  /// longer than 64 KB, where the walk ended and why it ended early
+  /// (empty when it did not), and how many of the spans between two
+  /// boundaries do not hold exactly one source-file record.
+  TModuleChainAudit = record
+    Boundaries     : TArray<NativeInt>;
+    Broken         : String;
+    EndPos         : NativeInt;
+    FirstOddSpan   : String;
+    HeaderCount    : UInt32;
+    OddSpans       : Integer;
+    Over64K        : Integer;
+    Steps          : Integer;
+    function Summary: String;
+  end;
+
   [TestFixture]
   TRsmScannerTests = class
   private
@@ -513,33 +531,20 @@ type
     /// Win64 sibling of TestContainerHeaderLayout32.
     [Test]
     procedure TestContainerHeaderLayout64;
-    /// §6.29 round-4 pin -- the per-unit MODULE RECORD framing (§4.19).
-    /// Each compilation unit is wrapped in a record opened by the magic
-    /// `61 4D <pb> 00` (pb = platform byte $03 Win32 / $23 Win64, the
-    /// same marker as the header +15), then `$25 <size:u16> 00 00
-    /// <link-ts:4>`, where <size> is the byte distance from this magic
-    /// to the NEXT module record's magic. The 4 program units chain
-    /// exactly: starting at the module whose `$70` source file is
-    /// `DebugTarget.EnumAlpha.pas`, walking by <size> lands on the
-    /// `EnumBeta`, then `EnumGamma`, then `DebugTarget.dpr` module magic
-    /// in turn. Pins the framing + the chain invariant + the tag/pad
-    /// bytes, name-anchored (no raw file offsets) so it runs on both
-    /// platforms. Round 4 used this to refute the round-3 `$75ED06`
-    /// line-table candidate: that bytecode is the per-module TYPE
-    /// RTTI/layout payload (present even in the 1-line EnumAlpha
-    /// module), not a line table -- see §6.29 / §4.19.
     [Test]
     procedure TestModuleRecordChain32;
-    /// Win64 sibling of TestModuleRecordChain32 (magic byte $23).
     [Test]
     procedure TestModuleRecordChain64;
   end;
+
+function AuditModuleChain(AScanner: TRsmScanner): TModuleChainAudit;
 
 implementation
 
 uses
   System.Classes,
   System.IOUtils,
+  System.StrUtils,
   System.SysUtils,
 
   mormot.core.collections,
@@ -3059,55 +3064,132 @@ begin
   end;
 end;
 
-procedure TRsmScannerTests.DoTestModuleRecordChain(AUse64Bit: Boolean);
-// §6.29 round-4 pin -- see the [Test] docstring and §4.19. Walks the
-// 4 program-unit module records and asserts the framing + chain.
-const
-  Names: array[0..3] of String = (
-    'DebugTarget.EnumAlpha.pas', 'DebugTarget.EnumBeta.pas',
-    'DebugTarget.EnumGamma.pas', 'DebugTarget.dpr');
+function TModuleChainAudit.Summary: String;
+begin
+  Result := Format('%d units in the header, %d boundaries walked, %d of them over 64 KB, ' +
+    'spans without exactly one source file: %d', [HeaderCount, Steps, Over64K, OddSpans]);
+  if Broken <> '' then
+    Result := Result + '; ' + Broken;
+end;
+
+/// <summary>
+///   Walks the unit boundaries of a symbol file. The four bytes at +$14 of
+///   the file header stand again in front of every unit but the first,
+///   behind the byte $61 that closes the unit before it, and are followed
+///   by a 32-bit size: the distance to the next boundary, or for the last
+///   unit to the last byte of the file. The walk starts at the first such
+///   boundary behind the header and follows the sizes. It also counts the
+///   source-file records of the scanner per span, the span in front of
+///   the first boundary included.
+/// </summary>
+function AuditModuleChain(AScanner: TRsmScanner): TModuleChainAudit;
 var
-  S        : TRsmScanner;
-  PlatByte : Byte;
-  P, Start : NativeInt;
-  K        : Integer;
-  Size     : Integer;
+  Counts: TArray<Integer>;
+  L, M  : Integer;
+  Lead  : UInt32;
+  Off   : NativeInt;
+  P     : NativeInt;
+  R     : Integer;
+  Size  : UInt32;
 
-  function U16At(AOff: NativeInt): Integer;
+  function IsBoundary(AOff: NativeInt): Boolean;
   begin
-    Result := Integer(S.ByteAt(AOff)) or (Integer(S.ByteAt(AOff + 1)) shl 8);
+    Result := (AOff + 9 < AScanner.Sz) and (AScanner.ByteAt(AOff) = $61) and (AScanner.DwordAt(AOff + 1) = Lead);
   end;
 
-  function IsMagic(AOff: NativeInt): Boolean;
+begin
+  Result := Default(TModuleChainAudit);
+  Result.EndPos := -1;
+  if AScanner.Sz < $30 then
   begin
-    Result := (AOff >= 0) and (AOff + 8 < S.Sz) and
-              (S.ByteAt(AOff)     = $61) and (S.ByteAt(AOff + 1) = $4D) and
-              (S.ByteAt(AOff + 2) = PlatByte) and (S.ByteAt(AOff + 3) = $00);
+    Result.Broken := 'the file is shorter than its header';
+    Exit;
   end;
-
-  // Is the ASCII literal AStr present in the window [AOff, AOff+ALimit)?
-  function ContainsAscii(AOff: NativeInt; ALimit: Integer;
-    const AStr: String): Boolean;
-  var
-    Q, M: NativeInt;
-    Hit : Boolean;
+  Result.HeaderCount := AScanner.DwordAt($8);
+  Lead := AScanner.DwordAt($14);
+  P := $20;
+  while (P + 9 < AScanner.Sz) and not IsBoundary(P) do
+    Inc(P);
+  if not IsBoundary(P) then
   begin
-    Result := False;
-    Q := AOff;
-    while (Q < AOff + ALimit) and (Q + Length(AStr) <= S.Sz) do
+    Result.Broken := 'no unit boundary behind the header';
+    Exit;
+  end;
+  while P < AScanner.Sz - 1 do
+  begin
+    if not IsBoundary(P) then
     begin
-      Hit := True;
-      for M := 1 to Length(AStr) do
-        if S.ByteAt(Q + M - 1) <> Byte(Ord(AStr[M])) then
-        begin
-          Hit := False;
-          Break;
-        end;
-      if Hit then Exit(True);
-      Inc(Q);
+      Result.Broken := Format('no boundary at $%x after %d steps', [P, Result.Steps]);
+      Break;
     end;
+    Size := AScanner.DwordAt(P + 5);
+    if (Size <= 9) or (NativeInt(Size) > AScanner.Sz - 1 - P) then
+    begin
+      Result.Broken := Format('the size %u at $%x leads out of the file', [Size, P]);
+      Break;
+    end;
+    if Result.Steps = Length(Result.Boundaries) then
+      SetLength(Result.Boundaries, Result.Steps * 2 + 64);
+    Result.Boundaries[Result.Steps] := P;
+    Inc(Result.Steps);
+    if Size >= $10000 then
+      Inc(Result.Over64K);
+    Inc(P, Size);
   end;
+  SetLength(Result.Boundaries, Result.Steps);
+  Result.EndPos := P;
 
+  SetLength(Counts, Result.Steps + 1);
+  for var I: Integer := 0 to AScanner.SourceFiles.Count - 1 do
+  begin
+    Off := NativeInt(AScanner.SourceFiles[I].StartOffset);
+    L := 0;
+    R := Result.Steps;
+    while L < R do
+    begin
+      M := (L + R) shr 1;
+      if Result.Boundaries[M] <= Off then
+        L := M + 1
+      else
+        R := M;
+    end;
+    Inc(Counts[L]);
+  end;
+  for var I: Integer := 0 to High(Counts) do
+    if Counts[I] <> 1 then
+    begin
+      Inc(Result.OddSpans);
+      if Result.FirstOddSpan = '' then
+        Result.FirstOddSpan := Format('span %d holds %d source-file records', [I, Counts[I]]);
+    end;
+end;
+
+/// <summary>
+///   The unit boundaries of the fixture (DPT.Rsm.Format.md, per-unit
+///   module record). The header bytes +$14..+$17 are $4D, the platform
+///   byte ($03 Win32, $23 Win64), $00 and the version of the compiler
+///   that built the file (37 = $25 for Delphi 13; the files of the large
+///   corpus, built with Delphi 12, have $24). Walking the sizes from the
+///   first boundary takes one step per unit behind the first and ends on
+///   the last byte of the file, a $61. The size is one 32-bit number:
+///   the fixture has units over 64 KB, whose upper half an earlier
+///   reading took for a separate field and whose chain it therefore saw
+///   break. Every span holds exactly one source-file record, and the
+///   program's own units lie in the spans of the boundaries behind which
+///   their file names stand.
+/// </summary>
+procedure TRsmScannerTests.DoTestModuleRecordChain(AUse64Bit: Boolean);
+const
+  Names: array[0..4] of String = (
+    'DebugTarget.EnumAlpha.pas', 'DebugTarget.EnumBeta.pas',
+    'DebugTarget.EnumGamma.pas', 'DebugTarget.GenericInstances.pas',
+    'DebugTarget.dpr');
+var
+  Audit   : TModuleChainAudit;
+  Found   : Boolean;
+  PlatByte: Byte;
+  S       : TRsmScanner;
+  Span    : Integer;
 begin
   S := TRsmScanner.Create;
   try
@@ -3116,58 +3198,43 @@ begin
       Assert.Pass('RSM fixture missing -- skipped.');
 
     if AUse64Bit then PlatByte := $23 else PlatByte := $03;
+    Assert.AreEqual<Byte>($4D, S.ByteAt($14), 'header +$14');
+    Assert.AreEqual<Byte>(PlatByte, S.ByteAt($15), 'header +$15, the platform byte');
+    Assert.AreEqual<Byte>($00, S.ByteAt($16), 'header +$16');
+    Assert.AreEqual<Byte>(Byte(Trunc(CompilerVersion)), S.ByteAt($17),
+      'header +$17, the version of the compiler that built the fixture');
 
-    // Find the EnumAlpha program-unit module record: the magic whose
-    // own $70 source file (within a tight window) is EnumAlpha.pas.
-    Start := -1;
-    P := 0;
-    while P + 9 < S.Sz do
+    Audit := AuditModuleChain(S);
+    Writeln(Format('  [%s] %s', [IfThen(AUse64Bit, 'Win64', 'Win32'), Audit.Summary]));
+    Assert.AreEqual('', Audit.Broken, 'the walk over the unit boundaries');
+    Assert.AreEqual<UInt32>(UInt32(S.SourceFiles.Count), Audit.HeaderCount, 'units in the header');
+    Assert.AreEqual<Integer>(Integer(Audit.HeaderCount) - 1, Audit.Steps,
+      'one boundary per unit behind the first');
+    Assert.AreEqual<NativeInt>(S.Sz - 1, Audit.EndPos, 'the walk ends on the last byte of the file');
+    Assert.AreEqual<Byte>($61, S.ByteAt(S.Sz - 1), 'the last byte of the file closes the last unit');
+    Assert.IsTrue(Audit.Over64K > 0, 'the fixture has no unit over 64 KB');
+    Assert.AreEqual<Integer>(0, Audit.OddSpans, 'spans without exactly one source file: ' + Audit.FirstOddSpan);
+
+    // Every source file of the program lies in the span whose boundary
+    // has the file name right behind it.
+    for var Name: String in Names do
     begin
-      if IsMagic(P) and ContainsAscii(P, $100, Names[0]) then
+      Found := False;
+      for var I: Integer := 0 to S.SourceFiles.Count - 1 do
       begin
-        Start := P;
-        Break;
+        if not SameText(ExtractFileName(S.SourceFiles[I].SourceFile), Name) then Continue;
+        Found := True;
+        Span := -1;
+        for var B: Integer := 0 to Audit.Steps - 1 do
+          if Audit.Boundaries[B] <= NativeInt(S.SourceFiles[I].StartOffset) then
+            Span := B;
+        Assert.IsTrue(Span >= 0, Name + ' lies in front of the first boundary');
+        Assert.IsTrue(NativeInt(S.SourceFiles[I].StartOffset) - Audit.Boundaries[Span] < $100,
+          Format('%s starts %d bytes behind its boundary',
+            [Name, NativeInt(S.SourceFiles[I].StartOffset) - Audit.Boundaries[Span]]));
       end;
-      Inc(P);
+      Assert.IsTrue(Found, 'no source file ' + Name);
     end;
-    Assert.IsTrue(Start >= 0,
-      'EnumAlpha module record (magic 61 4D ' +
-      IntToHex(PlatByte, 2) + ' 00) not found');
-
-    // Walk the module-record chain from EnumAlpha by the +5..+6 size field,
-    // validating the FRAMING of every record. Robust to ADDED units (the
-    // chain now also carries DebugTarget.IfaceProbe / DebugTarget.RecTypes,
-    // and the order is the linker's): do NOT assume the expected units are
-    // consecutive or at fixed indices. Validate framing at each step, then
-    // assert each expected program unit appears as a source file somewhere
-    // within the walked span (+ a trailing $70 window for the program's full
-    // .dpr path). +7..+8 is a u16 aux/flags field (UNCERTAIN), not asserted.
-    P := Start;
-    var Steps: Integer := 0;
-    while IsMagic(P) and (Steps < 64) do
-    begin
-      Assert.AreEqual<Byte>($25, S.ByteAt(P + 4),
-        Format('module record at chain step %d: tag byte +4 must be $25',
-          [Steps]));
-      Size := U16At(P + 5);
-      Assert.IsTrue(Size > 9,
-        Format('module record at chain step %d: implausible size %d',
-          [Steps, Size]));
-      P := P + Size;
-      Inc(Steps);
-    end;
-    Assert.IsTrue(Steps >= Length(Names),
-      Format('module-record chain too short: walked %d well-framed records, ' +
-        'expected at least %d (one per program unit)', [Steps, Length(Names)]));
-
-    // The program record only carries the PROGRAM name ("DebugTarget") at its
-    // head; its full source-file path lives in a TRAILING $70 record just past
-    // the chain -- so search the whole chain span plus a generous tail.
-    var SpanLimit: Integer := Integer(P - Start) + $1000;
-    for K := 0 to High(Names) do
-      Assert.IsTrue(ContainsAscii(Start, SpanLimit, Names[K]),
-        Format('expected program unit %s not found as a source file within ' +
-          'the module-record chain span', [Names[K]]));
   finally
     S.Free;
   end;

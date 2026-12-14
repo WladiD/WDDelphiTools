@@ -116,6 +116,15 @@ type
     OwnerClash  : Boolean;
     /// Highest type number the definition refers to.
     MaxRef      : UInt32;
+    /// Instance of a generic type: the number of the definition the
+    /// instance has -- the class, record or interface with the arguments
+    /// put in. 0 for an instance inside generic code, whose arguments are
+    /// type parameters. The generic type itself is <c>RefNumber</c>.
+    InstanceNumber: UInt32;
+    /// Instance of a generic type: the number of type arguments, and the
+    /// first of them as type numbers of the unit.
+    ArgCount    : Byte;
+    Args        : array[0..3] of UInt32;
     function IsOrdinalRange: Boolean;
   end;
 
@@ -1007,6 +1016,7 @@ end;
 /// </summary>
 procedure TRsmTypeDefWalker.Definition;
 var
+  Arg  : UInt32;
   Count: UInt64;
   Kind : Byte;
   Maps : UInt64;
@@ -1089,18 +1099,24 @@ begin
     end;
     TRsmTypeDefTag.GENERIC_INSTANCE:
     begin
+      // The generic type, the arguments and the instance are type numbers
+      // of the unit. They are kept without Ref: an argument the unit
+      // cannot import is described by its tail and has no number.
       U;
-      U;
+      FDef.RefNumber := U32;
       Count := U;
       if Count > MaxGenericArgs then Fail;
       if not FOk then Exit;
+      FDef.ArgCount := Byte(Count);
       for var I: Integer := 1 to Integer(Count) do
       begin
-        U;
+        Arg := U32;
+        if I <= Length(FDef.Args) then
+          FDef.Args[I - 1] := Arg;
         ArgTail;
         if not FOk then Exit;
       end;
-      U;
+      FDef.InstanceNumber := U32;
     end;
     TRsmTypeDefTag.PROCEDURAL:
     begin

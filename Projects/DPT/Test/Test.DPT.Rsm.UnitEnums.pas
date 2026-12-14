@@ -103,10 +103,14 @@ type
     StructsWithout : Integer;
     MembersInThose : Integer;
     /// Of those structs: the records, the instantiations of a generic type
-    /// (a name with '<'), and those with a name of more than 40 characters.
+    /// (a name with '<'), those with a name of more than 40 characters and
+    /// the classes of closures (a name with '$ActRec').
     WithoutRecords : Integer;
     WithoutGeneric : Integer;
     WithoutLongName: Integer;
+    WithoutClosure : Integer;
+    /// The generic types with the most such instantiations, with the count.
+    WithoutGenericTop: String;
     /// The first of those structs that are neither generic nor long-named.
     WithoutExamples: String;
     function Summary: String;
@@ -258,22 +262,22 @@ const
   FixtureUnit      = 'DebugTarget.UnitEnums';
   FixtureTypesUnit = 'DebugTarget.UnitEnums.Types';
   PauseTimeoutMs   = 10000;
-  // Floors of TestMemberTypingCoverage. Measured: 6,113 of 6,573 members
-  // (Win32) and 6,319 of 6,779 (Win64) carry a type index, 93.7 % / 93.6 %
-  // of the indexes resolve to a name, 816 / 848 members are typed with a
+  // Floors of TestMemberTypingCoverage. Measured: 6,625 of 6,697 members
+  // (Win32) and 6,831 of 6,903 (Win64) carry a type index, 94.9 % / 94.7 %
+  // of the indexes resolve to a name, 956 / 988 members are typed with a
   // class or record.
-  MemberIndexFloorPercent = 88;
+  MemberIndexFloorPercent = 95;
   MemberNamedFloorPercent = 90;
-  MemberStructTypedFloor  = 700;
+  MemberStructTypedFloor  = 850;
 
 function TMemberTypingAudit.Summary: String;
 begin
   Result := Format('%d structs with %d members: %d with the type index of a field record (%d of those ' +
     'resolve to a type name), %d typed with a class or record, %d as a pointer to a record; ' +
     '%d structs (%d members) without any type index -- %d of them records, %d instantiations of a ' +
-    'generic type, %d with a name over 40 characters; others e.g.%s',
+    'generic type (most often:%s), %d classes of closures, %d with a name over 40 characters; others e.g.%s',
     [Structs, Members, WithUnitIndex, Named, StructTyped, PointerTyped, StructsWithout, MembersInThose,
-     WithoutRecords, WithoutGeneric, WithoutLongName, WithoutExamples]);
+     WithoutRecords, WithoutGeneric, WithoutGenericTop, WithoutClosure, WithoutLongName, WithoutExamples]);
 end;
 
 /// <summary>
@@ -283,18 +287,25 @@ end;
 /// </summary>
 function AuditMemberTyping(AReader: TRsmReader): TMemberTypingAudit;
 var
-  Any     : Boolean;
-  I       : Integer;
-  M       : Integer;
-  Member  : TRsmClassMember;
-  Members : IList<TRsmClassMember>;
-  Name    : String;
-  Plain   : Integer;
-  Structs : IKeyValue<UInt32, Boolean>;
-  TypeName: String;
+  Any       : Boolean;
+  Base      : String;
+  BaseCounts: TArray<Integer>;
+  BaseIdx   : Integer;
+  BaseIndex : IKeyValue<String, Integer>;
+  BaseNames : TArray<String>;
+  Best      : Integer;
+  I         : Integer;
+  M         : Integer;
+  Member    : TRsmClassMember;
+  Members   : IList<TRsmClassMember>;
+  Name      : String;
+  Plain     : Integer;
+  Structs   : IKeyValue<UInt32, Boolean>;
+  TypeName  : String;
 begin
   Result := Default(TMemberTypingAudit);
   Plain := 0;
+  BaseIndex := Collections.NewPlainKeyValue<String, Integer>;
   // The reader finds a struct by its TypeIdx with a linear search; asked
   // for every member of a large file that is quadratic.
   Structs := Collections.NewPlainKeyValue<UInt32, Boolean>;
@@ -330,17 +341,41 @@ begin
       Name := AReader.Classes[I].Name;
       if AReader.Classes[I].Kind = skRecord then
         Inc(Result.WithoutRecords);
-      if Name.Contains('<') then
+      if Name.Contains('$ActRec') then
+        Inc(Result.WithoutClosure)
+      else if Name.Contains('<') then
+      begin
         Inc(Result.WithoutGeneric);
+        Base := Name.Substring(0, Name.IndexOf('<'));
+        if not BaseIndex.TryGetValue(Base, BaseIdx) then
+        begin
+          BaseIdx := Length(BaseNames);
+          BaseIndex[Base] := BaseIdx;
+          SetLength(BaseNames, BaseIdx + 1);
+          SetLength(BaseCounts, BaseIdx + 1);
+          BaseNames[BaseIdx] := Base;
+        end;
+        Inc(BaseCounts[BaseIdx]);
+      end;
       if Length(Name) > 40 then
         Inc(Result.WithoutLongName);
-      if (not Name.Contains('<')) and (Length(Name) <= 40) then
+      if (not Name.Contains('<')) and (not Name.Contains('$ActRec')) and (Length(Name) <= 40) then
       begin
         Inc(Plain);
         if Plain <= 16 then
           Result.WithoutExamples := Result.WithoutExamples + Format(' %s (%d)', [Name, Members.Count]);
       end;
     end;
+  end;
+  for I := 1 to 10 do
+  begin
+    Best := -1;
+    for M := 0 to High(BaseCounts) do
+      if (BaseCounts[M] > 0) and ((Best < 0) or (BaseCounts[M] > BaseCounts[Best])) then
+        Best := M;
+    if Best < 0 then Break;
+    Result.WithoutGenericTop := Result.WithoutGenericTop + Format(' %s (%d)', [BaseNames[Best], BaseCounts[Best]]);
+    BaseCounts[Best] := 0;
   end;
 end;
 

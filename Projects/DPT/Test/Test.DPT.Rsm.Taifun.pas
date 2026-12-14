@@ -45,6 +45,8 @@ uses
   DPT.Rsm.UnitTypes,
   DPT.Td32.Reader,
 
+  Test.DPT.Rsm.GenericInstances,
+  Test.DPT.Rsm.Scanner,
   Test.DPT.Rsm.SubRecords,
   Test.DPT.Rsm.TypeDefs,
   Test.DPT.Rsm.TypeIndex,
@@ -374,6 +376,12 @@ type
     [Test]
     procedure TestTfwTypeDefinitions;
 
+    [Test]
+    procedure TestTfwUnitBoundaries;
+
+    [Test]
+    procedure TestTfwRoutineNamesMatchMap;
+
     /// <summary>
     ///   §4.9 pin on the large corpus: the type of a field comes from the
     ///   type number of its <c>$2C</c> record, followed from the unit of
@@ -387,6 +395,9 @@ type
     ///   not to carry: <c>TComputer.OS</c> is a <c>TComputerOS</c>,
     ///   <c>TUser.RecHeader</c> a <c>TRecHeader</c>, both declared in
     ///   another unit than the record that holds them.</para>
+    ///   <para>The <c>.tds</c> has to come from the same build as the
+    ///   <c>.rsm</c>: a field whose type was changed between two builds
+    ///   reads as a field typed with another struct.</para>
     /// </summary>
     [Test]
     procedure TestTfwFieldTypesAgreeWithTd32;
@@ -545,11 +556,13 @@ type
 implementation
 
 const
-  // Floors of TestTfwMemberTypingCoverage. Measured: 150,983 of 197,833
-  // members (Win32 file) and 150,814 of 197,204 (Win64 file) carry a type
-  // index; 51,548 / 51,523 are typed with a class or record.
-  TfwMemberIndexFloorPercent = 72;
-  TfwMemberStructTypedFloor  = 45000;
+  // Floors of TestTfwMemberTypingCoverage. Measured with generic-instance
+  // $2A entries (third head byte $08) and FindInstanceStruct: 214,188 of
+  // 224,094 members (Win32 file, 95.6 %) and 214,102 of 223,549 (Win64
+  // file, 95.8 %) carry a type index; 69,395 / 70,082 are typed with a
+  // class or record.
+  TfwMemberIndexFloorPercent = 92;
+  TfwMemberStructTypedFloor  = 65000;
 
 // Heavy-fixture corpus location. The TFW / Test.Lib binaries (+ their
 // .map / .rsm sidecars) live in-repo under Projects\DPT\Test\RsmTaifunData
@@ -2356,13 +2369,15 @@ procedure TRsmTfwTests.TestTfwTypeIndexConsumers;
       Format('%s: only %d names declared by several units', [ATag, Audit.NamesInSeveralUnits]));
     Assert.IsTrue(Audit.RoutineConsts > 100,
       Format('%s: only %d typed constants local to a routine', [ATag, Audit.RoutineConsts]));
-    // Not all of them: a constant of a routine the reader holds no proc
-    // for stays without one -- operator routines, whose names the
-    // identifier alphabet rejects, and routines the linker removed
-    // (Format.md §6.73, §6.74). 4 of 824 (Win32) and 4 of 874 (Win64).
-    Assert.IsTrue(Audit.RoutineKnown * 100 >= Audit.RoutineConsts * 99,
-      Format('%s: the routine of only %d of %d local constants was identified',
-        [ATag, Audit.RoutineKnown, Audit.RoutineConsts]));
+    // Not all of them: a constant of a routine the linker removed stays
+    // without an addressed proc record (Format.md §6.73). Operator
+    // routines (&op_...) are read now (RsmReadRoutineName), leaving 1 of
+    // 824 (Win32) and 1 of 874 (Win64) unclaimed.
+    Assert.IsTrue(Audit.RoutineConsts - Audit.RoutineKnown <= 2,
+      Format('%s: the routine of %d of %d local constants was not identified',
+        [ATag, Audit.RoutineConsts - Audit.RoutineKnown, Audit.RoutineConsts]));
+    Assert.IsTrue(AReader.FindProcByName('TTextFormatFlags.&op_Implicit') >= 0,
+      ATag + ': operator routine TTextFormatFlags.&op_Implicit not registered');
     if AMap <> nil then
     begin
       Assert.IsTrue(Audit.MapKnown > 10000,
@@ -2384,6 +2399,73 @@ procedure TRsmTfwTests.TestTfwTypeIndexConsumers;
         [ATag, Audit.LocalTypes.NotLocated, Audit.LocalTypes.Total]));
     ExpectPointerLocal(AReader, ATag, 'CKonsMisDict.DataLoad', 'KonsMis', 'PKonsMis', 'TKonsMis');
     ExpectPointerLocal(AReader, ATag, 'CComputerDict.DataLoad', 'Computer', 'PComputer', 'TComputer');
+  end;
+
+begin
+  if ShouldSkip then Exit;
+  Check(FReader, FMap, 'TFW Win32');
+  {$IFDEF CPUX64}
+  if not ShouldSkipWin64 then
+    Check(FReaderWin64, FMapWin64, 'TFW Win64');
+  {$ENDIF}
+end;
+
+/// <summary>
+///   The unit boundaries on the large corpus
+///   (Test.DPT.Rsm.Scanner.AuditModuleChain): walking the 32-bit sizes
+///   from the first boundary takes one step per unit behind the first and
+///   ends on the last byte of the file, and every span between two
+///   boundaries holds exactly one source-file record. The numbers are
+///   printed, with the header byte +$17 the boundaries repeat (the
+///   version of the compiler that built the file).
+/// </summary>
+procedure TRsmTfwTests.TestTfwUnitBoundaries;
+
+  procedure Check(AReader: TRsmReader; const ATag: String);
+  var
+    Audit: TModuleChainAudit;
+  begin
+    Audit := AuditModuleChain(AReader.Scanner);
+    Writeln(Format('  [%s] %s; header +$17 = $%.2x', [ATag, Audit.Summary, AReader.Scanner.ByteAt($17)]));
+    if Audit.FirstOddSpan <> '' then
+      Writeln(Format('  [%s] %s', [ATag, Audit.FirstOddSpan]));
+    Assert.AreEqual('', Audit.Broken, ATag + ': the walk over the unit boundaries');
+    Assert.AreEqual<UInt32>(UInt32(AReader.Scanner.SourceFiles.Count), Audit.HeaderCount, ATag + ': units in the header');
+    Assert.AreEqual<Integer>(Integer(Audit.HeaderCount) - 1, Audit.Steps, ATag + ': one boundary per unit behind the first');
+    Assert.AreEqual<NativeInt>(AReader.Scanner.Sz - 1, Audit.EndPos, ATag + ': the walk ends on the last byte of the file');
+    Assert.IsTrue(Audit.Over64K > 1000, Format('%s: only %d units over 64 KB', [ATag, Audit.Over64K]));
+    Assert.AreEqual<Integer>(0, Audit.OddSpans, ATag + ': spans without exactly one source file');
+  end;
+
+begin
+  if ShouldSkip then Exit;
+  Check(FReader, 'TFW Win32');
+  {$IFDEF CPUX64}
+  if not ShouldSkipWin64 then
+    Check(FReaderWin64, 'TFW Win64');
+  {$ENDIF}
+end;
+
+/// <summary>
+///   Guard on the large corpus for the characters a routine name may hold
+///   besides those of an identifier
+///   (Test.DPT.Rsm.GenericInstances.AuditRoutineNames): a routine of the
+///   reader with such a name and an address is a routine the .map lists
+///   at this address under this name. The numbers are printed.
+/// </summary>
+procedure TRsmTfwTests.TestTfwRoutineNamesMatchMap;
+
+  procedure Check(AReader: TRsmReader; AMap: TMapFileParser; const ATag: String);
+  var
+    Audit: TRoutineNameAudit;
+  begin
+    Assert.IsNotNull(AMap, ATag + ': no .map');
+    Audit := AuditRoutineNames(AReader, AMap);
+    Writeln(Format('  [%s] %s', [ATag, Audit.Summary]));
+    if Audit.Wrong > 0 then
+      Writeln(Format('  [%s] not in the .map under their name:%s', [ATag, Audit.FirstWrong]));
+    Assert.IsTrue(Audit.Checked > 10000, Format('%s: only %d routines checked', [ATag, Audit.Checked]));
+    Assert.AreEqual<Integer>(0, Audit.Wrong, ATag + ': routines the .map does not list under their name');
   end;
 
 begin

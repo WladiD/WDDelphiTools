@@ -54,6 +54,10 @@ type
     /// Flags byte; not 0 for an entry that stands inside another type.
     Flags        : Byte;
     HasToken     : Boolean;
+    /// The entry of an instance of a generic type (third head byte $08).
+    /// Its name is the unit of the generic type in braces and the generic
+    /// type with its arguments: {Unit}Name&lt;Arguments&gt;.
+    IsInstance   : Boolean;
   end;
 
   /// <summary>

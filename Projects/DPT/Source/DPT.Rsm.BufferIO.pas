@@ -63,11 +63,16 @@ function RsmReadIdentifier(ABuf: PByte; ASz: NativeInt; AOffset: NativeInt;
 ///   (1..255, the range of the one-byte length prefix). The 64-byte
 ///   default of the two-argument overload is a false-positive filter for
 ///   records that have no further structural anchor; callers that validate
-///   the bytes after the name themselves (the <c>$28</c> proc record) pass
-///   255 so long qualified / generic names are not dropped.
+///   the bytes after the name themselves pass a larger cap so that long
+///   qualified / generic names are not dropped. The name of a routine
+///   record has more characters than an identifier and its own reader,
+///   <c>RsmReadRoutineName</c>.
 /// </summary>
 function RsmReadIdentifier(ABuf: PByte; ASz: NativeInt; AOffset: NativeInt;
   AMaxLen: Integer; out AName: String): Boolean; overload;
+
+function RsmReadRoutineName(ABuf: PByte; ASz: NativeInt; AOffset: NativeInt;
+  out AName: String): Boolean;
 
 /// <summary>
 ///   Decodes the prefix-coded variable-length integer the CSH7 emitter
@@ -174,6 +179,53 @@ begin
   if AOffset + 1 + L > ASz then Exit;
   for I := 0 to L - 1 do
     if not RsmIsPrintableAscii(RsmByteAt(ABuf, AOffset + 1 + I)) then Exit;
+  SetLength(Buf2, L);
+  Move((ABuf + AOffset + 1)^, Buf2[0], L);
+  AName := TEncoding.ANSI.GetString(Buf2);
+  Result := True;
+end;
+
+/// <summary>
+///   Length-prefixed reader for the name of a routine record
+///   (<c>$28</c>). Besides the characters of an identifier such a name
+///   holds
+///   <list type="bullet">
+///     <item>braces: the routine of a generic instance is named
+///       <c>{Unit}Type&lt;Arguments&gt;.Routine</c>, with the unit of the
+///       generic type in the braces;</item>
+///     <item>a backtick: <c>TList`1.Pack</c>, a generic type named by its
+///       number of parameters;</item>
+///     <item>an ampersand: <c>TPoint.&amp;op_Addition</c>, an operator;</item>
+///     <item>parentheses: a type argument that is local to a routine is
+///       named with the routine's parameter list.</item>
+///   </list>
+///   The length may use the whole range of the one-byte prefix. The reader
+///   is for the routine record only, which checks the bytes behind the
+///   name itself (TRsmScanner.IsProcPayloadHeaderAt); a record without
+///   such an anchor needs the tighter <see cref="RsmReadIdentifier"/>.
+/// </summary>
+function RsmReadRoutineName(ABuf: PByte; ASz: NativeInt; AOffset: NativeInt;
+  out AName: String): Boolean;
+var
+  B   : Byte;
+  Buf2: TBytes;
+  I, L: Integer;
+begin
+  Result := False;
+  AName := '';
+  if (AOffset < 0) or (AOffset >= ASz) then Exit;
+  L := RsmByteAt(ABuf, AOffset);
+  if (L < 1) or (AOffset + 1 + L > ASz) then Exit;
+  for I := 0 to L - 1 do
+  begin
+    B := RsmByteAt(ABuf, AOffset + 1 + I);
+    if not RsmIsPrintableAscii(B) then
+      case B of
+        Ord('{'), Ord('}'), Ord('`'), Ord('&'), Ord('('), Ord(')'): ;
+      else
+        Exit;
+      end;
+  end;
   SetLength(Buf2, L);
   Move((ABuf + AOffset + 1)^, Buf2[0], L);
   AName := TEncoding.ANSI.GetString(Buf2);

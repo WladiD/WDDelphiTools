@@ -44,6 +44,8 @@
         <DCCReference Include="DebugTarget.TypeDefs.Members.pas"/>
         <DCCReference Include="DebugTarget.TypeDefs.LongUnitNameBeyondSixtyFourCharactersInTheFileName.pas"/>
         <DCCReference Include="DebugTarget.TypeDefs.Other.pas"/>
+        <DCCReference Include="DebugTarget.GenericInstances.pas"/>
+        <DCCReference Include="DebugTarget.GenericInstances.Other.pas"/>
         <DCCReference Include="DebugTarget.TypeIndex.pas"/>
         <DCCReference Include="DebugTarget.TypeIndex.Other.pas"/>
         <DCCReference Include="DebugTarget.TypeIndex.Third.pas"/>

@@ -293,14 +293,7 @@ type
     ///   length is implausible for a Delphi identifier or any byte
     ///   in the run is not an identifier character.
     /// </summary>
-    function ReadIdentifier(AOffset: NativeInt; out AName: String): Boolean; overload;
-    /// <summary>
-    ///   Length-prefixed identifier reader with a caller-chosen length
-    ///   cap (1..255) for records that validate the bytes behind the
-    ///   name themselves.
-    /// </summary>
-    function ReadIdentifier(AOffset: NativeInt; AMaxLen: Integer;
-      out AName: String): Boolean; overload;
+    function ReadIdentifier(AOffset: NativeInt; out AName: String): Boolean;
     /// <summary>
     ///   Single byte at the given offset within the loaded buffer.
     ///   No bounds check (callers verify offset).
@@ -512,12 +505,6 @@ begin
      (FProcs[Result].SegmentOffset = ASegmentOffset) then
     Exit;
   Result := -1;
-end;
-
-function TRsmScanner.ReadIdentifier(AOffset: NativeInt; AMaxLen: Integer;
-  out AName: String): Boolean;
-begin
-  Result := RsmReadIdentifier(FBuf, FSz, AOffset, AMaxLen, AName);
 end;
 
 function TRsmScanner.IsValidFieldTypeinfoPrefix(AOffset: NativeInt): Boolean;
@@ -804,9 +791,13 @@ function TRsmScanner.HandleProcRecord(var P: NativeInt): Boolean;
 //   * and never lets its sub-records fall into whatever proc happened
 //     to be registered last -- the scope follows the record's own entry
 //     (or is a discard scope for a repeated reference).
-const
-  MaxProcNameLen = 255;   // full range of the one-byte length prefix
+//
+// The name is more than an identifier (RsmReadRoutineName): the routine
+// of a generic instance is named "{Unit}Type<Arguments>.Routine", an
+// operator "Type.&op_Addition". Such a routine is found under its whole
+// name and, for an instance, under the name without the braces as well.
 var
+  BraceEnd   : Integer;
   NameLen    : Integer;
   Name       : String;
   Key        : String;
@@ -825,7 +816,7 @@ begin
   // Cheap structural gate first: it rejects the vast majority of the
   // incidental $28 bytes before the per-byte identifier validation.
   if not IsProcPayloadHeaderAt(PayloadOff) then Exit;
-  if not ReadIdentifier(P + 1, MaxProcNameLen, Name) then Exit;
+  if not RsmReadRoutineName(FBuf, FSz, P + 1, Name) then Exit;
   // The address slot sits at a sub-form specific offset behind the
   // header; large binaries emit a richer prefix (timestamp / type-ref)
   // between name and address, see DecodeProcAddrPayload.
@@ -846,6 +837,18 @@ begin
     // alias too when the stored name starts with "@".
     if (Length(Name) > 0) and (Name[1] = '@') then
       FProcByName[LowerCase(Copy(Name, 2, MaxInt))] := NewIdx;
+    // The routine of a generic instance: the name without the unit of
+    // the generic type, unless another routine has it already.
+    if Name[1] = '{' then
+    begin
+      BraceEnd := Pos('}', Name);
+      if (BraceEnd > 1) and (BraceEnd < Length(Name)) then
+      begin
+        Key := LowerCase(Copy(Name, BraceEnd + 1, MaxInt));
+        if not FProcByName.TryGetValue(Key, ExistingIdx) then
+          FProcByName[Key] := NewIdx;
+      end;
+    end;
     BeginProcScope(NewIdx);
   end
   else if IsReference or (Decoded = 0) then
@@ -1644,9 +1647,13 @@ end;
 /// <summary>
 ///   Type-registry entry ($2A), read for the per-unit type table:
 ///   <code>
-///   $2A NL Name &lt;form&gt; &lt;flags&gt; $00 [&lt;token:4&gt;] &lt;type: varint&gt; ...
+///   $2A NL Name &lt;form&gt; &lt;flags&gt; &lt;third: $00 | $08&gt; [&lt;token:4&gt;] &lt;type: varint&gt; ...
 ///   </code>
-///   type is the number the unit the entry stands in gives the type. The
+///   type is the number the unit the entry stands in gives the type.
+///   third is $08 for the instance of a generic type, which is a type of
+///   the unit that instantiates it; its name is the unit of the generic
+///   type in braces and the generic type with its arguments
+///   ({System.Generics.Collections}TList&lt;System.Integer&gt;). The
 ///   form bit $80 says that a link token follows -- the token an importing
 ///   unit's $66 entry for the type carries. The other form bits seen
 ///   ($40, $20, $10, $08) do not change this head; $40 occurs in Win64
@@ -1664,6 +1671,8 @@ const
   // real entry, which makes them the filter against chance hits.
   FORM_UNKNOWN_BITS = $07;
   MEMBER_FLAG_MASK  = $36;
+  // Third head byte of the entry of a generic instance.
+  THIRD_INSTANCE    = $08;
 
   function IsTypeEntryAscii(AB: Byte): Boolean; inline;
   begin
@@ -1704,7 +1713,15 @@ begin
   Entry.Form := ByteAt(HeadOff);
   if (Entry.Form and FORM_UNKNOWN_BITS) <> 0 then Exit;
   Entry.Flags := ByteAt(HeadOff + 1);
-  if ((Entry.Flags and not MEMBER_FLAG_MASK) <> 0) or (ByteAt(HeadOff + 2) <> $00) then Exit;
+  if (Entry.Flags and not MEMBER_FLAG_MASK) <> 0 then Exit;
+  // The name of an instance starts with the unit of its generic type in
+  // braces; a chance hit with the instance byte has no such name.
+  Entry.IsInstance := ByteAt(HeadOff + 2) = THIRD_INSTANCE;
+  if Entry.IsInstance then
+  begin
+    if ByteAt(NameOff) <> Ord('{') then Exit;
+  end
+  else if ByteAt(HeadOff + 2) <> $00 then Exit;
   I := 0;
   while I < NameLen do
   begin
