@@ -28,6 +28,7 @@ uses
   DPT.Rsm.ClassParentDeriver,
   DPT.Rsm.CrossUnitParentResolver,
   DPT.Rsm.PropertyLinker,
+  DPT.Rsm.TypeDefs,
   DPT.Rsm.UnitTypes;
 
 type
@@ -89,7 +90,11 @@ type
     function  FieldRecordOwner(ARecordPos: NativeUInt; AOwnerNumber: UInt32;
       out ASourceFileIdx, AClassIdx: Integer): TRsmFieldOwnerKind;
     function  FieldRecordType(ASourceFileIdx: Integer; AUnitTypeIdx: UInt32;
-      out AStructIdx: Integer; out ATypeName: String): Boolean;
+      out AStructIdx: Integer; out ATypeName: String; out ADefTag: Byte;
+      out APointerTargetIdx: Integer): Boolean;
+    function  FindStructByTypeNumber(ASourceFileIdx: Integer; ANumber: UInt32): Integer;
+    function  PointerTargetOfTypeDef(ADefSourceFileIdx: Integer; ADefNumber: UInt32;
+      out ADefTag: Byte): Integer;
     function  FindStructInRangeByUnitTypeName(const AName: String;
       AMinOff, AMaxOff: NativeUInt): Integer;
     procedure GetSourceFileRange(ASourceFileIdx: Integer;
@@ -264,6 +269,8 @@ type
     function  ClassifyEnumTypeIndex(ASourceFileIdx: Integer; ATypeIdx: UInt32): TRsmEnumAnswer;
     function  TryGetEnumElementName(ASourceFileIdx: Integer; ATypeIdx: UInt32;
       AOrdinal: Int64; out AName: String): Boolean;
+    function  TryGetTypeDef(ASourceFileIdx: Integer; ATypeIdx: UInt32;
+      out ADefSourceFileIdx: Integer; out ADef: TRsmTypeDef): Boolean;
     function  TryGetEnumTypeDef(ASourceFileIdx: Integer; ATypeIdx: UInt32;
       out ADef: TRsmUnitEnumDef): Boolean;
     /// <summary>
@@ -716,11 +723,15 @@ end;
 ///   <paramref name="AUnitTypeIdx"/> of the unit
 ///   <paramref name="ASourceFileIdx"/> to the declaration of the type and
 ///   reports its name there and, when it is a discovered class or record
-///   of the declaring unit, that struct. False when the declaration cannot
-///   be located (<c>ResolveTypeDefinition</c>).
+///   of the declaring unit, that struct. For a type whose definition is
+///   known, <paramref name="ADefTag"/> is the tag of the definition and,
+///   when that is a pointer type, <paramref name="APointerTargetIdx"/> the
+///   record it points to (<c>PointerTargetOfTypeDef</c>). False when the
+///   declaration cannot be located (<c>ResolveTypeDefinition</c>).
 /// </summary>
 function TRsmReader.FieldRecordType(ASourceFileIdx: Integer; AUnitTypeIdx: UInt32;
-  out AStructIdx: Integer; out ATypeName: String): Boolean;
+  out AStructIdx: Integer; out ATypeName: String; out ADefTag: Byte;
+  out APointerTargetIdx: Integer): Boolean;
 var
   DefEnd   : NativeUInt;
   DefNumber: UInt32;
@@ -728,11 +739,70 @@ var
   DefUnit  : Integer;
 begin
   AStructIdx := -1;
+  ADefTag := 0;
+  APointerTargetIdx := -1;
   Result := ResolveTypeDefinition(ASourceFileIdx, AUnitTypeIdx, DefUnit, DefNumber, ATypeName) and
     (DefUnit >= 0);
-  if (not Result) or (ATypeName = '') then Exit;
+  if not Result then Exit;
+  APointerTargetIdx := PointerTargetOfTypeDef(DefUnit, DefNumber, ADefTag);
+  if (ATypeName = '') or (ADefTag = TRsmTypeDefTag.POINTER) then Exit;
   GetSourceFileRange(DefUnit, DefStart, DefEnd);
   AStructIdx := FindStructInRangeByUnitTypeName(ATypeName, DefStart, DefEnd);
+end;
+
+/// <summary>
+///   The class or record the type <paramref name="ANumber"/> of the unit
+///   <paramref name="ASourceFileIdx"/> is, as an index into
+///   <c>Classes</c>; -1 when the type is no discovered struct of that
+///   unit. The number must be one of the unit's own types. A type can
+///   have several names in its unit (<c>TAlias = TOriginal</c>, one
+///   registry entry each, all with the number of the type); the struct is
+///   known under one of them, so each is tried.
+/// </summary>
+function TRsmReader.FindStructByTypeNumber(ASourceFileIdx: Integer; ANumber: UInt32): Integer;
+var
+  DefEnd  : NativeUInt;
+  DefStart: NativeUInt;
+  EndIdx  : Integer;
+  FirstIdx: Integer;
+begin
+  Result := -1;
+  if not FScanner.UnitTypes.FindTypeEntries(ASourceFileIdx, ANumber, FirstIdx, EndIdx) then Exit;
+  GetSourceFileRange(ASourceFileIdx, DefStart, DefEnd);
+  for var I: Integer := FirstIdx to EndIdx - 1 do
+  begin
+    Result := FindStructInRangeByUnitTypeName(
+      FScanner.UnitTypes.NameAt(FScanner.UnitTypes.TypeAt(I).RecordPos), DefStart, DefEnd);
+    if Result >= 0 then Exit;
+  end;
+end;
+
+/// <summary>
+///   Looks at the definition of the type <paramref name="ADefNumber"/>
+///   that the unit <paramref name="ADefSourceFileIdx"/> declares
+///   (DPT.Rsm.Format.md, type definitions of a unit).
+///   <paramref name="ADefTag"/> is its tag, 0 when the definitions of the
+///   unit were not found. For a pointer type the result is the record it
+///   points to, as an index into <c>Classes</c>: the definition names the
+///   target as a type number of its unit, which is followed to the unit
+///   that declares the target. -1 for a pointer to anything else (a
+///   built-in type, another pointer, a class) and for every other tag.
+/// </summary>
+function TRsmReader.PointerTargetOfTypeDef(ADefSourceFileIdx: Integer; ADefNumber: UInt32;
+  out ADefTag: Byte): Integer;
+var
+  Def         : TRsmTypeDef;
+  TargetNumber: UInt32;
+  TargetUnit  : Integer;
+begin
+  Result := -1;
+  ADefTag := FScanner.TypeDefTagOf(ADefSourceFileIdx, ADefNumber);
+  if ADefTag <> TRsmTypeDefTag.POINTER then Exit;
+  if not FScanner.ReadTypeDef(ADefSourceFileIdx, ADefNumber, Def) or (Def.RefNumber = 0) then Exit;
+  if not FollowTypeNumber(ADefSourceFileIdx, Def.RefNumber, TargetUnit, TargetNumber) then Exit;
+  Result := FindStructByTypeNumber(TargetUnit, TargetNumber);
+  if (Result >= 0) and (FScanner.Classes[Result].Kind <> skRecord) then
+    Result := -1;
 end;
 
 /// <summary>
@@ -743,9 +813,11 @@ end;
 /// </summary>
 function TRsmReader.FindStructByUnitTypeIndex(ASourceFileIdx: Integer; ATypeIdx: UInt32): Integer;
 var
-  TypeName: String;
+  DefTag   : Byte;
+  TargetIdx: Integer;
+  TypeName : String;
 begin
-  FieldRecordType(ASourceFileIdx, ATypeIdx, Result, TypeName);
+  FieldRecordType(ASourceFileIdx, ATypeIdx, Result, TypeName, DefTag, TargetIdx);
 end;
 
 /// <summary>
@@ -1111,11 +1183,14 @@ end;
 ///   What the type index <paramref name="ATypeIdx"/> of the unit
 ///   <paramref name="ASourceFileIdx"/> stands for: its name, the unit that
 ///   declares it and, when the type is a class or record discovered in
-///   that unit, the struct. For a pointer type named after its record
-///   (<c>PX = ^TX</c>, the record declared in the same unit as the
-///   pointer type) the record is reported as the pointer's target; the
-///   definition of a pointer type, which names its target type by number,
-///   is not read (DPT.Rsm.Format.md §6.70).
+///   that unit, the struct. For a pointer type the record it points to
+///   is reported as the pointer's target: the definition of the pointer
+///   type names its target type by number (<c>PointerTargetOfTypeDef</c>),
+///   so the name of the pointer type plays no part and a pointer type
+///   without a name has a target as well. Only where the definitions of
+///   the declaring unit were not found (<c>DefTag</c> 0) is a pointer
+///   type named after a record of its unit (<c>PX = ^TX</c>) taken to
+///   point to that record.
 /// </summary>
 function TRsmReader.DescribeUnitType(ASourceFileIdx: Integer; ATypeIdx: UInt32): TRsmTypeDescription;
 var
@@ -1136,12 +1211,14 @@ begin
           (DefUnit >= 0)) then Exit;
   Result.Located := True;
   Result.DefSourceFileIdx := DefUnit;
+  Result.PointerTargetIdx := PointerTargetOfTypeDef(DefUnit, DefNumber, Result.DefTag);
   if DefName = '' then Exit;
   if Result.TypeName = '' then
     Result.TypeName := DefName;
+  if Result.DefTag = TRsmTypeDefTag.POINTER then Exit;
   GetSourceFileRange(DefUnit, DefStart, DefEnd);
   Result.StructIdx := FindStructInRangeByUnitTypeName(DefName, DefStart, DefEnd);
-  if (Result.StructIdx < 0) and (Length(DefName) >= 2) and (DefName[1] = 'P') and
+  if (Result.DefTag = 0) and (Result.StructIdx < 0) and (Length(DefName) >= 2) and (DefName[1] = 'P') and
      CharInSet(DefName[2], ['A'..'Z']) then
   begin
     TargetIdx := FindStructInRangeByUnitTypeName('T' + DefName.Substring(1), DefStart, DefEnd);
@@ -1173,6 +1250,28 @@ begin
 end;
 
 /// <summary>
+///   The definition of the type index <paramref name="ATypeIdx"/> of the
+///   unit <paramref name="ASourceFileIdx"/>, read in the unit that
+///   declares the type (<paramref name="ADefSourceFileIdx"/>). Every type
+///   number in <paramref name="ADef"/> counts in that unit. False when the
+///   declaration cannot be located, when the type is none the declaring
+///   unit defines (a built-in type) or when the definitions of that unit
+///   were not found.
+/// </summary>
+function TRsmReader.TryGetTypeDef(ASourceFileIdx: Integer; ATypeIdx: UInt32;
+  out ADefSourceFileIdx: Integer; out ADef: TRsmTypeDef): Boolean;
+var
+  DefNumber: UInt32;
+  Number   : UInt32;
+begin
+  ADef := Default(TRsmTypeDef);
+  ADefSourceFileIdx := -1;
+  Result := DecodeTypeIndex(ATypeIdx, Number) and
+    FollowTypeNumber(ASourceFileIdx, Number, ADefSourceFileIdx, DefNumber) and
+    FScanner.ReadTypeDef(ADefSourceFileIdx, DefNumber, ADef);
+end;
+
+/// <summary>
 ///   Whether the type index <paramref name="ATypeIdx"/> of the unit
 ///   <paramref name="ASourceFileIdx"/> is an enumerated type: the unit
 ///   that declares the type has an enumeration definition for it
@@ -1194,16 +1293,23 @@ end;
 ///   The enumeration definition of the type index
 ///   <paramref name="ATypeIdx"/> of the unit
 ///   <paramref name="ASourceFileIdx"/>: storage size, lowest and highest
-///   value. When the function returns False, <c>ADef.SourceFileIdx</c>
-///   still tells whether the declaration was located (0 or above: the type
-///   is no enumeration) or not (-1).
+///   value. For a subrange of an enumeration (<c>TSub = eB..eC</c>) size
+///   and value range are those of the subrange, while
+///   <c>ADef.SourceFileIdx</c> and <c>ADef.Number</c> name the enumeration
+///   it is a subrange of -- the type its elements are constants of. When
+///   the function returns False, <c>ADef.SourceFileIdx</c> still tells
+///   whether the declaration was located (0 or above: the type is no
+///   enumeration) or not (-1).
 /// </summary>
 function TRsmReader.TryGetEnumTypeDef(ASourceFileIdx: Integer; ATypeIdx: UInt32;
   out ADef: TRsmUnitEnumDef): Boolean;
 var
-  DefNumber: UInt32;
-  DefUnit  : Integer;
-  Number   : UInt32;
+  BaseNumber: UInt32;
+  BaseUnit  : Integer;
+  DefNumber : UInt32;
+  DefUnit   : Integer;
+  Number    : UInt32;
+  TypeDef   : TRsmTypeDef;
 begin
   Result := False;
   ADef := Default(TRsmUnitEnumDef);
@@ -1211,11 +1317,24 @@ begin
   if not DecodeTypeIndex(ATypeIdx, Number) or
      not FollowTypeNumber(ASourceFileIdx, Number, DefUnit, DefNumber) then Exit;
   Result := FScanner.UnitTypes.FindEnumDef(DefUnit, DefNumber, ADef);
-  if not Result then
+  if Result then Exit;
+  // A subrange of an enumeration: the definition has the tag of an
+  // enumeration, no first element, and names the enumeration as its base
+  // type. The elements are the enumeration's; range and size are the
+  // subrange's own.
+  if FScanner.ReadTypeDef(DefUnit, DefNumber, TypeDef) and (TypeDef.Tag = TRsmTypeDefTag.ENUMERATION) and
+     (TypeDef.FirstElement = 0) and (TypeDef.RefNumber <> 0) and (TypeDef.Size >= 1) and (TypeDef.Size <= 4) and
+     FollowTypeNumber(DefUnit, TypeDef.RefNumber, BaseUnit, BaseNumber) and
+     FScanner.UnitTypes.FindEnumDef(BaseUnit, BaseNumber, ADef) then
   begin
-    ADef.SourceFileIdx := DefUnit;
-    ADef.Number := DefNumber;
+    ADef.MinValue := TypeDef.MinValue;
+    ADef.MaxValue := TypeDef.MaxValue;
+    ADef.Size := Byte(TypeDef.Size);
+    Exit(True);
   end;
+  ADef := Default(TRsmUnitEnumDef);
+  ADef.SourceFileIdx := DefUnit;
+  ADef.Number := DefNumber;
 end;
 
 /// <summary>

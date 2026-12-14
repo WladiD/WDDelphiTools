@@ -3,7 +3,7 @@ program DebugTarget;
 {$O-}
 {$D+}
 {$STACKFRAMES ON}
-uses System.SysUtils, System.Classes, Winapi.Windows, DebugTarget.EnumAlpha, DebugTarget.EnumBeta, DebugTarget.EnumGamma, DebugTarget.RecTypes, DebugTarget.IfaceProbe, DebugTarget.ComplexRec, DebugTarget.SharedHdr, DebugTarget.Issue21, DebugTarget.SubRecords, DebugTarget.UnitEnums, DebugTarget.TypeIndex;
+uses System.SysUtils, System.Classes, Winapi.Windows, DebugTarget.EnumAlpha, DebugTarget.EnumBeta, DebugTarget.EnumGamma, DebugTarget.RecTypes, DebugTarget.IfaceProbe, DebugTarget.ComplexRec, DebugTarget.SharedHdr, DebugTarget.Issue21, DebugTarget.SubRecords, DebugTarget.UnitEnums, DebugTarget.TypeIndex, DebugTarget.TypeDefs, DebugTarget.TypeDefs.Members, DebugTarget.TypeDefs.LongUnitNameBeyondSixtyFourCharactersInTheFileName;
 var
   GGlobalInt: Integer = Integer($87654321);
   GGlobalString: string = 'Hello Global';
@@ -1348,6 +1348,15 @@ begin
     // another unit (separate units, marker-based breakpoint lines -- see
     // DebugTarget.TypeIndex.pas).
     TypeIndexProbe;
+    // Pointer types and one type of each further kind, for the type
+    // definitions of a unit (separate units, marker-based breakpoint
+    // lines -- see DebugTarget.TypeDefs.pas).
+    TypeDefsProbe;
+    // Forms inside a type definition that showed up in large programs
+    // (separate unit -- see DebugTarget.TypeDefs.Members.pas).
+    TypeDefsMembersProbe;
+    // A unit whose source file name is longer than 64 characters.
+    TypeDefsLongNameProbe(7);
   finally
     GGlobalOuter.FOuterInner.Free;
     GGlobalOuter.Free;

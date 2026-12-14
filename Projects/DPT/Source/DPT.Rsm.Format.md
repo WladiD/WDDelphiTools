@@ -115,6 +115,13 @@ one:
 | `xxxxx011`          | 3     | 21         | `LE24 >> 3`               |
 | `xxxx0111`          | 4     | 28         | `LE32 >> 4`               |
 | `00001111` (`$0F`)  | 5     | 32         | the next four bytes, raw  |
+| `11111111` (`$FF`)  | 9     | 64         | the next eight bytes, raw |
+
+The nine-byte form stands where a value needs more than 32 bits — the
+bounds of a 64-bit range among the type definitions (§4.21). Only the
+reader of the type definitions ([DPT.Rsm.TypeDefs.pas](DPT.Rsm.TypeDefs.pas),
+`TRsmTypeDefWalker.U` / `S`) takes it; the two readers below end at
+`$0F`.
 
 Two flavours share the length prefix
 ([DPT.Rsm.BufferIO.pas](DPT.Rsm.BufferIO.pas)):
@@ -228,6 +235,7 @@ Tag constants live in [`TRsmTag`](DPT.Rsm.Model.pas).
 | `$2C`  | (Format-A field)    | Named field record carrying the field's type and parent record id                                       |
 | `$31`  | `PROPERTY_TAG`      | Property declaration (read-source target); sits in the same Format-A block as the class's $2C records  |
 | `$43`  | `ENUM_TYPE_DEF_TAG` | Enumeration definition among a unit's type definitions: value range, storage size, scoped flag. No name of its own; collected as a candidate and confirmed by the unit's constants — §4.20 |
+| `$40` .. `$5B` | (`TRsmTypeDefTag`) | The type definitions of a unit: one record per own type, in the order of the type numbers, in front of the unit's code block. Read by a phase of their own, not by the dispatcher — §4.21 |
 | `$63`  | `SCOPE_END`         | Closes the current proc scope (only effective after at least one local-shaped record has been seen)     |
 | `$64`  | `UNIT_USE_INTRO`    | Opens a cross-unit symbol-import segment (`$64 NL UnitName $00 $00 $00`); see §4.17                     |
 | `$65`  | `USED_UNIT_LIST`    | Opens a used-unit list. Follows the program/package main file's `$70` `.dpr`/`.dpk` introducer in place of `$64`; accepting it anchors the program module's procs to the program unit — see §4.18 |
@@ -2229,10 +2237,15 @@ In the owner, the first member of that name without a type is filled:
    * A struct: `Member.TypeIdx` is that struct. This is the edge from a
      field to the class or record it holds — inline record, object
      reference, same unit or another one.
-   * No struct, but the name is a pointer alias bound to its record
-     (`FAliasToTargetTypeIdx`, the `P<X> = ^T<X>` rule of §6.19):
-     `Member.PointerTargetTypeIdx`. The alias is looked up by its name
-     in a file-wide map (§6.70).
+   * A pointer type whose definition names a record (§4.21):
+     `Member.PointerTargetTypeIdx` is that record, whatever the pointer
+     type is called. `Member.TypeIdx` stays 0, which is how the walker
+     tells a pointer to a record from an inline record.
+   * The definitions of the declaring unit were not found, and the name
+     is a pointer alias bound to its record by the `P<X> = ^T<X>` rule
+     of §6.19 (`FAliasToTargetTypeIdx`, a file-wide map by name):
+     `Member.PointerTargetTypeIdx` from there. The branch is left for
+     a unit without a run of definitions (§6.78).
    * Anything else declared: no struct type. The file-wide registry is
      **not** asked — the same bytes mean another type in every unit.
 3. Only when the type could not be followed (unit unknown, declaration
@@ -3456,11 +3469,9 @@ for a unit-level variable, through the unit its record stands in (§4.4
 [`TRsmReader.DescribeUnitType`](DPT.Rsm.Reader.pas) carries an index to
 what the debugger acts on (`TRsmTypeDescription`): the type's name, the
 unit that declares it (`ResolveTypeDefinition`), the class or record
-discovered **in that unit's range** under that name (`StructIdx`), and
-for a pointer type named after its record — `PX = ^TX`, both in the
-declaring unit — that record (`PointerTargetIdx`). The naming rule
-stands in for the pointer type's definition, which names its target by
-number and is not read (§6.70). `Located` says whether the declaration
+discovered **in that unit's range** under that name (`StructIdx`), the
+tag of the type's definition (`DefTag`, §4.21), and for a pointer type
+the record its definition names (`PointerTargetIdx`). `Located` says whether the declaration
 was reached at all; only when it was not may a caller fall back to the
 file-wide id routes.
 
@@ -3669,6 +3680,18 @@ characters (`\` `:` ` `) that the global identifier validator forbids
 * `SourceFileToUnitName` strips the directory prefix and the
   `.dpr`/`.dpk` extension too, so `C:\…\DebugTarget.dpr` →
   `DebugTarget`.
+* the **name takes whatever its length byte says**. The handler capped
+  it at 64 characters; a unit whose file name is longer was then not
+  recorded at all, and everything it declares counted as part of the
+  unit in front of it — its routines got the wrong unit, its types the
+  wrong numbering, and that unit showed two runs of type definitions
+  (§4.21 "Finding the run"). One unit of TFW has such a name
+  (`Tfw.Dashboard.Analysis.PassiveRechnungsabgrenzung.DataCollector.pas`,
+  67 characters); the fixture unit
+  `DebugTarget.TypeDefs.LongUnitNameBeyondSixtyFourCharactersInTheFileName`
+  pins it (`Test.DPT.Rsm.TypeDefs.TestUnitWithLongFileName32/64`).
+  The length byte `$FF`, which elsewhere announces a 32-bit length, is
+  not taken here (§6.80).
 
 #### Proc binding
 
@@ -3903,18 +3926,19 @@ $43  <rtti: varint>  <size: varint>  <symbol: varint>  <owner type: varint>
   is set.
 * The same record with **first element symbol 0** defines a
   **subrange** of the enumeration *base type*. The subrange's own
-  number is not in the record. The reader skips these — §6.64.
+  number is not in the record; it is the record's place among the
+  definitions of the unit. This handler skips these records;
+  `TRsmReader.TryGetEnumTypeDef` reads the subrange from the run of
+  definitions (§4.21 "What the reader offers").
 * The trailing varint is 255 for every enumeration starting at 0 in the
   samples, 252 for `TUeLevel` and 85 for `TUeSign`; not decoded.
 
-The record has no name. It stands among the unit's **type definitions**,
-a run of records near the end of the unit's block (behind a `$6B`
-byte), one per type the unit declares and in the order of the type
-numbers; the other definition tags seen there (`$44` for integer
-subranges, `$4D` for records, `$47` for classes, `$40`, `$45`, `$46`,
-`$54`) are not decoded — §6.66. The Boolean types, which a `$03` record
-lists like an enumeration (`False`, `True`), have **no** `$43`: to the
-compiler they are no enumerations.
+The record has no name. It is one of the unit's **type definitions**,
+the run of records at the end of the unit's block, one per type the
+unit declares and in the order of the type numbers — §4.21, which
+gives every tag. The Boolean types, which a `$03` record lists like an
+enumeration (`False`, `True`), have **no** `$43`: their definition is
+a range (`$41`).
 
 Because nothing but the field layout marks the record and the tag byte
 is the letter `C`, [`TRsmScanner.HandleEnumTypeDefRecord`](DPT.Rsm.Scanner.pas)
@@ -3926,7 +3950,8 @@ keeps a candidate when the unit has a constant of that type with the
 lowest value and one with the highest — the first and the last element.
 A script that applies the same rules counted 176 definitions in
 DebugTarget.rsm and 5,408 in the Win32 TFW file. The record is not
-consumed.
+consumed. This candidate pass is older than the reader of the runs and
+was left as it is (§6.78).
 
 #### What the reader offers
 
@@ -4013,7 +4038,8 @@ near 2944):
   variables; fields, including one of an enumeration nested in the
   class.
 * `TestDerivedEnumTypes32/64` — alias, alias of an own type, distinct
-  type; the subrange answers `eaNotEnum` (§6.64).
+  type, and a subrange of an imported enumeration (`TUeSub`), which
+  resolves to the elements of the enumeration.
 * `TestElementNamesUnshortened32/64` — a 71-character element name and
   `ueuGrün`.
 * `TestScopedEnumFlag32/64` — the scoped flag, set for `TUeScoped` and
@@ -4039,6 +4065,411 @@ pairs whose type shares its name with another type (the `$03` record
 cannot be assigned), and the Boolean types (3,261 / 3,198 pairs).
 Before the change the comparison found the elements of 40 pairs in the
 Win32 file.
+
+### 4.21 `$40` .. `$5B` — the type definitions of a unit
+
+Every type a unit declares has a **definition**: a record that says what
+the type is — a pointer names the type it points to, a set its element
+type, a record its fields, a class its parent and its members. The
+definitions of a unit stand together, as one run, at the end of the
+unit's block:
+
+```
+$70 <source file> ...            introducer, import block (§4.17, §4.18)
+... declarations, routines ...   $2A, $25, $20, $28, ...
+<definition> <definition> ...    one per own type, in the order of the type numbers
+$6C <length> <code and data> $6D <number> $00 $00     the unit's code block
+```
+
+Reader: [DPT.Rsm.TypeDefs.pas](DPT.Rsm.TypeDefs.pas) —
+`TRsmTypeDefWalker` reads one definition, `TRsmTypeDefScanner` finds
+the run of each unit. The tag constants are `TRsmTypeDefTag`.
+
+#### Numbering
+
+A definition has **no name and does not carry its number**. The number
+follows from its place: the first definition of the run is the type
+behind the unit's last type import (§4.17 "Type index"), the next one
+the number after it. Every type a definition refers to is again a type
+number of the unit — an import or one of its own.
+
+The name belongs to the `$2A` registry entry with the same number
+(§4.20 "The `$2A` head"). Not every definition has one: the array type
+of a field declared as `array[0..3] of Integer`, the range `0..3` in
+it, the type of a `class of` written in place — they have a number and
+a definition and no entry. A type with two names (`TAlias =
+TOriginal`) has two entries with one number and one definition.
+
+The unit `System` imports no type; its numbering starts at 1 with
+`Boolean`, and its run holds the tags no other unit has (the string
+types, the variants, the file types).
+
+#### The head
+
+```
+<tag>  <rtti: varint>  <size: varint>  <symbol: varint>  <owner: varint>  ...
+```
+
+* **size** — bytes a value of the type takes; 0 for a type without a
+  value size.
+* **symbol** — the number of the type's declaration among the
+  declarations of the unit (§6.73), 0 for a type no declaration names.
+* **owner** — the number of the type this one is declared inside
+  (a nested type, the array type of a field), 0 for none.
+* **rtti** — 0 for a type without run-time type information; what the
+  number is otherwise was not looked at.
+
+Samples from `DebugTarget.TypeDefs.Other` (Win32; the unit imports
+three types, `Integer` is import 1):
+
+| Type | Number | Bytes | Reading |
+|---|---|---|---|
+| `TTdoPoint = record TdX, TdY: Integer end` | 4 | `4D 7C 10 2E 00  00 02 83 00 25 3F 00 00  2C 03 'TdX' 00 02 00 02 00 9C 01 50 07 00 00 08 08 FF  2C 03 'TdY' 00 02 00 02 08 9C 01 52 07 00 00 08 08 FF  63` | size 8, symbol 23; two fields of type 1 at the offsets 0 and 4, each naming type 4 as its owner |
+| `PTdoTrap = ^TTdoPoint` | 6 | `45 28 08 32 00 08 00` | size 4, symbol 25, target type 4 |
+| `array[0..5] of TTdoPoint` (the type of `GTdoPoints`) | 9 | `4C 00 60 00 00 02 1A 08` | size 48, no symbol, index type 13, element type 4 |
+| the base type of the index ranges | 10 | `44 00 08 00 00 14 0F 00 00 00 80 0F FF FF FF 7F A0` | size 4, base type 10 (itself), −2147483648 .. 2147483647 |
+| `array[0..3] of Integer` (`TTdoTrap.TdPad`) | 12 | `4C 00 20 00 0A 02 1C 02` | size 16, owner 5 = `TTdoTrap`, index type 14, element type 1 |
+| `0..5` | 13 | `44 00 02 00 00 14 00 0A FD 03` | size 1, base type 10, 0 .. 5 |
+
+`PTdoTrap` is named after `TTdoTrap` and points to `TTdoPoint`; its
+definition says so. The same holds for `TTdoRef = ^TTdoPoint`, which is
+named after no record, and for a pointer type without any name.
+
+#### What each tag adds
+
+`v` is an unsigned prefix varint (§2), `sv` a signed one, `b` a raw
+byte, `T` a varint that is a type number of the unit. A field without
+a description is read and not used.
+
+| Tag | Type | Behind the head |
+|---|---|---|
+| `$40` | untyped | `b` |
+| `$41` `$42` `$44` `$51` `$56` | ordinal range: Boolean, AnsiChar, integer, WideChar, 64-bit integer | `T` base type, `sv` lowest, `sv` highest, `v` |
+| `$43` | enumeration, or a subrange of one | `v` first element symbol, `b` scoped (`$00` / `$02`), `T` base type, `sv` lowest, `sv` highest, `v` (§4.20) |
+| `$45` | pointer | `T` target, `v` |
+| `$47` | metaclass (`class of`) | `T` class, `v` |
+| `$58` | dynamic array | `T` the array type it stands for, `v` |
+| `$49` | floating point | `b`, and a second `b` when the first has bit 7 |
+| `$4A` | set | `b`, `T` element type |
+| `$4C` | array | `b`, `T` index type, `T` element type |
+| `$4B` `$55` `$5B` | ShortString, WideString, UnicodeString | `b`, `T` index type, `T` element type, `v` |
+| `$52` | AnsiString | `b`, `T` index type, `T` element type, `v` code page (0 for `AnsiString` itself) |
+| `$4F` | `file`, `file of T` | `T` element type |
+| `$50` | `Text` | — |
+| `$53` | Variant, OleVariant | `b` |
+| `$48` | procedural type | `v`, `T` result type (0 for a procedure), calling-convention bytes `$80` .. `$8F`, an optional generic annotation (`$A5`, then `$A7 ...` or `$A8 v`), an optional argument block, `$63` |
+| `$4D` | record | `v b b v v v v`, members, `$63` |
+| `$4E` | `object` (old style) | `v b b`, `T` parent (0 for none), `sv v v v`, members, `$63` |
+| `$46` | class | `v b b`, `T` parent, `v v v v sv v v v`, `v` number of implemented interfaces and that many interface entries, members, `$63` |
+| `$57` | class or record helper | as the class up to the count, then `v v` in place of the interface entries, members, `$63` |
+| `$54` | interface, dispinterface; also the type of a method reference (`reference to`) | `v`, `T` parent, `v`, 16 raw bytes (the GUID), `v v v`, members, `$63` |
+| `$59` | type parameter of a generic type | `v` count and that many `v`, `v` |
+| `$5A` | instance of a generic type | `v v`, `v` count and per argument `v` and an argument tail, `v` |
+
+An **interface entry** of a class:
+
+```
+T interface   v   sv   v count  count * ( v  v  $01  <name> )   v  v   ( $00 | <length + 1: varint> <characters> )
+```
+
+The counted items are the method resolution clauses. The last part is
+the name under which the class lists the interface when that is not
+the interface's own (`TTdmAliased = class(TInterfacedObject, ITdmAlias,
+IUnknown)` with `ITdmAlias = ITdmBase`): its length plus one and the
+characters; `$00` for none.
+
+An **argument tail** (`$5A`, `$A7`) is a count and that many varints.
+The count 6 announces two names instead — the argument's type and its
+unit, each as length plus one and the characters — for a type the unit
+cannot import; seen in TFW, not reproduced in the fixture.
+
+#### Members
+
+The members of a record, object, class, helper or interface, up to the
+closing `$63`:
+
+```
+<tag>  <name>  <form: varint>  <flags: b>  <third: b>  [$04]   ...   [ $9C <items> $FF ]
+```
+
+`<name>` is a length byte and the characters, or `$FF` and a 32-bit
+length. The byte `$04` follows when *third* has bit 0. *third* may have
+the bits `$01`, `$02`, `$08` and `$10`, no others.
+
+| Tag | Member | Behind the lead |
+|---|---|---|
+| `$2C` | field | `T` type, `v` offset; a trailer always follows. The name may be empty (the accessor of a variant part). |
+| `$2A` | nested type | `T` type |
+| `$2D` | class variable | `T` type, `v` |
+| `$32` | read like `$2D`; what it declares was not looked at | `T` type, `v` |
+| `$2E` `$2F` `$30` | method, constructor, destructor | in a class, record or object: `v` slot, `v` routine, `$01` when *routine* is not 0, `v`. In an interface: `v` slot, `sv` dispatch id (0 for none), `v`. The name may be empty (a slot nothing is declared for). |
+| `$31` | property | nine `v`. In a dispinterface, where *flags* has both bits of `$18`: `T` type, `v` access, `sv` dispatch id. |
+| `$25` | constant | four raw bytes when *form* has bit `$40`, `T` type, a value |
+
+A **value** is a kind byte and, for kind `$00`, a zero byte and a
+signed varint; for the kinds `$02`, `$04`, `$06`, `$08` and `$0A` a
+length and that many bytes (the image of a string, a set, a
+floating-point value, ...).
+
+Between two members `$9E <sv>` (the routine marker of §6.73) or `$A3
+<v>` may stand; seen in TFW, not reproduced in the fixture.
+
+*third* bit 0 with its `$04` marks a field of the frame class of an
+anonymous method that holds a variable declared inside a block
+(`TdmClosure$ActRec` of the fixture). The bits `$08` and `$10` were
+seen on class variables of generic types (`TTdmGeneric<T>`); what they
+and `$02` say is not known.
+
+#### The trailer of a member
+
+`$9C`, items, `$FF` — the attribute record of §6.73, read completely
+here:
+
+| Item | Content |
+|---|---|
+| `$01` | `v` symbol, `v` flags; then, each only with its flag: bit 23 `v` the type the member belongs to; bit 18 a template (below); bit 0 `v` length and that many bytes; bit 31 the attributes |
+| `$08` | `v`, `v` length and that many bytes |
+| `$09` `$11` | `v v` |
+| `$14` | `v v`, `v` count and per step `v` kind, `v v`, and for kind 0 a length and that many bytes — the path of a property that reads a field of a field (kind 0: a field, with its name) or an element of an array field (kind 1) |
+| `$17` | `v` and two type descriptions (§4.2) |
+
+**Bit 23 is what ties a run to its numbers**: the member of a type
+names the number of that type. `TdX` above ends in `08` = 4, the
+number of `TTdoPoint`.
+
+The **attributes** (`[Volatile]`, `[TdmMark(9)]`): a count, and per
+attribute `v` its type, `v`, `v` its constructor, `v` the number of
+arguments and per argument `$00`, `v` and a value.
+
+A **template** is the value of a typed constant that a generic type
+declares (`TTdmThunks<T>.TdmSizes: array[0..1] of Integer = (SizeOf(T),
+SizeOf(T) * 2)`). It cannot be computed before the type is
+instantiated, so the file keeps what the compiler needs to compute it
+then:
+
+```
+$00 $1A <length: v> <length bytes>
+<7 * v>  <count: v>  <v>  <v>  <n: v>   n * <32 bit>
+count * ( <symbol: v>  <5 * v> )
+<v> ... <v>  <symbol of the enclosing type: v>  $00
+```
+
+The first of the seven numbers is 0 on Win32 and 1 on Win64. The
+varints behind the symbol table refer to types and symbols; how they
+are grouped is not decoded (§6.75). They end with the declaration
+number of the type the constant belongs to — the *symbol* of the
+definition's head — and a zero byte, and the trailer's `$FF` follows at
+once: the reader steps varint by varint until it stands in front of
+that. The same block stands behind the record of a generic routine,
+outside the run, and is not read there.
+
+#### Procedural types
+
+The argument block of a `$48`:
+
+```
+$6A  <argument> ...  [ <inner block> ]  <default value> ...  $6B  <default value> ...
+```
+
+* An **argument** is a record with a tag `$21` .. `$24` and the grammar
+  of a parameter record (§4.2): name, `v` form, `$00`, `$00` or `$01
+  $04`, four raw bytes when *form* has bit `$40`, `T` type, `sv`, and a
+  trailer as above (whose item `$01` has no owner).
+* The **inner block** is a second `$6A ... $6B` for a type with a
+  hidden `Self` (`procedure of object`, a method reference).
+* A **default value** is a constant shaped like the constant member of
+  a type (`$25`, name, form, two bytes, type, value); the constants
+  stand in front of the `$6B` or behind it.
+
+#### Records between definitions
+
+| Bytes | What |
+|---|---|
+| `$A0 b <length: v> <bytes>` | conditional text |
+| `$A1 v v v v <count: v> count * v`, nested `$A1` groups, `$A2` | the groups of a record with a variant part |
+| `$A5`, `$A7 v <count> count * (v <argument tail>)`, `$A8 v` | a generic annotation |
+| `$9A v v` | behind a procedural type with default values |
+| `$69 <name> v v v` | an export |
+
+What they say is not decoded beyond their length (§6.75).
+
+#### The code block
+
+```
+$6C  <length: varint>  <code and data>  $6D  <number: varint>  $00 $00  ...
+```
+
+The closing `$6D` stands *length* bytes behind the length. The two
+zero bytes behind its number are part of the reader's check
+(`IsCodeBlockAt`): without them the letters `l` and `m` of a long name
+pass for a block.
+
+#### Finding the run
+
+Nothing marks the first definition. `TRsmTypeDefScanner.ScanUnit` finds
+it by trying, for each unit whose type imports were read to the end
+(only then is the number of the first own type known):
+
+1. A **walk** starts at a byte that is a definition tag and reads
+   definition after definition, and the records between them, strictly
+   by the grammar. It is a candidate when it arrives at a code block.
+2. A candidate is **accepted** (`Validate`) when the unit agrees with
+   the numbers the walk gives its definitions: a member names the
+   number of its type; an enumeration or an ordinal range that is its
+   own base type names its own number; no definition refers to a
+   number behind the last one; every type the unit registers by name
+   in front of the run is one of the definitions and that definition
+   names a declaration. A walk in which a definition names its own
+   number is taken at once. One that only fits the registered names is
+   weak evidence — a few bytes of a long name pass for one definition
+   and a code block, and one registered name is quickly matched — so
+   it is taken only when no better walk turns up, the longest of them
+   (`UnitsByNames`).
+3. A walk may start a few definitions **in front of the run** and join
+   it. The last member that names its type fixes where the numbering
+   starts (`ImpliedSkip`); without one, up to 16 leading definitions
+   are tried as not belonging to the run.
+4. The run follows the routines of the unit. The search first starts
+   at the record of the unit's **last routine** and takes only a walk
+   whose numbering is fixed; when that finds nothing — the unit has no
+   routine, or the last routine's record lies in front of the first
+   `$9E $FE` — it starts behind the first `$9E $FE` of the unit.
+
+Three memories keep the tries linear in the size of the unit:
+
+* a walk that breaks on the grammar breaks again from each of its
+  definitions, so their positions end every walk that arrives there
+  (the dead set);
+* a walk that arrives at a code block but is not the run is kept; a
+  later walk that reaches one of its definitions takes the rest from
+  it without reading or copying it (`DefAt`). Copying the joined part
+  made the unit `Spring.Collections` of TFW, 86,960 definitions, take
+  21.8 s of a 24.6 s phase;
+* a walk of 16 or more definitions that arrives at a code block has
+  found the code block of the unit; nothing behind it is tried.
+
+Two ways a run was lost, each with a pin:
+
+* **The unit is missing.** The `$70` introducer names the source file
+  behind one length byte. `HandleSourceFileIntroRecord` capped that
+  length at 64; a unit whose file name is longer was not recorded, and
+  its records — types, routines, run and code block — counted as part
+  of the unit in front of it, which then showed two runs.
+  `Tfw.Dashboard.Analysis.PassiveRechnungsabgrenzung.DataCollector.pas`
+  (67 characters) was the one such unit of TFW; all 114 registered
+  types that lay "behind the run of their unit" belonged to it. The
+  name now takes whatever the length byte says (§4.18).
+* **A template.** Without the template of a typed constant of a
+  generic type the walk through `Spring.Collections` broke inside the
+  definition that holds one.
+
+#### What the reader offers
+
+* [`TRsmUnitTypes.FindTypeDef`, `TypeDefCount`, `TypeDefFirstNumber`](DPT.Rsm.UnitTypes.pas)
+  — the position of the definition of a unit's own type number.
+* [`TRsmScanner.ReadTypeDef`, `TypeDefTagOf`](DPT.Rsm.Scanner.pas) —
+  the definition of an own type as a `TRsmTypeDef`: tag, size, symbol,
+  owner, the type it refers to (`RefNumber`: target of a pointer, class
+  of a metaclass, element type, base type, parent, result type), index
+  type, value range, first element, code page. Definitions are read on
+  demand from their stored position; only the positions are kept.
+* [`TRsmReader.TryGetTypeDef`](DPT.Rsm.Reader.pas) — the same for a
+  type index of any unit: the index is followed to the unit that
+  declares the type first (§4.17 "From an import to the declaration").
+* [`TRsmReader.DescribeUnitType`](DPT.Rsm.Reader.pas) reports `DefTag`
+  and, for a pointer type, `PointerTargetIdx`: the record its
+  definition names (`PointerTargetOfTypeDef`), followed across units.
+  The name of the pointer type plays no part. Only where the
+  definitions of the declaring unit were not found (`DefTag` 0) is a
+  pointer type named `PX` still taken to point to the record `TX` of
+  its unit.
+* [`TRsmReader.TryGetEnumTypeDef`](DPT.Rsm.Reader.pas) resolves a
+  **subrange of an enumeration** (`TUeSub = ueGreen..ueBlue`): its
+  definition is a `$43` without a first element whose base type is the
+  enumeration. The elements are the enumeration's, value range and
+  storage size the subrange's own — `TTdmLevel = (tdmLow = 3, tdmMid =
+  40, tdmHigh = 300)` takes two bytes, `TTdmLevelSub = tdmLow..tdmMid`
+  one.
+* [`TRsmFormatALinker.LinkFieldsFromFormatA`](DPT.Rsm.FormatALinker.pas)
+  sets `Member.PointerTargetTypeIdx` of a field from the definition of
+  the field's pointer type (§4.9 "Typing the member").
+
+> **Consumer note.** The evaluator's first hop through a pointer
+> variable or a pointer field (`LTdRef.TdX`, `Self.FTdRef.TdX`) takes
+> the record from these two places, so it reads the layout of the
+> record the type points to even when the type is named after another
+> record or after none. `TDebugger.UseTd32 := False` makes a session
+> ignore the TD32 information of the executable; the live pins run
+> both ways.
+
+#### Numbers
+
+| | Units with complete imports | With a run | Definitions | By the last routine |
+|---|---|---|---|---|
+| TFW Win32 | 4,456 | 4,455 | 2,618,341 | 1,676 |
+| TFW Win64 | 4,452 | 4,451 | 4,966,948 | 1,689 |
+
+The unit without a run is the program file, which declares no type.
+Every run is confirmed by a definition that names its own number; none
+is taken by the registered names alone. No definition fails to read
+again from its stored position. The phase `ScanTypeDefinitions` takes
+about 2.1 s of a 22 s load of the Win32 file and about 3.8 s for the
+Win64 file; the load took 19 s before the phase existed.
+
+Of 10,067 named pointer types in TFW Win32, 6,318 lead to a discovered
+record. The naming rule `PX` → `TX` would have named the same record
+for 1,786 of them, **another record for 1,088**, and none for 3,444;
+179 pointer types are named after a record they do not point to
+(`System.PShortString` is no pointer to a record `TShortString`).
+
+The Win64 files hold many more definitions because of the untyped ones
+(`$40`: 2,352,559 against 5,695) — §6.76.
+
+#### Pins
+
+[Test.DPT.Rsm.TypeDefs.pas](../Test/Test.DPT.Rsm.TypeDefs.pas), each
+for Win32 and Win64, on the fixture units `DebugTarget.TypeDefs`,
+`DebugTarget.TypeDefs.Other` and `DebugTarget.TypeDefs.Members`:
+
+* `TestDefinitionRunOfEveryUnit` — every unit of the fixture has its
+  run, starting at the type behind its imports, and no registered type
+  lies behind it.
+* `TestDefinitionsFollowTypeNumbers`, `TestDefinitionOwners` — the
+  definition at a type's number is that type's; members name their
+  type, nested types their owner.
+* `TestPointerDefinitionNamesTarget`, `TestPointerTypeTargets`,
+  `TestPointerFieldTargets` — a pointer type leads to the record its
+  definition names: one named after another record (`PTdoTrap`), one
+  named after none, one without a name, one whose name two units
+  declare for different records, one across a unit boundary.
+* `TestPointerVariablesLive`, `TestPointerFieldsLive` and their
+  `RsmOnly` twins — the values read through such pointers in a paused
+  program, with and without TD32.
+* `TestOrdinalDefinitions`, `TestCompositeDefinitions`,
+  `TestSystemIntrinsicDefinitions` — sizes, ranges, element and index
+  types, parents; the built-in types of System and the code page of an
+  AnsiString type.
+* `TestMemberForms` — the forms of `DebugTarget.TypeDefs.Members`:
+  `object` types, dispatch ids, an interface listed under another name,
+  attributes with arguments, property paths, class variables and typed
+  constants of a generic type (the template), default values, a
+  variant part, the frame class of an anonymous method.
+* `TestRunEndsAtCodeBlock` — the walk from the first definition
+  arrives at the code block, and every definition stands where the
+  walk arrives.
+* `TestEnumSubranges`, `TestEnumSubrangesLive` — the definition, size
+  and elements of a subrange of an enumeration, and its live value.
+* `TestUnitWithLongFileName` — a unit whose file name has 75
+  characters is a unit of its own, with its types, its routine and its
+  run.
+
+[Test.DPT.Rsm.Taifun.pas `TestTfwTypeDefinitions`](../Test/Test.DPT.Rsm.Taifun.pas)
+prints the numbers above and asserts: every unit that registers a type
+has a run, no run is taken by names alone, at most a handful of
+registered types lie behind their run (§6.79), and the units named
+above (`Spring.Collections`, `Base.Tel.Preferences`, the unit with the
+long file name) have theirs. `TestTfwLoadDiagnostic` holds a budget
+for the phase.
 
 ---
 
@@ -5758,8 +6189,8 @@ name means. Still on the old footing:
   `FindBestRecordForGlobalAndField`, the `T<localName>` bridge and the
   unique-field-name rule run for a first segment whose declaration is
   not located, or is located but names no struct the reader discovered
-  (a generic instantiation, §6.67; a pointer type not named after its
-  record, §6.70). In TFW the declaration of 50 of 973,614 parameters
+  (a generic instantiation, §6.67; a pointer to something that is no
+  discovered record). In TFW the declaration of 50 of 973,614 parameters
   and locals is not located; how often the second case occurs, and
   whether any expression still needs one of these routes, is not
   counted. The frame locals are published into the by-name maps only
@@ -5773,9 +6204,10 @@ name means. Still on the old footing:
   was matched to has no `UnitTypeIdx` and nothing to go by (§6.67). The
   class hop of a field chain still goes by the live VMT alone; the
   declared class of the field is not compared with it.
-* A **pointer type** leads to its record only by the `PX` / `TX` naming
-  rule within the declaring unit; `TTioPointRef = ^TTioPoint` has no
-  target (§6.70).
+* A **pointer type** leads to the record its definition names
+  (§4.21). The first-hop recoveries that guessed a record from the name
+  of the variable or of its type are still in the evaluator behind it
+  (§6.78).
 * A name that is **a typed constant local to another routine** of the
   paused routine's unit is shown (the first one of that name) although
   the source could not name it there; two routines with a constant of
@@ -5920,27 +6352,6 @@ Open in the head itself:
   `HandleUnitTypeEntry` uses to reject chance hits.
 * What follows the location.
 
-### 6.64 A subrange of an enumeration has no number in its definition (`GAP`)
-
-[DPT.Rsm.Scanner.pas `HandleEnumTypeDefRecord`](DPT.Rsm.Scanner.pas),
-[DPT.Rsm.Reader.pas `ClassifyEnumTypeIndex`](DPT.Rsm.Reader.pas) — a
-`$43` record with first element symbol 0 defines a subrange of the
-enumeration named by its base type: `TUeSub = ueGreen..ueBlue` is
-`43 62 02 7C 00 00 00 0E 02 04 FD 03` (base 7 = the enumeration, values
-1 .. 2). The subrange's **own** number is not in the record — the
-enumeration's record does not carry its own either, but there base type
-= own number. The scanner skips these records, so a variable of the
-subrange type answers `eaNotEnum` and is shown as a number
-(`TestDerivedEnumTypes32/64` pins that for `LUeSub`, so that a fix has
-to touch the pin).
-
-The number must follow from the position: the definitions stand in the
-order of the type numbers (§4.20), so counting the definition records of
-a unit from its first own number would give it. That needs every
-definition tag to be recognised with its length (§6.66). The `$2A` entry
-of the subrange has the number, but nothing in it says "subrange of
-type 7".
-
 ### 6.65 `$25` constants: kind `$02` and the item lists behind a constant (`GAP`)
 
 [DPT.Rsm.Scanner.pas `HandleEnumConstantRecord`, `SkipMemberTrailer`](DPT.Rsm.Scanner.pas)
@@ -5966,28 +6377,6 @@ The list grammar is the one of the field and method records (§4.9,
 §4.16): `$9C`, items of the form `<kind> <symbol: varint> …`, `$FF`.
 Next step: tabulate the item kinds with their lengths over all record
 types and consume the list in one place.
-
-### 6.66 The type-definition section of a unit is undecoded (`GAP`)
-
-[DPT.Rsm.Scanner.pas `HandleEnumTypeDefRecord`](DPT.Rsm.Scanner.pas) —
-near the end of a unit's block, behind a `$6B` byte, stands one record
-per type the unit declares, in the order of the type numbers (§4.20).
-Only the enumeration definition `$43` is read, and that one as a
-validated candidate, because the section itself is not walked. Seen
-there and not decoded: `$44` (integer subranges), `$4D` (records), `$47`
-(classes), `$40`, `$45`, `$46`, `$54`, the definition a Boolean type has
-in place of a `$43`, and what the `$6B` introduces. Inside the `$43` two
-fields are unexplained: the first varint (0 for enumerations with
-explicit values, which have no RTTI, so a reference to the RTTI is the
-guess) and the last (255 for every
-enumeration starting at 0, 252 for `TUeLevel` = 3 .. 300, 85 for
-`TUeSign` = -1 .. 1).
-
-Walking the section would give every own type its kind and definition
-without a guess: record and class layouts next to the field records,
-set and array element types, and the numbers §6.64 needs. Next step:
-dump the section of DebugTarget.UnitEnums.Types, whose types are all
-known, tag by tag.
 
 ### 6.67 Members without a field record of their struct (`UNCERTAIN`)
 
@@ -6031,8 +6420,10 @@ Open, in the order of what they cost:
    the table's last column, and it also keeps the 13,738 TFW records
    without a field table memberless: members are only added for
    `fokResolved`. What is needed is number → name for a unit's own
-   types that have no `$2A` entry — the undecoded type-definition
-   section of the unit (§6.66) is where to look.
+   types that have no `$2A` entry. The definition of such a type is
+   walked now (`$5A`, §4.21) and has one entry per type argument;
+   whether it also names the generic type — the way from the number to
+   the fields — was not looked at (§6.78).
 2. **Classes that list a neighbour's fields.** The fields of a class
    are still collected by a backward scan over a window (§4.14, §6.71).
    `TList<…>` instantiations are listed with `FItems`, `FCount`,
@@ -6080,37 +6471,6 @@ separating them from the `$2A` flush that synthesises `EnumDefs`
   set) and 31 (attribute);
 * the second byte behind the name (`$02` in every sample, called
   `flags` in the grammar).
-
-### 6.70 A pointer alias is looked up by its bare name (`UNCERTAIN`)
-
-[DPT.Rsm.FormatALinker.pas `LinkFieldsFromFormatA`, `ScanTypeRegistry`](DPT.Rsm.FormatALinker.pas)
-— a field whose type is a pointer alias (`UefLink: PUefShort`) gets
-`PointerTargetTypeIdx` by the **name** of the alias in `FTypeIdByName`
-and from there through `FAliasToTargetTypeIdx`, the map
-`ScanTypeRegistry` fills by the `P<X>` → `T<X>` naming rule. Both maps
-are file-wide and keep the last entry of a name, so two units with a
-`PItem` share one target, and a pointer type not named after its
-target has none. The declaration of the alias is known by unit and
-number (`ResolveTypeDefinition`); what is missing is the target type
-of a pointer type's definition (§6.66).
-
-`TRsmReader.DescribeUnitType` — the route of variables, parameters and
-locals — applies the same naming rule, but within the unit that declares
-the pointer type (`PointerTargetIdx`), so two units' `PItem` do not
-share a target there. A pointer type not named after its record has
-none there either (`TTioPointRef = ^TTioPoint`, pinned as such by
-`Test.DPT.Rsm.TypeIndex.TestDeclaredTypeOfVariables32/64`).
-
-What the definition looks like, from the section of
-DebugTarget.TypeIndex.Other (seen, not decoded): a pointer type is
-
-```
-$45  <varint>  <size>  <number of the type>  <owner>  <number of the target type>  $00
-```
-
-with the target as a type number of the unit — the record's, whatever
-the two are called. Reading it needs the walk of §6.66, because a
-definition does not carry the type number it defines.
 
 ### 6.71 The field table of a class is found by a window scan (`UNCERTAIN`)
 
@@ -6167,8 +6527,9 @@ enough for it:
   routine is therefore in the file; no consumer reads it (the debugger
   cannot show the locals of the enclosing routine).
 * **`$6A` / `$6B`** bracket the declarations made inside a routine;
-  they are not read (the items alone decide), and what else `$6B`
-  introduces is open (§6.66).
+  they are not read (the items alone decide). The same pair brackets
+  the arguments of a procedural type among the type definitions
+  (§4.21 "Procedural types").
 * Four constants of TFW stay without a routine: three belong to
   operator routines (§6.74), one to `TIESlippyMap.Create`, of which the
   file has only address-less records (the linker removed it, the
@@ -6195,6 +6556,144 @@ touches every reader of a name, so it needs the count of new candidates
 per record kind and the load time on TFW; accepting `&` in the name of
 a proc record only (the header check behind the name is the anchor
 there) is the narrower step.
+
+### 6.75 Type definitions: what is read past and not decoded (`GAP`)
+
+[DPT.Rsm.TypeDefs.pas `TRsmTypeDefWalker`](DPT.Rsm.TypeDefs.pas) — the
+walker knows the length of every part of a definition (§4.21); of many
+parts it knows nothing more:
+
+* the **rtti** number of the head, and the last varint of a range or an
+  enumeration (255 for most, 80 for the 32-bit base range, 252 and 85
+  for the two enumerations of §4.20);
+* the numbers and bytes between the head and the members of a record,
+  object, class, helper and interface, and the numbers of a `$59` and a
+  `$5A` besides the arguments;
+* the member lead: *form*, *flags* (only "both bits of `$18`" is used,
+  for a property of a dispinterface), and the bits `$02`, `$08`, `$10`
+  of the third byte; the slot and the last number of a method; the
+  second number of a class variable; the tag `$32`;
+* of an attribute the number between its type and its constructor;
+* the trailer items `$08`, `$09`, `$11`, `$17` and the two numbers in
+  front of a property path (`$14`);
+* the **template** of a typed constant of a generic type: the length-
+  prefixed block at its start (intermediate code by its look), the
+  seven numbers, and above all the varints behind the symbol table,
+  which the reader only steps over until it finds the symbol of the
+  enclosing type followed by `00 FF`. Samples: `TTdmThunks<T>.TdmSizes`
+  (71 bytes of code, 3 symbols, one 32-bit word) and `.TdmTable` in the
+  fixture; `VTable` and `Methods` in `Spring.Collections` of TFW;
+* the records between definitions — `$A0`, `$A1` .. `$A2`, `$A5` /
+  `$A7` / `$A8`, `$9A`, `$69` — beyond their length.
+
+Three forms are read because TFW has them and are **not in the
+fixture**: the generic argument given by two names (argument tail with
+the count 6), `$9E` / `$A3` between two members, and an attribute
+whose middle number is not 0. A change to the walker is checked for
+them only by `TestTfwTypeDefinitions`.
+
+### 6.76 Untyped definitions at the end of a Win64 run (`UNCERTAIN`)
+
+On Win64 a run ends with definitions `40 00 <size> 00 00 02` that
+Win32 does not have: `DebugTarget.TypeDefs.Other` has one `$40` on
+Win32 and nine on Win64 (sizes 12, 12, 12, 12, 8, 12, 4, 12 behind the
+one of size 0), the fixture 47 against 19,379, TFW 5,695 against
+2,352,559 — nearly half of all definitions of the Win64 file. No `$2A`
+entry names them. The sizes are those of the Win64 unwind data
+(`RUNTIME_FUNCTION` is 12 bytes, an `UNWIND_INFO` 4 plus its codes), so
+"one per piece of unwind data of the unit's routines" is the guess; it
+was not checked against the `.pdata` of the executable, and what refers
+to these type numbers was not looked for. They cost load time (the
+phase reads each one) and nothing else.
+
+### 6.77 The start of a run of definitions is found by trying (`UNCERTAIN`)
+
+[DPT.Rsm.TypeDefs.pas `TRsmTypeDefScanner.ScanUnit`, `ScanRange`](DPT.Rsm.TypeDefs.pas)
+— no record or count is known that says where the definitions of a
+unit begin, so every definition tag behind a starting point is tried
+(§4.21 "Finding the run"). It finds the run of every unit of TFW that
+declares a type, each confirmed by a definition that names its own
+number. What remains a guess:
+
+* what stands between the record of the unit's last routine and the
+  first definition. For 1,676 of 4,455 TFW units the search from the
+  last routine's record finds the run; for most of the others that
+  record lies in front of the first `$9E $FE` of the unit and the
+  search starts there instead. A count or an offset in the unit's
+  introducer or in the `61 4D` module record (§4.19) may point at the
+  run directly;
+* a unit **without a member that names its type** and without an
+  ordinal type that is its own base can only be accepted by the names
+  it registers (`UnitsByNames`). No unit of TFW or of the fixture is
+  taken that way; when one is, a chance walk in front of the run can
+  win (`Base.Tel.Preferences` and `Tfw.Select.VerkFilter.Utils` of
+  TFW were taken by such a walk — a run of one definition inside a name
+  string — until walks with a fixed numbering were preferred);
+* the bounds on counts in the walker (`MaxAttributes`, `MaxGroupItems`,
+  `MaxTemplateRefs`, ...) and the 16 leading definitions that are tried
+  as not belonging to the run are numbers that fit the samples.
+
+### 6.78 What does not use the type definitions yet (`unused`)
+
+[DPT.Rsm.Reader.pas `PointerTargetOfTypeDef`, `TryGetEnumTypeDef`](DPT.Rsm.Reader.pas)
+— two consumers read the definitions: the target of a pointer type and
+the subrange of an enumeration. Everything else the run says is there
+and unused:
+
+* **Enumerations.** `HandleEnumTypeDefRecord` still collects `$43`
+  candidates from the byte stream and `TRsmUnitTypes.Seal` confirms
+  them by the unit's constants (§4.20). The run gives the same records
+  without a guess, with their numbers.
+* **Parents.** The definition of a class, object and interface names
+  its parent as a type number (`RefNumber`); the parent of a class is
+  still derived from layouts and from two-byte ids (§5.2).
+* **Fields.** The definition of a record or class lists its fields
+  with type, offset and name. `TRsmStructDiscoverer` and the field
+  linker still find them by shape, by window and by the `$2C` records
+  elsewhere in the unit (§4.9, §4.11 .. §4.14, §6.67, §6.71). Whether
+  the definition of a generic instance (`$5A`) names its generic type —
+  the way to the fields of the 10,952 instantiations of §6.67 — is the
+  first thing to look at.
+* **Kinds.** Set, array, dynamic array, metaclass, procedural type,
+  interface: the evaluator has no formatter that asks for the element
+  type or the index range of a variable's type.
+* **Old routes behind the new ones.** The file-wide alias map
+  (`FAliasToTargetTypeIdx`) and the `PX` → `TX` rule in
+  `DescribeUnitType` remain for a type whose unit has no run (`DefTag`
+  0); every unit of the fixture and of TFW that registers a type has
+  one. The
+  evaluator's first-hop recoveries by name (§6.41, §6.42) and
+  `BindPointerAliasMembersByNameConvention` (§4.9) were not removed;
+  whether an expression still reaches them was not counted.
+
+### 6.79 The per-unit type table takes chance entries (`UNCERTAIN`)
+
+[DPT.Rsm.Scanner.pas `HandleUnitTypeEntry`](DPT.Rsm.Scanner.pas) — on
+the Win64 TFW file three registry entries carry the type number
+2,147,483,648 and names that are no names: `)O` and `iP` in
+Vcl.ComCtrls, `?` in FMX.Forms. They are bytes of something else that
+pass for a `$2A` head. `TestTfwTypeDefinitions` counts them as "named
+types behind their run" (its bound is five). A lookup by name or by
+number never returns them, but they show that the head check of the
+entry is too loose; a number above the unit's last definition is now a
+cheap test for such an entry.
+
+### 6.80 Name caps in the uses-segment list; the long form of a file name (`UNCERTAIN`)
+
+[DPT.Rsm.Scanner.pas `HandleUnitUseIntroRecord`, `HandleSourceFileIntroRecord`](DPT.Rsm.Scanner.pas)
+— the older list of uses segments (`UnitUseSegments`, read by
+`TRsmReader.UnitsImporting` and the uses view of RsmDesk) still caps
+the unit name of a `$64` segment and every entry name in it at 64
+characters: a segment for a unit with a longer name is not listed, and
+a segment ends at the first longer entry (a generic type name easily
+is one). The type indices do not depend on it — `WalkImportBlock`
+(§4.17) has no cap. The same cap in the `$70` handler hid a whole unit
+(§4.18). Raising it here widens what passes for a segment (`$64` is
+the letter `d`), so it needs a count of new segments on TFW first.
+
+A file name of 255 characters or more would be written as `$FF` and a
+32-bit length, as other names are; no sample has one, and the `$70`
+handler rejects the byte.
 
 ---
 
@@ -6258,6 +6757,7 @@ uniformly without nil checks.
 | `UnitTypes` (scanner) — type entries | `HandleUnitTypeEntry` (§4.20)     | (source file, type number); also by link token and by name | `TRsmUnitTypeEntry { Number, Token, Form, Flags, RecordPos }` |
 | `UnitTypes` — ordinal constants      | `HandleEnumConstantRecord` (§4.6.1) | (source file, type number, value)     | position of the `$25` record (the name is read from there) |
 | `UnitTypes` — enumeration definitions| `HandleEnumTypeDefRecord`, kept by `TRsmUnitTypes.Seal` (§4.20) | (source file, type number) | `TRsmUnitEnumDef { OwnerNumber, MinValue, MaxValue, Size, Scoped }` |
+| `UnitTypes` — type definitions       | `TRsmTypeDefScanner.ScanUnit` (phase `ScanTypeDefinitions`, §4.21) | (source file, own type number) | position of the definition; read on demand into `TRsmTypeDef { Tag, Size, Symbol, OwnerNumber, RefNumber, IndexNumber, FirstElement, MinValue, MaxValue, CodePage, MemberOwner }` (`TRsmScanner.ReadTypeDef`) |
 | `UnitUseSegments`                    | `HandleUnitUseIntroRecord` (§4.17)| (index)                                 | `TRsmUnitUseSegment { UnitName, StartOffset, SourceFileIdx, Refs }` |
 | `SourceFiles`                        | `HandleSourceFileIntroRecord` (§4.17)| (index, deduped by unit name)        | `TRsmSourceFile { SourceFile, UnitName, StartOffset, LinkToken, ImportBlockOffset, TypeImportOffsets, TypeImportsComplete }` — the importing unit a segment's `SourceFileIdx` points at; the type-import offsets are the unit's type-index space (`CollectTypeImports`, §4.17 "Type index") |
 
@@ -6272,6 +6772,7 @@ uniformly without nil checks.
 | Symbol-stream walker (single pass) | [DPT.Rsm.Scanner.pas](DPT.Rsm.Scanner.pas) |
 | Enum state machine (file-wide)     | [DPT.Rsm.EnumDecoder.pas](DPT.Rsm.EnumDecoder.pas) |
 | Types, constants and enums by unit | [DPT.Rsm.UnitTypes.pas](DPT.Rsm.UnitTypes.pas) |
+| Type definitions of a unit (grammar, finding the run) | [DPT.Rsm.TypeDefs.pas](DPT.Rsm.TypeDefs.pas) |
 | Class / record discovery (Format-B)| [DPT.Rsm.StructDiscoverer.pas](DPT.Rsm.StructDiscoverer.pas) |
 | `$2A` + `$2C` linker (Format-A)    | [DPT.Rsm.FormatALinker.pas](DPT.Rsm.FormatALinker.pas) |
 | Same-unit inheritance (layout)     | [DPT.Rsm.ClassParentDeriver.pas](DPT.Rsm.ClassParentDeriver.pas) |
@@ -6282,3 +6783,4 @@ uniformly without nil checks.
 | Wider behavioural tests + perf     | [Test.DPT.Rsm.LocalsReader.pas](../Test/Test.DPT.Rsm.LocalsReader.pas) |
 | Model smoke tests (tag constants)  | [Test.DPT.Rsm.Model.pas](../Test/Test.DPT.Rsm.Model.pas) |
 | Enums by unit (fixture units `DebugTarget.UnitEnums*`) | [Test.DPT.Rsm.UnitEnums.pas](../Test/Test.DPT.Rsm.UnitEnums.pas) |
+| Type definitions (fixture units `DebugTarget.TypeDefs*`) | [Test.DPT.Rsm.TypeDefs.pas](../Test/Test.DPT.Rsm.TypeDefs.pas) |

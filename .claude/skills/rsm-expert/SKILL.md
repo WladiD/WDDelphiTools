@@ -860,6 +860,7 @@ Per-tag handlers (all in [DPT.Rsm.Scanner.pas](../../../Projects/DPT/Source/DPT.
 | `$03`  | `HandleEnumDefRecord`                                                         |
 | `$2A`  | `HandleTypeRegistryRecord` (file-wide ids) + `HandleUnitTypeEntry` (per-unit type table, §4.20) + `ScanTypeRegistry` in [DPT.Rsm.FormatALinker.pas](../../../Projects/DPT/Source/DPT.Rsm.FormatALinker.pas) |
 | `$43`  | `HandleEnumTypeDefRecord` (enumeration definition; candidates validated by `TRsmUnitTypes.Seal` in [DPT.Rsm.UnitTypes.pas](../../../Projects/DPT/Source/DPT.Rsm.UnitTypes.pas)) |
+| `$40` .. `$5B` | the run of type definitions of a unit (§4.21): `TRsmTypeDefWalker` (grammar of one definition) and `TRsmTypeDefScanner` (finds the run of each unit) in [DPT.Rsm.TypeDefs.pas](../../../Projects/DPT/Source/DPT.Rsm.TypeDefs.pas), driven by `ScanTypeDefinitions` (own load phase); read back with `ReadTypeDef` / `TypeDefTagOf`. Not part of the tag dispatch — a definition has no name and no own number, its number is its place in the run |
 | `$2C`  | `LinkFieldsFromFormatA` in [DPT.Rsm.FormatALinker.pas](../../../Projects/DPT/Source/DPT.Rsm.FormatALinker.pas) (plus the §6.19 `BindPointerAliasMembersByNameConvention` post-process pass in the same unit) |
 
 Class trailer / record sentinel discovery:
@@ -895,6 +896,12 @@ auto-resolve in `evaluate`" work, e.g. §6.24):
   type's `$2A` entry in the unit's table, did its `$43` definition
   survive `Seal`, does the member have a field record whose owner
   resolves (§4.9) — and not a reason for another bridge.
+- Pointer types: the target comes from the `$45` definition of the type
+  (`TRsmReader.DescribeUnitType` / `FieldRecordType` →
+  `PointerTargetOfTypeDef`, §4.21). The `PX` / `TX` naming rule is only
+  the fallback for a type whose unit has no run of definitions. A
+  subrange of an enumeration is a `$43` definition of its own that names
+  the enumeration as its base (`TryGetEnumTypeDef`).
 - `Member.PrimitiveTypeId` and the fixed formatter table are consulted
   only for a field whose type index could not be resolved to a name.
 - **Which variable a name means** is `TRsmReader.FindUnitVariable`
