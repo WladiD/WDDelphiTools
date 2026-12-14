@@ -23,6 +23,10 @@ unit DPT.Rsm.UnitTypes;
 // Seal sorts them by unit and number and keeps only the enumeration
 // definitions the constants confirm. The records are kept by their stream
 // position; names are read from the buffer on demand.
+//
+// Behind Seal the table also takes, per unit, the positions of the unit's
+// type definitions in the order of the type numbers (SetTypeDefs; found by
+// DPT.Rsm.TypeDefs): number -> definition.
 
 interface
 
@@ -95,6 +99,11 @@ type
     FConstCount: Integer;
     FConsts    : TArray<TRsmUnitOrdConst>;
     FConstStart: TArray<Integer>;
+    FDefCounts : TArray<Integer>;
+    FDefFirst  : TArray<UInt32>;
+    FDefPos    : TArray<UInt32>;
+    FDefStart  : TArray<Integer>;
+    FDefTotal  : Integer;
     FEnumCount : Integer;
     FEnums     : TArray<TRsmUnitEnumDef>;
     FEnumStart : TArray<Integer>;
@@ -124,16 +133,26 @@ type
     function  FindOrdConst(ASourceFileIdx: Integer; ANumber: UInt32; AValue: Int64;
       out ARecordPos: NativeUInt): Boolean;
     function  FindType(ASourceFileIdx: Integer; ANumber: UInt32; out AEntry: TRsmUnitTypeEntry): Boolean;
+    function  FindTypeDef(ASourceFileIdx: Integer; ANumber: UInt32; out ARecordPos: NativeUInt): Boolean;
+    function  FindTypeEntries(ASourceFileIdx: Integer; ANumber: UInt32; out AFirst, AEnd: Integer): Boolean;
     function  FindTypeByName(ASourceFileIdx: Integer; const AName: String;
       out AEntry: TRsmUnitTypeEntry): Boolean;
     function  FindTypeByToken(ASourceFileIdx: Integer; AToken: UInt32; const APreferredName: String;
       out AEntry: TRsmUnitTypeEntry): Boolean;
     procedure ForEachEnumConst(ASourceFileIdx: Integer; const AProc: TRsmUnitEnumConstProc);
+    function  IsInternalName(ARecordPos: NativeUInt): Boolean;
     function  NameAt(ARecordPos: NativeUInt): String;
     procedure Seal(ABuf: PByte; ASz: NativeInt; AUnitCount: Integer);
+    procedure SetTypeDefs(ASourceFileIdx: Integer; AFirstNumber: UInt32; const APositions: TArray<UInt32>);
+    function  TypeAt(AIndex: Integer): TRsmUnitTypeEntry;
+    function  TypeDefCount(ASourceFileIdx: Integer): Integer;
+    function  TypeDefFirstNumber(ASourceFileIdx: Integer): UInt32;
+    function  TypeRange(ASourceFileIdx: Integer; out AFirst, AEnd: Integer): Boolean;
     property ConstCount: Integer read FConstCount;
     property EnumCount: Integer read FEnumCount;
     property TypeCount: Integer read FTypeCount;
+    /// Number of type definitions over all units.
+    property TypeDefTotal: Integer read FDefTotal;
   end;
 
 implementation
@@ -155,6 +174,11 @@ begin
   FEnums := nil;
   FEnumCount := 0;
   FEnumStart := nil;
+  FDefCounts := nil;
+  FDefFirst := nil;
+  FDefPos := nil;
+  FDefStart := nil;
+  FDefTotal := 0;
   FUnitCount := 0;
   FSealed := False;
 end;
@@ -471,7 +495,146 @@ begin
     begin
       Result := FEnums[AIdx].SourceFileIdx;
     end);
+  SetLength(FDefCounts, FUnitCount);
+  SetLength(FDefFirst, FUnitCount);
+  SetLength(FDefStart, FUnitCount);
   FSealed := True;
+end;
+
+/// <summary>
+///   Takes the type definitions of the unit ASourceFileIdx: APositions are
+///   the stream offsets of their tag bytes in the order of the type
+///   numbers, the first one being the type AFirstNumber. Called behind
+///   Seal, once per unit.
+/// </summary>
+procedure TRsmUnitTypes.SetTypeDefs(ASourceFileIdx: Integer; AFirstNumber: UInt32;
+  const APositions: TArray<UInt32>);
+var
+  Count: Integer;
+begin
+  Count := Length(APositions);
+  if (not FSealed) or (ASourceFileIdx < 0) or (ASourceFileIdx >= FUnitCount) or (Count = 0) or
+     (FDefCounts[ASourceFileIdx] <> 0) then Exit;
+  if FDefTotal + Count > Length(FDefPos) then
+    SetLength(FDefPos, (FDefTotal + Count) * 2 + 4096);
+  Move(APositions[0], FDefPos[FDefTotal], Count * SizeOf(UInt32));
+  FDefStart[ASourceFileIdx] := FDefTotal;
+  FDefCounts[ASourceFileIdx] := Count;
+  FDefFirst[ASourceFileIdx] := AFirstNumber;
+  Inc(FDefTotal, Count);
+end;
+
+/// <summary>
+///   Stream offset of the definition of the type ANumber of the unit.
+///   False for an imported type (its definition stands in the unit that
+///   declares it) and for a unit whose definitions were not found.
+/// </summary>
+function TRsmUnitTypes.FindTypeDef(ASourceFileIdx: Integer; ANumber: UInt32;
+  out ARecordPos: NativeUInt): Boolean;
+var
+  First: UInt32;
+begin
+  ARecordPos := 0;
+  Result := False;
+  if (ASourceFileIdx < 0) or (ASourceFileIdx >= FUnitCount) or (FDefCounts = nil) or
+     (FDefCounts[ASourceFileIdx] = 0) then Exit;
+  First := FDefFirst[ASourceFileIdx];
+  if (ANumber < First) or (ANumber - First >= UInt32(FDefCounts[ASourceFileIdx])) then Exit;
+  ARecordPos := FDefPos[FDefStart[ASourceFileIdx] + Integer(ANumber - First)];
+  Result := True;
+end;
+
+/// <summary>
+///   Number of type definitions known for the unit; 0 when its run of
+///   definitions was not found.
+/// </summary>
+function TRsmUnitTypes.TypeDefCount(ASourceFileIdx: Integer): Integer;
+begin
+  if (ASourceFileIdx < 0) or (ASourceFileIdx >= FUnitCount) or (FDefCounts = nil) then
+    Exit(0);
+  Result := FDefCounts[ASourceFileIdx];
+end;
+
+/// <summary>
+///   Type number of the unit's first definition, 0 when TypeDefCount is 0.
+/// </summary>
+function TRsmUnitTypes.TypeDefFirstNumber(ASourceFileIdx: Integer): UInt32;
+begin
+  if TypeDefCount(ASourceFileIdx) = 0 then
+    Exit(0);
+  Result := FDefFirst[ASourceFileIdx];
+end;
+
+/// <summary>
+///   The index range [AFirst, AEnd) of the unit's registry entries for
+///   TypeAt, ordered by type number. False when the unit has none.
+/// </summary>
+function TRsmUnitTypes.TypeRange(ASourceFileIdx: Integer; out AFirst, AEnd: Integer): Boolean;
+begin
+  AFirst := 0;
+  AEnd := 0;
+  if (ASourceFileIdx < 0) or (ASourceFileIdx >= FUnitCount) or (FTypeStart = nil) then
+    Exit(False);
+  AFirst := FTypeStart[ASourceFileIdx];
+  AEnd := FTypeStart[ASourceFileIdx + 1];
+  Result := AFirst < AEnd;
+end;
+
+/// <summary>
+///   The index range [AFirst, AEnd) for TypeAt of the registry entries
+///   that carry the type number ANumber in the unit. A number has more
+///   than one entry when the unit gives the type further names
+///   (<c>TAlias = TOriginal</c>). False when no entry carries the number.
+/// </summary>
+function TRsmUnitTypes.FindTypeEntries(ASourceFileIdx: Integer; ANumber: UInt32;
+  out AFirst, AEnd: Integer): Boolean;
+var
+  EndIdx: Integer;
+  Hi, Lo, Mid: Integer;
+begin
+  AFirst := 0;
+  AEnd := 0;
+  if (ASourceFileIdx < 0) or (ASourceFileIdx >= FUnitCount) or (FTypeStart = nil) then
+    Exit(False);
+  Lo := FTypeStart[ASourceFileIdx];
+  EndIdx := FTypeStart[ASourceFileIdx + 1];
+  Hi := EndIdx;
+  while Lo < Hi do
+  begin
+    Mid := Lo + (Hi - Lo) shr 1;
+    if FTypes[Mid].Number < ANumber then
+      Lo := Mid + 1
+    else
+      Hi := Mid;
+  end;
+  AFirst := Lo;
+  AEnd := Lo;
+  while (AEnd < EndIdx) and (FTypes[AEnd].Number = ANumber) do
+    Inc(AEnd);
+  Result := AFirst < AEnd;
+end;
+
+function TRsmUnitTypes.TypeAt(AIndex: Integer): TRsmUnitTypeEntry;
+begin
+  Result := FTypes[AIndex];
+end;
+
+/// <summary>
+///   True when the name of the record at ARecordPos starts with a colon:
+///   a name the compiler made up (":1" for a type without one).
+/// </summary>
+function TRsmUnitTypes.IsInternalName(ARecordPos: NativeUInt): Boolean;
+var
+  P: NativeInt;
+begin
+  Result := False;
+  P := NativeInt(ARecordPos) + 1;
+  if (FBuf = nil) or (P < 1) or (P + 6 >= FSz) then Exit;
+  if (FBuf + P)^ = $FF then
+    Inc(P, 5)
+  else
+    Inc(P);
+  Result := (FBuf + P)^ = Ord(':');
 end;
 
 /// <summary>

@@ -41,9 +41,12 @@ uses
   DPT.Rsm.Model,
   DPT.Rsm.Reader,
   DPT.Rsm.Scanner,
+  DPT.Rsm.TypeDefs,
+  DPT.Rsm.UnitTypes,
   DPT.Td32.Reader,
 
   Test.DPT.Rsm.SubRecords,
+  Test.DPT.Rsm.TypeDefs,
   Test.DPT.Rsm.TypeIndex,
   Test.DPT.Rsm.UnitEnums,
   Test.DPT.Td32.Reader;
@@ -367,6 +370,9 @@ type
     /// </summary>
     [Test]
     procedure TestTfwTypeIndexConsumers;
+
+    [Test]
+    procedure TestTfwTypeDefinitions;
 
     /// <summary>
     ///   §4.9 pin on the large corpus: the type of a field comes from the
@@ -821,7 +827,7 @@ const
   // in the struct scan) trips its own assertion with a clear
   // message. Each is roughly 5-10x the observed post-fix value.
   // Names must match the strings emitted by OnPhase in
-  // TRsmReader (ScanSymbolStream / RecomputeProcSizes /
+  // TRsmReader (ScanSymbolStream / ScanTypeDefinitions / RecomputeProcSizes /
   // DiscoverAndParseAllStructs / LinkMemberTypeIdsFromFormatA /
   // DeriveClassParents); a typo here silently passes.
   // Raised 45 -> 90 s post-§6.16 (field-discovery cap 128 -> 2048
@@ -844,6 +850,15 @@ const
   // genuine O(N^2) regression while accepting the new feature
   // cost.
   PhaseBudget_ScanSymbolStream             = 20 * 1000;
+  // A phase of its own, added with the type definitions: it finds each
+  // unit's run of definitions and reads every definition once (TFW:
+  // 2.6 million on Win32, 5 million on Win64) -- about 2 s. The work is
+  // linear in the definitions and cannot be had from an earlier phase, so
+  // it is new cost, not a regression of an old one; no other budget and
+  // not the hard limit were touched for it. The budget is what catches
+  // the quadratic form this phase had while it was written: copying the
+  // joined walk for every candidate start took 24.6 s here.
+  PhaseBudget_ScanTypeDefinitions          = 10 * 1000;
 var
   PhaseMs: Int64;
 begin
@@ -891,6 +906,7 @@ begin
   // inline inside a procedure body.
   var BudgetNames: TArray<String> := [
     'ScanSymbolStream',
+    'ScanTypeDefinitions',
     'RecomputeProcSizes',
     'DiscoverAndParseAllStructs',
     'LinkMemberTypeIdsFromFormatA',
@@ -898,6 +914,7 @@ begin
   ];
   var BudgetMs: TArray<Int64> := [
     PhaseBudget_ScanSymbolStream,
+    PhaseBudget_ScanTypeDefinitions,
     PhaseBudget_RecomputeProcSizes,
     PhaseBudget_DiscoverAndParseAllStructs,
     PhaseBudget_LinkMemberTypeIdsFromFormatA,
@@ -2375,6 +2392,136 @@ begin
   {$IFDEF CPUX64}
   if not ShouldSkipWin64 then
     Check(FReaderWin64, FMapWin64, 'TFW Win64');
+  {$ENDIF}
+end;
+
+/// <summary>
+///   The type definitions on the large corpus
+///   (Test.DPT.Rsm.TypeDefs.AuditTypeDefinitions): for how many units the
+///   run of definitions is found, how many definitions that are, and what
+///   the pointer types say. The numbers are printed. Asserted: every unit
+///   that registers a type has its run, each run is confirmed by a member
+///   that names its own type (none merely fits the registered names), and
+///   next to no registered type lies behind the run of its unit.
+///   <para>Named probes: PKonsMis and PComputer lead to their records
+///   through their definitions -- the two locals of the old first-hop
+///   recoveries -- and PAd, the type of TFormAd.FAd, to TAd.</para>
+///   <para>Named units, each the sample of a way to lose a run:
+///   Spring.Collections holds typed constants of generic types, whose
+///   values the file keeps as templates; in Base.Tel.Preferences a name
+///   string in front of the run reads as a run of one definition followed
+///   by a code block; the source file of
+///   Tfw.Dashboard.Analysis.PassiveRechnungsabgrenzung.DataCollector has a
+///   name of 67 characters, and the unit in front of it took its types
+///   while the reader capped that name.</para>
+/// </summary>
+procedure TRsmTfwTests.TestTfwTypeDefinitions;
+
+  procedure ExpectPointerType(AReader: TRsmReader; const ATag, AProc, ALocal, ARecord: String);
+  var
+    Def    : TRsmTypeDef;
+    DefUnit: Integer;
+    Locals : IList<TRsmLocal>;
+    ProcIdx: Integer;
+  begin
+    ProcIdx := AReader.FindProcByName(AProc);
+    Assert.IsTrue(ProcIdx >= 0, Format('%s: routine %s not found', [ATag, AProc]));
+    Locals := AReader.Procs[ProcIdx].Locals;
+    for var L := 0 to Locals.Count - 1 do
+      if SameText(Locals[L].Name, ALocal) then
+      begin
+        Assert.IsTrue(AReader.TryGetTypeDef(AReader.Procs[ProcIdx].SourceFileIdx, Locals[L].TypeIdx, DefUnit, Def),
+          Format('%s: no definition for the type of %s.%s', [ATag, AProc, ALocal]));
+        Assert.AreEqual(Integer(TRsmTypeDefTag.POINTER), Integer(Def.Tag),
+          Format('%s: definition tag of the type of %s.%s', [ATag, AProc, ALocal]));
+        Assert.AreEqual(AReader.FindClassByName(ARecord),
+          AReader.DescribeUnitType(AReader.Procs[ProcIdx].SourceFileIdx, Locals[L].TypeIdx).PointerTargetIdx,
+          Format('%s: the record the type of %s.%s points to', [ATag, AProc, ALocal]));
+        Exit;
+      end;
+    Assert.Fail(Format('%s: %s has no local %s', [ATag, AProc, ALocal]));
+  end;
+
+  procedure ExpectRun(AReader: TRsmReader; const ATag, AUnit: String; AMinDefinitions: Integer);
+  var
+    U: Integer;
+  begin
+    U := AReader.Scanner.FindSourceFileByUnitName(AUnit);
+    Assert.IsTrue(U >= 0, Format('%s: unit %s is not in the reader', [ATag, AUnit]));
+    Assert.IsTrue(AReader.Scanner.UnitTypes.TypeDefCount(U) >= AMinDefinitions,
+      Format('%s: %s has %d definitions, expected at least %d',
+        [ATag, AUnit, AReader.Scanner.UnitTypes.TypeDefCount(U), AMinDefinitions]));
+  end;
+
+  procedure ExpectOwnMembers(AReader: TRsmReader; const ATag, AUnit, AType: String);
+  var
+    Def  : TRsmTypeDef;
+    Entry: TRsmUnitTypeEntry;
+    U    : Integer;
+  begin
+    U := AReader.Scanner.FindSourceFileByUnitName(AUnit);
+    Assert.IsTrue(U >= 0, Format('%s: unit %s is not in the reader', [ATag, AUnit]));
+    Assert.IsTrue(AReader.Scanner.UnitTypes.FindTypeByName(U, AType, Entry),
+      Format('%s: %s declares no type %s', [ATag, AUnit, AType]));
+    Assert.IsTrue(AReader.Scanner.ReadTypeDef(U, Entry.Number, Def),
+      Format('%s: no definition for %s.%s', [ATag, AUnit, AType]));
+    Assert.AreEqual(Integer(TRsmTypeDefTag.CLASS_TYPE), Integer(Def.Tag),
+      Format('%s: definition tag of %s.%s', [ATag, AUnit, AType]));
+    Assert.AreEqual(Entry.Number, Def.MemberOwner,
+      Format('%s: the type the members of %s.%s name', [ATag, AUnit, AType]));
+  end;
+
+  procedure Check(AReader: TRsmReader; const ATag: String);
+  var
+    Audit : TTypeDefAudit;
+    Member: TRsmClassMember;
+  begin
+    Audit := AuditTypeDefinitions(AReader);
+    Writeln(Format('  [%s] %s', [ATag, Audit.Summary]));
+    Writeln(Format('  [%s] runs found from the record of the last routine: %d of %d; runs that only fit the names: %d',
+      [ATag, AReader.Scanner.TypeDefScanner.UnitsByHint, AReader.Scanner.TypeDefScanner.UnitsFound,
+       AReader.Scanner.TypeDefScanner.UnitsByNames]));
+    if Audit.MissingUnits <> '' then
+      Writeln(Format('  [%s] units without a run of definitions:%s', [ATag, Audit.MissingUnits]));
+    if Audit.FirstBehindRun <> '' then
+      Writeln(Format('  [%s] named types behind their run:%s', [ATag, Audit.FirstBehindRun]));
+    if Audit.FirstRuleDiffers <> '' then
+      Writeln(Format('  [%s] the name suggests another record: %s', [ATag, Audit.FirstRuleDiffers]));
+    if Audit.FirstOverreach <> '' then
+      Writeln(Format('  [%s] named after a record it does not point to: %s', [ATag, Audit.FirstOverreach]));
+    Assert.IsTrue(Audit.UnitsComplete > 3000, Format('%s: only %d units with complete imports', [ATag, Audit.UnitsComplete]));
+    Assert.AreEqual(Int64(0), Audit.Unreadable, ATag + ': definitions that cannot be read again');
+    // A unit without a run is one that declares no type -- the program
+    // file is the only one.
+    Assert.AreEqual(0, Audit.MissingWithTypes,
+      Format('%s: units that register types and have no run of definitions:%s', [ATag, Audit.MissingUnits]));
+    Assert.IsTrue(Audit.UnitsComplete - Audit.UnitsWithRun <= 1,
+      Format('%s: %d units without a run of definitions:%s',
+        [ATag, Audit.UnitsComplete - Audit.UnitsWithRun, Audit.MissingUnits]));
+    Assert.IsTrue(Audit.Definitions > 2000000, Format('%s: only %d definitions', [ATag, Audit.Definitions]));
+    Assert.AreEqual(0, AReader.Scanner.TypeDefScanner.UnitsByNames,
+      ATag + ': runs no member confirms -- they only fit the names the unit registers');
+    Assert.IsTrue(Audit.NamedBehindRun <= 5,
+      Format('%s: %d registered types lie behind the run of their unit:%s',
+        [ATag, Audit.NamedBehindRun, Audit.FirstBehindRun]));
+    ExpectRun(AReader, ATag, 'Spring.Collections', 50000);
+    ExpectRun(AReader, ATag, 'Base.Tel.Preferences', 1000);
+    ExpectOwnMembers(AReader, ATag, 'Base.Tel.Preferences', 'CTphPreferencesBase');
+    ExpectRun(AReader, ATag, 'Tfw.Dashboard.Analysis.PassiveRechnungsabgrenzung.DataCollector', 1);
+    ExpectRun(AReader, ATag, 'Tfw.Dashboard.Analysis.EinkaufRechnungen.Frame', 1);
+    ExpectPointerType(AReader, ATag, 'CKonsMisDict.DataLoad', 'KonsMis', 'TKonsMis');
+    ExpectPointerType(AReader, ATag, 'CComputerDict.DataLoad', 'Computer', 'TComputer');
+    Assert.IsTrue(AReader.FindClassMember('TFormAd', 'FAd', Member), ATag + ': TFormAd.FAd not found');
+    Assert.AreEqual(AReader.FindClassByName('TAd'), AReader.FindStructByTypeIdx(Member.PointerTargetTypeIdx),
+      ATag + ': the record TFormAd.FAd points to');
+  end;
+
+begin
+  if ShouldSkip then Exit;
+  Check(FReader, 'TFW Win32');
+  {$IFDEF CPUX64}
+  if not ShouldSkipWin64 then
+    Check(FReaderWin64, 'TFW Win64');
   {$ENDIF}
 end;
 

@@ -41,6 +41,7 @@ uses
   DPT.Rsm.BufferIO,
   DPT.Rsm.EnumDecoder,
   DPT.Rsm.StructDiscoverer,
+  DPT.Rsm.TypeDefs,
   DPT.Rsm.UnitTypes;
 
 type
@@ -189,6 +190,9 @@ type
     /// FClasses / FClassByName containers and runs it from
     /// LoadFromBuffer after ScanSymbolStream + RecomputeProcSizes.
     FStructDiscoverer: TRsmStructDiscoverer;
+    /// Finds the type definitions of each unit and reads one on demand
+    /// (ScanTypeDefinitions, ReadTypeDef).
+    FTypeDefScanner  : TRsmTypeDefScanner;
     FOnPhase     : TProc<String>;
     /// Scan-loop state, valid only for the duration of
     /// <see cref="ScanSymbolStream"/>. Held as fields so the per-tag
@@ -251,6 +255,7 @@ type
       out AOffsets, ASegments: TArray<NativeUInt>; out AComplete: Boolean): NativeInt;
     function  SkipMemberTrailer(APos: NativeInt): NativeInt;
     procedure ScanSymbolStream;
+    procedure ScanTypeDefinitions;
   public
     constructor Create;
     destructor Destroy; override;
@@ -267,6 +272,11 @@ type
     procedure LoadFromFile(const AExePath: String);
     procedure LoadFromBytes(const ABytes: TBytes);
     procedure LoadFromBuffer(ABuf: PByte; ASize: NativeInt);
+
+    function ReadTypeDef(ASourceFileIdx: Integer; ANumber: UInt32; out ADef: TRsmTypeDef): Boolean;
+    function TypeDefTagOf(ASourceFileIdx: Integer; ANumber: UInt32): Byte;
+    /// Units whose type definitions were looked for, and found.
+    property TypeDefScanner: TRsmTypeDefScanner read FTypeDefScanner;
 
     /// <summary>
     ///   Recompute the Size field of every proc as the gap to the
@@ -416,6 +426,7 @@ begin
   FSourceFileByName := Collections.NewPlainKeyValue<String, Integer>;
   FEnumDecoder      := TRsmEnumDecoder.Create;
   FUnitTypes        := TRsmUnitTypes.Create;
+  FTypeDefScanner   := TRsmTypeDefScanner.Create(FUnitTypes);
   FStructDiscoverer := TRsmStructDiscoverer.Create(FClasses, FClassByName);
 end;
 
@@ -424,6 +435,7 @@ begin
   if FOwnsMapping then
     FMapping.UnMap;
   FStructDiscoverer.Free;
+  FTypeDefScanner.Free;
   FUnitTypes.Free;
   FEnumDecoder.Free;
   inherited;
@@ -606,6 +618,7 @@ begin
   FSourceFileByName.Clear;
   FEnumDecoder.Reset;
   FUnitTypes.Clear;
+  FTypeDefScanner.Init(nil, 0);
   FBuf := ABuf;
   FSz  := ASize;
   // FIs64Bit is set by LoadFromFile from the .exe's PE header. The
@@ -622,6 +635,8 @@ begin
   // that JUST finished, not the next one.
   ScanSymbolStream;
   ReportPhase('ScanSymbolStream');
+  ScanTypeDefinitions;
+  ReportPhase('ScanTypeDefinitions');
   RecomputeProcSizes;
   ReportPhase('RecomputeProcSizes');
   FStructDiscoverer.Run(FBuf, FSz);
@@ -2268,7 +2283,12 @@ var
 begin
   Result := False;
   NameLen := ByteAt(P + 1);
-  if (NameLen < 1) or (NameLen > 64) then Exit;
+  // The name takes whatever one length byte can say. A cap below that
+  // drops the unit: its records then count as part of the unit in front
+  // of it (a file name of 67 characters did that in a large program).
+  // $FF is no length -- it announces a 32-bit one, a form no sample has
+  // shown for a source file yet.
+  if (NameLen < 1) or (NameLen = $FF) then Exit;
   PayloadOff := P + 2 + Integer(NameLen);     // 4-byte token starts here
   // Need token(4) + trailer(1) + the introducing $64/$65 (1) in range.
   if PayloadOff + 5 >= FSz then Exit;
@@ -2768,6 +2788,90 @@ begin
   end;
   FUnitTypes.Seal(FBuf, FSz, FSourceFiles.Count);
   PublishProgramEnums;
+end;
+
+/// <summary>
+///   Finds the type definitions of every unit whose type imports were read
+///   completely -- only then is the number of the unit's first own type
+///   known -- and stores their positions in the per-unit type table
+///   (TRsmTypeDefScanner.ScanUnit). Runs behind ScanSymbolStream, which
+///   seals that table. See DPT.Rsm.Format.md, type definitions of a unit.
+/// </summary>
+procedure TRsmScanner.ScanTypeDefinitions;
+var
+  EndOff : NativeInt;
+  Hi     : Integer;
+  LastRec: TArray<NativeInt>;
+  Lo     : Integer;
+  Mid    : Integer;
+  Pos    : NativeInt;
+  SF     : TRsmSourceFile;
+begin
+  FTypeDefScanner.Init(FBuf, FSz);
+  // The record of the last routine of each unit: the run of definitions
+  // follows the routines, so the search can start there.
+  SetLength(LastRec, FSourceFiles.Count);
+  for var I: Integer := 0 to High(LastRec) do
+    LastRec[I] := -1;
+  for var I: Integer := 0 to FProcs.Count - 1 do
+  begin
+    Pos := NativeInt(FProcs[I].StreamOffset);
+    // The unit whose block holds the record: the last one that starts at
+    // or in front of it.
+    Lo := 0;
+    Hi := FSourceFiles.Count - 1;
+    while Lo < Hi do
+    begin
+      Mid := (Lo + Hi + 1) shr 1;
+      if NativeInt(FSourceFiles[Mid].StartOffset) <= Pos then
+        Lo := Mid
+      else
+        Hi := Mid - 1;
+    end;
+    if (Hi >= 0) and (NativeInt(FSourceFiles[Lo].StartOffset) <= Pos) and (Pos > LastRec[Lo]) then
+      LastRec[Lo] := Pos;
+  end;
+  for var I: Integer := 0 to FSourceFiles.Count - 1 do
+  begin
+    SF := FSourceFiles[I];
+    if not SF.TypeImportsComplete then Continue;
+    if I + 1 < FSourceFiles.Count then
+      EndOff := NativeInt(FSourceFiles[I + 1].StartOffset)
+    else
+      EndOff := FSz;
+    FTypeDefScanner.ScanUnit(I, NativeInt(SF.StartOffset), EndOff, UInt32(Length(SF.TypeImportOffsets)),
+      LastRec[I]);
+  end;
+end;
+
+/// <summary>
+///   Reads the definition of the type <paramref name="ANumber"/> that the
+///   unit <paramref name="ASourceFileIdx"/> declares. False for an
+///   imported type and for a unit whose definitions were not found.
+/// </summary>
+function TRsmScanner.ReadTypeDef(ASourceFileIdx: Integer; ANumber: UInt32; out ADef: TRsmTypeDef): Boolean;
+var
+  EndPos: NativeInt;
+  Pos   : NativeUInt;
+begin
+  ADef := Default(TRsmTypeDef);
+  Result := FUnitTypes.FindTypeDef(ASourceFileIdx, ANumber, Pos) and
+    FTypeDefScanner.Walker.ReadDefinition(NativeInt(Pos), ADef, EndPos);
+end;
+
+/// <summary>
+///   Tag byte of the definition of the type <paramref name="ANumber"/>
+///   that the unit <paramref name="ASourceFileIdx"/> declares
+///   (<c>TRsmTypeDefTag</c>), without reading the definition. 0 for an
+///   imported type and for a unit whose definitions were not found.
+/// </summary>
+function TRsmScanner.TypeDefTagOf(ASourceFileIdx: Integer; ANumber: UInt32): Byte;
+var
+  Pos: NativeUInt;
+begin
+  Result := 0;
+  if FUnitTypes.FindTypeDef(ASourceFileIdx, ANumber, Pos) and (NativeInt(Pos) < FSz) then
+    Result := (FBuf + Pos)^;
 end;
 
 procedure TRsmScanner.RecomputeProcSizes;

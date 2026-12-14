@@ -539,9 +539,16 @@ type
     /// record or interface of its declaring unit, else -1.
     StructIdx     : Integer;
     /// Index into <c>Classes</c> of the record a pointer type points to,
-    /// else -1. Known for a pointer type that is named after its record
-    /// (<c>PX = ^TX</c>, both declared in one unit).
+    /// else -1. Taken from the definition of the pointer type, which
+    /// names the type it points to (<c>DefTag</c> is the pointer tag
+    /// then). Where the definitions of the declaring unit were not found
+    /// (<c>DefTag</c> 0), a pointer type named after a record of its unit
+    /// (<c>PX = ^TX</c>) is taken to point to that record.
     PointerTargetIdx: Integer;
+    /// Tag byte of the type's definition in its declaring unit
+    /// (<c>TRsmTypeDefTag</c>: pointer, record, class, set, ...); 0 when
+    /// the definition was not read.
+    DefTag        : Byte;
   end;
 
   /// <summary>

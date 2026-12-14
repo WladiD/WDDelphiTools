@@ -1060,10 +1060,11 @@ end;
 /// <summary>
 ///   What the type index of a variable stands for (TRsmReader.
 ///   DescribeUnitType): the class or record the unit that declares the
-///   type has, across the unit boundary, and for a pointer type named
-///   after its record that record. TTioPointRef points to the same record
-///   but is not named after it: it must NOT get a target from its name,
-///   and no other type of the fixture may get one either.
+///   type has, across the unit boundary, and for a pointer type the record
+///   its definition names. TTioPointRef points to the same record as
+///   PTioPoint but is not named after it: it has that target all the same
+///   (DPT.Rsm.Format.md, type definitions of a unit). No type that is no
+///   pointer may get a target.
 /// </summary>
 procedure TRsmTypeIndexTests.DoTestDeclaredTypeOfVariables(AUse64Bit: Boolean);
 var
@@ -1147,9 +1148,8 @@ begin
     ExpectStruct('', 'GTioWide', 'TTioWide', skRecord);
     ExpectPointerTo('TiLocals', 'LTiPtr', 'PTioPoint', 'TTioPoint');
     ExpectPointerTo('', 'GTiPtr', 'PTioPoint', 'TTioPoint');
-    // Guards: nothing but a pointer type named after its record gets a
-    // target, and an enum or a built-in type is no struct.
-    ExpectNoStruct('TiLocals', 'LTiRef', 'TTioPointRef');
+    ExpectPointerTo('TiLocals', 'LTiRef', 'TTioPointRef', 'TTioPoint');
+    // Guards: an enum or a built-in type is no struct and has no target.
     ExpectNoStruct('TiLocals', 'LTiColor', 'TTioColor');
     ExpectNoStruct('TiLocals', 'ASeed', 'Integer');
     ExpectNoStruct('', 'GTiOnlyOther', 'TTioColor');

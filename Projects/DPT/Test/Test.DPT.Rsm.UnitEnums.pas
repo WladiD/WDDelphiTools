@@ -1034,12 +1034,10 @@ end;
 ///   enum of the unit itself, and a distinct type made from an enum
 ///   (type TUeColor). Another name carries the number of the type it
 ///   stands for; the distinct type is an import entry of its own that
-///   leads to the same declaration.
+///   leads to the same declaration. A subrange of an enum resolves to the
+///   elements of the enum as well.
 /// </summary>
 procedure TRsmUnitEnumTests.DoTestDerivedEnumTypes(AUse64Bit: Boolean);
-var
-  Local  : TRsmLocal;
-  ProcIdx: Integer;
 begin
   LoadReader(AUse64Bit);
   ExpectElements('UeDerived', 'LUeAlias', [0, 1, 2], ['ueRed', 'ueGreen', 'ueBlue']);
@@ -1047,21 +1045,19 @@ begin
   ExpectElements('UeDerived', 'LUeHiddenAlias', [0, 1, 2], ['uehNone', 'uehSome', 'uehAll']);
   ExpectElements('UeDerived', 'LUeDistinct', [0, 1, 2], ['ueRed', 'ueGreen', 'ueBlue']);
   ExpectElements('UeDerived', 'ADistinct', [0, 1, 2], ['ueRed', 'ueGreen', 'ueBlue']);
-  // A subrange of an enum is the open case (DPT.Rsm.Format.md, gap "subrange
-  // of an enumeration"): its definition record names the enumeration, but
-  // not the subrange's own number, so nothing ties the variable's type to
-  // it. The type is located and reported as no enumeration. When this
-  // assertion fails because subranges resolve, expect ueGreen / ueBlue here.
-  Local := FindScannedLocal('UeDerived', 'LUeSub', ProcIdx);
-  Assert.AreEqual(Ord(eaNotEnum), Ord(FReader.ClassifyEnumTypeIndex(FReader.Procs[ProcIdx].SourceFileIdx,
-    Local.TypeIdx)), Format('UeDerived.LUeSub (type index $%x)', [Local.TypeIdx]));
+  // A subrange of an enum (TUeSub = ueGreen..ueBlue, the enumeration
+  // imported): its definition names the enumeration but not the subrange's
+  // own number -- that is the definition's place among the definitions of
+  // the unit (DPT.Rsm.Format.md, type definitions of a unit).
+  ExpectElements('UeDerived', 'LUeSub', [1, 2], ['ueGreen', 'ueBlue']);
+  ExpectElements('UeDerived', 'ASub', [1, 2], ['ueGreen', 'ueBlue']);
 end;
 
 /// <summary>
 ///   Live values of the types of UeDerived: evaluate shows the element
 ///   name for another name of an enum, for a distinct type made from one,
-///   for elements with a long and with a non-ASCII name, and for the
-///   element of a scoped enum. A session of
+///   for elements with a long and with a non-ASCII name, for the element
+///   of a scoped enum and for a subrange of an enum. A session of
 ///   its own, because the other live test already uses four breakpoints.
 /// </summary>
 procedure TRsmUnitEnumTests.DoTestDerivedEnumVariablesLive(AUse64Bit: Boolean);
@@ -1080,6 +1076,8 @@ begin
       Evaluate(Debugger, 'LUeLongName'), 'evaluate LUeLongName');
     Assert.AreEqual('ueuBlau (1)', Evaluate(Debugger, 'LUeUmlaut'), 'evaluate LUeUmlaut');
     Assert.AreEqual('uescSecond (1)', Evaluate(Debugger, 'LUeScoped'), 'evaluate LUeScoped');
+    Assert.AreEqual('ueBlue (2)', Evaluate(Debugger, 'LUeSub'), 'evaluate LUeSub');
+    Assert.AreEqual('ueBlue (2)', Evaluate(Debugger, 'ASub'), 'evaluate ASub');
   finally
     Debugger.Free;
   end;

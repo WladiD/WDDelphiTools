@@ -208,6 +208,8 @@ type
     /// available; locals/frames stay RSM-driven either way (both sidecars
     /// coexist). Owned here.
     FTd32Reader              : TTd32Reader;
+    /// See the <c>UseTd32</c> property.
+    FUseTd32                 : Boolean;
     /// The variable-evaluation engine (the former EvaluateVariable
     /// cluster). Driven through IEvalProcessAccess, which TDebugger
     /// implements; TDebugger.EvaluateVariable delegates to it.
@@ -586,7 +588,11 @@ type
     property  LastThreadHit: THandle read FLastThreadHit;
     property  LastThreadId: Cardinal read FLastThreadId;
     property  LocalsReader: TRsmReader read FLocalsReader;
-    property  Td32Reader: TTd32Reader read FTd32Reader;
+    property  Td32Reader: TTd32Reader read GetTd32Reader;
+    /// False makes the session ignore the TD32 information of the
+    /// executable: names resolve through the <c>.rsm</c> alone, as they do
+    /// for an executable built without TD32. True by default.
+    property  UseTd32: Boolean read FUseTd32 write FUseTd32;
     property  OnBreakpoint: TOnBreakpointEvent read FOnBreakpoint write FOnBreakpoint;
     property  OnException: TOnExceptionEvent read FOnException write FOnException;
     property  OnProcessExit: TOnProcessExitEvent read FOnProcessExit write FOnProcessExit;
@@ -651,6 +657,7 @@ constructor TDebugger.Create;
 begin
   inherited Create;
   FBreakpoints := Collections.NewList<TBreakpoint>;
+  FUseTd32 := True;
   FActiveThreads := Collections.NewKeyValue<Cardinal, THandle>;
   FBreakpointLock := TCriticalSection.Create;
   FExceptionLock := TCriticalSection.Create;
@@ -2296,7 +2303,7 @@ var
 begin
   Result := False;
   ATypeIdx := 0;
-  if not Assigned(FTd32Reader) then Exit;
+  if GetTd32Reader = nil then Exit;
   Regs := GetRegisters(AThreadHandle);
   if Regs.Eip = 0 then Exit;
   if Regs.Eip < FBaseAddress + CodeSectionRVA then Exit;
@@ -4301,7 +4308,10 @@ end;
 
 function TDebugger.GetTd32Reader: TTd32Reader;
 begin
-  Result := FTd32Reader;
+  if FUseTd32 then
+    Result := FTd32Reader
+  else
+    Result := nil;
 end;
 
 function TDebugger.GetFormatters: IKeyValue<String, TEvaluateFormatter>;

@@ -70,10 +70,15 @@ type
   ///   located; then <c>ATypeName</c> is the type's name in its declaring
   ///   unit (empty for a type without one) and <c>AStructIdx</c> the index
   ///   into <c>Classes</c> of the class or record that declaration is, -1
-  ///   when it is no discovered struct. False leaves the type undecided.
+  ///   when it is no discovered struct. <c>ADefTag</c> is the tag of the
+  ///   type's definition (<c>TRsmTypeDefTag</c>), 0 when the definition
+  ///   was not read; for a pointer type <c>APointerTargetIdx</c> is the
+  ///   index into <c>Classes</c> of the record it points to, -1 when it
+  ///   points to something else. False leaves the type undecided.
   /// </summary>
   TRsmFieldTypeFunc = function(ASourceFileIdx: Integer; AUnitTypeIdx: UInt32;
-    out AStructIdx: Integer; out ATypeName: String): Boolean of object;
+    out AStructIdx: Integer; out ATypeName: String; out ADefTag: Byte;
+    out APointerTargetIdx: Integer): Boolean of object;
 
   /// <summary>
   ///   Second-pass linker that walks the RSM byte stream for Format-A
@@ -232,7 +237,8 @@ implementation
 uses
   System.Classes,
 
-  DPT.Rsm.BufferIO;
+  DPT.Rsm.BufferIO,
+  DPT.Rsm.TypeDefs;
 
 { TRsmFormatALinker }
 
@@ -1132,13 +1138,15 @@ begin
     // The type index of the record counts through the types of the
     // record's unit. Where the unit is known and the index can be followed
     // to the declaration of the type (OnFieldType), that declaration
-    // decides: a class or record gives Member.TypeIdx, a pointer alias
-    // bound to its record during ScanTypeRegistry gives
-    // Member.PointerTargetTypeIdx, anything else is no struct. Only a
-    // field whose type stays undecided goes by the raw two bytes of the
-    // index against the file-wide $2A registry, as before -- those bytes
-    // mean another type in every unit, so that lookup can hit a foreign
-    // struct.
+    // decides: a class or record gives Member.TypeIdx, a pointer type
+    // whose definition names a record gives Member.PointerTargetTypeIdx,
+    // anything else is no struct. Where the definitions of the declaring
+    // unit were not found, a pointer alias bound to its record by name
+    // during ScanTypeRegistry gives Member.PointerTargetTypeIdx instead.
+    // Only a field whose type stays undecided goes by the raw two bytes
+    // of the index against the file-wide $2A registry, as before -- those
+    // bytes mean another type in every unit, so that lookup can hit a
+    // foreign struct.
     //
     // Member.PrimitiveTypeId is the id the fixed formatter table of the
     // evaluator is keyed by; it is taken from three body shapes:
@@ -1160,19 +1168,28 @@ begin
         var TypeDecided: Boolean := False;
         var TypeStructIdx: Integer := -1;
         var TypeName: String := '';
+        var TypeDefTag: Byte := 0;
+        var TypePointerTarget: Integer := -1;
         if (SrcIdx >= 0) and (UnitTypeIdx <> 0) and Assigned(FOnFieldType) then
-          TypeDecided := FOnFieldType(SrcIdx, UnitTypeIdx, TypeStructIdx, TypeName);
+          TypeDecided := FOnFieldType(SrcIdx, UnitTypeIdx, TypeStructIdx, TypeName,
+            TypeDefTag, TypePointerTarget);
         var AliasId: UInt32;
         var AliasTarget: UInt32;
         if TypeDecided and (TypeStructIdx >= 0) then
           Member.TypeIdx := FClasses[TypeStructIdx].TypeIdx
-        else if TypeDecided and (TypeName <> '') and
+        else if TypeDecided and (TypeDefTag = TRsmTypeDefTag.POINTER) and
+                (TypePointerTarget >= 0) then
+          // The definition of the field's pointer type names a record.
+          // Member.TypeIdx stays 0 (so the walker still differentiates
+          // pointer-to-record from inline record); PointerTargetTypeIdx
+          // carries the target record.
+          Member.PointerTargetTypeIdx := FClasses[TypePointerTarget].TypeIdx
+        else if TypeDecided and (TypeDefTag = 0) and (TypeName <> '') and
                 FTypeIdByName.TryGetValue(LowerCase(TypeName), AliasId) and
                 FAliasToTargetTypeIdx.TryGetValue(AliasId, AliasTarget) then
-          // §6.19: the field's type is a pointer alias bound via the
-          // P<X> = ^T<X> convention. Member.TypeIdx stays 0 (so the
-          // walker still differentiates pointer-to-record from inline
-          // record); PointerTargetTypeIdx carries the target record.
+          // §6.19: the definition of the field's type was not read, and
+          // its name is that of a pointer alias bound via the
+          // P<X> = ^T<X> convention.
           Member.PointerTargetTypeIdx := AliasTarget
         // §6.33: a managed-reference primitive field (body=9 with the
         // "$9C $01" marker at +5..+6) is recognised before the registry
