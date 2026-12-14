@@ -78,6 +78,10 @@ type
     /// FollowTypeNumber results: (unit shl 32) or number -> (declaring
     /// unit + 1) shl 32 or number there; 0 for a type that was not found.
     FTypeDefCache             : IKeyValue<UInt64, UInt64>;
+    /// Registry name of a generic instance -> index into Classes of the
+    /// struct listed for it in another unit, -1 for none
+    /// (FindInstanceStruct).
+    FInstanceStructByName     : IKeyValue<String, Integer>;
     /// FieldRecordOwner's memory of its last answer: field records of one
     /// class follow each other, so unit and owner rarely change.
     FFieldOwnerClass          : Integer;
@@ -92,6 +96,7 @@ type
     function  FieldRecordType(ASourceFileIdx: Integer; AUnitTypeIdx: UInt32;
       out AStructIdx: Integer; out ATypeName: String; out ADefTag: Byte;
       out APointerTargetIdx: Integer): Boolean;
+    function  FindInstanceStruct(const AInstanceName: String): Integer;
     function  FindStructByTypeNumber(ASourceFileIdx: Integer; ANumber: UInt32): Integer;
     function  PointerTargetOfTypeDef(ADefSourceFileIdx: Integer; ADefNumber: UInt32;
       out ADefTag: Byte): Integer;
@@ -307,6 +312,7 @@ begin
   FRsmTypeIdToClassIdx       := Collections.NewPlainKeyValue<UInt32, Integer>;
   FTypeIdByName              := Collections.NewPlainKeyValue<String, UInt32>;
   FTypeDefCache              := Collections.NewPlainKeyValue<UInt64, UInt64>;
+  FInstanceStructByName      := Collections.NewKeyValue<String, Integer>;
   FFormatALinker             := TRsmFormatALinker.Create(
     FScanner.Classes, FScanner.ClassByName,
     FRsmTypeIdToClassIdx, FTypeIdByName);
@@ -733,9 +739,7 @@ function TRsmReader.FieldRecordType(ASourceFileIdx: Integer; AUnitTypeIdx: UInt3
   out AStructIdx: Integer; out ATypeName: String; out ADefTag: Byte;
   out APointerTargetIdx: Integer): Boolean;
 var
-  DefEnd   : NativeUInt;
   DefNumber: UInt32;
-  DefStart : NativeUInt;
   DefUnit  : Integer;
 begin
   AStructIdx := -1;
@@ -746,8 +750,7 @@ begin
   if not Result then Exit;
   APointerTargetIdx := PointerTargetOfTypeDef(DefUnit, DefNumber, ADefTag);
   if (ATypeName = '') or (ADefTag = TRsmTypeDefTag.POINTER) then Exit;
-  GetSourceFileRange(DefUnit, DefStart, DefEnd);
-  AStructIdx := FindStructInRangeByUnitTypeName(ATypeName, DefStart, DefEnd);
+  AStructIdx := FindStructByTypeNumber(DefUnit, DefNumber);
 end;
 
 /// <summary>
@@ -757,13 +760,16 @@ end;
 ///   unit. The number must be one of the unit's own types. A type can
 ///   have several names in its unit (<c>TAlias = TOriginal</c>, one
 ///   registry entry each, all with the number of the type); the struct is
-///   known under one of them, so each is tried.
+///   known under one of them, so each is tried. An instance of a generic
+///   type that is listed in another unit is taken from there
+///   (<c>FindInstanceStruct</c>).
 /// </summary>
 function TRsmReader.FindStructByTypeNumber(ASourceFileIdx: Integer; ANumber: UInt32): Integer;
 var
   DefEnd  : NativeUInt;
   DefStart: NativeUInt;
   EndIdx  : Integer;
+  Entry   : TRsmUnitTypeEntry;
   FirstIdx: Integer;
 begin
   Result := -1;
@@ -775,6 +781,48 @@ begin
       FScanner.UnitTypes.NameAt(FScanner.UnitTypes.TypeAt(I).RecordPos), DefStart, DefEnd);
     if Result >= 0 then Exit;
   end;
+  for var I: Integer := FirstIdx to EndIdx - 1 do
+  begin
+    Entry := FScanner.UnitTypes.TypeAt(I);
+    if not Entry.IsInstance then Continue;
+    Result := FindInstanceStruct(FScanner.UnitTypes.NameAt(Entry.RecordPos));
+    if Result >= 0 then Exit;
+  end;
+end;
+
+/// <summary>
+///   The struct listed for the generic instance with the registry name
+///   <paramref name="AInstanceName"/> ({Unit}Name&lt;Arguments&gt;), wherever
+///   in the file it is listed. Every unit that uses an instance registers
+///   it as a type of its own, with the same name and the same layout, but
+///   a class or record is listed once per name. The struct of that name
+///   is taken when the unit it stands in registers an instance under
+///   exactly this name -- the unit in braces and the qualified arguments
+///   make the name one type, where the bare struct name could be the
+///   instance of another unit's generic type of the same name. -1 when
+///   there is none.
+/// </summary>
+function TRsmReader.FindInstanceStruct(const AInstanceName: String): Integer;
+var
+  CloseBrace: Integer;
+  Entry     : TRsmUnitTypeEntry;
+  UnitIdx   : Integer;
+begin
+  if FInstanceStructByName.TryGetValue(AInstanceName, Result) then Exit;
+  Result := -1;
+  CloseBrace := AInstanceName.IndexOf('}');
+  if AInstanceName.StartsWith('{') and (CloseBrace > 0) then
+  begin
+    Result := FindClassByName(AInstanceName.Substring(CloseBrace + 1));
+    if Result >= 0 then
+    begin
+      UnitIdx := FScanner.FindSourceFileAt(FScanner.Classes[Result].TypeIdx);
+      if (UnitIdx < 0) or not FScanner.UnitTypes.FindTypeByName(UnitIdx, AInstanceName, Entry) or
+         not Entry.IsInstance then
+        Result := -1;
+    end;
+  end;
+  FInstanceStructByName[AInstanceName] := Result;
 end;
 
 /// <summary>
@@ -1217,7 +1265,7 @@ begin
     Result.TypeName := DefName;
   if Result.DefTag = TRsmTypeDefTag.POINTER then Exit;
   GetSourceFileRange(DefUnit, DefStart, DefEnd);
-  Result.StructIdx := FindStructInRangeByUnitTypeName(DefName, DefStart, DefEnd);
+  Result.StructIdx := FindStructByTypeNumber(DefUnit, DefNumber);
   if (Result.DefTag = 0) and (Result.StructIdx < 0) and (Length(DefName) >= 2) and (DefName[1] = 'P') and
      CharInSet(DefName[2], ['A'..'Z']) then
   begin
@@ -1403,6 +1451,7 @@ begin
   FRsmTypeIdToClassIdx.Clear;
   FTypeIdByName.Clear;
   FTypeDefCache.Clear;
+  FInstanceStructByName.Clear;
   if (FScanner.Buf = nil) or (FScanner.Sz < 8) then Exit;
   ReportPhase := FScanner.OnPhase;
   // §6.25 R1: drop phantom synthesised EnumDefs. The scanner already

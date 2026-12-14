@@ -86,7 +86,7 @@ type
     /// authoritatively. Never raises.
     function TryTd32DottedWalk(const ASegments: TArray<String>;
       const ALocals: TArray<TLocalVar>; out AFieldAddr: Pointer;
-      out ATermTypeIdx: UInt32; out ATermSize: Integer): Boolean;
+      out ATermTypeIdx: UInt32; out ATermSize: Integer; out ATermSigned: Boolean): Boolean;
     /// Auto-detect formatter name for a TD32 terminal type-index: a struct
     /// resolves to 'object' (class) / 'record', a scalar CodeView primitive
     /// to its formatter ('int'/'int64'/'single'/'double'/'extended'/'bool'),
@@ -451,18 +451,40 @@ end;
 // global first segment (no .tds BPREL record), or a nil pointer mid-chain.
 function TVariableEvaluator.TryTd32DottedWalk(const ASegments: TArray<String>;
   const ALocals: TArray<TLocalVar>; out AFieldAddr: Pointer;
-  out ATermTypeIdx: UInt32; out ATermSize: Integer): Boolean;
+  out ATermTypeIdx: UInt32; out ATermSize: Integer; out ATermSigned: Boolean): Boolean;
 
-  // Byte width of member AMi within struct AStructIdx, inferred from the
-  // gap to the next member's offset (0 when last -> caller uses the
-  // requested type's width). Mirrors TRsmClassMember.Size semantics so the
-  // int/int64 formatter can clamp a sub-DWORD terminal.
-  function MemberSize(AStructIdx, AMi: Integer): Integer;
+  // Byte width of an integer or boolean CodeView primitive and whether it
+  // is signed; 0 for every other type index.
+  function PrimitiveWidth(ATypeIdx: UInt32; out ASigned: Boolean): Integer;
+  begin
+    ASigned := False;
+    case ATypeIdx of
+      $0010, $0068: begin Result := 1; ASigned := True; end;
+      $0011, $0072: begin Result := 2; ASigned := True; end;
+      $0012, $0074: begin Result := 4; ASigned := True; end;
+      $0013, $0076: begin Result := 8; ASigned := True; end;
+      $0020, $0069, $0030: Result := 1;
+      $0021, $0073, $0031: Result := 2;
+      $0022, $0075, $0032: Result := 4;
+      $0023, $0077: Result := 8;
+    else
+      Result := 0;
+    end;
+  end;
+
+  // Byte width of member AMi within struct AStructIdx. The type of an
+  // integer or boolean member says it. For every other member it is
+  // inferred from the gap to the next member's offset (0 when last ->
+  // caller uses the requested type's width); that gap includes alignment
+  // padding, which is why it must not decide the width of a Byte in front
+  // of an Int64.
+  function MemberSize(AStructIdx, AMi: Integer; out ASigned: Boolean): Integer;
   var
     Members: IList<TTd32ClassMember>;
   begin
-    Result := 0;
     Members := Td32Reader.Classes[AStructIdx].Members;
+    Result := PrimitiveWidth(Members[AMi].TypeIdx, ASigned);
+    if Result > 0 then Exit;
     if AMi + 1 < Members.Count then
       Result := Integer(Members[AMi + 1].Offset) - Integer(Members[AMi].Offset);
     if Result < 0 then Result := 0;
@@ -498,6 +520,7 @@ begin
   AFieldAddr := nil;
   ATermTypeIdx := 0;
   ATermSize := 0;
+  ATermSigned := False;
   Td32 := Td32Reader;
   if (Td32 = nil) or (Length(ASegments) < 2) then Exit;
   Seg0 := ASegments[0];
@@ -568,7 +591,7 @@ begin
       // terminal: hand back the field address + type for formatting
       AFieldAddr   := Pointer(FieldAddr);
       ATermTypeIdx := M.TypeIdx;
-      ATermSize    := MemberSize(CurIdx, FoundMi);
+      ATermSize    := MemberSize(CurIdx, FoundMi, ATermSigned);
       Exit(True);
     end;
 
@@ -848,7 +871,8 @@ begin
       var TdFieldAddr: Pointer;
       var TdTermType : UInt32;
       var TdTermSize : Integer;
-      if TryTd32DottedWalk(Segments, Locals, TdFieldAddr, TdTermType, TdTermSize) then
+      var TdTermSigned: Boolean;
+      if TryTd32DottedWalk(Segments, Locals, TdFieldAddr, TdTermType, TdTermSize, TdTermSigned) then
       begin
         // Accept the TD32 result only when its terminal can be FORMATTED
         // here: an explicit type= was given, or the terminal auto-detects
@@ -873,6 +897,18 @@ begin
           DottedTerminalIsRecordField := not Td32TerminalIsClass(TdTermType);
           if AType = '' then
             AType := TdTermFmt;
+          // A ShortInt / SmallInt: the integer formatter extends a narrow
+          // value with zeros, so extend the sign here and let it read the
+          // four bytes.
+          if TdTermSigned and (TdTermSize < 4) and SameText(AType, 'int') and (Length(RawBytes) >= 4) then
+          begin
+            var TdFill: Byte := 0;
+            if (RawBytes[TdTermSize - 1] and $80) <> 0 then
+              TdFill := $FF;
+            for var TdFillIdx: Integer := TdTermSize to 3 do
+              RawBytes[TdFillIdx] := TdFill;
+            FieldKnownSize := 0;
+          end;
           Phase('td32 dotted-walk resolved');
         end;
       end;

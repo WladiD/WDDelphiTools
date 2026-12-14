@@ -22,6 +22,7 @@ uses
   Test.DPT.Rsm.Scanner,
   Test.DPT.Rsm.SubRecords,
   Test.DPT.Rsm.TypeDefs,
+  Test.DPT.Rsm.GenericInstances,
   Test.DPT.Rsm.TypeIndex,
   Test.DPT.Rsm.UnitEnums,
   Test.DPT.Rsm.Reader,

@@ -95,11 +95,12 @@ dotted / generic / `@`-prefixed punctuation accepts identifiers such as
 The cap of 64 is **not a property of the format** — the length prefix is
 one byte and the linker writes longer names. It is a false-positive
 filter for records that have no other structural anchor.
-`RsmReadIdentifier` has an overload with a caller-chosen cap; the `$28`
-proc record, which validates the bytes behind the name itself, passes
-255 (§4.1). Some record variants impose narrower limits (e.g. `$27`
-global-prim caps `NameLen` at 40); the per-record sections below give
-exact bounds.
+`RsmReadIdentifier` has an overload with a caller-chosen cap for records
+that validate the bytes behind the name themselves; the `$28` proc
+record has its own reader (`RsmReadRoutineName`), which allows up to 255
+bytes and the extra characters a routine name may hold (§4.1). Some
+record variants impose narrower limits (e.g. `$27` global-prim caps
+`NameLen` at 40); the per-record sections below give exact bounds.
 
 ### Prefix varint
 
@@ -271,14 +272,57 @@ $28  <NameLen: u8>  <Name>  <header: 3 or 4 bytes>  [<token: 4 bytes>]
      [<address: varuint>  <code size: varint>]  <tail>  <sub-records ...>
 ```
 
-`NameLen` ∈ `[1, 255]` — the full range of the length byte
-(`MaxProcNameLen` in
-[`TRsmScanner.HandleProcRecord`](DPT.Rsm.Scanner.pas)). `Name` may be
-dotted (`TFormMain.Create`), generic (`TList<TFoo>.Add`), `@`-aliased, or
-carry the `$ActRec` closure suffix. A method is stored as `Class.Method`
-**without** the unit; a nested routine under its **bare** name; overloads
-under one shared name. The name therefore does not identify a routine
-(see "Duplicate-name handling" below).
+`NameLen` ∈ `[1, 255]` — the full range of the length byte, read by
+[`RsmReadRoutineName`](DPT.Rsm.BufferIO.pas) (called from
+[`TRsmScanner.HandleProcRecord`](DPT.Rsm.Scanner.pas) behind the
+payload-header gate). Besides the identifier alphabet (§2), a routine
+name may hold:
+
+* **braces `{` `}`** — a routine of an instance of a generic type starts
+  with the declaring unit of the generic type in braces:
+  `{DebugTarget.GenericInstances}TGiBox<System.Byte>.GiCount`,
+  `{System.Generics.Collections}TList<System.Integer>.Add`;
+* **a backtick `` ` ``** — a routine of the uninstantiated generic type,
+  named by its parameter count: `TList`1.Pack`;
+* **an ampersand `&`** — an operator routine: `TGiPoint.&op_Addition`,
+  `TTextFormatFlags.&op_Implicit` (closes §6.74);
+* **parentheses `(` `)`** — a type argument declared local to a routine
+  carries that routine's parameter list in the instantiated name.
+
+Plain methods are stored as `Class.Method` **without** the unit, `@`-aliased
+RTL routines with a leading `@`, closures with the `$ActRec` suffix, a
+nested routine under its **bare** name, and overloads under one shared
+name. The name therefore does not identify a routine (see
+"Duplicate-name handling" below). For a routine of a generic instance
+(`{Unit}Type<Arguments>.Routine`), `HandleProcRecord` also registers the
+name **without** the leading `{Unit}` in `FProcByName` when no routine
+owns that key yet. Pinned by
+`Test.DPT.Rsm.GenericInstances.TestRoutinesOfInstancesAndOperators32/64`,
+`…TestRoutineNamesMatchMap32/64` (every addressed routine whose name
+contains one of the six characters matches the `.map` at offset 0),
+`…TestGenericMethodLive32/64` (`RsmOnly` twins included) and
+`…TestOperatorLive32/64` (`RsmOnly` twins included); on TFW by
+`TestTfwTypeIndexConsumers` (`TTextFormatFlags.&op_Implicit` is
+registered and claims its local constant) and by
+`TestTfwRoutineNamesMatchMap`, the same comparison with the `.map`.
+
+Measured (`AuditRoutineNames`), routines with an address whose name
+holds one of the six characters, and how many of them the `.map` does
+not list at that address under that name:
+
+| File | Routines | Not in the `.map` | brace | backtick | ampersand | parenthesis |
+|---|---|---|---|---|---|---|
+| DebugTarget Win32 | 2,247 | 0 | 2,198 | 42 | 49 | 0 |
+| DebugTarget Win64 | 2,334 | 0 | 2,285 | 42 | 49 | 0 |
+| TFW Win32 | 179,419 | 0 | 178,954 | 690 | 1,013 | 270 |
+| TFW Win64 | 181,572 | 0 | 181,107 | 694 | 1,013 | 270 |
+
+With the references that have no address, TFW Win32 went from 233,728
+routines to 544,127 and from 973,614 parameters and locals to
+1,986,022. A name with parentheses is that of a type argument local to
+a routine, written with the routine's parameter list:
+`{System.TypInfo}TPropSet<System.TypInfo.GetDynArrayProp(System.TObject,System.TypInfo.PPropInfo).TDynamicArray>.GetProc`;
+the fixture has such routines as references without an address only.
 
 The length used to be capped at 64 like every other identifier (§2).
 That silently dropped each routine whose qualified name is longer — the
@@ -1481,10 +1525,12 @@ announces (`ScopeProcOffset` = the routine's `TRsmProc.StreamOffset`).
 A proc record without a `$9E` in front of it claims nothing.
 
 Measured (`AuditTypeIndexConsumers`): fixture Win32 33 constants, all
-with their routine; Win64 40 of 40; TFW 820 of 824 (Win32) and 870 of
-874 (Win64). The four without a routine belong to routines the reader
-has no proc for (§6.73, §6.74). In every file all of them sit at one of
-the addresses the `.map` lists under `Unit.Name`.
+with their routine; Win64 40 of 40; TFW 823 of 824 (Win32) and 873 of
+874 (Win64). The one without a routine belongs to a routine the linker
+removed (`providers` in `iexVirtualBitmaps`, §6.73); the three constants
+of operator routines now find their routine through `RsmReadRoutineName`
+(§4.1). In every file all of them sit at one of the addresses the `.map`
+lists under `Unit.Name`.
 
 Pinned by `Test.DPT.Rsm.TypeIndex.TestRoutineLocalConstants32/64` (two
 routines with a constant of one name, a routine and the routine nested
@@ -2232,8 +2278,14 @@ In the owner, the first member of that name without a type is filled:
 2. [`TRsmReader.FieldRecordType`](DPT.Rsm.Reader.pas)
    (`TRsmFormatALinker.OnFieldType`) follows the type number to the
    declaration (`ResolveTypeDefinition`, §4.20: own type, or through the
-   unit's import list to the declaring unit) and looks for a discovered
-   struct of the declared name in the **declaring** unit's byte range.
+   unit's import list to the declaring unit) and asks
+   [`FindStructByTypeNumber`](DPT.Rsm.Reader.pas) for the struct of that
+   `(DefUnit, DefNumber)`: it tries every `$2A` name of the number in the
+   declaring unit's byte range first, and for an entry marked
+   `IsInstance` (§4.20) falls back to [`FindInstanceStruct`](DPT.Rsm.Reader.pas),
+   which locates the struct listed once in the file for that generic
+   instance when its unit registers an `IsInstance` entry of the exact
+   same `{Unit}Name<Arguments>` name (§4.21 "Instances of generic types").
    * A struct: `Member.TypeIdx` is that struct. This is the edge from a
      field to the class or record it holds — inline record, object
      reference, same unit or another one.
@@ -3531,9 +3583,9 @@ variables: string, an `Integer` alias with a 2-byte number, `ShortInt`
 and enum of another unit, a record of the unit itself, `PTioPoint` with
 its record, `TTioPointRef = ^TTioPoint` without one) and on TFW by
 `…TestTfwTypeIndexConsumers` (`KonsMis: PKonsMis` → `TKonsMis`,
-`Computer: PComputer` → `TComputer`; of 17,283 unit-level variables
-every type declaration is located, of 973,614 parameters and locals all
-but 50). Open ends: §6.56, §6.58.
+`Computer: PComputer` → `TComputer`; of 17,283 unit-level variables and
+1,986,022 parameters and locals on TFW Win32 every type declaration is
+located — 0 not located, 0 unresolved). Open ends: §6.56, §6.58.
 
 > **Consumer note — the first segment of a field chain.**
 > [DPT.Debugger.Evaluate.pas `Evaluate`](DPT.Debugger.Evaluate.pas) asks
@@ -3764,34 +3816,52 @@ this positive pin. `TestSourceFileAttribution32/64` pins that
 > TYPE RTTI/layout, not lines); the proc → **declaring-unit** anchor
 > this section delivers does not depend on it.
 
-### 4.19 `61 4D <pb> 00` per-unit module record
+### 4.19 `61 4D <pb> 00 <ver>` per-unit module record
 
-Every compilation unit (RTL/VCL **and** program) is wrapped in a
-fixed-header **module record**, discovered in §6.29 round 4 and pinned
-by
-[`Test.DPT.Rsm.Scanner.TestModuleRecordChain32`/`…64`](../Test/Test.DPT.Rsm.Scanner.pas):
+Every compilation unit (RTL/VCL **and** program) is one **module
+record**, and the module records stand back to back through the whole
+file. A unit ends with the byte `$61`; behind it the next one opens with
+the four bytes the file header has at `+$14` (header layout in
+§6.29), a 32-bit size and the head of the unit:
 
 ```
-61 4D <pb> 00   <$25>  <size: u16 LE>  <aux: u16 LE>  <link-ts: u32>  <body…>
-\__ magic ___/   tag    \_ record span _/  \_ flags _/                 \_ §4.17/§4.18 $70, $35, $25, $2A, $28 + §4.19 payload
+$61   4D <pb> 00 <ver>   <size: u32 LE>   <stamp: u32>   <4 bytes>   00 02 <NL> <name>   <body…>   $61
+ |    \_ header +$14 _/   \_ to the next boundary _/
+ closes the unit in front
 ```
 
-* **Magic** `61 4D <pb> 00`. `<pb>` is the **platform byte** — `$03`
-  on Win32, `$23` on Win64 — the same marker as the container header's
-  `+15` (§6.29). So `DebugTarget.rsm` (Win32) has the magic
-  `61 4D 03 00`; the Win64 fixture has `61 4D 23 00` and **zero**
-  `61 4D 03 00`.
-* **Tag** `$25` at `+4`, then **`size`** (u16 LE at `+5..+6`) = the byte
-  distance from this magic to the **next** module record's magic, then a
-  **u16 aux/flags** field at `+7..+8` (NOT padding: `$0000` for the leaf
-  enum units, `$0002` for the program/`.dpr` — meaning UNCERTAIN), then
-  the 4-byte link timestamp. Walking `magic + size` lands exactly on the
-  next magic — verified for the 4 program-unit records
-  (`DebugTarget.EnumAlpha` size `$2E2` → `EnumBeta` `$284` → `EnumGamma`
-  `$28B` → `DebugTarget` (`.dpr`) `$E6E`). The `size` is u16, so it only
-  spans **adjacent** records;
-  where two units are separated by a large non-record region (embedded
-  code / string pools), the chain is local, not file-global.
+* **Lead** `4D <pb> 00 <ver>`. `<pb>` is the platform byte, `$03` on
+  Win32 and `$23` on Win64. `<ver>` is `$25` in the fixtures and `$24`
+  in the TFW and Test.Lib files: 37 and 36, the versions of the
+  compilers that built them (Delphi 13 and Delphi 12). The fixture pin
+  compares the byte with `CompilerVersion` of the test build. The first
+  unit (`System`) has no lead: behind the header comes the name of the
+  executable at `+$20`, then its records.
+* **`size`** (`+5..+8` from the `$61`) is the distance from this `$61`
+  to the one that closes the unit, which is where the next boundary
+  stands, and for the last unit the last byte of the file. Walking the
+  sizes from the first boundary takes one step per unit behind the
+  first (the unit count is header `+8`) and ends on `Sz - 1`, and every
+  span between two boundaries holds exactly one `$70` source-file
+  record (the span in front of the first boundary that of `System`):
+
+  | File | Units | Steps | Units over 64 KB |
+  |---|---|---|---|
+  | DebugTarget Win32 | 50 | 49 | 18 |
+  | DebugTarget Win64 | 50 | 49 | 18 |
+  | TFW Win32 | 4,456 | 4,455 | 1,713 |
+  | TFW Win64 | 4,452 | 4,451 | 1,874 |
+
+  (Test.Lib: 1,639 units, 1,638 steps, 589 over 64 KB, counted with a
+  script; its tests are skipped while the executable is missing.)
+
+  An earlier reading took `+5..+6` for a u16 size and `+7..+8` for a
+  field of flags (`$0000` at the small units, `$0002` at the `.dpr`),
+  and the chain for a local one that held between neighbouring small
+  units only. The "flags" are the upper half of the size: the chain
+  seemed to break at every unit over 64 KB.
+* **`stamp`**, the four bytes behind it and the name: not decoded
+  (§6.82).
 * **Body** holds, in order: the unit's `$70` source-file introducer
   (§4.18) and `$65`/`$64` used-unit list, the `$35` module-dependency
   records (§4.17), the `$25`/`$2A`/`$03` symbol/type/enum definitions,
@@ -3809,8 +3879,15 @@ by
 No current reader path consumes the module-record wrapper, the
 RTTI/layout bytecode, or the segment-base table; the scanner walks the
 inner `$70`/`$35`/`$2A`/`$28`/`$25` records directly and ignores the
-`61 4D` framing. Documented here because it is the structural context
-§6.29's line-table search runs inside.
+`61 4D` framing (§6.82). Documented here because it is the structural
+context §6.29's line-table search runs inside.
+
+Pinned by
+[`Test.DPT.Rsm.Scanner.TestModuleRecordChain32`/`…64`](../Test/Test.DPT.Rsm.Scanner.pas)
+(`AuditModuleChain`: lead, steps, end of the walk, one source file per
+span, the program's source files right behind their boundaries) and on
+TFW by
+[`Test.DPT.Rsm.Taifun.TestTfwUnitBoundaries`](../Test/Test.DPT.Rsm.Taifun.pas).
 
 ### 4.20 `$43` ENUM_TYPE_DEF_TAG — enumeration definition, and enums by unit
 
@@ -3828,7 +3905,7 @@ index"):
 #### The `$2A` head, as read for this
 
 ```
-$2A  <NL>  <Name>  <form>  <flags>  $00  [<token: 4 bytes> when form has $80]  <type number: varint>  …
+$2A  <NL>  <Name>  <form>  <flags>  <third: $00 | $08>  [<token: 4 bytes> when form has $80]  <type number: varint>  …
 ```
 
 [`TRsmScanner.HandleUnitTypeEntry`](DPT.Rsm.Scanner.pas) reads exactly
@@ -3836,6 +3913,19 @@ this much of every entry and stores it under (unit, number) in
 [`TRsmUnitTypes`](DPT.Rsm.UnitTypes.pas); `HandleTypeRegistryRecord`
 goes on reading the same record for the file-wide tables (§4.8). What
 the entries show:
+
+* **An instance of a generic type has third byte `$08`
+  (`THIRD_INSTANCE`, `Entry.IsInstance = True`).** Every unit that
+  instantiates a generic type registers the instance as a type of its
+  own, with a type number of that unit and the name
+  `{Unit of the generic type}Name<Arguments>` (e.g.
+  `{System.Generics.Collections}TList<System.Integer>`,
+  `{DebugTarget.GenericInstances}TGiBox<System.Byte>`). Requiring the
+  name to open with `'{'` whenever the third byte is `$08` rejects
+  chance `$2A` hits that carry `$08` at `HeadOff + 2` (pinned by
+  `Test.DPT.Rsm.GenericInstances.TestInstanceLeakageGuards32/64`: a
+  synthetic entry with a plain name and `$08` is not registered, and
+  every instance entry of the fixture has a brace name).
 
 * **A plain alias is a second entry with the number of the type it
   stands for.** `TUeAlias = TUeColor` (TUeColor imported as number 7):
@@ -4164,7 +4254,7 @@ a description is read and not used.
 | `$57` | class or record helper | as the class up to the count, then `v v` in place of the interface entries, members, `$63` |
 | `$54` | interface, dispinterface; also the type of a method reference (`reference to`) | `v`, `T` parent, `v`, 16 raw bytes (the GUID), `v v v`, members, `$63` |
 | `$59` | type parameter of a generic type | `v` count and that many `v`, `v` |
-| `$5A` | instance of a generic type | `v v`, `v` count and per argument `v` and an argument tail, `v` |
+| `$5A` | instance of a generic type | `v`, `T` generic type (`RefNumber`), `v` count and per argument `T` argument (`Args`) and an argument tail, `T` instance definition (`InstanceNumber`; 0 for an instance inside generic code whose arguments are type parameters) |
 
 An **interface entry** of a class:
 
@@ -4363,6 +4453,40 @@ Two ways a run was lost, each with a pin:
   generic type the walk through `Spring.Collections` broke inside the
   definition that holds one.
 
+#### Instances of generic types
+
+An instance of a generic type is a type of the unit that instantiates
+it:
+
+* It has its own type number in that unit, a `$2A` registry entry with
+  third head byte `$08` (`IsInstance`) named
+  `{Unit of the generic type}Name<Arguments>` (§4.20), and **its own
+  definition** of the kind the generic type has (pinned for `$46`
+  class and `$4D` record) that lists its fields at the offsets and with
+  the types *this* instance has. A nested record of a generic class
+  (`TGiBox<T>.TGiSlot`) is instantiated alongside the class as its own
+  `$4D` definition with `OwnerNumber` equal to the class instance's
+  number.
+* Whenever the generic type declares at least one routine, the unit's
+  run also holds a `$5A` (`GENERIC_INSTANCE`) definition naming the
+  generic type (`RefNumber` — an import when the generic type comes from
+  another unit), the type arguments in order (`ArgCount`, `Args[0..3]`)
+  and the number of the instance's own definition (`InstanceNumber`).
+  An instance of a generic record without routines (`TGiBare<Word>`) has
+  its `$4D` definition and no `$5A`.
+* Variables, parameters (`Self` of an instantiated generic method
+  included) and `$2C` field records carry the number of the **instance**
+  (never that of `$5A`). Because every unit that uses an instance
+  registers it under its own number while `TRsmStructDiscoverer` lists
+  at most one struct per bare name, [`TRsmReader.FindStructByTypeNumber`](DPT.Rsm.Reader.pas)
+  falls back to [`FindInstanceStruct`](DPT.Rsm.Reader.pas) (cached in
+  `FInstanceStructByName`) when the struct is not in the unit's own byte
+  range: it strips the leading `{Unit}`, looks up the struct by name,
+  and accepts it only when the unit in which that struct stands also
+  registers an `IsInstance` entry with the **exact** `{Unit}Name<Arguments>`
+  string — preventing a same-named generic type of another unit from
+  being bound.
+
 #### What the reader offers
 
 * [`TRsmUnitTypes.FindTypeDef`, `TypeDefCount`, `TypeDefFirstNumber`](DPT.Rsm.UnitTypes.pas)
@@ -4370,9 +4494,11 @@ Two ways a run was lost, each with a pin:
 * [`TRsmScanner.ReadTypeDef`, `TypeDefTagOf`](DPT.Rsm.Scanner.pas) —
   the definition of an own type as a `TRsmTypeDef`: tag, size, symbol,
   owner, the type it refers to (`RefNumber`: target of a pointer, class
-  of a metaclass, element type, base type, parent, result type), index
-  type, value range, first element, code page. Definitions are read on
-  demand from their stored position; only the positions are kept.
+  of a metaclass, element type, base type, parent, result type, generic
+  type of a `$5A`), index type, value range, first element, code page,
+  and for `$5A` the instance definition (`InstanceNumber`) and type
+  arguments (`ArgCount`, `Args`). Definitions are read on demand from
+  their stored position; only the positions are kept.
 * [`TRsmReader.TryGetTypeDef`](DPT.Rsm.Reader.pas) — the same for a
   type index of any unit: the index is followed to the unit that
   declares the type first (§4.17 "From an import to the declaration").
@@ -4406,21 +4532,27 @@ Two ways a run was lost, each with a pin:
 
 | | Units with complete imports | With a run | Definitions | By the last routine |
 |---|---|---|---|---|
-| TFW Win32 | 4,456 | 4,455 | 2,618,341 | 1,676 |
-| TFW Win64 | 4,452 | 4,451 | 4,966,948 | 1,689 |
+| TFW Win32 | 4,456 | 4,455 | 2,618,341 | 1,750 |
+| TFW Win64 | 4,452 | 4,451 | 4,966,948 | 1,765 |
 
 The unit without a run is the program file, which declares no type.
 Every run is confirmed by a definition that names its own number; none
 is taken by the registered names alone. No definition fails to read
 again from its stored position. The phase `ScanTypeDefinitions` takes
-about 2.1 s of a 22 s load of the Win32 file and about 3.8 s for the
-Win64 file; the load took 19 s before the phase existed.
+2.2 to 2.6 s of the load of the Win32 file and about 3.8 s for the
+Win64 file. The whole load of the Win32 file (P-core-pinned) took 19 s
+before the phase existed, 22 to 23 s with it, and takes 25 to 27 s
+since the routines of generic instances and of operators are read
+(§4.1): `ScanSymbolStream` went from about 6 s to about 8 s for 310,399
+more routines and a million more parameters and locals.
 
-Of 10,067 named pointer types in TFW Win32, 6,318 lead to a discovered
-record. The naming rule `PX` → `TX` would have named the same record
-for 1,786 of them, **another record for 1,088**, and none for 3,444;
-179 pointer types are named after a record they do not point to
-(`System.PShortString` is no pointer to a record `TShortString`).
+Of 20,035 named pointer types in TFW Win32 (generic-instance pointer
+types such as `{System.Generics.Collections}TList<…>.ParrayofT`
+included), 14,527 lead to a discovered record. The naming rule `PX` →
+`TX` would have named the same record for 1,786 of them, **another
+record for 1,122**, and none for 11,619; 145 pointer types are named
+after a record they do not point to (`System.PShortString` is no pointer
+to a record `TShortString`).
 
 The Win64 files hold many more definitions because of the untyped ones
 (`$40`: 2,352,559 against 5,695) — §6.76.
@@ -4462,6 +4594,34 @@ for Win32 and Win64, on the fixture units `DebugTarget.TypeDefs`,
 * `TestUnitWithLongFileName` — a unit whose file name has 75
   characters is a unit of its own, with its types, its routine and its
   run.
+
+[Test.DPT.Rsm.GenericInstances.pas](../Test/Test.DPT.Rsm.GenericInstances.pas),
+each for Win32 and Win64, on the fixture units
+`DebugTarget.GenericInstances` and `DebugTarget.GenericInstances.Other`:
+
+* `TestInstanceIsATypeOfItsUnit` — instances (`TGiBox<Byte>`,
+  `TGiBox<TGiPoint>`, `TGiBox<Int64>`, `TGiPair<Byte,Int64>`,
+  `TList<Integer>`, nested `TGiSlot`, cross-unit `TGiBox<Word>`) are
+  registered as own types of each instantiating unit with distinct
+  numbers and definitions of the generic type's kind.
+* `TestInstanceDefinitionNamesGenericAndArguments` — `$5A` names the
+  generic type, its arguments in order and the instance number; a
+  generic record without routines (`TGiBare<Word>`) has no `$5A`.
+* `TestInstanceFieldLayout`, `TestInstanceFieldTypes`,
+  `TestVariablesOfInstanceTypes` — per-instance field offsets and types
+  (including enum elements and cross-unit instance structs) and local
+  variables of instance types.
+* `TestInstancesLive`, `TestGenericMethodLive`, `TestOperatorLive` and
+  their `RsmOnly` twins — live evaluation of instance locals, fields
+  (including narrow/signed fields in front of alignment padding on TD32),
+  `Self` inside an instantiated generic method (§6.81) and locals inside
+  an operator routine, with and without TD32.
+* `TestRoutinesOfInstancesAndOperators`, `TestRoutineNamesMatchMap` —
+  `$28` records with `{`, `}`, `` ` ``, `&`, `(`, `)` in their names and
+  offset-0 agreement with the `.map`.
+* `TestInstanceLeakageGuards` — synthetic and fixture guards for
+  `third = $08` without a leading `'{'` and for distinct generic types
+  sharing a bare name across two units.
 
 [Test.DPT.Rsm.Taifun.pas `TestTfwTypeDefinitions`](../Test/Test.DPT.Rsm.Taifun.pas)
 prints the numbers above and asserts: every unit that registers a type
@@ -4955,8 +5115,8 @@ leakage/non-vacuity: a cross-unit homonym still survives).
 > §6.56 – §6.67 are open as well. §6.48 — the width heuristics of the
 > classic parameter / local forms — and §6.55 — register forms — are
 > closed and removed; their content is in §4.2, §4.4 and §4.5.) The
-> highest §6 number ever used is **§6.67**; the next
-> gap discovered MUST be numbered **§6.68**. Numbers are never reused or recycled — commit
+> highest §6 number ever used is **§6.82**; the next
+> gap discovered MUST be numbered **§6.83**. Numbers are never reused or recycled — commit
 > messages, code comments, and pin docstrings reference closed §6.N entries
 > by their original number long after the §6 entry itself is gone, and
 > renumbering would silently invalidate those references.
@@ -4983,8 +5143,10 @@ The 32-byte header is fixed-field:
 +C  (4) version            = 1
 +10 (4) link timestamp     -- Unix-epoch link stamp; CHANGES every
         rebuild (observed $5CC3424A then $5CC372B0), so non-zero only
-+14 (4) machine / flags    -- byte +15 = $03 (Win32) / $23 (Win64); the
-        only platform-distinguishing header byte, meaning UNCERTAIN
++14 (4) unit lead          -- 4D <pb> 00 <ver>: <pb> = $03 (Win32) /
+        $23 (Win64), <ver> = version of the compiler ($25 = 37 in the
+        fixtures, $24 = 36 in the TFW files). The same four bytes
+        stand in front of every unit but the first (§4.19)
 +18 (8) image base         = $00400000 (Win32) / $140000000 (Win64),
         8-byte LE -- matches the base the scanner trusts in §4.5
 ```
@@ -5118,7 +5280,9 @@ RTTI/layout, not lines.** Three findings settle it:
    (now decoded as §4.19).** Every unit is wrapped in a `61 4D <pb> 00
    $25 <size:u16> 00 00` record; the 4 program units chain by `size`
    (`EnumAlpha` `$2E2` → `EnumBeta` `$284` → `EnumGamma` `$28B` →
-   `.dpr` `$E6E`). The same `XX 31` + `<even> 05 <small>` bytecode, the
+   `.dpr` `$E6E`). (As read in that round. The size is 32 bits wide,
+   the `00 00` its upper half, and the chain runs through the whole
+   file, §4.19.) The same `XX 31` + `<even> 05 <small>` bytecode, the
    `.text`/`.itext`/`.data`/`.bss`/`.tls` section table, and a segment
    base-VA table sit inside **every** module record — **including the
    1-line `EnumAlpha`** (one source line, but one enum type `TStatus`).
@@ -5816,18 +5980,31 @@ TD32 types with a class or record whose name is unique in the file):
 
 | File | compared | same struct | other struct | untyped | member not listed | struct not listed |
 |------|----------|-------------|--------------|---------|-------------------|-------------------|
-| DebugTarget Win32 (same build) | 406 | 405 | 0 | 0 | 0 | 1 |
-| TFW (`.rsm` of June, `.tds` of October) | 7,483 | 7,149 | 0 | 15 | 19 | 300 |
+| DebugTarget Win32 (same build) | 415 | 414 | 0 | 0 | 0 | 1 |
+| TFW (`.rsm` of June, `.tds` of October) | 11,097 | 10,059 | 1 | 5 | 147 | 885 |
 
-No field is typed with another struct than TD32 names. The one struct
-of the fixture the comparison does not find is a difference of
-spelling in the test helper (TD32 `System_@SYSTEM_LOGICAL_PROCESSOR_INFORMATION`).
-TFW's untyped fields are of generic record instantiations
-(`Spring.Event<T>`, `Nullable<T>`, `TRange<Integer>`) and of a few
-records the discoverer keeps under another unit's struct of the same
-name (§6.67); its unlisted structs are mostly generic instantiations.
-16,115 further fields were left out because the struct's name is not
-unique in TD32.
+The comparison matches instances of generic types as well: TD32 names
+one `%Name__N$args%` with mangled arguments, the `.rsm`
+`Name<Unit.Arg,…>`, and the test helper brings both to one form
+(`CompareFieldStructTypes`). Before it did, the rows read 406 / 405 and
+7,483 / 7,149, with no field typed with another struct.
+
+The one field of TFW with another struct is a difference between the
+two builds, not of the readers: TD32 names
+`Nullable<…TAccountBookingCache>` for
+`TCorrectionWizardForm.FGivenAccountBooking`, a type the `.rsm` of June
+does not contain anywhere; the reader's `CAccountBooking` is what that
+build declares. The one struct of the fixture the comparison does not
+find is a difference of spelling in the test helper (TD32
+`System_@SYSTEM_LOGICAL_PROCESSOR_INFORMATION`). TFW's untyped fields
+are `TOFNotifyEx.hdr`, `sockaddr_in6_union.sin6_scope_struct`, two of
+`Vcl.Imaging.GIFImg` and one `Current` of an iterator over a `TPair`.
+Its unlisted structs are records the reader does not list
+(`Winapi.UIAutomation.UIAutomationPropertyInfo`) and instances whose
+arguments the helper does not bring to the `.rsm` form (`HWND__`,
+`AnsiStringT`, a method pointer inside a `TPair`); which is which is
+not counted. 12,501 further fields were left out because the struct's
+name is not unique in TD32.
 
 Pins: `Test.DPT.Td32.Reader.RsmFieldStructTypesAgreeWithTd32OnTheFixture`
 (none other, none untyped), `Td32AndRsmResolveCrossUnitMemberTypeEdge`
@@ -5917,7 +6094,11 @@ how the scope was pinned down.) The terminal field's address feeds the
 existing formatter pipeline;
 an empty `type=` is auto-detected from the TD32 terminal type
 (`Td32TerminalFormatterName`: struct → `object`/`record`; CodeView scalar
-primitive → `int`/`int64`/`single`/`double`/`extended`/`bool`). A
+primitive → `int`/`int64`/`single`/`double`/`extended`/`bool`; for scalar
+integer and boolean CodeView primitives `TryTd32DottedWalk` takes width
+and signedness from the type index rather than the gap to the next
+member's offset, sign-extending `ShortInt`/`SmallInt` so alignment
+padding behind a narrow field is not read as part of the value). A
 string/array terminal (e.g. `TComputerOS.Name : S_40 = String[40]`, CodeView
 type `$55385`) is not a scalar primitive, so bare auto-detect falls through to
 `type=shortstring` exactly like the §6.43/§6.44 residual — the *navigation* is
@@ -6189,11 +6370,14 @@ name means. Still on the old footing:
   `FindBestRecordForGlobalAndField`, the `T<localName>` bridge and the
   unique-field-name rule run for a first segment whose declaration is
   not located, or is located but names no struct the reader discovered
-  (a generic instantiation, §6.67; a pointer to something that is no
-  discovered record). In TFW the declaration of 50 of 973,614 parameters
-  and locals is not located; how often the second case occurs, and
-  whether any expression still needs one of these routes, is not
-  counted. The frame locals are published into the by-name maps only
+  (e.g. a second struct sharing a bare name across units, §6.67; a
+  pointer to something that is no discovered record). In TFW Win32 the
+  declaration of every one of 17,283 unit-level variables and 1,986,022
+  parameters and locals is located (0 not located, 0 unresolved), and
+  generic instances resolve through `FindStructByTypeNumber` /
+  `FindInstanceStruct` (§4.21); how often the remaining no-struct case
+  occurs, and whether any expression still needs one of these routes, is
+  not counted. The frame locals are published into the by-name maps only
   for them.
 * **Fields** use the index for all three decisions: enumeration, class
   or record (`Member.TypeIdx` / `PointerTargetTypeIdx`, set by the
@@ -6296,7 +6480,7 @@ location they give is not, or not correctly, turned into a value:
 §4.2 "Sub-record grammar":
 
 ```
-$2A  <NL>  <Name>  <form>  <flags>  $00  [<token: 4 bytes> when form has $80]  <type number: varint>  [<location: varint>]  …
+$2A  <NL>  <Name>  <form>  <flags>  <third: $00 | $08>  [<token: 4 bytes> when form has $80]  <type number: varint>  [<location: varint>]  …
 ```
 
 * `TInner 20 00 00 45 2E 07 96 DD 04` — form `$20`, number `45 2E`,
@@ -6391,14 +6575,27 @@ member):
 
 | File | structs | members | with type index | typed with a struct | structs without any index (members) |
 |------|---------|---------|-----------------|---------------------|-------------------------------------|
-| DebugTarget Win32 | 1,364 | 6,573 | 6,113 | 816 | 173 (460) |
-| DebugTarget Win64 | 1,380 | 6,779 | 6,319 | 848 | 173 (460) |
-| TFW Win32 | 32,711 | 197,833 | 150,983 | 51,548 | 12,730 (46,624) |
-| TFW Win64 | 32,675 | 197,204 | 150,814 | 51,523 | 12,707 (46,168) |
+| DebugTarget Win32 | 1,410 | 6,697 | 6,625 | 956 | 63 (70) |
+| DebugTarget Win64 | 1,426 | 6,903 | 6,831 | 988 | 63 (70) |
+| TFW Win32 | 37,132 | 224,094 | 214,188 | 69,395 | 2,751 (8,995) |
+| TFW Win64 | 37,112 | 223,549 | 214,102 | 70,082 | 2,718 (8,541) |
+
+What the structs without any index are:
+
+| File | classes of closures (`…$ActRec`) | instances of generic types | neither |
+|------|----------------------------------|----------------------------|---------|
+| DebugTarget Win32 / Win64 | 63 | 0 | 0 |
+| TFW Win32 | 2,484 | 152 | 115 |
+| TFW Win64 | 2,481 | 142 | 95 |
+
+Seven of TFW's are records, on either platform.
 
 (When this entry was opened: 136,922 of 157,874 TFW members with an
-index, 2,555 typed with a struct.) Of TFW's 12,730 structs without any
-index 10,952 are instantiations of generic types and 2,102 are records.
+index, 2,555 typed with a struct. Before the registry entries of
+generic instances were read — third head byte `$08`, §4.20 — TFW Win32
+had 32,711 structs with 197,833 members, 150,983 of them with an index
+and 51,548 typed with a struct; 12,730 structs with 46,624 members had
+no index, 10,952 of them with a `<` in the name.)
 
 Closed since: records with a message, attribute or further item in
 their field record; one-character and long field names; struct names
@@ -6408,38 +6605,49 @@ count 0, which were listed with the fields of the **next** record
 (`_TP_WAIT` with `StackReserve`, `StackCommit`; in TFW 13,738 records,
 §4.13); managed records, which were not listed (§4.12); structs
 declared without type information of fields, which now take their
-members from the field records (§4.9).
+members from the field records (§4.9); **instances of generic types**,
+which every unit that uses them registers as a type of its own under
+`{Unit}Name<Arguments>` (§4.20, §4.21): their field records resolve
+now, and an instance listed in another unit is taken from there
+(`FindInstanceStruct`).
 
 Open, in the order of what they cost:
 
-1. **Owner numbers without a registry entry.** The instantiation of a
-   generic type is a type of the unit that instantiates it, with a
-   number but no `$2A` head there (`fokUnnamed`). Its field records
-   then go through the old fallbacks (file-wide 2-byte id, block-owner
-   pairing by position), which mostly find nothing. This is the bulk of
-   the table's last column, and it also keeps the 13,738 TFW records
-   without a field table memberless: members are only added for
-   `fokResolved`. What is needed is number → name for a unit's own
-   types that have no `$2A` entry. The definition of such a type is
-   walked now (`$5A`, §4.21) and has one entry per type argument;
-   whether it also names the generic type — the way from the number to
-   the fields — was not looked at (§6.78).
+1. **Classes of closures** (`LocaleFileExists$ActRec`,
+   `UefOverload[0]$ActRec`, `@TList`1.Pack[1]$ActRec`): nine tenths of
+   what is left. They are listed with members, none of which has a
+   field record that resolves. The fixture has 20 `$2A` entries whose
+   name ends in `$ActRec` (head `00 00 00`, `20 00 00` and `88 00 00`)
+   for its 63 such structs; whether the others are registered under
+   another name, and what the number in brackets is (§6.72), was not
+   looked at.
 2. **Classes that list a neighbour's fields.** The fields of a class
    are still collected by a backward scan over a window (§4.14, §6.71).
-   `TList<…>` instantiations are listed with `FItems`, `FCount`,
-   `FTypeInfo`, `FNotify`, `FCompare` (the fields of `TListHelper`),
-   `TSingleRec` was listed with those of `TInitContext`. The owner
-   number of the field records says whose they are; a member whose
-   record names another struct is wrong where it is. Not used as a
-   check yet.
+   A class without fields of its own (`ERegistryException`, listed with
+   4 members; `TCustomActionListClass` with 10) picks up a neighbour's
+   entries when nothing confirms any member; `TSingleRec` was listed
+   with those of `TInitContext`. The owner number of the field records
+   says whose they are; a member whose record names another struct is
+   wrong where it is. Not used as a check yet. The 152 instances of
+   generic types still without an index are of this kind as far as
+   their names tell: `TComparer<…>` (56), `TEnumerator<…>` (31),
+   `TEqualityComparer<…>` (23), `TSetBase<…>` (10). (An earlier example
+   here, `TList<…>` listed with the fields of `TListHelper`, was a
+   misreading: `TList<T>` declares `FItems`, `FCount`, `FTypeInfo`,
+   `FNotify`, `FCompare` itself, in the layout of `TListHelper`; the
+   field records of the instance confirm them, pinned by
+   `Test.DPT.Rsm.GenericInstances.TestInstanceFieldTypes32/64`.)
 3. **One struct per name for the whole file.** `FindClassIdxByName` in
    the discoverer keeps the first struct of a name. A second one in
-   another unit (`_CACHE_DESCRIPTOR` of System and of Winapi.Windows)
-   is not listed; its field records answer `fokNamedNoStruct` and are
-   skipped, and a field of that type stays untyped.
-4. **Closure classes** (`LocaleFileExists$ActRec`,
-   `UefOverload[0]$ActRec`): listed with members, none of which has a
-   field record that resolves. Not looked at.
+   another unit (`_CACHE_DESCRIPTOR` of System and of Winapi.Windows;
+   `TGiSameName<Byte>` of the two fixture units, two different generic
+   records of one name) is not listed; its field records answer
+   `fokNamedNoStruct` and are skipped, and a field or variable of that
+   type leads to no struct. For an instance that is the same type in
+   several units, `FindInstanceStruct` takes the one listed struct
+   after checking the `{Unit}Name<Arguments>` entry of the unit it
+   stands in (§4.21); `TestInstanceLeakageGuards32/64` pins that the
+   other unit's type of the same name does not get it.
 
 How many members still get their type from the name-set pass
 (`BindUnresolvedWideBlocksByMemberNameSet`) or the `F<X>` → `P<X>`
@@ -6530,32 +6738,16 @@ enough for it:
   they are not read (the items alone decide). The same pair brackets
   the arguments of a procedural type among the type definitions
   (§4.21 "Procedural types").
-* Four constants of TFW stay without a routine: three belong to
-  operator routines (§6.74), one to `TIESlippyMap.Create`, of which the
-  file has only address-less records (the linker removed it, the
-  constant stayed).
+* One constant of TFW stays without a routine: `providers` in
+  `iexVirtualBitmaps` (1 of 824 on Win32, 1 of 874 on Win64), whose
+  routine (`TIESlippyMap.Create`) has only address-less records (the
+  linker removed it, the constant stayed). The three constants of
+  operator routines now find their routine through `RsmReadRoutineName`
+  (§4.1).
 
 Next step: count the declarations of DebugTarget.TypeIndex from its
 source-file record on and find which records take a number, so that a
 proc record can be numbered without a `$9E`.
-
-### 6.74 Operator routines are not read: `&` is not an identifier character (`GAP`)
-
-[DPT.Rsm.BufferIO.pas `RsmIsPrintableAscii`](DPT.Rsm.BufferIO.pas),
-[DPT.Rsm.Scanner.pas `HandleProcRecord`](DPT.Rsm.Scanner.pas) — the
-proc record of a class operator is named with an ampersand: `28 1D
-'TTextFormatFlags.&op_Implicit' A0 00 00 …` (TFW, Vcl.Graphics). The
-identifier alphabet has no `&`, so the record is rejected and the
-routine is in no list: no locals and no parameters when the debugger is
-paused in an operator, and the PC is attributed to the routine in front
-of it. Found through the constants `CFlags` of
-`TTextFormatFlags.&op_Implicit` and of two operators of
-`TStyleElementEdges` (Vcl.Themes), which find no routine (§6.73); how
-many operator routines a file has is not counted. Widening the alphabet
-touches every reader of a name, so it needs the count of new candidates
-per record kind and the load time on TFW; accepting `&` in the name of
-a proc record only (the header check behind the name is the anchor
-there) is the narrower step.
 
 ### 6.75 Type definitions: what is read past and not decoded (`GAP`)
 
@@ -6567,8 +6759,9 @@ parts it knows nothing more:
   enumeration (255 for most, 80 for the 32-bit base range, 252 and 85
   for the two enumerations of §4.20);
 * the numbers and bytes between the head and the members of a record,
-  object, class, helper and interface, and the numbers of a `$59` and a
-  `$5A` besides the arguments;
+  object, class, helper and interface, the numbers of a `$59`, and the
+  leading varint and argument tails of a `$5A` (`RefNumber`, `Args` and
+  `InstanceNumber` of `$5A` are decoded, §4.21);
 * the member lead: *form*, *flags* (only "both bits of `$18`" is used,
   for a property of a dispinterface), and the bits `$02`, `$08`, `$10`
   of the third byte; the slot and the last number of a method; the
@@ -6616,7 +6809,7 @@ declares a type, each confirmed by a definition that names its own
 number. What remains a guess:
 
 * what stands between the record of the unit's last routine and the
-  first definition. For 1,676 of 4,455 TFW units the search from the
+  first definition. For 1,750 of 4,455 TFW units the search from the
   last routine's record finds the run; for most of the others that
   record lies in front of the first `$9E $FE` of the unit and the
   search starts there instead. A count or an offset in the unit's
@@ -6650,10 +6843,10 @@ and unused:
 * **Fields.** The definition of a record or class lists its fields
   with type, offset and name. `TRsmStructDiscoverer` and the field
   linker still find them by shape, by window and by the `$2C` records
-  elsewhere in the unit (§4.9, §4.11 .. §4.14, §6.67, §6.71). Whether
-  the definition of a generic instance (`$5A`) names its generic type —
-  the way to the fields of the 10,952 instantiations of §6.67 — is the
-  first thing to look at.
+  elsewhere in the unit (§4.9, §4.11 .. §4.14, §6.67, §6.71). (Generic
+  instances do not need `$5A` to recover their fields: each instance has
+  its own `$2A` entry with third byte `$08` and its own class/record
+  definition at its concrete offsets, §4.20 / §4.21.)
 * **Kinds.** Set, array, dynamic array, metaclass, procedural type,
   interface: the evaluator has no formatter that asks for the element
   type or the index range of a variable's type.
@@ -6694,6 +6887,48 @@ the letter `d`), so it needs a count of new segments on TFW first.
 A file name of 255 characters or more would be written as `$FF` and a
 32-bit length, as other names are; no sample has one, and the `$70`
 handler rejects the byte.
+
+### 6.81 A breakpoint on a line of a generic routine sets one address only (`GAP`)
+
+[DPT.Debugger.pas `SetBreakpoint`, `GetAddressFromUnitLine`](DPT.Debugger.pas)
+— a source line inside a method of a generic type (`TGiBox<T>.GiCount`
+in `DebugTarget.GenericInstances`) compiles into a separate routine per
+instantiation, and the `.map` line table lists that line once in each
+instantiated routine at its own code address. `GetAddressFromUnitLine`
+returns only the first matching address and `TBreakpoint` holds a single
+`Address`, so setting a breakpoint on `(Unit, Line)` arms only one of
+the instantiations; calls on other instances of the same generic type
+run past the line without stopping (observed and accommodated in
+`Test.DPT.Rsm.GenericInstances.TestGenericMethodLive32/64`). Arming
+every instantiation requires collecting all distinct routine addresses
+for `(Unit, Line)` — up to the four hardware debug-register slots or via
+software breakpoints (§6.52).
+
+### 6.82 Module record: the head behind the size is not decoded, and the chain is not used (`GAP`, `unused`)
+
+[DPT.Rsm.Scanner.pas `ScanSymbolStream`](DPT.Rsm.Scanner.pas) — the
+unit boundaries of §4.19 give the exact byte range of every unit, and
+no reader path asks for them: a unit's range runs from its `$70`
+source-file record to the next one, and the run of type definitions is
+searched for because nothing is known to mark its start (§6.77). Behind
+the size stand, at every boundary of the fixtures and of TFW:
+
+* a **u32** (`+9..+12` from the `$61`): `$FFFFFFFF` at the units of the
+  RTL (25 of 49 in the fixture, 356 of 4,455 in TFW Win32); in the Win32
+  fixture the value of header `+$10` at the 22 units compiled with the
+  program, in the Win64 fixture and in TFW never that value. A stamp of
+  the unit's compilation is the guess;
+* **four bytes** (`+13..+16`) with few values per file (4 in the Win32
+  fixture, 5 in the Win64 fixture, 9 in TFW Win32; one value covers
+  3,452 of TFW's 4,455 units, another the 22 program units of the
+  fixture). They group the units by something they share; by what is
+  not known;
+* `00 02 <NL> <name>`: the name of the unit, or a leading part of it
+  (the boundary of a `System.…` unit reads `System`).
+
+Counted with a script, not pinned. Next step: read the head up to the
+`$70` record at the three program units of the fixture, and look in it
+and at the end of the unit for the offset of the type-definition run.
 
 ---
 
@@ -6740,7 +6975,7 @@ uniformly without nil checks.
 |--------------------------------------|-----------------------------------|-----------------------------------------|--------------------------------|
 | `Procs: IList<TRsmProc>`             | `HandleProcRecord`; `Locals` by `HandleParamRecord` / `HandleLocalRecord` | (index)       | `TRsmProc { Name, SegmentOffset, Size, Locals }`; a local is `TRsmLocal { Name, Kind, Form, TypeIdx, BpOffset, RegParamIdx, CpuRegIndex, StreamOffset }` |
 | `Classes: IList<TRsmClassInfo>`      | `TRsmStructDiscoverer.Run`        | (index)                                 | `TRsmClassInfo { Name, TypeIdx, Kind, Members, ParentName, ParentRawId, Size }`; a member is `TRsmClassMember { Name, Offset, Size, TypeIdx, PointerTargetTypeIdx, PrimitiveTypeId, UnitTypeIdx, SourceFileIdx }` |
-| `ProcByName`                         | `HandleProcRecord`                | lower(name) + lower(stripped `@`)       | `Procs` index                  |
+| `ProcByName`                         | `HandleProcRecord`                | lower(name) + lower(stripped `@`) + lower(stripped `{Unit}`) | `Procs` index                  |
 | `ClassByName`                        | `TRsmStructDiscoverer.Run`        | lower(name)                             | `Classes` index                |
 | `UnitVariables: IList<TRsmUnitVariable>` | `$20` + `$27` records with a static address (`PublishUnitVariable`, §4.4); routine of a local constant by `ClaimRoutineConstants` (§4.5) | (index); by name through `LastUnitVariableNamed` + `PrevSameName` | `TRsmUnitVariable { Name, SourceFileIdx, TypeIdx, RecordPos, Address, PrevSameName, OwnerNumber, ScopeProcOffset }` |
 | `GlobalByName`                       | `$20` + `$27` (`PublishUnitVariable`; frame locals of proc scopes included, §4.4) | lower(name)   | raw bytes of the type-index varint (per unit) |
@@ -6754,10 +6989,10 @@ uniformly without nil checks.
 | `EnumDefs`                           | `$03` + `$2A` synthesis           | (index)                                 | `TRsmEnumDef { TypeName, UnitName, Elements }` |
 | `FRsmTypeIdToClassIdx` (reader)      | `TRsmFormatALinker.ScanTypeRegistry` | 2-byte primary id                       | `Classes` index                |
 | `FTypeIdByName` (reader)             | same                              | lower(type name)                        | 2-byte primary id              |
-| `UnitTypes` (scanner) — type entries | `HandleUnitTypeEntry` (§4.20)     | (source file, type number); also by link token and by name | `TRsmUnitTypeEntry { Number, Token, Form, Flags, RecordPos }` |
+| `UnitTypes` (scanner) — type entries | `HandleUnitTypeEntry` (§4.20)     | (source file, type number); also by link token and by name | `TRsmUnitTypeEntry { Number, Token, RecordPos, Form, Flags, HasToken, IsInstance }` |
 | `UnitTypes` — ordinal constants      | `HandleEnumConstantRecord` (§4.6.1) | (source file, type number, value)     | position of the `$25` record (the name is read from there) |
 | `UnitTypes` — enumeration definitions| `HandleEnumTypeDefRecord`, kept by `TRsmUnitTypes.Seal` (§4.20) | (source file, type number) | `TRsmUnitEnumDef { OwnerNumber, MinValue, MaxValue, Size, Scoped }` |
-| `UnitTypes` — type definitions       | `TRsmTypeDefScanner.ScanUnit` (phase `ScanTypeDefinitions`, §4.21) | (source file, own type number) | position of the definition; read on demand into `TRsmTypeDef { Tag, Size, Symbol, OwnerNumber, RefNumber, IndexNumber, FirstElement, MinValue, MaxValue, CodePage, MemberOwner }` (`TRsmScanner.ReadTypeDef`) |
+| `UnitTypes` — type definitions       | `TRsmTypeDefScanner.ScanUnit` (phase `ScanTypeDefinitions`, §4.21) | (source file, own type number) | position of the definition; read on demand into `TRsmTypeDef { Tag, Size, Symbol, OwnerNumber, RefNumber, IndexNumber, FirstElement, MinValue, MaxValue, CodePage, MemberOwner, InstanceNumber, ArgCount, Args }` (`TRsmScanner.ReadTypeDef`) |
 | `UnitUseSegments`                    | `HandleUnitUseIntroRecord` (§4.17)| (index)                                 | `TRsmUnitUseSegment { UnitName, StartOffset, SourceFileIdx, Refs }` |
 | `SourceFiles`                        | `HandleSourceFileIntroRecord` (§4.17)| (index, deduped by unit name)        | `TRsmSourceFile { SourceFile, UnitName, StartOffset, LinkToken, ImportBlockOffset, TypeImportOffsets, TypeImportsComplete }` — the importing unit a segment's `SourceFileIdx` points at; the type-import offsets are the unit's type-index space (`CollectTypeImports`, §4.17 "Type index") |
 
@@ -6784,3 +7019,4 @@ uniformly without nil checks.
 | Model smoke tests (tag constants)  | [Test.DPT.Rsm.Model.pas](../Test/Test.DPT.Rsm.Model.pas) |
 | Enums by unit (fixture units `DebugTarget.UnitEnums*`) | [Test.DPT.Rsm.UnitEnums.pas](../Test/Test.DPT.Rsm.UnitEnums.pas) |
 | Type definitions (fixture units `DebugTarget.TypeDefs*`) | [Test.DPT.Rsm.TypeDefs.pas](../Test/Test.DPT.Rsm.TypeDefs.pas) |
+| Generic instances, instance routines and operators (fixture units `DebugTarget.GenericInstances*`) | [Test.DPT.Rsm.GenericInstances.pas](../Test/Test.DPT.Rsm.GenericInstances.pas) |

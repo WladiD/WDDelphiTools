@@ -852,13 +852,13 @@ Per-tag handlers (all in [DPT.Rsm.Scanner.pas](../../../Projects/DPT/Source/DPT.
 
 | Tag    | Handler                                                                       |
 |--------|-------------------------------------------------------------------------------|
-| `$28`  | `HandleProcRecord` + `DecodeProcAddrPayload`; `ClaimRoutineConstants` hands the routine its typed constants (number from `$9E` in front of the record, §4.5) |
+| `$28`  | `HandleProcRecord` (`RsmReadRoutineName` in [DPT.Rsm.BufferIO.pas](../../../Projects/DPT/Source/DPT.Rsm.BufferIO.pas) accepts `{Unit}Type<Args>.Method`, `` ` ``, `&op_...` and `(...)` names) + `DecodeProcAddrPayload`; `ClaimRoutineConstants` hands the routine its typed constants (number from `$9E` in front of the record, §4.5) |
 | `$21` / `$22` | `HandleParamRecord` (body via `ReadSubRecord`)                         |
 | `$20`  | `HandleLocalRecord` / `HandleModuleGlobalLocalTagRecord`                      |
 | `$27`  | `HandleGlobalPrimRecord`; `PublishUnitVariable` lists every record with a static address (`UnitVariables`, §4.4); `ReadDeclaredInsideTrailer` reads the `$9C` record behind a routine-local constant |
 | `$25`  | `HandleEnumConstantRecord`                                                    |
 | `$03`  | `HandleEnumDefRecord`                                                         |
-| `$2A`  | `HandleTypeRegistryRecord` (file-wide ids) + `HandleUnitTypeEntry` (per-unit type table, §4.20) + `ScanTypeRegistry` in [DPT.Rsm.FormatALinker.pas](../../../Projects/DPT/Source/DPT.Rsm.FormatALinker.pas) |
+| `$2A`  | `HandleTypeRegistryRecord` (file-wide ids) + `HandleUnitTypeEntry` (per-unit type table, §4.20; third byte `$08` with `{Unit}` brace prefix marks generic-instance entries `IsInstance`) + `ScanTypeRegistry` in [DPT.Rsm.FormatALinker.pas](../../../Projects/DPT/Source/DPT.Rsm.FormatALinker.pas) |
 | `$43`  | `HandleEnumTypeDefRecord` (enumeration definition; candidates validated by `TRsmUnitTypes.Seal` in [DPT.Rsm.UnitTypes.pas](../../../Projects/DPT/Source/DPT.Rsm.UnitTypes.pas)) |
 | `$40` .. `$5B` | the run of type definitions of a unit (§4.21): `TRsmTypeDefWalker` (grammar of one definition) and `TRsmTypeDefScanner` (finds the run of each unit) in [DPT.Rsm.TypeDefs.pas](../../../Projects/DPT/Source/DPT.Rsm.TypeDefs.pas), driven by `ScanTypeDefinitions` (own load phase); read back with `ReadTypeDef` / `TypeDefTagOf`. Not part of the tag dispatch — a definition has no name and no own number, its number is its place in the run |
 | `$2C`  | `LinkFieldsFromFormatA` in [DPT.Rsm.FormatALinker.pas](../../../Projects/DPT/Source/DPT.Rsm.FormatALinker.pas) (plus the §6.19 `BindPointerAliasMembersByNameConvention` post-process pass in the same unit) |
@@ -914,13 +914,16 @@ auto-resolve in `evaluate`" work, e.g. §6.24):
 - **The first segment of a chain** (`X.Y`) asks
   `TRsmReader.DescribeUnitType(unit, type index)` *before* the VMT probe:
   a declared record (or pointer to one, `PX`/`TX` in the declaring unit)
-  that has the next segment is walked as that record. The file-wide
-  routes (`FindClassIdxByRsmTypeId` on the raw number, the by-name map,
-  `T<localName>`, the unique field name; §6.36/§6.41/§6.42) run only
-  while `Located` is false or the declaration names no discovered
+  that has the next segment is walked as that record. `DescribeUnitType`
+  and `FieldRecordType` resolve structs via `FindStructByTypeNumber`
+  (in-range first, then `FindInstanceStruct` across units for generic
+  instances registered with `IsInstance` under `{Unit}Name<Arguments>`).
+  The file-wide routes (`FindClassIdxByRsmTypeId` on the raw number, the
+  by-name map, `T<localName>`, the unique field name; §6.36/§6.41/§6.42)
+  run only while `Located` is false or the declaration names no discovered
   struct (§6.58). A wrong first hop is therefore first a question to
   `DescribeUnitType` — is the type's declaring unit found, is the struct
-  discovered in that unit's range.
+  discovered in that unit's range (or via `FindInstanceStruct`).
 
 Test fixtures:
 - `DebugTarget.dpr` — small, fully controlled. Extend this when you

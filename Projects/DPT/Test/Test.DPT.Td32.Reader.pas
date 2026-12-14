@@ -86,7 +86,10 @@ implementation
 
 uses
 
-  mormot.core.collections;
+  mormot.core.collections,
+
+  DPT.Rsm.TypeDefs,
+  DPT.Rsm.UnitTypes;
 
 const
   // Floor of RsmFieldStructTypesAgreeWithTd32OnTheFixture: the Win32
@@ -107,53 +110,452 @@ end;
 ///   with a class or record: does the .rsm reader name the same struct for
 ///   it?
 ///   <para>The structs are matched by name. TD32 names a nested type
-///   <c>Outer@Inner</c> and a type of a precompiled unit by its mangled
-///   name <c>@Unit@Type</c>; the .rsm reader has <c>Outer.Inner</c> and
-///   <c>Type</c>. A TD32 name therefore matches the .rsm name that equals
-///   its last components. Only structs whose last component occurs once
-///   in the TD32 information are compared: the .rsm reader keeps one
-///   struct per name, so it cannot be asked for one of several.</para>
+///   <c>Outer@Inner</c>, a type of a precompiled unit <c>@Unit@Type</c>
+///   and a generic instance <c>%Name__N$args%</c> (with C++-mangled type
+///   arguments); the .rsm reader has <c>Outer.Inner</c>, <c>Type</c> and
+///   <c>Name&lt;Unit.Arg1,Unit.Arg2&gt;</c>. Both sides are normalised to
+///   dot-separated components whose generic arguments carry unqualified
+///   canonical type names. Only structs whose key occurs once in the TD32
+///   information are compared: the .rsm reader keeps one struct per name,
+///   so it cannot be asked for one of several.</para>
 /// </summary>
 function CompareFieldStructTypes(ARsm: TRsmReader; ATd32: TTd32Reader;
   AMaxExamples: Integer): TFieldTypeCensus;
 var
+  CanonRsm  : TArray<String>;
   Cls       : TTd32ClassInfo;
+  ClsParts  : TArray<String>;
+  Existing  : Integer;
   I         : Integer;
+  Key       : String;
   LeafCount : IKeyValue<String, Integer>;
   M         : Integer;
   Member    : TRsmClassMember;
   OwnerIdx  : Integer;
+  RsmByCanon: IKeyValue<String, Integer>;
   RsmByType : IKeyValue<UInt32, Integer>;
   RsmIdx    : Integer;
   Seen      : Integer;
   TargetIdx : Integer;
   TargetName: String;
+  TdParts   : TArray<TArray<String>>;
   TdsByType : IKeyValue<UInt32, Integer>;
 
-  function Leaf(const ATd32Name: String): String;
+  function NormalizeLeafTypeName(const AName: String): String;
   begin
-    Result := LowerCase(ATd32Name.Substring(ATd32Name.LastIndexOf('@') + 1));
+    Result := LowerCase(AName);
+    if Result = 'unicodestring' then
+      Result := 'string'
+    else if Result = 'char' then
+      Result := 'widechar'
+    else if Result = 'longint' then
+      Result := 'integer'
+    else if Result = 'longword' then
+      Result := 'cardinal'
+    else if Result = 'tguid' then
+      Result := '_guid';
+  end;
+
+  function DemangleTd32Parts(const ATd32Name: String): TArray<String>; forward;
+
+  function ParseTd32Arg(const AStr: String; var APos: Integer): String;
+  var
+    FirstGen: Integer;
+    K, Len  : Integer;
+    Ptrs    : Integer;
+    Sub     : String;
+    SubParts: TArray<String>;
+    Two     : String;
+  begin
+    Ptrs := 0;
+    // A method pointer (procedure of object) is written "ynpqqr...".
+    if Copy(AStr, APos, 2) = 'yn' then
+      Inc(APos, 2);
+    while (APos <= Length(AStr)) and CharInSet(AStr[APos], ['p', 'x', 'r']) do
+    begin
+      if AStr[APos] = 'p' then
+        Inc(Ptrs);
+      Inc(APos);
+    end;
+    if APos > Length(AStr) then
+      Exit('?');
+    if (Copy(AStr, APos, 2) = 'qq') or (Copy(AStr, APos, 2) = 'qr') then
+    begin
+      while (APos <= Length(AStr)) and (AStr[APos] <> '%') do
+        Inc(APos);
+      Exit('<proc>');
+    end;
+    if CharInSet(AStr[APos], ['0'..'9']) then
+    begin
+      Len := 0;
+      while (APos <= Length(AStr)) and CharInSet(AStr[APos], ['0'..'9']) do
+      begin
+        Len := Len * 10 + (Ord(AStr[APos]) - Ord('0'));
+        Inc(APos);
+      end;
+      Sub := Copy(AStr, APos, Len);
+      Inc(APos, Len);
+      SubParts := DemangleTd32Parts(Sub);
+      if Length(SubParts) = 0 then
+        Exit(NormalizeLeafTypeName(Sub));
+      if (Ptrs > 0) and (SubParts[High(SubParts)] = 'tmetaclass') then
+        Exit('tmetaclass');
+      FirstGen := -1;
+      for K := 0 to High(SubParts) do
+        if Pos('<', SubParts[K]) > 0 then
+        begin
+          FirstGen := K;
+          Break;
+        end;
+      if FirstGen >= 0 then
+        Exit(String.Join('.', SubParts, FirstGen, Length(SubParts) - FirstGen));
+      Exit(NormalizeLeafTypeName(SubParts[High(SubParts)]));
+    end;
+    Two := Copy(AStr, APos, 2);
+    if Two = 'zc' then begin Inc(APos, 2); Exit('shortint'); end;
+    if Two = 'uc' then begin Inc(APos, 2); Exit('byte'); end;
+    if Two = 'us' then begin Inc(APos, 2); Exit('word'); end;
+    if Two = 'ui' then begin Inc(APos, 2); Exit('cardinal'); end;
+    if Two = 'uj' then begin Inc(APos, 2); Exit('uint64'); end;
+    case AStr[APos] of
+      'o': begin Inc(APos); Exit('boolean'); end;
+      'c': begin Inc(APos); Exit('ansichar'); end;
+      'b': begin Inc(APos); Exit('widechar'); end;
+      's': begin Inc(APos); Exit('smallint'); end;
+      'i': begin Inc(APos); Exit('integer'); end;
+      'j': begin Inc(APos); Exit('int64'); end;
+      'f': begin Inc(APos); Exit('single'); end;
+      'd': begin Inc(APos); Exit('double'); end;
+      'g': begin Inc(APos); Exit('extended'); end;
+      'v':
+        begin
+          Inc(APos);
+          if Ptrs > 0 then
+            Exit('pointer');
+          Exit('void');
+        end;
+    end;
+    Result := '?' + Copy(AStr, APos, MaxInt);
+    APos := Length(AStr) + 1;
+  end;
+
+  function DemangleTd32Parts(const ATd32Name: String): TArray<String>;
+  var
+    ArgCount : Integer;
+    Args     : TArray<String>;
+    Base     : String;
+    CntStr   : String;
+    Cur      : String;
+    DollarPos: Integer;
+    EndPos   : Integer;
+    Head     : String;
+    J, K, U  : Integer;
+    NumStr   : String;
+  begin
+    Result := nil;
+    Cur := '';
+    J := 1;
+    while J <= Length(ATd32Name) do
+    begin
+      if ATd32Name[J] = '@' then
+      begin
+        if Cur <> '' then
+        begin
+          Result := Result + [NormalizeLeafTypeName(Cur)];
+          Cur := '';
+        end;
+        Inc(J);
+      end
+      else if ATd32Name[J] = '%' then
+      begin
+        DollarPos := Pos('$', ATd32Name, J + 1);
+        if DollarPos = 0 then
+        begin
+          Cur := Cur + ATd32Name[J];
+          Inc(J);
+          Continue;
+        end;
+        Head := Copy(ATd32Name, J + 1, DollarPos - J - 1);
+        if Head = 'DelphiInterface' then
+        begin
+          K := DollarPos + 1;
+          Base := ParseTd32Arg(ATd32Name, K);
+          if (K <= Length(ATd32Name)) and (ATd32Name[K] = '%') then
+          begin
+            Cur := Cur + Base;
+            J := K + 1;
+            Continue;
+          end;
+        end
+        else if Head = 'DynamicArray' then
+        begin
+          K := DollarPos + 1;
+          Base := ParseTd32Arg(ATd32Name, K);
+          if (K <= Length(ATd32Name)) and (ATd32Name[K] = '%') then
+          begin
+            Cur := Cur + 'tarray<' + Base + '>';
+            J := K + 1;
+            Continue;
+          end;
+        end
+        else if (Head = 'SmallString') and (Copy(ATd32Name, DollarPos + 1, 4) = 'uc$i') then
+        begin
+          K := DollarPos + 5;
+          NumStr := '';
+          while (K <= Length(ATd32Name)) and CharInSet(ATd32Name[K], ['0'..'9']) do
+          begin
+            NumStr := NumStr + ATd32Name[K];
+            Inc(K);
+          end;
+          if (NumStr <> '') and (Copy(ATd32Name, K, 2) = '$%') then
+          begin
+            Cur := Cur + 'shortstring[' + NumStr + ']';
+            J := K + 2;
+            Continue;
+          end;
+        end
+        else if (Head = 'AnsiStringT') and (Copy(ATd32Name, DollarPos + 1, 4) = 'us$i') then
+        begin
+          K := DollarPos + 5;
+          NumStr := '';
+          while (K <= Length(ATd32Name)) and CharInSet(ATd32Name[K], ['0'..'9']) do
+          begin
+            NumStr := NumStr + ATd32Name[K];
+            Inc(K);
+          end;
+          if (NumStr <> '') and (Copy(ATd32Name, K, 2) = '$%') then
+          begin
+            Cur := Cur + 'ansistring[' + NumStr + ']';
+            J := K + 2;
+            Continue;
+          end;
+        end
+        else
+        begin
+          U := Head.LastIndexOf('__');
+          if U > 0 then
+          begin
+            Base := Head.Substring(0, U);
+            if Base.StartsWith('@') then
+              Base := Base.Substring(1);
+            CntStr := Head.Substring(U + 2);
+            if TryStrToInt(CntStr, ArgCount) and (ArgCount > 0) then
+            begin
+              SetLength(Args, ArgCount);
+              K := DollarPos + 1;
+              for var A: Integer := 0 to ArgCount - 1 do
+                Args[A] := ParseTd32Arg(ATd32Name, K);
+              if (K <= Length(ATd32Name)) and (ATd32Name[K] = '%') then
+              begin
+                Cur := Cur + LowerCase(Base) + '<' + String.Join(',', Args) + '>';
+                J := K + 1;
+                Continue;
+              end;
+            end;
+          end;
+        end;
+        EndPos := Pos('%', ATd32Name, DollarPos + 1);
+        if EndPos = 0 then
+          EndPos := Length(ATd32Name);
+        Cur := Cur + LowerCase(Copy(ATd32Name, J, EndPos - J + 1));
+        J := EndPos + 1;
+      end
+      else
+      begin
+        Cur := Cur + ATd32Name[J];
+        Inc(J);
+      end;
+    end;
+    if Cur <> '' then
+      Result := Result + [NormalizeLeafTypeName(Cur)];
+  end;
+
+  function FirstDeclaredTypeName(AUnitIdx: Integer; ANumber: UInt32): String;
+  var
+    EndIdx  : Integer;
+    Entry   : TRsmUnitTypeEntry;
+    FirstIdx: Integer;
+  begin
+    Result := '';
+    if not ARsm.Scanner.UnitTypes.FindTypeEntries(AUnitIdx, ANumber, FirstIdx, EndIdx) then Exit;
+    for var E: Integer := FirstIdx to EndIdx - 1 do
+    begin
+      Entry := ARsm.Scanner.UnitTypes.TypeAt(E);
+      if Entry.Flags = 0 then
+        Exit(ARsm.Scanner.UnitTypes.NameAt(Entry.RecordPos));
+    end;
+    Result := ARsm.Scanner.UnitTypes.NameAt(ARsm.Scanner.UnitTypes.TypeAt(FirstIdx).RecordPos);
+  end;
+
+  function CanonicalRsmParts(const ARsmName: String): TArray<String>; forward;
+
+  function CanonicalRsmArg(const AArg: String): String;
+  var
+    Def     : TRsmTypeDef;
+    DefUnit : Integer;
+    DotPos  : Integer;
+    Entry   : TRsmUnitTypeEntry;
+    FirstGen: Integer;
+    NamePart: String;
+    Parts   : TArray<String>;
+    TgtName : String;
+    UnitIdx : Integer;
+    UnitPart: String;
+  begin
+    if Pos('<', AArg) > 0 then
+    begin
+      Parts := CanonicalRsmParts(AArg);
+      FirstGen := 0;
+      for var P: Integer := 0 to High(Parts) do
+        if Pos('<', Parts[P]) > 0 then
+        begin
+          FirstGen := P;
+          Break;
+        end;
+      Exit(String.Join('.', Parts, FirstGen, Length(Parts) - FirstGen));
+    end;
+    DotPos := AArg.LastIndexOf('.');
+    while DotPos > 0 do
+    begin
+      UnitPart := AArg.Substring(0, DotPos);
+      UnitIdx := ARsm.Scanner.FindSourceFileByUnitName(UnitPart);
+      if UnitIdx >= 0 then
+      begin
+        NamePart := AArg.Substring(DotPos + 1);
+        if ARsm.Scanner.UnitTypes.FindTypeByName(UnitIdx, NamePart, Entry) and
+           ARsm.TryGetTypeDef(UnitIdx, Entry.Number, DefUnit, Def) then
+        begin
+          case Def.Tag of
+            TRsmTypeDefTag.SHORT_STRING:
+              if Def.Size > 0 then
+                Exit(Format('shortstring[%d]', [Def.Size - 1]));
+            TRsmTypeDefTag.ANSI_STRING:
+              Exit(Format('ansistring[%d]', [Def.CodePage]));
+            TRsmTypeDefTag.METACLASS:
+              Exit('tmetaclass');
+            TRsmTypeDefTag.PROCEDURAL:
+              Exit('<proc>');
+            TRsmTypeDefTag.POINTER:
+              begin
+                if Def.RefNumber = 0 then
+                  Exit('pointer');
+                TgtName := FirstDeclaredTypeName(DefUnit, Def.RefNumber);
+                if TgtName <> '' then
+                  Exit(NormalizeLeafTypeName(TgtName.Substring(TgtName.LastIndexOf('.') + 1)));
+              end;
+          end;
+        end;
+        Break;
+      end;
+      DotPos := UnitPart.LastIndexOf('.');
+    end;
+    Result := NormalizeLeafTypeName(AArg.Substring(AArg.LastIndexOf('.') + 1));
+  end;
+
+  function CanonicalRsmComponent(const AComp: String): String;
+  var
+    AnglePos: Integer;
+    Args    : TArray<String>;
+    Base    : String;
+    ClosePos: Integer;
+    Depth   : Integer;
+    Inner   : String;
+    Paren   : Integer;
+    Start   : Integer;
+  begin
+    AnglePos := Pos('<', AComp);
+    if (AnglePos = 0) or not AComp.EndsWith('>') then
+      Exit(NormalizeLeafTypeName(AComp));
+    Base := LowerCase(Copy(AComp, 1, AnglePos - 1));
+    ClosePos := Length(AComp);
+    Inner := Copy(AComp, AnglePos + 1, ClosePos - AnglePos - 1);
+    Args := nil;
+    Depth := 0;
+    Paren := 0;
+    Start := 1;
+    for var C: Integer := 1 to Length(Inner) do
+    begin
+      case Inner[C] of
+        '<': Inc(Depth);
+        '>': Dec(Depth);
+        '(': Inc(Paren);
+        ')': Dec(Paren);
+        ',':
+          if (Depth = 0) and (Paren = 0) then
+          begin
+            Args := Args + [CanonicalRsmArg(Copy(Inner, Start, C - Start))];
+            Start := C + 1;
+          end;
+      end;
+    end;
+    Args := Args + [CanonicalRsmArg(Copy(Inner, Start, Length(Inner) - Start + 1))];
+    Result := Base + '<' + String.Join(',', Args) + '>';
+  end;
+
+  function CanonicalRsmParts(const ARsmName: String): TArray<String>;
+  var
+    Depth: Integer;
+    Paren: Integer;
+    Start: Integer;
+  begin
+    Result := nil;
+    Depth := 0;
+    Paren := 0;
+    Start := 1;
+    for var C: Integer := 1 to Length(ARsmName) do
+    begin
+      case ARsmName[C] of
+        '<': Inc(Depth);
+        '>': if Depth > 0 then Dec(Depth);
+        '(': Inc(Paren);
+        ')': if Paren > 0 then Dec(Paren);
+        '.':
+          if (Depth = 0) and (Paren = 0) then
+          begin
+            Result := Result + [CanonicalRsmComponent(Copy(ARsmName, Start, C - Start))];
+            Start := C + 1;
+          end;
+      end;
+    end;
+    if Start <= Length(ARsmName) then
+      Result := Result + [CanonicalRsmComponent(Copy(ARsmName, Start, Length(ARsmName) - Start + 1))];
+  end;
+
+  function LeafKey(const AParts: TArray<String>): String;
+  begin
+    if Length(AParts) = 0 then
+      Exit('');
+    for var K: Integer := 0 to High(AParts) do
+      if Pos('<', AParts[K]) > 0 then
+        Exit(String.Join('.', AParts, K, Length(AParts) - K));
+    Result := AParts[High(AParts)];
   end;
 
   // The .rsm struct a TD32 name stands for: the longest run of its last
   // components the reader knows.
-  function FindRsmStruct(const ATd32Name: String): Integer;
+  function FindRsmStruct(const AParts: TArray<String>): Integer;
   var
-    K    : Integer;
-    Parts: TArray<String>;
+    Found : Integer;
+    K     : Integer;
+    Suffix: String;
   begin
-    Parts := ATd32Name.Split(['@'], TStringSplitOptions.ExcludeEmpty);
-    for K := 0 to High(Parts) do
+    for K := 0 to High(AParts) do
     begin
-      Result := ARsm.FindClassByName(String.Join('.', Parts, K, Length(Parts) - K));
+      Suffix := String.Join('.', AParts, K, Length(AParts) - K);
+      if RsmByCanon.TryGetValue(Suffix, Found) and (Found >= 0) then
+        Exit(Found);
+      Result := ARsm.FindClassByName(Suffix);
       if Result >= 0 then Exit;
     end;
     Result := -1;
   end;
 
-  function SameStruct(const ARsmName, ATd32Name: String): Boolean;
+  // Both names are compared as dot-separated components. A dot can also
+  // stand inside a type argument (the nested type of an instance,
+  // TNodes<K,V>.TNode), on both sides alike.
+  function SameStruct(ARsmIdx: Integer; const ATdParts: TArray<String>): Boolean;
   begin
-    Result := ('@' + LowerCase(ATd32Name)).EndsWith('@' + LowerCase(ARsmName).Replace('.', '@'));
+    Result := ('.' + String.Join('.', ATdParts)).EndsWith('.' + CanonRsm[ARsmIdx]);
   end;
 
   procedure AddExample(var AList: String; ACount: Integer; const AText: String);
@@ -168,37 +570,50 @@ begin
   // for every member of a large file that is quadratic. The first struct
   // with a TypeIdx wins, as in their FindStructByTypeIdx.
   TdsByType := Collections.NewPlainKeyValue<UInt32, Integer>;
-  LeafCount := Collections.NewPlainKeyValue<String, Integer>;
+  LeafCount := Collections.NewKeyValue<String, Integer>;
+  SetLength(TdParts, ATd32.Classes.Count);
   for I := 0 to ATd32.Classes.Count - 1 do
   begin
+    TdParts[I] := DemangleTd32Parts(ATd32.Classes[I].Name);
     if not TdsByType.ContainsKey(ATd32.Classes[I].TypeIdx) then
       TdsByType[ATd32.Classes[I].TypeIdx] := I;
-    if not LeafCount.TryGetValue(Leaf(ATd32.Classes[I].Name), Seen) then
+    Key := LeafKey(TdParts[I]);
+    if not LeafCount.TryGetValue(Key, Seen) then
       Seen := 0;
-    LeafCount[Leaf(ATd32.Classes[I].Name)] := Seen + 1;
+    LeafCount[Key] := Seen + 1;
   end;
   RsmByType := Collections.NewPlainKeyValue<UInt32, Integer>;
+  RsmByCanon := Collections.NewKeyValue<String, Integer>;
+  SetLength(CanonRsm, ARsm.Classes.Count);
   for I := 0 to ARsm.Classes.Count - 1 do
+  begin
     if not RsmByType.ContainsKey(ARsm.Classes[I].TypeIdx) then
       RsmByType[ARsm.Classes[I].TypeIdx] := I;
+    CanonRsm[I] := String.Join('.', CanonicalRsmParts(ARsm.Classes[I].Name));
+    if not RsmByCanon.TryGetValue(CanonRsm[I], Existing) then
+      RsmByCanon[CanonRsm[I]] := I
+    else if Existing >= 0 then
+      RsmByCanon[CanonRsm[I]] := -2;
+  end;
 
   for I := 0 to ATd32.Classes.Count - 1 do
   begin
     Cls := ATd32.Classes[I];
     if Cls.Members = nil then Continue;
+    ClsParts := TdParts[I];
     OwnerIdx := -2;
     for M := 0 to Cls.Members.Count - 1 do
     begin
       if not TdsByType.TryGetValue(Cls.Members[M].TypeIdx, TargetIdx) then Continue;
       TargetName := ATd32.Classes[TargetIdx].Name;
-      if (LeafCount[Leaf(Cls.Name)] <> 1) or (LeafCount[Leaf(TargetName)] <> 1) then
+      if (LeafCount[LeafKey(ClsParts)] <> 1) or (LeafCount[LeafKey(TdParts[TargetIdx])] <> 1) then
       begin
         Inc(Result.Skipped);
         Continue;
       end;
       Inc(Result.Edges);
       if OwnerIdx = -2 then
-        OwnerIdx := FindRsmStruct(Cls.Name);
+        OwnerIdx := FindRsmStruct(ClsParts);
       if OwnerIdx < 0 then
       begin
         Inc(Result.ClassAbsent);
@@ -216,7 +631,7 @@ begin
           AddExample(Result.UntypedExamples, Result.Untyped,
             Format('%s.%s: %s', [Cls.Name, Cls.Members[M].Name, TargetName]));
         end
-        else if SameStruct(ARsm.Classes[RsmIdx].Name, TargetName) then
+        else if SameStruct(RsmIdx, TdParts[TargetIdx]) then
           Inc(Result.Agree)
         else
         begin
