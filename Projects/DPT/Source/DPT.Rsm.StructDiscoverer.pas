@@ -1025,7 +1025,15 @@ begin
 
       if IsClass then
       begin
-        if ReadStructName(P, Name) and (FindClassIdxByName(Name) < 0) then
+        // Non-generic closure frame classes (...$ActRec without type arguments)
+        // are distinct per declaring routine even when two routines share a
+        // closure name (e.g. implementation-only overloads both producing
+        // UefOverload[0]$ActRec, or same-named routines in different units).
+        // Generic closure instances (@TList`1.Pack[1]$ActRec<Args>) carry the
+        // same concrete layout across instantiating units and stay singletons.
+        if ReadStructName(P, Name) and
+           ((FindClassIdxByName(Name) < 0) or
+            (RsmIsClosureClassName(Name) and (Pos('<', Name) = 0))) then
         begin
           // Cap the backward field-scan at the previous class's
           // anchor position so a tightly-packed sibling (e.g.

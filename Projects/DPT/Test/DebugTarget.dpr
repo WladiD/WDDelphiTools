@@ -3,7 +3,7 @@ program DebugTarget;
 {$O-}
 {$D+}
 {$STACKFRAMES ON}
-uses System.SysUtils, System.Classes, Winapi.Windows, DebugTarget.EnumAlpha, DebugTarget.EnumBeta, DebugTarget.EnumGamma, DebugTarget.RecTypes, DebugTarget.IfaceProbe, DebugTarget.ComplexRec, DebugTarget.SharedHdr, DebugTarget.Issue21, DebugTarget.SubRecords, DebugTarget.UnitEnums, DebugTarget.TypeIndex, DebugTarget.TypeDefs, DebugTarget.TypeDefs.Members, DebugTarget.TypeDefs.LongUnitNameBeyondSixtyFourCharactersInTheFileName, DebugTarget.GenericInstances, DebugTarget.GenericInstances.Other;
+uses System.SysUtils, System.Classes, Winapi.Windows, DebugTarget.EnumAlpha, DebugTarget.EnumBeta, DebugTarget.EnumGamma, DebugTarget.RecTypes, DebugTarget.IfaceProbe, DebugTarget.ComplexRec, DebugTarget.SharedHdr, DebugTarget.Issue21, DebugTarget.SubRecords, DebugTarget.UnitEnums, DebugTarget.TypeIndex, DebugTarget.TypeDefs, DebugTarget.TypeDefs.Members, DebugTarget.TypeDefs.LongUnitNameBeyondSixtyFourCharactersInTheFileName, DebugTarget.GenericInstances, DebugTarget.GenericInstances.Other, DebugTarget.Closures, DebugTarget.Closures.Other;
 var
   GGlobalInt: Integer = Integer($87654321);
   GGlobalString: string = 'Hello Global';
@@ -1361,6 +1361,10 @@ begin
     // breakpoint lines -- see DebugTarget.GenericInstances.pas).
     GenericInstancesProbe(50);
     GenericInstancesOtherProbe(80);
+    // Anonymous methods and the classes of their captured variables
+    // (separate units -- see DebugTarget.Closures.pas).
+    ClosuresProbe(110);
+    ClosuresOtherProbe(140);
   finally
     GGlobalOuter.FOuterInner.Free;
     GGlobalOuter.Free;

@@ -76,6 +76,9 @@ type
       const AMember: TRsmClassMember): String;
     function FormatterForImportedType(const ATypeName: String;
       out AWidth: Integer; out ASigned: Boolean): String;
+    function TryRewriteCapturedVariable(const ALocals: TArray<TLocalVar>;
+      const AName: String; ALocalOfThatName: Boolean; out ARewritten: String;
+      out AHint: String): Boolean;
     // --- TD32-preferred dotted walk (§6.45 follow-up) -----------------
     /// Authoritative, convention-free dotted-walk over the TD32 reader's
     /// real member->type graph. Resolves the terminal field's live address
@@ -730,12 +733,14 @@ var
   /// segments reached via a class-hop (where nil genuinely could be a
   /// nil object reference).
   DottedTerminalIsRecordField: Boolean;
+  DottedExpr                 : String;
 begin
   Result := False;
   AValue := '';
   AHint  := '';
   FieldKnownSize := 0;
   DottedTerminalIsRecordField := False;
+  DottedExpr := AName;
   LastEnumTypeId := 0;
   LastEnumSourceFileIdx := -1;
   Phase('begin');
@@ -768,8 +773,31 @@ begin
   //    subsequent segments are field names looked up via RSM class info.
   Locals := GetLocals(LastThreadHit);
   Phase('after GetLocals');
+  // A variable an anonymous method captured is read from the instance that
+  // holds it -- also a captured parameter, whose own slot the routine no
+  // longer writes.
+  var LeadingName: String := AName;
+  if AName.IndexOf('.') > 0 then
+    LeadingName := AName.Substring(0, AName.IndexOf('.'));
+  var LeadingIsLocal: Boolean := False;
+  for I := 0 to High(Locals) do
+    if SameText(Locals[I].Name, LeadingName) then
+      LeadingIsLocal := True;
+  var CapturedHint: String;
+  var IsCaptured: Boolean := TryRewriteCapturedVariable(Locals, AName, LeadingIsLocal, DottedExpr,
+    CapturedHint);
+  if CapturedHint <> '' then
+  begin
+    // The name stands for more than one captured variable: reading any
+    // of them would be a guess.
+    AHint := CapturedHint;
+    Exit;
+  end;
+  if not IsCaptured then
+    DottedExpr := AName;
   for I := 0 to High(Locals) do
   begin
+    if IsCaptured then Break;
     if SameText(Locals[I].Name, AName) then
     begin
       IsLocal := True;
@@ -789,13 +817,8 @@ begin
     // A name that starts with a local ("Local.Field") is a field chain,
     // even where a unit of the local's name declares a variable called
     // like the field.
-    var StartsWithLocal: Boolean := False;
-    var FirstDot: Integer := AName.IndexOf('.');
-    if FirstDot > 0 then
-      for I := 0 to High(Locals) do
-        if SameText(Locals[I].Name, AName.Substring(0, FirstDot)) then
-          StartsWithLocal := True;
-    if not StartsWithLocal then
+    var StartsWithLocal: Boolean := LeadingIsLocal and (AName.IndexOf('.') > 0);
+    if (not StartsWithLocal) and (not IsCaptured) then
       case FHost.ResolveUnitVariable(LastThreadHit, AName, UnitVar, Addr, UnitVarHint) of
         uvmFound:
         begin
@@ -825,7 +848,7 @@ begin
     Phase('after global read');
   end;
 
-  if (Length(RawBytes) = 0) and AName.Contains('.') then
+  if (Length(RawBytes) = 0) and DottedExpr.Contains('.') then
   begin
     Phase('begin dotted-walk');
     // Provisional recovery hint: the walk has many early Exit points
@@ -842,7 +865,7 @@ begin
     // named field via RSM class info, and advances to that field's
     // address. The final segment's address is then read with the
     // user-specified type. Requires RSM class layout (LoadDebugInfoFromExe).
-    Segments := AName.Split(['.']);
+    Segments := DottedExpr.Split(['.']);
     // The chain may start with a variable qualified by its unit
     // ("Unit.Name.Field"; the unit name can have dots of its own): the
     // qualified variable is then the first segment.
@@ -855,7 +878,7 @@ begin
         if SameText(Locals[I].Name, Segments[0]) then
           ChainStartsWithLocal := True;
       var QualifiedVar, ChainRest: String;
-      if (not ChainStartsWithLocal) and LocalsReader.SplitUnitVariablePrefix(AName,
+      if (not ChainStartsWithLocal) and LocalsReader.SplitUnitVariablePrefix(DottedExpr,
            FHost.GetPausedSourceFileIdx(LastThreadHit), QualifiedVar, ChainRest) then
         Segments := [QualifiedVar] + ChainRest.Split(['.']);
     end;
@@ -1332,6 +1355,9 @@ begin
           end;
         end;
       end;
+      if (not ContextIsRecord) and (FirstDesc.StructIdx >= 0) and
+         (LocalsReader.Classes[FirstDesc.StructIdx].Kind = skClass) then
+        PrevContextIdx := FirstDesc.StructIdx;
       for I := 1 to High(Segments) do
       begin
         // Record which branch resolves THIS segment. After the loop the
@@ -1375,7 +1401,18 @@ begin
           end;
           if ReadRuntimeClassName(ObjPtr, ClsName) then
           begin
-            if not LocalsReader.FindClassMember(ClsName, Segments[I], Member) then
+            var FoundOnKnown: Boolean := False;
+            if (PrevContextIdx >= 0) and
+               (LocalsReader.Classes[PrevContextIdx].Kind = skClass) and
+               SameText(LocalsReader.Classes[PrevContextIdx].Name, ClsName) then
+              for var KMi: Integer := 0 to LocalsReader.Classes[PrevContextIdx].Members.Count - 1 do
+                if SameText(LocalsReader.Classes[PrevContextIdx].Members[KMi].Name, Segments[I]) then
+                begin
+                  Member := LocalsReader.Classes[PrevContextIdx].Members[KMi];
+                  FoundOnKnown := True;
+                  Break;
+                end;
+            if (not FoundOnKnown) and (not LocalsReader.FindClassMember(ClsName, Segments[I], Member)) then
             begin
               // The runtime class doesn't declare this field and the
               // RSM-derived ParentName chain didn't find it either --
@@ -1822,6 +1859,7 @@ begin
             Fill := $FF;
           for var FillIdx := ImpWidth to 3 do
             RawBytes[FillIdx] := Fill;
+          FieldKnownSize := 0;
         end
         else
           FieldKnownSize := ImpWidth;
@@ -1845,14 +1883,25 @@ begin
   var RecClsIdx   : Integer := -1;
   var RecConfirmed: Boolean := False;
   var RecFound    : Boolean := False;
-  if (AType = '') and Assigned(LocalsReader) and (Member.Name = '') then
+  if (AType = '') and Assigned(LocalsReader) then
   begin
-    if IsLocal then
-      RecFound := TryGetRecordTerminalName(MatchedLocalSourceFileIdx, MatchedLocalTypeIdx,
-        RecTypeName, RecClsIdx, RecConfirmed)
-    else if UnitVarKnown then
-      RecFound := TryGetRecordTerminalName(UnitVar.SourceFileIdx, UnitVar.TypeIdx,
-        RecTypeName, RecClsIdx, RecConfirmed);
+    if Member.Name = '' then
+    begin
+      if IsLocal then
+        RecFound := TryGetRecordTerminalName(MatchedLocalSourceFileIdx, MatchedLocalTypeIdx,
+          RecTypeName, RecClsIdx, RecConfirmed)
+      else if UnitVarKnown then
+        RecFound := TryGetRecordTerminalName(UnitVar.SourceFileIdx, UnitVar.TypeIdx,
+          RecTypeName, RecClsIdx, RecConfirmed);
+    end
+    else if Member.UnitTypeIdx <> 0 then
+    begin
+      // A field whose type index leads to the declaration of a record.
+      // Without that declaration only the raw number is left, and a record
+      // found under it can be another unit's: no answer for a field.
+      RecFound := TryGetRecordTerminalName(Member.SourceFileIdx, Member.UnitTypeIdx,
+        RecTypeName, RecClsIdx, RecConfirmed) and RecConfirmed;
+    end;
     if RecFound and RecConfirmed then
     begin
       AValue := Format('record %s (use .FieldName to inspect fields)', [RecTypeName]);
@@ -2221,6 +2270,208 @@ begin
     Result := 'currency'
   else if IsOneOf(['TGUID']) then
     Result := 'guid';
+end;
+
+/// <summary>
+///   Rewrites a name whose first identifier is a variable an anonymous
+///   method captured into the field chain that reads it. Such a variable
+///   is a field of the class of captured variables (<c>...$ActRec</c>): the
+///   routine that creates the anonymous method holds an instance in its
+///   local <c>__frame</c>, and the body of the anonymous method has the
+///   instance as <c>Self</c>. The variables of an enclosing routine are
+///   reached through the field that is typed with that routine's class of
+///   captured variables (<c>___Parent</c>); a type is always followed in
+///   the numbering of the unit its record stands in.
+///   <paramref name="ALocalOfThatName"/> says that the routine has a local
+///   of the name as well. That is a captured parameter: the routine copies
+///   it into the instance on entry and works with the copy from then on,
+///   so the field is the variable and the parameter a value that is no
+///   longer written. Only a field of the class of <c>__frame</c> itself,
+///   and only once the instance exists, takes precedence over a local.
+///   Two inline variables of one name that two blocks of a routine declare
+///   are two fields of one name in that class, and nothing in the symbol
+///   file says which block a line belongs to. Such a name -- written alone
+///   or behind <c>__frame</c> / <c>Self</c> -- is not rewritten;
+///   <paramref name="AHint"/> then names the fields, and the caller must
+///   not read any of them.
+/// </summary>
+function TVariableEvaluator.TryRewriteCapturedVariable(const ALocals: TArray<TLocalVar>;
+  const AName: String; ALocalOfThatName: Boolean; out ARewritten: String;
+  out AHint: String): Boolean;
+const
+  FrameLocalNames: array[0..1] of String = ('__frame', 'Self');
+  MaxFrameDepth = 8;
+
+  function ClosureClassOf(ASourceFileIdx: Integer; ATypeIdx: UInt32): Integer;
+  var
+    Desc: TRsmTypeDescription;
+  begin
+    Result := -1;
+    if ATypeIdx = 0 then Exit;
+    Desc := LocalsReader.DescribeUnitType(ASourceFileIdx, ATypeIdx);
+    if (Desc.StructIdx >= 0) and (LocalsReader.Classes[Desc.StructIdx].Kind = skClass) and
+       RsmIsClosureClassName(LocalsReader.Classes[Desc.StructIdx].Name) then
+      Result := Desc.StructIdx;
+  end;
+
+  function IsNilReference(const ARawBytes: TBytes): Boolean;
+  begin
+    Result := True;
+    for var B: Integer := 0 to TargetPointerSize - 1 do
+      if (B < Length(ARawBytes)) and (ARawBytes[B] <> 0) then
+        Exit(False);
+  end;
+
+  function NamesSeveralFields(AClsIdx: Integer; const AField: String): Boolean;
+  // True, with AHint set, when the class AClsIdx has more than one field
+  // called AField.
+  var
+    Count   : Integer;
+    Desc    : TRsmTypeDescription;
+    Fields  : String;
+    Field   : TRsmClassMember;
+    TypeName: String;
+  begin
+    Count := 0;
+    Fields := '';
+    for var K: Integer := 0 to LocalsReader.Classes[AClsIdx].Members.Count - 1 do
+    begin
+      Field := LocalsReader.Classes[AClsIdx].Members[K];
+      if not SameText(Field.Name, AField) then Continue;
+      Inc(Count);
+      TypeName := '';
+      if Field.UnitTypeIdx <> 0 then
+      begin
+        Desc := LocalsReader.DescribeUnitType(Field.SourceFileIdx, Field.UnitTypeIdx);
+        TypeName := Desc.TypeName;
+      end;
+      if TypeName = '' then
+        TypeName := 'unknown type';
+      if Fields <> '' then
+        Fields := Fields + ', ';
+      Fields := Fields + Format('%s at offset %d', [TypeName, Integer(Field.Offset)]);
+    end;
+    Result := Count > 1;
+    if Result then
+      AHint := Format('"%s" names %d variables that anonymous methods of this routine captured ' +
+        '(%s). They are inline variables of one name from different blocks, and the symbol ' +
+        'file does not say which block a line belongs to.', [AField, Count, Fields]);
+  end;
+
+  function ChainNamesSeveralFields(AClsIdx: Integer; const AChain: String): Boolean;
+  // Follows the field chain AChain (".A.B") from the class of captured
+  // variables AClsIdx for as long as it stays within such classes.
+  var
+    ClsIdx : Integer;
+    Found  : Boolean;
+    NextIdx: Integer;
+  begin
+    Result := False;
+    if AClsIdx < 0 then Exit;
+    ClsIdx := AClsIdx;
+    for var Seg: String in AChain.Split(['.'], TStringSplitOptions.ExcludeEmpty) do
+    begin
+      if NamesSeveralFields(ClsIdx, Seg) then Exit(True);
+      Found := False;
+      NextIdx := -1;
+      for var K: Integer := 0 to LocalsReader.Classes[ClsIdx].Members.Count - 1 do
+        if SameText(LocalsReader.Classes[ClsIdx].Members[K].Name, Seg) then
+        begin
+          Found := True;
+          NextIdx := ClosureClassOf(LocalsReader.Classes[ClsIdx].Members[K].SourceFileIdx,
+            LocalsReader.Classes[ClsIdx].Members[K].UnitTypeIdx);
+          Break;
+        end;
+      if (not Found) or (NextIdx < 0) then Exit;
+      ClsIdx := NextIdx;
+    end;
+  end;
+
+var
+  CandIdx    : Integer;
+  CurClsIdx  : Integer;
+  Depth      : Integer;
+  FirstDot   : Integer;
+  FrameLocal : String;
+  I, M       : Integer;
+  Member     : TRsmClassMember;
+  NextClsIdx : Integer;
+  Prefix     : String;
+  Rest       : String;
+  TargetField: String;
+begin
+  Result := False;
+  ARewritten := '';
+  AHint := '';
+  if (AName = '') or not Assigned(LocalsReader) then Exit;
+  FirstDot := AName.IndexOf('.');
+  if FirstDot > 0 then
+  begin
+    TargetField := AName.Substring(0, FirstDot);
+    Rest := AName.Substring(FirstDot);
+  end
+  else
+  begin
+    TargetField := AName;
+    Rest := '';
+  end;
+  if TargetField = '' then Exit;
+
+  // The chain written out from the instance itself: __frame.X, Self.X.
+  if Rest <> '' then
+    for FrameLocal in FrameLocalNames do
+      if SameText(TargetField, FrameLocal) then
+        for I := 0 to High(ALocals) do
+          if SameText(ALocals[I].Name, FrameLocal) and (ALocals[I].TypeOrigin <> tioUnknown) then
+          begin
+            CurClsIdx := ClosureClassOf(ALocals[I].TypeSourceFileIdx, ALocals[I].TypeIdx);
+            if (CurClsIdx >= 0) and ChainNamesSeveralFields(CurClsIdx, Rest) then Exit;
+            Break;
+          end;
+
+  for FrameLocal in FrameLocalNames do
+  begin
+    for I := 0 to High(ALocals) do
+    begin
+      if not SameText(ALocals[I].Name, FrameLocal) then Continue;
+      if ALocals[I].TypeOrigin = tioUnknown then Break;
+      CurClsIdx := ClosureClassOf(ALocals[I].TypeSourceFileIdx, ALocals[I].TypeIdx);
+      if CurClsIdx < 0 then Break;
+      if ALocalOfThatName and IsNilReference(ALocals[I].RawBytes) then Break;
+      Prefix := ALocals[I].Name;
+      for Depth := 1 to MaxFrameDepth do
+      begin
+        for M := 0 to LocalsReader.Classes[CurClsIdx].Members.Count - 1 do
+          if SameText(LocalsReader.Classes[CurClsIdx].Members[M].Name, TargetField) then
+          begin
+            if NamesSeveralFields(CurClsIdx, TargetField) or
+               ChainNamesSeveralFields(ClosureClassOf(LocalsReader.Classes[CurClsIdx].Members[M].SourceFileIdx,
+                 LocalsReader.Classes[CurClsIdx].Members[M].UnitTypeIdx), Rest) then
+              Exit;
+            ARewritten := Prefix + '.' + LocalsReader.Classes[CurClsIdx].Members[M].Name + Rest;
+            Exit(True);
+          end;
+        if ALocalOfThatName then Break;
+        NextClsIdx := -1;
+        for M := 0 to LocalsReader.Classes[CurClsIdx].Members.Count - 1 do
+        begin
+          Member := LocalsReader.Classes[CurClsIdx].Members[M];
+          CandIdx := ClosureClassOf(Member.SourceFileIdx, Member.UnitTypeIdx);
+          if (CandIdx >= 0) and (CandIdx <> CurClsIdx) then
+          begin
+            NextClsIdx := CandIdx;
+            Prefix := Prefix + '.' + Member.Name;
+            Break;
+          end;
+        end;
+        if NextClsIdx < 0 then Break;
+        CurClsIdx := NextClsIdx;
+      end;
+      Break;
+    end;
+    // A local of the name gives way to a field of __frame only.
+    if ALocalOfThatName then Break;
+  end;
 end;
 
 /// <summary>

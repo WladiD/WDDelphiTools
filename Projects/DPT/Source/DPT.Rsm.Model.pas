@@ -706,11 +706,26 @@ type
     function TryFindByOrdinal(AOrdinal: Integer; out AName: String): Boolean;
   end;
 
+function RsmIsClosureClassName(const AName: String): Boolean;
+
 implementation
 
 uses
 
   System.SysUtils;
+
+/// <summary>
+///   True for the name the compiler gives the class of the variables an
+///   anonymous method captures: the name of the routine with
+///   <c>$ActRec</c> behind it (<c>TForm1.Run$ActRec</c>,
+///   <c>Sort[1]$ActRec</c>), type arguments behind that for a method of a
+///   generic class, and <c>.$N$Body$ActRec</c> for an anonymous method
+///   inside another. The dollar sign cannot stand in a declared name.
+/// </summary>
+function RsmIsClosureClassName(const AName: String): Boolean;
+begin
+  Result := Pos('$ActRec', AName) > 0;
+end;
 
 { TRsmEnumDef }
 
