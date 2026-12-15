@@ -1025,6 +1025,19 @@ other record.
 > `Test.DPT.Issue21.TestStepOverRecursiveCallStaysInActivation64`, which
 > reads `ALevel` / `ATopLevel` of `I21Depth` (`89 4D 40 89 55 48`).
 >
+> **Win64: stores of a constant stand in front of the parameter
+> stores.** A routine that creates an anonymous method clears its managed
+> locals first — `mov qword ptr [rbp+disp],0` = `48 C7 45 <disp> 00 00 00
+> 00`, one per local (`__frame`, `$life`, an interface variable) — and
+> only then spills its register parameters. The prologue decoder ended at
+> the first of them; the byte scan took over and found the store, but
+> the width stayed at four bytes, so `Self` of such a method was read as
+> half a pointer and every `Self.<field>` failed. The decoder now steps over
+> `[REX.W] C7 /0` with an RBP base (disp8 or disp32), and a hit of the
+> byte scan, whose patterns all carry REX.W, is read as 8 bytes. Pinned
+> by `Test.DPT.Rsm.Closures.TestMethodAndGenericLive64` (`Self.FClBase`
+> in `TClHost.ClMake`) and `TestNestedLive64`.
+>
 > **Win64 frame anchor: RBP + (N and not 15), not RBP + N.** The frame
 > offsets of a Win64 routine are relative to the highest 16-byte
 > boundary inside the `sub rsp,N` allocation. With only `push rbp` in
@@ -2118,8 +2131,13 @@ reads the records after the scanner and the struct discoverer are done.
 #### The record
 
 ```
-$2C  <NL: 1..254>  <Name>  $00 <flags> $00  <type: varint>  <offset: varint>
+$2C  <NL: 1..254>  <Name>  <lead>  <type: varint>  <offset: varint>
      $9C  <item> ...  $FF
+
+lead:
+  $00 <flags> $00      a declared field
+  $04 $00 $00          a captured variable (§4.22)
+  $04 $00 $01 $04      a captured inline variable (§4.22)
 
 item:
   $01 <sym>  <decl flags: varint>  <owner: varint>  [<message>]  [<attribute>]
@@ -2139,6 +2157,15 @@ All numbers are prefix varints (§2).
   type (§4.6.1). `$02` on the fixture program's plain fields, `$00` for a
   property-backing field, `$10`, `$14` and others on larger programs
   (§6.33); only the two zero bytes around it are checked.
+* `lead` of a captured variable — the field of a class the compiler
+  makes for the variables an anonymous method captures (§4.22) begins
+  like a variable record (§4.2 "Sub-record grammar": form, a zero byte,
+  `n`, and `$04` when `n = 1`): `04 00 00` for a variable of the `var`
+  list, a parameter (a `const` one too), `Self` and the link to the
+  enclosing routine's class; `04 00 01 04` for an inline variable,
+  whatever block declares it. No other lead that starts with `$04` occurs
+  in the fixture files or in TFW (Win32 file: 5,186 and 223 records).
+  What the `$04` says is not decoded (§6.69).
 * `sym` — the field's own symbol number in its unit; every item of one
   record repeats it.
 * **`$01` — the declaration.** `owner` is the type number, in the same
@@ -2181,7 +2208,7 @@ after the name (Win32 fixture) `00 02 00 28 12 9C 01 55 03 17 00 00 08
 flags `17 00 00 08` = `$00800001`, owner 38, message length 16.
 
 [`TRsmFormatALinker.TryReadFieldRecord`](DPT.Rsm.FormatALinker.pas) reads
-a candidate by this grammar. It demands the two zero bytes, a non-zero
+a candidate by this grammar. It demands one of the three leads, a non-zero
 type number of at most four bytes, the `$9C`, the same symbol number in
 every item and exactly one declaration with bit 23. It stops at the
 first item it cannot read; the record counts when the declaration was
@@ -2267,6 +2294,11 @@ struct that had no member at all (a record additionally needs a size
 above 0, and the offset must lie inside it), and only when no member of
 that name exists. A record without fields has the size 0; a class
 without fields of its own has no field records.
+
+A **class of captured variables** always takes its members from its
+field records, whatever the discoverer listed for it: those members are
+dropped first, and a field is told from another by name **and** offset
+(§4.22 "Fields").
 
 #### Typing the member
 
@@ -2404,6 +2436,10 @@ unit `DebugTarget.UnitEnums.Fields`:
   fields and a class with a 128-byte name.
 * `TestFieldItemsLive32/64`, `TestEnumFieldsOfOddStructsLive32/64` —
   the same through `evaluate` in the running fixture.
+
+The two leads of captured variables are pinned by
+`Test.DPT.Rsm.Closures.TestFieldRecordLeads32/64` and
+`TestTwinInlineVariables32/64` (§4.22).
 
 
 ### 4.10 `$63` SCOPE_END
@@ -4631,6 +4667,201 @@ above (`Spring.Collections`, `Base.Tel.Preferences`, the unit with the
 long file name) have theirs. `TestTfwLoadDiagnostic` holds a budget
 for the phase.
 
+### 4.22 Classes of captured variables (`…$ActRec`)
+
+A routine that contains an anonymous method has no storage of its own
+for the variables the anonymous method uses. The compiler makes a class
+for them, creates an instance when the routine is entered, and both the
+routine and the anonymous method work with the fields of that instance.
+The symbol file describes this with records it has anyway — a `$2A`
+type, a class trailer, `$2C` field records, `$28` routines — so nothing
+here has a tag of its own; what is particular is how the pieces refer to
+each other.
+
+#### What the compiler writes
+
+| Source | In the symbol file |
+|--------|--------------------|
+| routine `ClCaptures` with an anonymous method | class `ClCaptures$ActRec`, a type of the routine's unit |
+| method `TClHost.ClMake` | class `TClHost.ClMake$ActRec` |
+| method of a generic class, instance `TClBox<Integer>` | class `@TClBox`1.ClGetter$ActRec<System.Integer>`, registered by every unit that instantiates it as `{DebugTarget.Closures}@TClBox`1.ClGetter$ActRec<System.Integer>` (§4.21 "Instances of generic types") |
+| the routine itself | two locals more: `__frame`, typed with the class, and `$life`, an `IInterface` that keeps the instance alive |
+| the anonymous method | routine `<class>.$0$Body`; its `Self` is typed with the class. A second anonymous method of the routine is `$1$Body` **of the same class** |
+| an anonymous method inside an anonymous method | class `ClNested$ActRec.$0$Body$ActRec` for the variables of the outer body, with the routine `ClNested$ActRec.$0$Body$ActRec.$0$0$Body`; its fields `___Parent` (typed with the outer class) and `___ParentLife` (`IInterface`) lead outwards |
+| a class that holds an inline variable of a nested block | the routines `<class>.Create` and `<class>.Destroy` as well (`ClInline$ActRec`, `ClTwins$ActRec`) |
+| overloads of one name | `ClOverload[0]$ActRec`, `ClOverload[0]$ActRec`, `ClOverload[1]$ActRec` for three implementation-only overloads — **two classes of one name in one unit** (the number: §6.72) |
+
+A captured variable is **no local** of the routine and none of the body:
+neither proc record lists it. A captured parameter is both — the
+parameter record stays, and the routine copies the argument into the
+field on entry and works with the field from then on, so the parameter's
+own slot keeps the value the routine was called with. What the anonymous
+method does not use stays an ordinary local.
+
+An instance begins with three pointers (12 bytes in a Win32 program, 24
+in a Win64 one); the fields follow, each aligned to its type, so the
+first field of `ClTwins$ActRec`, an `Int64`, stands at 16 in the Win32
+file.
+
+#### Fields
+
+Every field has a `$2C` field record (§4.9) in the unit of the routine,
+with the type number of the variable and the class as owner. The bytes
+between name and type number are `04 00 00`, or `04 00 01 04` for an
+inline variable. `TryReadFieldRecord` reads both leads; before, such a
+record was no field record at all, the classes had the members the
+backward scan from the class trailer collected (§4.14), without a type,
+and for a class without captured variables those of the class in front
+of it.
+
+[`TRsmFormatALinker.LinkFieldsFromFormatA`](DPT.Rsm.FormatALinker.pas)
+therefore drops what the discoverer listed for such a class and adds the
+members from the field records alone
+(`AddMemberFromFieldRecord`, `StampMemberUnitTypeIndex` with
+`AMatchOffset`). A field is told from another by name **and** offset,
+because one class can have two fields of one name: two blocks of a
+routine that each declare `var LClTwin` give two field records
+`LClTwin`, with their own types and offsets and the same lead. Nothing
+found so far says which block a field belongs to (§6.84).
+
+#### Finding the class of a type number
+
+The type index of `__frame`, of a body's `Self` and of `___Parent` is a
+type number of the unit (§4.17 "Type index"); `DescribeUnitType` leads
+from it to the `$2A` entry and from the entry's name to the discovered
+struct. Two things had to change for names that are not unique:
+
+* **The discoverer lists every class of captured variables**, also when
+  a struct of that name exists
+  ([`TRsmStructDiscoverer.Run`](DPT.Rsm.StructDiscoverer.pas)). Left out
+  are the instances of generic methods (`…$ActRec<…>`): each unit that
+  uses the instance carries the same class, and one struct stands for
+  all of them (§4.21). The scanner's index by name keeps pointing at the
+  last struct of a name, as for every other struct.
+* **The n-th type of a name is the n-th struct of that name in the
+  unit.** [`TRsmReader.ResolveStructInUnit`](DPT.Rsm.Reader.pas) takes
+  the first struct of the name inside the unit's byte range; when the
+  range holds more, [`SameNameTypeOrdinal`](DPT.Rsm.Reader.pas) counts
+  the `$2A` entries of that exact name with a smaller type number in the
+  unit, and the struct with that ordinal is taken. `$2A` entries and
+  class trailers stand in the order of declaration. The structs of one
+  name are chained in file order (`BuildSameNameClassChain`:
+  `FFirstSameNameClass`, `FNextSameNameClass`), so the lookup starts at
+  the first and walks to the one in range. `FieldRecordOwner` and
+  `FindStructByTypeNumber` both go through it; the same rule separates
+  `ClSameName$ActRec` of two units by the byte range alone.
+
+`FindStructInRangeByUnitTypeName` tries the name without its `{Unit}`
+prefix **before** it strips a leading `@`, because the class trailer of
+`{System.Generics.Collections}@TList`1.Pack[1]$ActRec<System.Integer>`
+keeps the `@`.
+
+#### Parents
+
+Such a class derives from `TInterfacedObject`, and so its first field
+stands where the instance of any class of that size ends. The layout
+pass of §5.2 took them for one another and for the parents of declared
+classes: in TFW's Win32 file 2,340 of them had a parent, and 1,044
+declared classes (`TRttiInstMethParameter`, `TOpenPictureDialog` …) had
+one of them as theirs; in the Win64 file 898, four of those through the
+type ids of the whole file (`TLabeledEdit` …). They take no part in
+either pass now. No other struct's parent changed with that. The 1,044
+got another class that ends at the same offset, which need not be the
+right one: the real parent is in the definition of the class (§6.78).
+
+#### Reading a captured variable
+
+[`TVariableEvaluator.TryRewriteCapturedVariable`](DPT.Debugger.Evaluate.pas)
+turns a name whose first identifier is a captured variable into the
+field chain that reads it, before the name is looked up as a local or a
+unit variable:
+
+* in the routine: `LClCount` → `__frame.LClCount`;
+* in the body: `LClCount` → `Self.LClCount`;
+* in a nested body, for a variable of the enclosing routine:
+  `LClOuterVar` → `Self.___Parent.LClOuterVar` — the field whose type is
+  a class of captured variables is followed, up to eight levels;
+* a **captured parameter** is read from the field, although a local of
+  the name exists — but only from the class of `__frame` itself, and
+  only once `__frame` is not nil (at the first line of the routine the
+  instance does not exist yet);
+* a name that two fields of the class have — alone, or written out as
+  `__frame.LClTwin` / `Self.LClTwin` — is **declined**: the hint names
+  both fields with type and offset, and no value is read.
+
+Every type on the way is followed in the numbering of the unit its
+record stands in (`DescribeUnitType` with the local's or the member's
+unit). The dotted walk then reads the chain like any other, with three
+things it did not do before:
+
+* the class of the first hop is the struct the local's type index names;
+  when the class name read from the running object is the same, the
+  member is taken from **that** struct and not from the first struct of
+  that name (`ClOverload[0]$ActRec` twice);
+* a `ShortInt` or `SmallInt` field directly in front of the next field
+  is sign-extended and then no longer cut back to its width;
+* a field whose type index leads to the declaration of a record answers
+  `record <name>` for the whole field, as a local of that type does.
+
+In the body of an anonymous method `Self` is the instance of the class
+of captured variables. The object of the method that made it is the
+field `Self` of that instance: `Self.Self.FClBase` (§6.85).
+
+#### Numbers
+
+| File | classes | with fields | fields | typed with a class or record | of a name the class has twice |
+|------|---------|-------------|--------|------------------------------|-------------------------------|
+| TFW Win32 | 3,049 | 2,448 | 4,213 | 2,302 | 2 |
+| TFW Win64 | 3,049 | 2,448 | 4,213 | 2,301 | 2 |
+
+Every field has a type index. Before: 3,040 classes with 6,535 members
+(Win32 file), seven of them with a type name. The nine classes more are
+second classes of a name. The type index of `__frame` leads to such a
+class for 2,756 of 2,757 routines of the Win32 file and for all 2,765
+of the Win64 file; the `Self` of a body for 3,644 of 3,645 and for all
+3,649. The exception is `CKtoChange.ProcessSachKtoMainTable` and its
+body, whose type index leads to no named type of the unit; why was not
+looked at.
+
+#### Pins
+
+[Test.DPT.Rsm.Closures.pas](../Test/Test.DPT.Rsm.Closures.pas), each
+for Win32 and Win64, on the fixture units `DebugTarget.Closures` and
+`DebugTarget.Closures.Other`; the live tests run with and without TD32:
+
+* `TestCapturedVariablesAreFields` — the fields of `ClCaptures$ActRec`
+  with their types, behind the three pointers; captured variables are no
+  locals, the uncaptured one is; the captured parameter is both.
+* `TestFieldRecordLeads` — the three leads, and a typed field from
+  either captured form.
+* `TestSameNamedClasses`, `TestSameNamedClassInTwoUnits` — the three
+  overloads and the routine both units declare: each `__frame` and each
+  `Self` leads to its own class with its own fields.
+* `TestNestedAndGeneric` — `___Parent` leads to the outer class; the
+  class of a generic method's instance.
+* `TestTwinInlineVariables` — two fields of one name in one class, two
+  bodies with one `Self` class, the same lead in both records.
+* `TestClosureClassInvariants` — every such class of the fixture, the
+  run-time library's included: no parent, a type index on every field,
+  no field twice at one offset; no declared struct has such a class as
+  parent.
+* `TestLeakageGuards` — a class without captured variables has no
+  fields; `TClHost`, `TClPoint`, `TClNarrow`, `TClBox<Integer>` keep
+  exactly their own; the units list exactly their classes; a field of an
+  interface type still leads to the interface.
+* `TestCapturedLive`, `TestInlineLive`, `TestSameNamedLive`,
+  `TestNestedLive`, `TestMethodAndGenericLive`, `TestTwinLive` — the
+  values in a paused program, in the routine and in the body: the
+  changed captured parameter, narrow signed fields, a string, an enum, a
+  record field, both passes of a loop, every overload, both units,
+  three levels of nesting, `Self` of a method, and the declined name.
+
+[Test.DPT.Rsm.Taifun.pas `TestTfwClosureClasses`](../Test/Test.DPT.Rsm.Taifun.pas)
+prints the numbers above for both TFW files and asserts: no parent, no
+field without a type index or twice at one offset, no declared struct
+with such a parent, and floors for the counts and for the share of
+`__frame` and `Self` that lead to such a class.
+
 ---
 
 ## 5. Cross-record state machines
@@ -4700,6 +4931,11 @@ reference. Three complementary passes derive it:
    `ParentRawId` but still-empty `ParentName`, look up the raw id in
    `FRsmTypeIdToClassIdx` (built by `TRsmFormatALinker.ScanTypeRegistry`)
    and set `ParentName` from the matching class's name.
+
+A class of captured variables (§4.22) takes no part in passes 2 and 3,
+neither as a child nor as a parent: its `ParentName` stays empty, and it
+is never the parent of a declared class
+([`RsmIsClosureClassName`](DPT.Rsm.Model.pas)).
 
 ### 5.3 Scope-local enum bridge (removed)
 
@@ -6575,20 +6811,25 @@ member):
 
 | File | structs | members | with type index | typed with a struct | structs without any index (members) |
 |------|---------|---------|-----------------|---------------------|-------------------------------------|
-| DebugTarget Win32 | 1,410 | 6,697 | 6,625 | 956 | 63 (70) |
-| DebugTarget Win64 | 1,426 | 6,903 | 6,831 | 988 | 63 (70) |
-| TFW Win32 | 37,132 | 224,094 | 214,188 | 69,395 | 2,751 (8,995) |
-| TFW Win64 | 37,112 | 223,549 | 214,102 | 70,082 | 2,718 (8,541) |
+| DebugTarget Win32 | 1,427 | 6,742 | 6,740 | 991 | 0 |
+| DebugTarget Win64 | 1,443 | 6,948 | 6,946 | 1,023 | 0 |
+| TFW Win32 | 37,094 | 221,741 | 218,374 | 71,697 | 268 (2,456) |
+| TFW Win64 | 37,077 | 221,254 | 218,288 | 72,383 | 238 (2,060) |
 
 What the structs without any index are:
 
-| File | classes of closures (`…$ActRec`) | instances of generic types | neither |
-|------|----------------------------------|----------------------------|---------|
-| DebugTarget Win32 / Win64 | 63 | 0 | 0 |
-| TFW Win32 | 2,484 | 152 | 115 |
-| TFW Win64 | 2,481 | 142 | 95 |
+| File | classes of captured variables (`…$ActRec`) | instances of generic types | neither |
+|------|--------------------------------------------|----------------------------|---------|
+| TFW Win32 | 0 | 154 | 114 |
+| TFW Win64 | 0 | 144 | 94 |
 
 Seven of TFW's are records, on either platform.
+
+(Before the classes of captured variables were read, §4.22: TFW Win32
+37,132 structs with 224,094 members, 214,188 of them with an index and
+69,395 typed with a struct; 2,751 structs with 8,995 members had no
+index, 2,484 of them such classes. TFW has fewer members now because
+those classes lost the fields of their neighbours.)
 
 (When this entry was opened: 136,922 of 157,874 TFW members with an
 index, 2,555 typed with a struct. Before the registry entries of
@@ -6609,36 +6850,31 @@ members from the field records (§4.9); **instances of generic types**,
 which every unit that uses them registers as a type of its own under
 `{Unit}Name<Arguments>` (§4.20, §4.21): their field records resolve
 now, and an instance listed in another unit is taken from there
-(`FindInstanceStruct`).
+(`FindInstanceStruct`); **classes of captured variables**
+(`…$ActRec`), whose field records begin with `$04` and which exist
+several times under one name (§4.22).
 
 Open, in the order of what they cost:
 
-1. **Classes of closures** (`LocaleFileExists$ActRec`,
-   `UefOverload[0]$ActRec`, `@TList`1.Pack[1]$ActRec`): nine tenths of
-   what is left. They are listed with members, none of which has a
-   field record that resolves. The fixture has 20 `$2A` entries whose
-   name ends in `$ActRec` (head `00 00 00`, `20 00 00` and `88 00 00`)
-   for its 63 such structs; whether the others are registered under
-   another name, and what the number in brackets is (§6.72), was not
-   looked at.
-2. **Classes that list a neighbour's fields.** The fields of a class
+1. **Classes that list a neighbour's fields.** The fields of a class
    are still collected by a backward scan over a window (§4.14, §6.71).
    A class without fields of its own (`ERegistryException`, listed with
    4 members; `TCustomActionListClass` with 10) picks up a neighbour's
    entries when nothing confirms any member; `TSingleRec` was listed
    with those of `TInitContext`. The owner number of the field records
    says whose they are; a member whose record names another struct is
-   wrong where it is. Not used as a check yet. The 152 instances of
+   wrong where it is. Not used as a check yet. The 154 instances of
    generic types still without an index are of this kind as far as
-   their names tell: `TComparer<…>` (56), `TEnumerator<…>` (31),
-   `TEqualityComparer<…>` (23), `TSetBase<…>` (10). (An earlier example
+   their names tell: `TComparer<…>` (56), `TEnumerator<…>` (32),
+   `TEqualityComparer<…>` (24), `TSetBase<…>` (10). (An earlier example
    here, `TList<…>` listed with the fields of `TListHelper`, was a
    misreading: `TList<T>` declares `FItems`, `FCount`, `FTypeInfo`,
    `FNotify`, `FCompare` itself, in the layout of `TListHelper`; the
    field records of the instance confirm them, pinned by
    `Test.DPT.Rsm.GenericInstances.TestInstanceFieldTypes32/64`.)
-3. **One struct per name for the whole file.** `FindClassIdxByName` in
-   the discoverer keeps the first struct of a name. A second one in
+2. **One struct per name for the whole file.** `FindClassIdxByName` in
+   the discoverer keeps the first struct of a name; only classes of
+   captured variables are listed once per class (§4.22). A second one in
    another unit (`_CACHE_DESCRIPTOR` of System and of Winapi.Windows;
    `TGiSameName<Byte>` of the two fixture units, two different generic
    records of one name) is not listed; its field records answer
@@ -6678,7 +6914,13 @@ separating them from the `$2A` flush that synthesises `EnumDefs`
 * decl-flag bits other than 0 (`deprecated`), 1 (`platform`), 23 (always
   set) and 31 (attribute);
 * the second byte behind the name (`$02` in every sample, called
-  `flags` in the grammar).
+  `flags` in the grammar);
+* the lead of a captured variable (§4.22): what the `$04` in the first
+  byte says, and the `$01 $04` of an inline variable beyond "declared
+  inline". The bytes have the positions of form, `n` and the `$04` item
+  of a variable record (§4.2); a captured `const` parameter has the same
+  `04 00 00` as a captured `var`-list local, so the `$04` is not the
+  "assignable" bit of that form.
 
 ### 6.71 The field table of a class is found by a window scan (`UNCERTAIN`)
 
@@ -6700,9 +6942,13 @@ extended entries).
 `UefOverload[0]$ActRec`, `TVirtualInterface.Create[1]$ActRec` — the
 compiler writes a number in brackets into the name of a routine's
 closure class and bodies. Both overloads of `UefOverload` have `[0]`,
-so it is not the overload index. The characters are accepted in names
+so it is not the overload index; the three overloads of `ClOverload`
+(an `Integer`, a `const string` and a `Boolean` parameter, in that
+order) have `[0]`, `[0]` and `[1]`. The characters are accepted in names
 (`RsmIsPrintableAscii`, pinned by `TestBracketedClosureNames32/64`);
-what the number counts is not known.
+what the number counts is not known. The reader does not use it: classes
+of one name are told apart by their order in the unit (§4.22 "Finding
+the class of a type number").
 
 ### 6.73 Declaration numbers, the `$9C` attribute record and `$9E` (`GAP`)
 
@@ -6839,7 +7085,12 @@ and unused:
   without a guess, with their numbers.
 * **Parents.** The definition of a class, object and interface names
   its parent as a type number (`RefNumber`); the parent of a class is
-  still derived from layouts and from two-byte ids (§5.2).
+  still derived from layouts and from two-byte ids (§5.2). How often
+  that is wrong was not counted. A sign of the size: 1,044 declared
+  classes of TFW's Win32 file had a class of captured variables as
+  parent until those were taken out of the layout pass (§4.22
+  "Parents"), and each of them got another class of the same end offset
+  instead.
 * **Fields.** The definition of a record or class lists its fields
   with type, offset and name. `TRsmStructDiscoverer` and the field
   linker still find them by shape, by window and by the `$2C` records
@@ -6929,6 +7180,54 @@ the size stand, at every boundary of the fixtures and of TFW:
 Counted with a script, not pinned. Next step: read the head up to the
 `$70` record at the three program units of the fixture, and look in it
 and at the end of the unit for the offset of the type-definition run.
+
+### 6.83 `get_locals` does not list captured variables (`GAP`)
+
+[DPT.Debugger.pas `GetLocals`](DPT.Debugger.pas),
+[DPT.Debugger.Evaluate.pas `TryRewriteCapturedVariable`](DPT.Debugger.Evaluate.pas)
+— a variable an anonymous method captured is a field of the routine's
+class of captured variables and no local (§4.22). `evaluate` finds it by
+its plain name; the list of locals shows `__frame` and `$life` instead,
+and for a captured parameter the slot with the value the routine was
+called with. The fields of the class `__frame` (or, in the body, `Self`)
+stands for would have to be added to the list, with the stale parameter
+slot replaced. Not done.
+
+### 6.84 Two captured inline variables of one name cannot be told apart (`GAP`)
+
+[DPT.Debugger.Evaluate.pas `TryRewriteCapturedVariable`](DPT.Debugger.Evaluate.pas)
+— two blocks of a routine that each declare an inline variable of the
+same name, both captured, give one class with two fields of that name
+(§4.22 "Fields"; `ClTwins` of the fixture; in TFW
+`CSIA451Builder.WriteFile[0]$ActRec.RecordType` and
+`CVacationRequestsOverviewTreeData.Reload$ActRec.NeedBreak`). The two
+field records have the same lead `04 00 01 04` and differ in type,
+offset and symbol number only; the routine's proc record lists neither,
+and its bodies `$0$Body` / `$1$Body` have the one class as `Self`.
+Nothing read so far ties a field to a block or to a body, so `evaluate`
+declines the name and names both fields with type and offset in the
+hint; there is no syntax to ask for one of them. Not looked at: whether
+the symbol numbers of the fields (`5D 06` and `61 06` in the Win32
+fixture) are in an order or a range that the scope records of the
+routine (§4.10) or the line table (§6.29) could be matched with. Pinned
+as it is by `Test.DPT.Rsm.Closures.TestTwinInlineVariables32/64` and
+`TestTwinLive32/64`.
+
+### 6.85 In the body of an anonymous method `Self` is the class of captured variables (`UNCERTAIN`)
+
+[DPT.Debugger.Evaluate.pas `TryRewriteCapturedVariable`](DPT.Debugger.Evaluate.pas)
+— the body's own `Self` parameter is the instance of the class of
+captured variables; the object of the method that contains the anonymous
+method is the field `Self` of that instance, present only when the
+anonymous method uses the object. In the source, `Self.FClBase` inside
+the anonymous method means the object. `evaluate` takes the name by the
+symbol file: `Self.FClBase` fails there (the class has no such field)
+and `Self.Self.FClBase` reads it, which
+`TestMethodAndGenericLive32/64` pins. (A field written without `Self`
+is not looked up through `Self` in any routine, so `FClBase` alone is
+not found here either.) Whether `Self` in a body should mean the
+captured object, with the instance reachable under another name, is a
+decision that was not taken.
 
 ---
 

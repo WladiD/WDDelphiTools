@@ -56,7 +56,11 @@ end;
 ///   set ParentName from the matching class's Name. Classes whose
 ///   ParentName was already filled in by the offset heuristic are
 ///   left alone -- the offset pass is reliable for in-file chains
-///   and this pass only fills gaps.
+///   and this pass only fills gaps. A class of captured variables
+///   (<c>...$ActRec</c>) takes no part, as in the offset pass: source
+///   code cannot derive from one, so it is never the parent the raw id
+///   of a declared class means, and its own parent is not looked up by
+///   a raw id either.
 /// </summary>
 procedure TRsmCrossUnitParentResolver.Run;
 var
@@ -69,10 +73,12 @@ begin
     if Info.Kind <> skClass then Continue;
     if Info.ParentName <> '' then Continue;
     if Info.ParentRawId = 0 then Continue;
+    if RsmIsClosureClassName(Info.Name) then Continue;
     if not FRsmTypeIdToClassIdx.TryGetValue(Info.ParentRawId, ClsIdx) then
       Continue;
     if (ClsIdx < 0) or (ClsIdx >= FClasses.Count) or (ClsIdx = I) then
       Continue;
+    if RsmIsClosureClassName(FClasses[ClsIdx].Name) then Continue;
     Info.ParentName := FClasses[ClsIdx].Name;
     FClasses[I] := Info;
   end;

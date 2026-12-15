@@ -60,7 +60,10 @@ end;
 ///   is left empty, since picking wrong would hide inherited fields
 ///   behind a foreign type. Records (skRecord) are skipped: Delphi
 ///   records cannot inherit, so the offset-matching test wouldn't
-///   carry meaning for them.
+///   carry meaning for them. So are the classes of captured variables
+///   (RsmIsClosureClassName): each starts behind the same three pointers
+///   whatever it holds, so its layout says nothing about a parent, and no
+///   declared class descends from one.
 /// </summary>
 procedure TRsmClassParentDeriver.Run;
 const
@@ -131,6 +134,12 @@ begin
     FirstOffs[I] := 0;
     LastEnds[I]  := 0;
     if Info.Kind <> skClass then Continue;
+    if RsmIsClosureClassName(Info.Name) then
+    begin
+      // Neither a child nor a candidate parent below.
+      Kinds[I] := skInterface;
+      Continue;
+    end;
     if Info.Members.Count = 0 then Continue;
     FirstOffs[I] := Info.Members[0].Offset;
     for J := 1 to Info.Members.Count - 1 do

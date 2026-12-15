@@ -82,6 +82,14 @@ type
     /// struct listed for it in another unit, -1 for none
     /// (FindInstanceStruct).
     FInstanceStructByName     : IKeyValue<String, Integer>;
+    /// Lower-cased name -> the first struct listed under it, for the names
+    /// more than one struct is listed under (BuildSameNameClassChain). The
+    /// name index of the scanner answers with the last one.
+    FFirstSameNameClass       : IKeyValue<String, Integer>;
+    /// Parallel to Classes: index of the next discovered struct with the
+    /// same lower-cased Name in stream order, -1 for none
+    /// (BuildSameNameClassChain).
+    FNextSameNameClass        : TArray<Integer>;
     /// FieldRecordOwner's memory of its last answer: field records of one
     /// class follow each other, so unit and owner rarely change.
     FFieldOwnerClass          : Integer;
@@ -90,6 +98,7 @@ type
     FFieldOwnerUnit           : Integer;
     FFieldUnitEnd             : NativeUInt;
     FFieldUnitStart           : NativeUInt;
+    procedure BuildSameNameClassChain;
     function  DecodeTypeIndex(ATypeIdx: UInt32; out ANumber: UInt32): Boolean;
     function  FieldRecordOwner(ARecordPos: NativeUInt; AOwnerNumber: UInt32;
       out ASourceFileIdx, AClassIdx: Integer): TRsmFieldOwnerKind;
@@ -101,7 +110,14 @@ type
     function  PointerTargetOfTypeDef(ADefSourceFileIdx: Integer; ADefNumber: UInt32;
       out ADefTag: Byte): Integer;
     function  FindStructInRangeByUnitTypeName(const AName: String;
-      AMinOff, AMaxOff: NativeUInt): Integer;
+      AMinOff, AMaxOff: NativeUInt; AOrdinalInUnit: Integer = 0): Integer; overload;
+    function  FindStructInRangeByUnitTypeName(const AName: String;
+      AMinOff, AMaxOff: NativeUInt; AOrdinalInUnit: Integer;
+      out AHasMoreInRange: Boolean): Integer; overload;
+    function  ResolveStructInUnit(ASourceFileIdx: Integer; ANumber: UInt32;
+      const AName: String; AMinOff, AMaxOff: NativeUInt): Integer;
+    function  SameNameTypeOrdinal(ASourceFileIdx: Integer; ANumber: UInt32;
+      const AName: String): Integer;
     procedure GetSourceFileRange(ASourceFileIdx: Integer;
       out AStartOff, AEndOff: NativeUInt);
     function  FollowTypeNumber(ASourceFileIdx: Integer; ANumber: UInt32;
@@ -313,6 +329,7 @@ begin
   FTypeIdByName              := Collections.NewPlainKeyValue<String, UInt32>;
   FTypeDefCache              := Collections.NewPlainKeyValue<UInt64, UInt64>;
   FInstanceStructByName      := Collections.NewKeyValue<String, Integer>;
+  FFirstSameNameClass        := Collections.NewKeyValue<String, Integer>;
   FFormatALinker             := TRsmFormatALinker.Create(
     FScanner.Classes, FScanner.ClassByName,
     FRsmTypeIdToClassIdx, FTypeIdByName);
@@ -608,19 +625,61 @@ end;
 ///   <c>TEnumerator</c>) from colliding.
 /// </summary>
 function TRsmReader.FindStructInRangeByUnitTypeName(const AName: String;
-  AMinOff, AMaxOff: NativeUInt): Integer;
+  AMinOff, AMaxOff: NativeUInt; AOrdinalInUnit: Integer): Integer;
+var
+  DummyMore: Boolean;
+begin
+  Result := FindStructInRangeByUnitTypeName(AName, AMinOff, AMaxOff, AOrdinalInUnit, DummyMore);
+end;
+
+function TRsmReader.FindStructInRangeByUnitTypeName(const AName: String;
+  AMinOff, AMaxOff: NativeUInt; AOrdinalInUnit: Integer;
+  out AHasMoreInRange: Boolean): Integer;
+
+  function NextSameName(AIdx: Integer): Integer;
+  begin
+    if (AIdx >= 0) and (AIdx < Length(FNextSameNameClass)) then
+      Result := FNextSameNameClass[AIdx]
+    else
+      Result := -1;
+  end;
 
   function MatchInRange(const ACandidate: String): Integer;
   var
-    Off: NativeUInt;
+    Idx      : Integer;
+    Off      : NativeUInt;
+    Remaining: Integer;
   begin
-    if ACandidate = '' then Exit(-1);
-    Result := FindClassByName(ACandidate);
-    if Result >= 0 then
+    Result := -1;
+    AHasMoreInRange := False;
+    if (ACandidate = '') or (AOrdinalInUnit < 0) then Exit;
+    if not FFirstSameNameClass.TryGetValue(LowerCase(ACandidate), Idx) then
+      Idx := FindClassByName(ACandidate);
+    Remaining := AOrdinalInUnit;
+    while Idx >= 0 do
     begin
-      Off := FScanner.Classes[Result].TypeIdx;
-      if (Off < AMinOff) or (Off >= AMaxOff) then
-        Result := -1;
+      Off := FScanner.Classes[Idx].TypeIdx;
+      if (Off >= AMinOff) and (Off < AMaxOff) then
+      begin
+        if Remaining = 0 then
+        begin
+          Result := Idx;
+          Idx := NextSameName(Idx);
+          while Idx >= 0 do
+          begin
+            if (FScanner.Classes[Idx].TypeIdx >= AMinOff) and
+               (FScanner.Classes[Idx].TypeIdx < AMaxOff) then
+            begin
+              AHasMoreInRange := True;
+              Break;
+            end;
+            Idx := NextSameName(Idx);
+          end;
+          Exit;
+        end;
+        Dec(Remaining);
+      end;
+      Idx := NextSameName(Idx);
     end;
   end;
 
@@ -631,6 +690,7 @@ var
   I         : Integer;
   TopDot    : Integer;
 begin
+  AHasMoreInRange := False;
   Result := MatchInRange(AName);
   if Result >= 0 then Exit;
 
@@ -643,15 +703,20 @@ begin
     if CloseBrace >= 0 then
       Clean := Clean.Substring(CloseBrace + 1);
   end;
+  // Try the name right after stripping {Unit} before touching a leading '@':
+  // generic closure instances such as
+  // {System.Generics.Collections}@TList`1.Pack[1]$ActRec<System.Integer>
+  // keep their '@' in the class trailer.
+  if Clean <> AName then
+  begin
+    Result := MatchInRange(Clean);
+    if Result >= 0 then Exit;
+  end;
   if Clean.StartsWith('@') then
   begin
     Result := MatchInRange('_' + Clean.Substring(1));
     if Result >= 0 then Exit;
     Clean := Clean.Substring(1);
-  end;
-
-  if Clean <> AName then
-  begin
     Result := MatchInRange(Clean);
     if Result >= 0 then Exit;
   end;
@@ -666,6 +731,63 @@ begin
     end;
   if TopDot >= 0 then
     Result := MatchInRange(Clean.Substring(TopDot + 1));
+end;
+
+/// <summary>
+///   Zero-based ordinal of type <paramref name="ANumber"/> among the own
+///   types of unit <paramref name="ASourceFileIdx"/> that register the exact
+///   name <paramref name="AName"/>. Used to disambiguate distinct closure
+///   classes that share a name in one unit (e.g. implementation-only
+///   overloads both named <c>Foo[0]$ActRec</c>), whose <c>$2A</c> entries
+///   and <c>$07</c> class trailers stand in matching declaration order.
+/// </summary>
+function TRsmReader.SameNameTypeOrdinal(ASourceFileIdx: Integer; ANumber: UInt32;
+  const AName: String): Integer;
+var
+  EndIdx  : Integer;
+  Entry   : TRsmUnitTypeEntry;
+  FirstIdx: Integer;
+  I       : Integer;
+  LastNum : UInt32;
+begin
+  Result := 0;
+  if not FScanner.UnitTypes.TypeRange(ASourceFileIdx, FirstIdx, EndIdx) then Exit;
+  LastNum := 0;
+  for I := FirstIdx to EndIdx - 1 do
+  begin
+    Entry := FScanner.UnitTypes.TypeAt(I);
+    if Entry.Number >= ANumber then Break;
+    if Entry.Number = LastNum then Continue;
+    if SameText(FScanner.UnitTypes.NameAt(Entry.RecordPos), AName) then
+    begin
+      Inc(Result);
+      LastNum := Entry.Number;
+    end;
+  end;
+end;
+
+/// <summary>
+///   The discovered struct that type <paramref name="ANumber"/> of unit
+///   <paramref name="ASourceFileIdx"/>, registered as
+///   <paramref name="AName"/>, stands for: the struct of that name inside
+///   the unit's byte range, and where the range holds several of one name
+///   (classes of captured variables of overloads) the one whose position
+///   among them is that of the type among the unit's types of the name
+///   (SameNameTypeOrdinal). -1 when the range has no struct of the name.
+/// </summary>
+function TRsmReader.ResolveStructInUnit(ASourceFileIdx: Integer; ANumber: UInt32;
+  const AName: String; AMinOff, AMaxOff: NativeUInt): Integer;
+var
+  HasMore: Boolean;
+  OrdIdx : Integer;
+begin
+  Result := FindStructInRangeByUnitTypeName(AName, AMinOff, AMaxOff, 0, HasMore);
+  if (Result >= 0) and HasMore then
+  begin
+    OrdIdx := SameNameTypeOrdinal(ASourceFileIdx, ANumber, AName);
+    if OrdIdx > 0 then
+      Result := FindStructInRangeByUnitTypeName(AName, AMinOff, AMaxOff, OrdIdx, HasMore);
+  end;
 end;
 
 /// <summary>
@@ -710,8 +832,8 @@ begin
     if FScanner.UnitTypes.FindType(FFieldOwnerUnit, AOwnerNumber, Entry) then
     begin
       Name := FScanner.UnitTypes.NameAt(Entry.RecordPos);
-      FFieldOwnerClass := FindStructInRangeByUnitTypeName(
-        Name, FFieldUnitStart, FFieldUnitEnd);
+      FFieldOwnerClass := ResolveStructInUnit(
+        FFieldOwnerUnit, AOwnerNumber, Name, FFieldUnitStart, FFieldUnitEnd);
       if FFieldOwnerClass >= 0 then
         FFieldOwnerKind := fokResolved
       else
@@ -777,8 +899,9 @@ begin
   GetSourceFileRange(ASourceFileIdx, DefStart, DefEnd);
   for var I: Integer := FirstIdx to EndIdx - 1 do
   begin
-    Result := FindStructInRangeByUnitTypeName(
-      FScanner.UnitTypes.NameAt(FScanner.UnitTypes.TypeAt(I).RecordPos), DefStart, DefEnd);
+    Entry := FScanner.UnitTypes.TypeAt(I);
+    Result := ResolveStructInUnit(
+      ASourceFileIdx, ANumber, FScanner.UnitTypes.NameAt(Entry.RecordPos), DefStart, DefEnd);
     if Result >= 0 then Exit;
   end;
   for var I: Integer := FirstIdx to EndIdx - 1 do
@@ -1437,6 +1560,45 @@ begin
   RunPostProcess;
 end;
 
+/// <summary>
+///   Links the structs that are listed under one name: FNextSameNameClass
+///   leads from each to the next one in stream order, FFirstSameNameClass
+///   names the first. Several structs share a name where routines of one
+///   unit, or of several units, have classes of captured variables under
+///   the same name.
+/// </summary>
+procedure TRsmReader.BuildSameNameClassChain;
+var
+  Classes : IList<TRsmClassInfo>;
+  Count   : Integer;
+  I       : Integer;
+  Key     : String;
+  LastSeen: IKeyValue<String, Integer>;
+  Prev    : Integer;
+begin
+  FFirstSameNameClass.Clear;
+  Classes := FScanner.Classes;
+  if Classes = nil then
+    Count := 0
+  else
+    Count := Classes.Count;
+  SetLength(FNextSameNameClass, Count);
+  if Count = 0 then Exit;
+  LastSeen := Collections.NewPlainKeyValue<String, Integer>;
+  for I := 0 to Count - 1 do
+  begin
+    FNextSameNameClass[I] := -1;
+    Key := LowerCase(Classes[I].Name);
+    if LastSeen.TryGetValue(Key, Prev) then
+    begin
+      FNextSameNameClass[Prev] := I;
+      if not FFirstSameNameClass.ContainsKey(Key) then
+        FFirstSameNameClass[Key] := Prev;
+    end;
+    LastSeen[Key] := I;
+  end;
+end;
+
 procedure TRsmReader.RunPostProcess;
 var
   ReportPhase: TProc<String>;
@@ -1452,7 +1614,10 @@ begin
   FTypeIdByName.Clear;
   FTypeDefCache.Clear;
   FInstanceStructByName.Clear;
+  FFirstSameNameClass.Clear;
+  FNextSameNameClass := nil;
   if (FScanner.Buf = nil) or (FScanner.Sz < 8) then Exit;
+  BuildSameNameClassChain;
   ReportPhase := FScanner.OnPhase;
   // §6.25 R1: drop phantom synthesised EnumDefs. The scanner already
   // populated EnumDefs (both $03 and synthesised) and FClasses inside

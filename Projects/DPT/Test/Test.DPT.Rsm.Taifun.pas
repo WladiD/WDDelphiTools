@@ -404,6 +404,8 @@ type
 
     [Test]
     procedure TestTfwMemberTypingCoverage;
+    [Test]
+    procedure TestTfwClosureClasses;
 
     /// <summary>
     ///   §6.25 CLOSURE PIN (naming-convention phantom drop). The
@@ -556,6 +558,16 @@ type
 implementation
 
 const
+  // Floors of TestTfwClosureClasses. Measured: 3,049 classes of captured
+  // variables with 4,213 fields on both platforms, 2,302 (Win32 file) and
+  // 2,301 (Win64 file) of the fields typed with a class or record; the
+  // __frame of 2,756 of 2,757 routines and the Self of 3,644 of 3,645
+  // bodies lead to such a class in the Win32 file, all 2,765 and 3,649 in
+  // the Win64 file.
+  TfwClosureClassFloor        = 2900;
+  TfwClosureFieldFloor        = 4000;
+  TfwClosureStructTypedFloor  = 2200;
+  TfwClosureFrameFloorPercent = 99;
   // Floors of TestTfwMemberTypingCoverage. Measured with generic-instance
   // $2A entries (third head byte $08) and FindInstanceStruct: 214,188 of
   // 224,094 members (Win32 file, 95.6 %) and 214,102 of 223,549 (Win64
@@ -2650,6 +2662,147 @@ procedure TRsmTfwTests.TestTfwMemberTypingCoverage;
     Assert.IsTrue(Audit.StructTyped >= TfwMemberStructTypedFloor,
       Format('%s: %d members typed with a class or record, expected at least %d',
         [ATag, Audit.StructTyped, TfwMemberStructTypedFloor]));
+  end;
+
+begin
+  if ShouldSkip then Exit;
+  Check(FReader, 'TFW Win32');
+  {$IFDEF CPUX64}
+  if not ShouldSkipWin64 then
+    Check(FReaderWin64, 'TFW Win64');
+  {$ENDIF}
+end;
+
+/// <summary>
+///   The classes of captured variables of TFW (Format.md §4.22), on both
+///   platforms. The routine that creates an anonymous method has the
+///   local __frame, and the body of the anonymous method the instance as
+///   Self: the type index of both leads to such a class. Its fields come
+///   from its field records alone, so each has a type index, none is
+///   listed twice, and none is a field of the class that stands next to
+///   it in the file. No parent is derived for such a class, and none is
+///   the parent of a declared class: before, the layout made 1,044 Win32
+///   classes (TRttiInstMethParameter, TOpenPictureDialog ...) descendants
+///   of one, and the type ids of the whole file four more on Win64
+///   (TLabeledEdit ...). The numbers are printed; the floors are a
+///   tripwire.
+/// </summary>
+procedure TRsmTfwTests.TestTfwClosureClasses;
+
+  procedure Check(AReader: TRsmReader; const ATag: String);
+  var
+    Bodies        : Integer;
+    BodiesResolved: Integer;
+    Cls           : TRsmClassInfo;
+    Closures      : Integer;
+    Desc          : TRsmTypeDescription;
+    Examples      : String;
+    Fields        : Integer;
+    Frames        : Integer;
+    FramesResolved: Integer;
+    Local         : TRsmLocal;
+    Missed        : String;
+    Problems      : Integer;
+    Proc          : TRsmProc;
+    SameName      : Integer;
+    StructTyped   : Integer;
+    WithFields    : Integer;
+
+    procedure Problem(const AText: String);
+    begin
+      Inc(Problems);
+      if Problems <= 8 then
+        Examples := Examples + sLineBreak + '    ' + AText;
+    end;
+
+  begin
+    Closures := 0;
+    Fields := 0;
+    Problems := 0;
+    SameName := 0;
+    StructTyped := 0;
+    WithFields := 0;
+    Examples := '';
+    for var I: Integer := 0 to AReader.Classes.Count - 1 do
+    begin
+      Cls := AReader.Classes[I];
+      if not RsmIsClosureClassName(Cls.Name) then
+      begin
+        if RsmIsClosureClassName(Cls.ParentName) then
+          Problem(Format('%s: parent %s', [Cls.Name, Cls.ParentName]));
+        Continue;
+      end;
+      Inc(Closures);
+      if Cls.ParentName <> '' then
+        Problem(Format('%s: parent %s', [Cls.Name, Cls.ParentName]));
+      if Cls.Members.Count > 0 then
+        Inc(WithFields);
+      for var M: Integer := 0 to Cls.Members.Count - 1 do
+      begin
+        Inc(Fields);
+        if Cls.Members[M].UnitTypeIdx = 0 then
+          Problem(Format('%s.%s: no type index', [Cls.Name, Cls.Members[M].Name]))
+        else if AReader.DescribeUnitType(Cls.Members[M].SourceFileIdx, Cls.Members[M].UnitTypeIdx).StructIdx >= 0 then
+          Inc(StructTyped);
+        for var N: Integer := 0 to M - 1 do
+          if SameText(Cls.Members[N].Name, Cls.Members[M].Name) then
+            if Cls.Members[N].Offset = Cls.Members[M].Offset then
+              Problem(Format('%s.%s: listed twice at offset %d', [Cls.Name, Cls.Members[M].Name,
+                Cls.Members[M].Offset]))
+            else
+              Inc(SameName);
+      end;
+    end;
+
+    Bodies := 0;
+    BodiesResolved := 0;
+    Frames := 0;
+    FramesResolved := 0;
+    Missed := '';
+    for var I: Integer := 0 to AReader.Procs.Count - 1 do
+    begin
+      Proc := AReader.Procs[I];
+      if Proc.ReferenceOnly or (Proc.Locals = nil) then Continue;
+      for var L: Integer := 0 to Proc.Locals.Count - 1 do
+      begin
+        Local := Proc.Locals[L];
+        if SameText(Local.Name, '__frame') then
+        begin
+          Inc(Frames);
+          Desc := AReader.DescribeUnitType(Proc.SourceFileIdx, Local.TypeIdx);
+          if (Desc.StructIdx >= 0) and RsmIsClosureClassName(AReader.Classes[Desc.StructIdx].Name) then
+            Inc(FramesResolved)
+          else if Missed.Length < 400 then
+            Missed := Missed + Format(' %s.__frame ("%s")', [Proc.Name, Desc.TypeName]);
+        end
+        else if SameText(Local.Name, 'Self') and RsmIsClosureClassName(Proc.Name) and
+                Proc.Name.EndsWith('$Body') then
+        begin
+          Inc(Bodies);
+          Desc := AReader.DescribeUnitType(Proc.SourceFileIdx, Local.TypeIdx);
+          if (Desc.StructIdx >= 0) and RsmIsClosureClassName(AReader.Classes[Desc.StructIdx].Name) then
+            Inc(BodiesResolved)
+          else if Missed.Length < 400 then
+            Missed := Missed + Format(' %s.Self ("%s")', [Proc.Name, Desc.TypeName]);
+        end;
+      end;
+    end;
+
+    Writeln(Format('  [%s] %d classes of captured variables, %d of them with fields; %d fields, %d typed with a ' +
+      'class or record, %d of a name the class has twice; __frame of %d routines, %d lead to such a class; ' +
+      'Self of %d bodies, %d lead to such a class', [ATag, Closures, WithFields, Fields, StructTyped, SameName, Frames,
+      FramesResolved, Bodies, BodiesResolved]));
+    if Missed <> '' then
+      Writeln(Format('  [%s] not led to a class of captured variables:%s', [ATag, Missed]));
+    Assert.AreEqual(0, Problems, ATag + ':' + Examples);
+    Assert.IsTrue(Closures >= TfwClosureClassFloor, Format('%s: only %d classes of captured variables', [ATag, Closures]));
+    Assert.IsTrue(Fields >= TfwClosureFieldFloor, Format('%s: only %d fields', [ATag, Fields]));
+    Assert.IsTrue(StructTyped >= TfwClosureStructTypedFloor, Format('%s: only %d fields typed with a class or record',
+      [ATag, StructTyped]));
+    Assert.IsTrue(FramesResolved * 100 >= Frames * TfwClosureFrameFloorPercent,
+      Format('%s: __frame of %d of %d routines leads to a class of captured variables', [ATag, FramesResolved, Frames]));
+    Assert.IsTrue(BodiesResolved * 100 >= Bodies * TfwClosureFrameFloorPercent,
+      Format('%s: Self of %d of %d bodies leads to a class of captured variables', [ATag, BodiesResolved, Bodies]));
   end;
 
 begin

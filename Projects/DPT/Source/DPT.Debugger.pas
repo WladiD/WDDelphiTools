@@ -1606,14 +1606,16 @@ end;
 ///   Finds the home slot of a register parameter by decoding a Win64
 ///   prologue instruction by instruction:
 ///   <c>push rbp; [push reg]...; sub rsp,N; mov rbp,rsp</c>, then the run
-///   of spill stores <c>mov [rbp+disp], reg</c> (and <c>movss / movsd</c>
-///   for floating-point parameters, which are skipped). ACode holds the
-///   routine's first bytes. The store's operand size is returned in
-///   AStoreWidth: 8 with REX.W, 2 with the <c>66</c> prefix, 1 for the
-///   byte opcode, else 4 -- an Integer parameter in RCX is spilled as
-///   <c>89 4D disp</c>, without any REX prefix. The walk ends at the first
-///   instruction that is not such a store, so nothing in the body can
-///   match.
+///   of spill stores <c>mov [rbp+disp], reg</c>. Skipped in that run are
+///   <c>movss / movsd</c> for floating-point parameters and
+///   <c>mov [rbp+disp], imm32</c>, with which a routine that creates an
+///   anonymous method clears its managed locals in front of the parameter
+///   stores. ACode holds the routine's first bytes. The store's operand
+///   size is returned in AStoreWidth: 8 with REX.W, 2 with the <c>66</c>
+///   prefix, 1 for the byte opcode, else 4 -- an Integer parameter in RCX
+///   is spilled as <c>89 4D disp</c>, without any REX prefix. The walk ends
+///   at the first instruction that is none of these, so nothing in the
+///   body can match.
 /// </summary>
 function TDebugger.TryFindRegParamSpillInX64Prologue(const ACode: TBytes;
   ARegParamIdx: Byte; out ADispFromFramePtr: Integer;
@@ -1699,6 +1701,18 @@ begin
     begin
       Rex := ACode[Q];
       Inc(Q);
+    end;
+    if (Q + 2 < Len) and (ACode[Q] = $C7) and ((ACode[Q + 1] and $3F) = 5) and
+       ((Rex and $01) = 0) and (not HasOp66) and ((ACode[Q + 1] shr 6) in [1, 2]) then
+    begin
+      // mov [rbp+disp], imm32:  [REX.W] C7 /0 disp imm32. A routine that
+      // creates an anonymous method clears its managed locals in front of
+      // the parameter stores.
+      if (ACode[Q + 1] shr 6) = 1 then
+        P := Q + 2 + 1 + 4
+      else
+        P := Q + 2 + 4 + 4;
+      Continue;
     end;
     if (Q + 2 >= Len) or not (ACode[Q] in [$88, $89]) then
       Exit;
@@ -1861,16 +1875,19 @@ begin
     end
     else
     begin
+      // The prefix asked for carries REX.W: a store of all eight bytes.
       if (Buf[P] = Rex) and (Buf[P + 1] = Op) then
       begin
         if Buf[P + 2] = M8 then
         begin
           ADispFromFramePtr := ShortInt(Buf[P + 3]);
+          AStoreWidth := 8;
           Exit(True);
         end;
         if (Buf[P + 2] = M32) and (P + 7 <= Length(Buf)) then
         begin
           ADispFromFramePtr := PInteger(@Buf[P + 3])^;
+          AStoreWidth := 8;
           Exit(True);
         end;
       end;

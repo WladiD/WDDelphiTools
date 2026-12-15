@@ -195,11 +195,12 @@ type
     procedure BindUnresolvedWideBlocksByMemberNameSet;
     function  SourceFileIdxAt(AOffset: NativeUInt): Integer;
     procedure StampMemberUnitTypeIndex(AClsIdx, ASourceFileIdx: Integer;
-      const AFieldName: String; AUnitTypeIdx: UInt32);
+      const AFieldName: String; AUnitTypeIdx: UInt32; AFieldOffset: UInt64; AMatchOffset: Boolean);
     function  TryReadFieldRecord(ATagOff: Integer; AReadName: Boolean;
-      out AName: String; out AAfter, AEndOff, ANextPos, AOwnerOff: Integer;
+      out AName: String; out AAfter, ATypeOff, AEndOff, ANextPos, AOwnerOff: Integer;
       out AUnitTypeIdx, AOwnerNumber: UInt32; out AFieldOffset: UInt64): Boolean;
-    procedure AddMemberFromFieldRecord(AClsIdx: Integer; const AFieldName: String; AFieldOffset: UInt64);
+    procedure AddMemberFromFieldRecord(AClsIdx: Integer; const AFieldName: String; AFieldOffset: UInt64;
+      AMatchOffset: Boolean);
     procedure DeriveMemberSizes(AClsIdx: Integer);
   public
     constructor Create(
@@ -443,16 +444,17 @@ begin
       // TUefShort.N, TUefLong) start their block properly while binary
       // noise is still rejected without heap allocation.
       var DummyName: String;
-      var After, EndOff, NextPos, OwnerOff: Integer;
+      var After, TypeOff, EndOff, NextPos, OwnerOff: Integer;
       var DummyTypeIdx, DummyOwner: UInt32;
       var DummyOffset: UInt64;
-      if not TryReadFieldRecord(P, False, DummyName, After, EndOff, NextPos,
+      if not TryReadFieldRecord(P, False, DummyName, After, TypeOff, EndOff, NextPos,
                OwnerOff, DummyTypeIdx, DummyOwner, DummyOffset) then
       begin
         Inc(P);
         Continue;
       end;
-      if (ByteAt(After + 1) <> $02) and (ByteAt(After + 1) <> $00) then
+      if (ByteAt(After) <> $00) or
+         ((ByteAt(After + 1) <> $02) and (ByteAt(After + 1) <> $00)) then
       begin
         Inc(P);
         Continue;
@@ -738,10 +740,14 @@ end;
 
 /// <summary>
 ///   Parses a <c>$2C</c> field record at <paramref name="ATagOff"/> by its
-///   wire grammar (Format.md §4.9):
+///   wire grammar (Format.md §4.9, §4.22):
 ///   <code>
-///   $2C &lt;NL: 1..254&gt; &lt;Name&gt; $00 &lt;flags&gt; $00 &lt;type: varint&gt; &lt;offset: varint&gt;
+///   $2C &lt;NL: 1..254&gt; &lt;Name&gt; &lt;lead&gt; &lt;type: varint&gt; &lt;offset: varint&gt;
 ///       $9C &lt;item&gt;... $FF
+///   lead:
+///     $00 &lt;flags&gt; $00        -- plain class / record field
+///     $04 $00 $00             -- captured variable / parameter / Self of a closure class ($ActRec)
+///     $04 $00 $01 $04         -- captured inline block variable of a closure class ($ActRec)
 ///   item:
 ///     $01 &lt;sym&gt; &lt;decl flags: varint&gt; &lt;owner: varint&gt; [message] [attribute]
 ///     $09 &lt;sym&gt; &lt;varint&gt;
@@ -758,16 +764,18 @@ end;
 ///   &lt;varint&gt; $00</c>. Parsing stops at the first item it cannot read;
 ///   the record is still accepted when the declaration item was read
 ///   before that point.
-///   <paramref name="AEndOff"/> receives the offset of the decl-flags
-///   varint, <paramref name="AOwnerOff"/> that of the owner varint,
-///   <paramref name="AUnitTypeIdx"/> the raw LE bytes of the type varint,
-///   <paramref name="AFieldOffset"/> the offset of the field in its
+///   <paramref name="AAfter"/> receives the offset directly behind the name
+///   (start of the lead), <paramref name="ATypeOff"/> that of the type
+///   varint behind the lead, <paramref name="AEndOff"/> that of the
+///   decl-flags varint, <paramref name="AOwnerOff"/> that of the owner
+///   varint, <paramref name="AUnitTypeIdx"/> the raw LE bytes of the type
+///   varint, <paramref name="AFieldOffset"/> the offset of the field in its
 ///   struct (for a class counted from the start of the instance).
 ///   The identifier string is only allocated when the structure is valid
 ///   and <paramref name="AReadName"/> is True.
 /// </summary>
 function TRsmFormatALinker.TryReadFieldRecord(ATagOff: Integer; AReadName: Boolean;
-  out AName: String; out AAfter, AEndOff, ANextPos, AOwnerOff: Integer;
+  out AName: String; out AAfter, ATypeOff, AEndOff, ANextPos, AOwnerOff: Integer;
   out AUnitTypeIdx, AOwnerNumber: UInt32; out AFieldOffset: UInt64): Boolean;
 const
   DeclFlagBase      = UInt64($00800000); // set in every observed record
@@ -800,6 +808,7 @@ begin
   Result := False;
   AName := '';
   AAfter := 0;
+  ATypeOff := 0;
   AEndOff := -1;
   ANextPos := 0;
   AOwnerOff := 0;
@@ -810,12 +819,27 @@ begin
   NL := ByteAt(ATagOff + 1);
   if (NL < 1) or (NL = $FF) then Exit;
   AAfter := ATagOff + 2 + NL;
-  if AAfter + 11 >= FSz then Exit;
-  if (ByteAt(AAfter) <> $00) or (ByteAt(AAfter + 2) <> $00) then Exit;
-  if not RsmReadVarUInt(FBuf, FSz, AAfter + 3, TypeVal, TypeLen) then Exit;
+  if AAfter + 12 >= FSz then Exit;
+  if ByteAt(AAfter) = $00 then
+  begin
+    if ByteAt(AAfter + 2) <> $00 then Exit;
+    ATypeOff := AAfter + 3;
+  end
+  else if (ByteAt(AAfter) = $04) and (ByteAt(AAfter + 1) = $00) then
+  begin
+    if ByteAt(AAfter + 2) = $00 then
+      ATypeOff := AAfter + 3
+    else if (ByteAt(AAfter + 2) = $01) and (ByteAt(AAfter + 3) = $04) then
+      ATypeOff := AAfter + 4
+    else
+      Exit;
+  end
+  else
+    Exit;
+  if not RsmReadVarUInt(FBuf, FSz, ATypeOff, TypeVal, TypeLen) then Exit;
   if (TypeVal = 0) or (TypeLen > 4) then Exit;
-  if not RsmReadVarUInt(FBuf, FSz, AAfter + 3 + TypeLen, OffVal, OffLen) then Exit;
-  Q := AAfter + 3 + TypeLen + OffLen;
+  if not RsmReadVarUInt(FBuf, FSz, ATypeOff + TypeLen, OffVal, OffLen) then Exit;
+  Q := ATypeOff + TypeLen + OffLen;
   if (Q + 6 >= FSz) or (ByteAt(Q) <> $9C) then Exit;
 
   DeclSeen := False;
@@ -929,7 +953,7 @@ begin
   end;
   Raw := 0;
   for I := TypeLen - 1 downto 0 do
-    Raw := (Raw shl 8) or ByteAt(AAfter + 3 + I);
+    Raw := (Raw shl 8) or ByteAt(ATypeOff + I);
   AUnitTypeIdx := Raw;
   AFieldOffset := OffVal;
   Result := True;
@@ -944,7 +968,7 @@ end;
 ///   offset outside a record of known size is not a field of it.
 /// </summary>
 procedure TRsmFormatALinker.AddMemberFromFieldRecord(AClsIdx: Integer; const AFieldName: String;
-  AFieldOffset: UInt64);
+  AFieldOffset: UInt64; AMatchOffset: Boolean);
 var
   Info  : TRsmClassInfo;
   M     : Integer;
@@ -954,7 +978,8 @@ begin
   if AFieldOffset > High(UInt32) then Exit;
   if (Info.Kind = skRecord) and (AFieldOffset >= Info.Size) then Exit;
   for M := 0 to Info.Members.Count - 1 do
-    if SameText(Info.Members[M].Name, AFieldName) then Exit;
+    if SameText(Info.Members[M].Name, AFieldName) and
+       ((not AMatchOffset) or (Info.Members[M].Offset = AFieldOffset)) then Exit;
   Member := Default(TRsmClassMember);
   Member.Name := AFieldName;
   Member.Offset := UInt32(AFieldOffset);
@@ -995,10 +1020,13 @@ end;
 ///   <paramref name="ASourceFileIdx"/> on member
 ///   <paramref name="AFieldName"/> of <c>FClasses[AClsIdx]</c> (if not yet
 ///   stamped) and marks the member as Format-A-confirmed so
-///   <see cref="PruneSpuriousMembers"/> retains it.
+///   <see cref="PruneSpuriousMembers"/> retains it. With
+///   <paramref name="AMatchOffset"/> the member must also stand at
+///   <paramref name="AFieldOffset"/>: a class of captured variables can
+///   have two fields of one name.
 /// </summary>
 procedure TRsmFormatALinker.StampMemberUnitTypeIndex(AClsIdx, ASourceFileIdx: Integer;
-  const AFieldName: String; AUnitTypeIdx: UInt32);
+  const AFieldName: String; AUnitTypeIdx: UInt32; AFieldOffset: UInt64; AMatchOffset: Boolean);
 var
   Member : TRsmClassMember;
   Members: IList<TRsmClassMember>;
@@ -1011,6 +1039,7 @@ begin
   begin
     Member := Members[M];
     if not SameText(Member.Name, AFieldName) then Continue;
+    if AMatchOffset and (Member.Offset <> AFieldOffset) then Continue;
     if Member.UnitTypeIdx = 0 then
     begin
       Member.UnitTypeIdx := AUnitTypeIdx;
@@ -1029,6 +1058,7 @@ var
   FieldId     : TRawId;
   FieldIdx    : Integer;
   FieldOffset : UInt64;
+  ClosureCls  : TArray<Boolean>;
   FromRecords : TArray<Boolean>;
   I           : Integer;
   M           : Integer;
@@ -1044,6 +1074,7 @@ var
   ParentIdx   : Integer;
   Skip        : PtrInt;
   SrcIdx      : Integer;
+  TypeOff     : Integer;
   UnitTypeIdx : UInt32;
 begin
   // A struct the discoverer found without a single field takes its
@@ -1054,10 +1085,29 @@ begin
   // without fields of its own has no field records, so neither gains
   // anything. Members are only added where the owner number of the field
   // record resolves to the struct by name in its unit (fokResolved).
+  //
+  // A class of captured variables (RsmIsClosureClassName) always takes its
+  // members from its field records. It has one for every field, and what
+  // the backward scan from its class trailer collected belongs to the
+  // classes in front of it as often as to itself -- always so where the
+  // anonymous method captures nothing. Such a class can have two fields of
+  // one name (inline variables of two blocks), so its fields are told
+  // apart by name and offset.
   SetLength(FromRecords, FClasses.Count);
+  SetLength(ClosureCls, FClasses.Count);
   for I := 0 to FClasses.Count - 1 do
-    FromRecords[I] := (FClasses[I].Members <> nil) and (FClasses[I].Members.Count = 0) and
-      ((FClasses[I].Kind = skClass) or (FClasses[I].Size > 0));
+  begin
+    ClosureCls[I] := (FClasses[I].Kind = skClass) and (FClasses[I].Members <> nil) and
+      RsmIsClosureClassName(FClasses[I].Name);
+    if ClosureCls[I] then
+    begin
+      FClasses[I].Members.Clear;
+      FromRecords[I] := True;
+    end
+    else
+      FromRecords[I] := (FClasses[I].Members <> nil) and (FClasses[I].Members.Count = 0) and
+        ((FClasses[I].Kind = skClass) or (FClasses[I].Size > 0));
+  end;
 
   // Same SSE2-accelerated scanning as ScanTypeRegistry, hunting for $2C
   // and validating each candidate by its full record grammar.
@@ -1068,14 +1118,14 @@ begin
     if Skip < 0 then Break;
     Inc(P, Skip);
     var TagOff: Integer := P;
-    if not TryReadFieldRecord(TagOff, True, Name, After, EndOff, NextPos,
+    if not TryReadFieldRecord(TagOff, True, Name, After, TypeOff, EndOff, NextPos,
              OwnerOff, UnitTypeIdx, OwnerNumber, FieldOffset) then
     begin
       Inc(P);
       Continue;
     end;
-    FieldId.Lo := ByteAt(After + 3);
-    FieldId.Hi := ByteAt(After + 4);
+    FieldId.Lo := ByteAt(TypeOff);
+    FieldId.Hi := ByteAt(TypeOff + 1);
     SrcIdx := -1;
     OwnerClsIdx := -1;
     OwnerKind := fokUnknown;
@@ -1085,8 +1135,8 @@ begin
     if OwnerKind = fokResolved then
     begin
       if FromRecords[OwnerClsIdx] then
-        AddMemberFromFieldRecord(OwnerClsIdx, Name, FieldOffset);
-      StampMemberUnitTypeIndex(OwnerClsIdx, SrcIdx, Name, UnitTypeIdx);
+        AddMemberFromFieldRecord(OwnerClsIdx, Name, FieldOffset, ClosureCls[OwnerClsIdx]);
+      StampMemberUnitTypeIndex(OwnerClsIdx, SrcIdx, Name, UnitTypeIdx, FieldOffset, ClosureCls[OwnerClsIdx]);
       ParentIdx := OwnerClsIdx;
     end
     else if OwnerKind = fokNamedNoStruct then
@@ -1128,7 +1178,8 @@ begin
         end;
       end;
       if SrcIdx >= 0 then
-        StampMemberUnitTypeIndex(ParentIdx, SrcIdx, Name, UnitTypeIdx);
+        StampMemberUnitTypeIndex(ParentIdx, SrcIdx, Name, UnitTypeIdx, FieldOffset,
+          (ParentIdx < Length(ClosureCls)) and ClosureCls[ParentIdx]);
     end;
     // Find the member by name in the parent class and type it. Also
     // record that this (class, field-name) pair was authoritatively
@@ -1158,13 +1209,15 @@ begin
     //     Single, Double, Extended, Boolean, Currency).
     // The evaluator consults that table only for a field whose type index
     // could not be resolved to a name.
+    var ParentIsClosure: Boolean := (ParentIdx < Length(ClosureCls)) and ClosureCls[ParentIdx];
     for M := 0 to FClasses[ParentIdx].Members.Count - 1 do
     begin
       Member := FClasses[ParentIdx].Members[M];
       if SameText(Member.Name, Name) and (Member.TypeIdx = 0) and
-         (Member.PrimitiveTypeId = 0) then
+         (Member.PrimitiveTypeId = 0) and
+         ((not ParentIsClosure) or (Member.Offset = FieldOffset)) then
       begin
-        var BodyLen: Integer := EndOff - After;
+        var BodyLen: Integer := EndOff - TypeOff + 3;
         var TypeDecided: Boolean := False;
         var TypeStructIdx: Integer := -1;
         var TypeName: String := '';
@@ -1196,9 +1249,9 @@ begin
         // lookups of an undecided type. After+3 is the type index, After+4
         // the offset varint (FAnsi@0 -> $00, FWide@4 -> $08, FShort@8 ->
         // $10); reading both as one id baked the offset into it.
-        else if (BodyLen = 9) and (ByteAt(After + 5) = $9C) and
-                (ByteAt(After + 6) = $01) then
-          Member.PrimitiveTypeId := UInt16(ByteAt(After + 3))
+        else if (BodyLen = 9) and (ByteAt(TypeOff + 2) = $9C) and
+                (ByteAt(TypeOff + 3) = $01) then
+          Member.PrimitiveTypeId := UInt16(ByteAt(TypeOff))
         else
         begin
           FieldIdx := -1;
@@ -1347,7 +1400,7 @@ var
   SortBuf      : TStringList;
   // Current block's records, in stream order.
   RecName        : TArray<String>;
-  RecAfter       : TArray<Integer>;
+  RecTypeOff     : TArray<Integer>;
   RecEnd         : TArray<Integer>;
   RecUnitTypeIdx : TArray<UInt32>;
   RecCount       : Integer;
@@ -1443,12 +1496,12 @@ var
       end;
       if (Member.TypeIdx = 0) and (Member.PrimitiveTypeId = 0) then
       begin
-        BodyLen := RecEnd[K] - RecAfter[K];
-        if (ByteAt(RecAfter[K] + 5) = $9C) and
-           (((BodyLen = 9)  and (ByteAt(RecAfter[K] + 6) = $01)) or
-            ((BodyLen = 13) and (ByteAt(RecAfter[K] + 6) = $09))) then
+        BodyLen := RecEnd[K] - RecTypeOff[K] + 3;
+        if (ByteAt(RecTypeOff[K] + 2) = $9C) and
+           (((BodyLen = 9)  and (ByteAt(RecTypeOff[K] + 3) = $01)) or
+            ((BodyLen = 13) and (ByteAt(RecTypeOff[K] + 3) = $09))) then
         begin
-          Member.PrimitiveTypeId := UInt16(ByteAt(RecAfter[K] + 3));
+          Member.PrimitiveTypeId := UInt16(ByteAt(RecTypeOff[K]));
           Changed := True;
         end
         else if (BodyLen = 14) or (BodyLen = 15) then
@@ -1504,7 +1557,7 @@ begin
     BlockSrcIdx := -1;
     BlockOwnerKind := fokUnknown;
     SetLength(RecName, 16);
-    SetLength(RecAfter, 16);
+    SetLength(RecTypeOff, 16);
     SetLength(RecEnd, 16);
     SetLength(RecUnitTypeIdx, 16);
     P := 0;
@@ -1514,10 +1567,10 @@ begin
       if Skip < 0 then Break;
       Inc(P, Skip);
       var TagOff: Integer := P;
-      var After, EndOff, NextPos, OwnerOff: Integer;
+      var After, TypeOff, EndOff, NextPos, OwnerOff: Integer;
       var UnitTypeIdx, OwnerNumber: UInt32;
       var FieldOffset: UInt64;
-      if not TryReadFieldRecord(TagOff, True, Name, After, EndOff, NextPos,
+      if not TryReadFieldRecord(TagOff, True, Name, After, TypeOff, EndOff, NextPos,
                OwnerOff, UnitTypeIdx, OwnerNumber, FieldOffset) then
       begin Inc(P); Continue; end;
       var IsContinuation: Boolean :=
@@ -1537,12 +1590,12 @@ begin
       if RecCount >= Length(RecName) then
       begin
         SetLength(RecName, Length(RecName) * 2);
-        SetLength(RecAfter, Length(RecAfter) * 2);
+        SetLength(RecTypeOff, Length(RecTypeOff) * 2);
         SetLength(RecEnd, Length(RecEnd) * 2);
         SetLength(RecUnitTypeIdx, Length(RecUnitTypeIdx) * 2);
       end;
       RecName[RecCount]        := LowerCase(Name);
-      RecAfter[RecCount]       := After;
+      RecTypeOff[RecCount]     := TypeOff;
       RecEnd[RecCount]         := EndOff;
       RecUnitTypeIdx[RecCount] := UnitTypeIdx;
       Inc(RecCount);
