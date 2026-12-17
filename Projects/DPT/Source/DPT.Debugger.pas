@@ -338,6 +338,7 @@ type
       AOnPhase: TProc<String>);
     function  Td32ProcAt(ASegmentOffset: NativeUInt): Integer;
     function  Td32LocalOf(ATd32ProcIdx: Integer; const AProc: TRsmProc; ALocalIdx: Integer): Integer;
+    function  Td32LocalInScope(ATd32ProcIdx: Integer; ASegmentOffset: NativeUInt; const AName: String): Integer;
     function  LocalBlockScope(ATd32ProcIdx: Integer; ASegmentOffset: NativeUInt; const AProc: TRsmProc;
       ALocalIdx: Integer): TLocalBlockScope;
     function  LocalGivesWay(ATd32ProcIdx: Integer; ASegmentOffset: NativeUInt; const AProc: TRsmProc;
@@ -543,6 +544,8 @@ type
       const AName: String; out ATypeIdx: UInt32): Boolean;
     function  EvaluateVariable(const AName: String; var AType: String; out AValue, AHint: String;
       AOnPhase: TProc<String> = nil): Boolean;
+    function  LastEvaluateNote: String;
+    function  Td32ScopeEnd(ATd32ProcIdx: Integer; const ALocal: TTd32Local): NativeUInt;
     function  GetStackFrameInfo(AThreadHandle: THandle): TStackFrameInfo;
     function  GetStackSlots(AThreadHandle: THandle; AMaxSlots: Integer = 20): TArray<TStackSlot>;
     function  GetStackTrace(AThreadHandle: THandle): TArray<TStackFrame>;
@@ -2325,6 +2328,7 @@ var
   SegmentOff: NativeUInt;
   ProcIdx   : Integer;
   I         : Integer;
+  Locals    : IList<TTd32Local>;
 begin
   Result := False;
   ATypeIdx := 0;
@@ -2338,11 +2342,20 @@ begin
   // so FindProcContaining is authoritative without a .map cross-check.
   ProcIdx := FTd32Reader.FindProcContaining(SegmentOff);
   if ProcIdx < 0 then Exit;
-  // Of several inline variables of the name, the one of the block the
+  // Of several inline variables of the name, the one whose scope the
   // address is in -- the same choice GetLocals and GetLocalAddress make.
-  I := FTd32Reader.FindLocalInScope(ProcIdx, SegmentOff, AName);
-  if I < 0 then Exit;
-  ATypeIdx := FTd32Reader.Procs[ProcIdx].Locals[I].TypeIdx;
+  // Without one, the first of the name in the frame.
+  Locals := FTd32Reader.Procs[ProcIdx].Locals;
+  I := Td32LocalInScope(ProcIdx, SegmentOff, AName);
+  if I < 0 then
+    for var K: Integer := 0 to Locals.Count - 1 do
+      if (not Locals[K].InRegister) and SameText(Locals[K].Name, AName) then
+      begin
+        I := K;
+        Break;
+      end;
+  if (I < 0) or Locals[I].InRegister then Exit;
+  ATypeIdx := Locals[I].TypeIdx;
   Result := True;
 end;
 
@@ -2363,35 +2376,149 @@ end;
 ///   The TD32 record of the local <paramref name="ALocalIdx"/> of the .rsm
 ///   routine <paramref name="AProc"/>, as an index into the locals of the
 ///   TD32 routine <paramref name="ATd32ProcIdx"/>; -1 when there is none.
-///   The two files agree in the name and the frame offset of a local, and
-///   inline variables of one name do not share a slot
-///   (TestTfwLocalsOfOneName), so the pair of both identifies the record.
-///   A local the optimiser keeps in a register has no such record.
+///   A local in the frame is found by its name and frame offset: the two
+///   files agree in both, and inline variables of one name do not share a
+///   slot (TestTfwLocalsOfOneName). A local the optimiser keeps in a
+///   register has no offset, and two of one name can live in the same
+///   register; both files list the locals of a routine in the order of
+///   the source, so it is the one with the same position among the
+///   register locals of its name -- provided both files have equally many
+///   of them (TD32 leaves out the variable of a for loop written on one
+///   line).
 /// </summary>
 function TDebugger.Td32LocalOf(ATd32ProcIdx: Integer; const AProc: TRsmProc; ALocalIdx: Integer): Integer;
 var
+  Mine      : TRsmLocal;
+  Ordinal   : Integer;
+  RsmCount  : Integer;
+  Seen      : Integer;
   Td32Local : TTd32Local;
   Td32Locals: IList<TTd32Local>;
 begin
   Result := -1;
-  if (ATd32ProcIdx < 0) or (AProc.Locals[ALocalIdx].Kind <> lkBpRel) then Exit;
+  if ATd32ProcIdx < 0 then Exit;
+  Mine := AProc.Locals[ALocalIdx];
   Td32Locals := FTd32Reader.Procs[ATd32ProcIdx].Locals;
-  for var I: Integer := 0 to Td32Locals.Count - 1 do
+  case Mine.Kind of
+    lkBpRel:
+      for var I: Integer := 0 to Td32Locals.Count - 1 do
+      begin
+        Td32Local := Td32Locals[I];
+        if (not Td32Local.InRegister) and (Td32Local.BpOffset = Mine.BpOffset) and
+           SameText(Td32Local.Name, Mine.Name) then
+          Exit(I);
+      end;
+    lkRegisterResident:
+      begin
+        Ordinal := 0;
+        RsmCount := 0;
+        for var I: Integer := 0 to AProc.Locals.Count - 1 do
+          if (AProc.Locals[I].Kind = lkRegisterResident) and SameText(AProc.Locals[I].Name, Mine.Name) then
+          begin
+            Inc(RsmCount);
+            if I = ALocalIdx then
+              Ordinal := RsmCount;
+          end;
+        Seen := 0;
+        for var I: Integer := 0 to Td32Locals.Count - 1 do
+        begin
+          Td32Local := Td32Locals[I];
+          if not (Td32Local.InRegister and SameText(Td32Local.Name, Mine.Name)) then Continue;
+          Inc(Seen);
+          if Seen = Ordinal then
+            Result := I;
+        end;
+        if Seen <> RsmCount then
+          Result := -1;
+      end;
+  end;
+end;
+
+/// <summary>
+///   Where the scope of the inline variable <paramref name="ALocal"/> of
+///   the TD32 routine <paramref name="ATd32ProcIdx"/> ends: the first
+///   offset behind it, counted like the block's own. That is the end of
+///   the block TD32 records -- except for the variable of a for loop.
+///   The compiler ends that block where the body begins, where the body
+///   is a single statement, and where the code of its end begins
+///   otherwise; in most loop forms the code that steps the loop stands
+///   behind that. The code that steps the loop belongs to the line of the
+///   loop, which is the line of the declaration; so where that line has
+///   code again that reaches behind the block, the scope reaches to the
+///   end of the first such code. A block begins where the code of the
+///   declaration's line begins; without a .map, or where no line of it
+///   begins there, nothing is added to the block.
+/// </summary>
+function TDebugger.Td32ScopeEnd(ATd32ProcIdx: Integer; const ALocal: TTd32Local): NativeUInt;
+var
+  BlockEnd: NativeUInt;
+  Decl    : TMapLineNumber;
+  Entry   : TMapLineNumber;
+  I       : Integer;
+  Proc    : TTd32Proc;
+  ProcEnd : NativeUInt;
+  RunEnd  : NativeUInt;
+begin
+  BlockEnd := NativeUInt(ALocal.BlockOffset) + ALocal.BlockSize;
+  Result := BlockEnd;
+  if FMapScanner = nil then Exit;
+  Proc := FTd32Reader.Procs[ATd32ProcIdx];
+  ProcEnd := NativeUInt(Proc.SegmentOffset) + Proc.Size;
+  I := FMapScanner.LineIndexFromAddr(ALocal.BlockOffset);
+  if I < 0 then Exit;
+  Decl := FMapScanner.LineNumberByIndex[I];
+  if Decl.VA <> ALocal.BlockOffset then Exit;
+  I := FMapScanner.LineIndexFromAddr(BlockEnd);
+  while (I >= 0) and (I < FMapScanner.LineNumbersCnt) do
   begin
-    Td32Local := Td32Locals[I];
-    if (Td32Local.BpOffset = AProc.Locals[ALocalIdx].BpOffset) and
-       SameText(Td32Local.Name, AProc.Locals[ALocalIdx].Name) then
+    Entry := FMapScanner.LineNumberByIndex[I];
+    if Entry.VA >= ProcEnd then Exit;
+    RunEnd := ProcEnd;
+    if (I + 1 < FMapScanner.LineNumbersCnt) and (FMapScanner.LineNumberByIndex[I + 1].VA < ProcEnd) then
+      RunEnd := FMapScanner.LineNumberByIndex[I + 1].VA;
+    if Entry.LineNumber = Decl.LineNumber then
+      Exit(RunEnd);
+    Inc(I);
+  end;
+end;
+
+/// <summary>
+///   The local of the TD32 routine <paramref name="ATd32ProcIdx"/> that
+///   the name <paramref name="AName"/> stands for at the code address
+///   <paramref name="ASegmentOffset"/>: the inline variable of the name
+///   whose scope (its block up to Td32ScopeEnd) the address is in, as an
+///   index into the routine's locals; -1 when it is in the scope of none.
+///   Blocks of a routine can each declare an inline variable of one name,
+///   but never a block and a block it contains, and the scopes of such
+///   variables do not overlap: at most one has the address.
+/// </summary>
+function TDebugger.Td32LocalInScope(ATd32ProcIdx: Integer; ASegmentOffset: NativeUInt;
+  const AName: String): Integer;
+var
+  Local : TTd32Local;
+  Locals: IList<TTd32Local>;
+begin
+  Result := -1;
+  if ATd32ProcIdx < 0 then Exit;
+  Locals := FTd32Reader.Procs[ATd32ProcIdx].Locals;
+  for var I: Integer := 0 to Locals.Count - 1 do
+  begin
+    Local := Locals[I];
+    if (Local.BlockSize = 0) or (Local.BlockOffset > ASegmentOffset) or
+       not SameText(Local.Name, AName) then Continue;
+    if ASegmentOffset < Td32ScopeEnd(ATd32ProcIdx, Local) then
       Exit(I);
   end;
 end;
 
 /// <summary>
 ///   Where the code address <paramref name="ASegmentOffset"/> is, seen from
-///   the block of the local <paramref name="ALocalIdx"/> of
-///   <paramref name="AProc"/> (TLocalBlockScope). The .rsm does not say
-///   which part of a routine's code an inline variable belongs to; the
-///   TD32 information does, so without it -- and for a local it has no
-///   block for -- the answer is <c>lbsNoBlock</c>.
+///   the scope of the local <paramref name="ALocalIdx"/> of
+///   <paramref name="AProc"/> (TLocalBlockScope): its block, up to
+///   Td32ScopeEnd. The .rsm does not say which part of a routine's code
+///   an inline variable belongs to; the TD32 information does, so without
+///   it -- and for a local it has no block for -- the answer is
+///   <c>lbsNoBlock</c>.
 /// </summary>
 function TDebugger.LocalBlockScope(ATd32ProcIdx: Integer; ASegmentOffset: NativeUInt;
   const AProc: TRsmProc; ALocalIdx: Integer): TLocalBlockScope;
@@ -2406,7 +2533,7 @@ begin
   if Td32Local.BlockSize = 0 then Exit;
   if ASegmentOffset < Td32Local.BlockOffset then
     Result := lbsBefore
-  else if ASegmentOffset < NativeUInt(Td32Local.BlockOffset) + Td32Local.BlockSize then
+  else if ASegmentOffset < Td32ScopeEnd(ATd32ProcIdx, Td32Local) then
     Result := lbsInside
   else
     Result := lbsAfter;
@@ -2415,27 +2542,27 @@ end;
 /// <summary>
 ///   True when the name of the local <paramref name="ALocalIdx"/> of
 ///   <paramref name="AProc"/> stands for another local at the code address
-///   <paramref name="ASegmentOffset"/>: an inline variable of that name
-///   from another block, whose block began later
-///   (TTd32Reader.FindLocalInScope). Such a local is not what a name is
-///   resolved to. False whenever the block of either is not known -- then
-///   nothing is decided, and both stay.
+///   <paramref name="ASegmentOffset"/>: the address is in the scope of an
+///   inline variable of that name from another block (Td32LocalInScope).
+///   Two variables of one name are never in scope at once, so every other
+///   local of the name gives way to that one -- also one whose own block
+///   is not known. Such a local is not what a name is resolved to. False
+///   whenever the address is in the scope of none, or the variable whose
+///   scope it is in cannot be told among the locals of
+///   <paramref name="AProc"/> (Td32LocalOf): then nothing is decided, and
+///   all stay.
 /// </summary>
-function TDebugger.LocalGivesWay(ATd32ProcIdx: Integer; ASegmentOffset: NativeUInt;
-  const AProc: TRsmProc; ALocalIdx: Integer): Boolean;
+function TDebugger.LocalGivesWay(ATd32ProcIdx: Integer; ASegmentOffset: NativeUInt; const AProc: TRsmProc;
+  ALocalIdx: Integer): Boolean;
 var
-  Mine  : Integer;
   Winner: Integer;
-  Td32Locals: IList<TTd32Local>;
 begin
   Result := False;
-  Mine := Td32LocalOf(ATd32ProcIdx, AProc, ALocalIdx);
-  if Mine < 0 then Exit;
-  Td32Locals := FTd32Reader.Procs[ATd32ProcIdx].Locals;
-  if Td32Locals[Mine].BlockSize = 0 then Exit;
-  Winner := FTd32Reader.FindLocalInScope(ATd32ProcIdx, ASegmentOffset, AProc.Locals[ALocalIdx].Name);
-  Result := (Winner <> Mine) and (Td32Locals[Winner].BlockSize > 0) and
-    (Td32Locals[Winner].BlockOffset <= ASegmentOffset);
+  Winner := Td32LocalInScope(ATd32ProcIdx, ASegmentOffset, AProc.Locals[ALocalIdx].Name);
+  if Winner < 0 then Exit;
+  for var I: Integer := 0 to AProc.Locals.Count - 1 do
+    if (I <> ALocalIdx) and (Td32LocalOf(ATd32ProcIdx, AProc, I) = Winner) then
+      Exit(True);
 end;
 
 function TDebugger.MapCorrectedProcIdx(ASegmentOffset: NativeUInt;
@@ -4493,6 +4620,16 @@ function TDebugger.EvaluateVariable(const AName: String; var AType: String;
   out AValue, AHint: String; AOnPhase: TProc<String>): Boolean;
 begin
   Result := FEvaluator.Evaluate(AName, AType, AValue, AHint, AOnPhase);
+end;
+
+/// <summary>
+///   What a reader of the value of the last successful EvaluateVariable
+///   has to know about it -- that the variable is an inline variable and
+///   the paused line is outside its scope; empty when there is nothing.
+/// </summary>
+function TDebugger.LastEvaluateNote: String;
+begin
+  Result := FEvaluator.LastNote;
 end;
 
 function TDebugger.StrictObjectClassName(ACandBase: UIntPtr;

@@ -888,7 +888,8 @@ begin
   ToolLocals.AddPair('description', 'Returns the named local variables of the procedure that contains the current PC, as a JSON object with "procedure" and a "locals" array. Each local has "name", "bp_offset" (signed, EBP/RBP-relative), "hex" (8 raw little-endian bytes read from the live process) and "type" (the name of the declared Delphi type; absent when the symbol file does not name it, e.g. for an anonymous type). ' +
     'Interpret the hex per that type: first 4 bytes for Integer/Cardinal, all 8 bytes for Int64/Pointer/Double; for a record or a string the bytes are only the start of the value or a pointer to it - use evaluate for the value. ' +
     'A variable that an anonymous method captured is listed too. It is a field of a heap instance and has no frame slot, so it carries "captured_in" (the expression for that instance: "__frame" in the routine that creates the anonymous method, "Self" in its body, "Self.___Parent" for a variable of an enclosing routine) and "field_offset" in place of "bp_offset"; evaluate reads it by its plain name or as <captured_in>.<name>. A captured parameter is listed once, with the value of the captured copy the routine works with. ' +
-    'Two entries of one name are inline variables of different blocks. With TD32 information (a .tds file, or built into the EXE) an inline variable carries "block": where the current line is, seen from the code range recorded for the variable - "inside" (in scope), "before" (not declared yet) or "after" (the range is over: out of scope, except for the variable of a for loop, whose range ends where the loop body begins). evaluate reads such a name as the variable whose block began last. Without TD32 information nothing says which block the current line belongs to, and evaluate declines the name. ' +
+    'Two entries of one name are inline variables of different blocks. With TD32 information (a .tds file, or built into the EXE) an inline variable carries "block": where the current line is, seen from the code range recorded for the variable - "inside" (in scope), "before" (not declared yet) or "after" (out of scope). ' +
+    'evaluate reads such a name as the variable that is in scope and declines it on a line where none is; a name only one inline variable has is read on every line, with a note when the line is outside its scope. Without TD32 information nothing says which block the current line belongs to, and evaluate declines a name several inline variables have. ' +
     'Requires the .rsm Remote Debug Symbols sidecar next to the EXE - emitted by linker options -V -VR but absent from -release- binaries. The tool returns a clear error message when no debug info is available, when the current PC is not inside a covered procedure (e.g. inside an RTL routine), or when the procedure has no recorded locals. Prefer this over get_stack_slots whenever possible: it gives source-level names and skips heuristic guessing. Only callable when state is "paused".');
   ToolLocals.AddPair('inputSchema', TJSONObject.Create.AddPair('type', 'object').AddPair('properties', TJSONObject.Create));
   ToolsArr.Add(ToolLocals);
@@ -2103,6 +2104,7 @@ var
   VType    : String;
   Value    : String;
   Hint     : String;
+  Note     : String;
   TotalSW  : TStopwatch;
   PhaseSW  : TStopwatch;
   OK       : Boolean;
@@ -2232,10 +2234,15 @@ begin
     // resolves AType in-place to the auto-detected formatter name --
     // surface that so the response is still labelled with the
     // effective type rather than empty parens.
+    // What the reader has to know about the value: an inline variable
+    // read outside its scope.
+    Note := FDebugger.LastEvaluateNote;
+    if Note <> '' then
+      Note := sLineBreak + 'Note: ' + Note;
     if VType <> '' then
-      Result := MakeTextResult(Format('Variable %s (%s): %s', [Name, VType, Value]))
+      Result := MakeTextResult(Format('Variable %s (%s): %s', [Name, VType, Value]) + Note)
     else
-      Result := MakeTextResult(Format('Variable %s: %s', [Name, Value]));
+      Result := MakeTextResult(Format('Variable %s: %s', [Name, Value]) + Note);
   end
   else if Hint <> '' then
     Result := MakeErrorResult('Failed to evaluate variable: ' + Name + '. ' + Hint)

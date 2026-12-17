@@ -22,6 +22,25 @@
 //   * IbHandlers -- two exception handlers that each name their exception
 //     variable E: two locals of one name as well, but no inline
 //     variables. The probe calls it twice, once for each handler.
+//   * IbLoopForms -- four for loops with a loop variable LIbItem: counting
+//     down, over an array, over a string, counting up; each with a body
+//     in begin/end, the last with an inline variable of its own
+//     (LIbBody). A line between two loops and one behind the last belong
+//     to none.
+//   * IbLoopEnumerator -- two for-in loops over a list, whose enumerator
+//     is an object the loop frees; the first with a single statement as
+//     its body.
+//   * IbLoopNested -- a loop in a loop, each with a single statement as
+//     its body, inside a while loop; and a for loop written on one line
+//     (LIbOne).
+//   * IbRegisters -- compiled with optimisation: the inline variables
+//     live in registers. Two loops with LIbReg, two blocks with LIbTemp.
+//   * IbLoopLines -- two loops with LIbHop, the first written on one
+//     line.
+//   * IbRegisterLines -- the same with LIbJump, compiled with
+//     optimisation.
+//
+// Every loop runs once, so a breakpoint in a body is reached once.
 //   * InlineBlocksProbe -- the routine DebugTarget.dpr calls. Its argument
 //     is the seed every value the tests expect follows from.
 //
@@ -46,6 +65,7 @@ implementation
 
 uses
 
+  System.Classes,
   System.SysUtils;
 
 const
@@ -230,6 +250,113 @@ begin
   end;
 end;
 
+function IbLoopForms(ASeed: Integer): Integer;
+var
+  LIbText  : String;
+  LIbValues: array[0..0] of Integer;
+begin
+  Result := 0;
+  LIbValues[0] := ASeed + 72;
+  LIbText := Chr(Ord('a') + ASeed mod 26);
+  for var LIbItem: Integer := ASeed + 71 downto ASeed + 71 do
+  begin
+    Inc(Result, LIbItem); // IB-BP: form downto
+  end;
+  Inc(Result); // IB-BP: form between
+  for var LIbItem: Integer in LIbValues do
+  begin
+    Inc(Result, LIbItem); // IB-BP: form in array
+  end;
+  for var LIbItem: Char in LIbText do
+  begin
+    Inc(Result, Ord(LIbItem)); // IB-BP: form in string
+  end;
+  for var LIbItem: Integer := ASeed + 73 to ASeed + 73 do
+  begin
+    var LIbBody: Integer := LIbItem + 1;
+    Inc(Result, LIbBody); // IB-BP: form body
+  end;
+  Inc(Result); // IB-BP: form behind
+end;
+
+function IbLoopEnumerator(ASeed: Integer): Integer;
+var
+  LIbList: TStringList;
+begin
+  Result := 0;
+  LIbList := TStringList.Create;
+  try
+    LIbList.Add(IntToStr(ASeed + 75));
+    for var LIbLine: String in LIbList do
+      Inc(Result, Length(LIbLine)); // IB-BP: enum first
+    LIbList[0] := IntToStr(ASeed + 76); // IB-BP: enum between
+    for var LIbLine: String in LIbList do
+    begin
+      Inc(Result, Length(LIbLine)); // IB-BP: enum second
+    end;
+  finally
+    LIbList.Free;
+  end;
+end;
+
+function IbLoopNested(ASeed: Integer): Integer;
+var
+  LIbRound: Integer;
+begin
+  Result := 0;
+  LIbRound := 0;
+  while LIbRound < 1 do
+  begin
+    for var LIbStep: Integer := ASeed + 77 to ASeed + 77 do
+      for var LIbDeep: Integer := ASeed + 78 to ASeed + 78 do
+        Inc(Result, LIbStep + LIbDeep); // IB-BP: nested loop body
+    Inc(LIbRound); // IB-BP: nested loop behind
+  end;
+  for var LIbOne: Integer := ASeed + 79 to ASeed + 79 do Inc(Result, LIbOne); // IB-BP: one line
+  Inc(Result); // IB-BP: one line behind
+end;
+
+{$O+}
+function IbRegisters(ASeed: Integer): Integer;
+begin
+  Result := 0;
+  for var LIbReg: Integer := ASeed + 81 to ASeed + 81 do
+    Inc(Result, LIbReg); // IB-BP: register first
+  for var LIbReg: Integer := ASeed + 84 to ASeed + 84 do
+    Inc(Result, LIbReg * 2); // IB-BP: register second
+  if ASeed > 0 then
+  begin
+    var LIbTemp: Integer := ASeed + 87;
+    Inc(Result, LIbTemp);
+    Inc(Result, LIbTemp xor 1); // IB-BP: register block first
+  end;
+  if ASeed > 1 then
+  begin
+    var LIbTemp: Int64 := Int64(ASeed) + 88 + IbHigh;
+    Inc(Result, Integer(LIbTemp));
+    Inc(Result, Integer(LIbTemp shr 3)); // IB-BP: register block second
+  end;
+end;
+{$O-}
+
+function IbLoopLines(ASeed: Integer): Integer;
+begin
+  Result := 0;
+  for var LIbHop: Integer := ASeed + 91 to ASeed + 91 do Inc(Result, LIbHop); // IB-BP: hop one line
+  for var LIbHop: Integer := ASeed + 92 to ASeed + 92 do
+    Inc(Result, LIbHop); // IB-BP: hop second
+end;
+
+{$O+}
+function IbRegisterLines(ASeed: Integer): Integer;
+begin
+  Result := 0;
+  for var LIbJump: Integer := ASeed + 93 to ASeed + 93 do Inc(Result, LIbJump);
+  for var LIbJump: Integer := ASeed + 94 to ASeed + 94 do
+    Inc(Result, LIbJump * 2); // IB-BP: jump second
+end;
+{$O-}
+
 procedure InlineBlocksProbe(ASeed: Integer);
 begin
   Inc(GIbSink, IbSiblings(ASeed));
@@ -239,6 +366,12 @@ begin
   Inc(GIbSink, IbMany(ASeed));
   Inc(GIbSink, IbHandlers(ASeed, False));
   Inc(GIbSink, IbHandlers(ASeed, True));
+  Inc(GIbSink, IbLoopForms(ASeed));
+  Inc(GIbSink, IbLoopEnumerator(ASeed));
+  Inc(GIbSink, IbLoopNested(ASeed));
+  Inc(GIbSink, IbRegisters(ASeed));
+  Inc(GIbSink, IbLoopLines(ASeed));
+  Inc(GIbSink, IbRegisterLines(ASeed));
   if GIbSink = -1 then
     Writeln('IbNever');
   Writeln('IbDone');

@@ -47,6 +47,8 @@ type
     [Test]
     procedure TestMcpGetLocalsInlineVariableBlocks;
     [Test]
+    procedure TestMcpEvaluateNotesInlineVariableOutOfScope;
+    [Test]
     procedure TestMcpGetLocalsListedInTools;
     [Test]
     procedure TestMcpGetOutputReturnsCapturedLines;
@@ -1038,6 +1040,100 @@ begin
       Text := OutputWriter.GetLine(7);
       Assert.IsTrue(Text.Contains(IntToStr(Int64(Seed) + 12 + Int64($100000000))),
         'evaluate LIbTwin must read the variable of the second block, got: ' + Text);
+    finally
+      Server.Free;
+      InputReader.Free;
+      OutputWriter.Free;
+    end;
+  finally
+    Debugger.Free;
+  end;
+end;
+
+/// <summary>
+///   evaluate reads an inline variable also on a line outside its scope,
+///   when it is the only one of its name -- and says so: behind the block
+///   of LIbOuter (IbNested of DebugTarget.InlineBlocks) the answer has the
+///   value the variable had last and a note that it is out of scope. A
+///   variable that is in scope, or no inline variable, has no note.
+/// </summary>
+procedure TMcpServerTests.TestMcpEvaluateNotesInlineVariableOutOfScope;
+const
+  // The argument DebugTarget.dpr passes to InlineBlocksProbe; LIbOuter is
+  // seed + 21, the LIbInner of the third block seed + 23 + 2^32.
+  Seed        = 170;
+  FixtureFile = 'DebugTarget.InlineBlocks.pas';
+  Marker      = '// IB-BP: nested sibling';
+var
+  BpLine      : Integer;
+  Debugger    : TDebugger;
+  ExePath     : String;
+  InputReader : TStringTextReader;
+  OutputWriter: TStringTextWriter;
+  Server      : TMcpServer;
+  Source      : TStringList;
+  Text        : String;
+begin
+  ExePath := ResolveTargetPath('DebugTarget.exe', False);
+  BpLine := 0;
+  Source := TStringList.Create;
+  try
+    Source.LoadFromFile(ExpandFileName(ExtractFilePath(ExePath) + '..\' + FixtureFile));
+    for var I: Integer := 0 to Source.Count - 1 do
+      if Source[I].TrimRight.EndsWith(Marker) then
+        BpLine := I + 1;
+  finally
+    Source.Free;
+  end;
+  Assert.IsTrue(BpLine > 0, 'Marker not found in ' + FixtureFile);
+
+  InputReader := TStringTextReader.Create(
+    '{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}}' + sLineBreak +
+    Format('{"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "set_breakpoint", "arguments": {"unit": "%s", "line": %d}}}',
+      [FixtureFile, BpLine]) + sLineBreak +
+    '{"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "ignore_exception", "arguments": {"class_name": "Exception"}}}' + sLineBreak +
+    '{"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "continue", "arguments": {}}}');
+
+  Debugger := TDebugger.Create;
+  try
+    Debugger.LoadMapFile(ChangeFileExt(ExePath, '.map'));
+    Debugger.LoadDebugInfoFromExe(ExePath);
+    Assert.IsNotNull(Debugger.Td32Reader, 'The fixture is expected to carry TD32 information');
+    TDebuggerThread.Create(Debugger, ExePath);
+
+    OutputWriter := TStringTextWriter.Create;
+    Server := TMcpServer.Create(Debugger, InputReader, OutputWriter);
+    try
+      Server.RunOnce; // init
+      Server.RunOnce; // set_bp
+      Server.RunOnce; // ignore_exc
+      Server.RunOnce; // continue (async)
+
+      WaitForOutput(OutputWriter, 6); // stopped notification + sampling request
+
+      InputReader.FLines.Add('{"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "evaluate", "arguments": {"name": "LIbOuter"}}}');
+      Server.RunOnce;
+      Assert.AreEqual(7, OutputWriter.GetCount, 'evaluate response missing');
+      Text := OutputWriter.GetLine(6);
+      Assert.IsTrue(Text.Contains(IntToStr(Seed + 21)), 'evaluate LIbOuter must still read the variable, got: ' + Text);
+      Assert.IsTrue(Text.Contains('Note: ') and Text.Contains('is an inline variable') and
+        Text.Contains('behind the end of its block'),
+        'evaluate LIbOuter behind its block must say that it is out of scope, got: ' + Text);
+
+      InputReader.FLines.Add('{"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "evaluate", "arguments": {"name": "LIbInner"}}}');
+      Server.RunOnce;
+      Assert.AreEqual(8, OutputWriter.GetCount, 'second evaluate response missing');
+      Text := OutputWriter.GetLine(7);
+      Assert.IsTrue(Text.Contains(IntToStr(Int64(Seed) + 23 + Int64($100000000))),
+        'evaluate LIbInner must read the variable of the third block, got: ' + Text);
+      Assert.IsFalse(Text.Contains('Note: '), 'a variable in scope has no note, got: ' + Text);
+
+      InputReader.FLines.Add('{"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "evaluate", "arguments": {"name": "ASeed"}}}');
+      Server.RunOnce;
+      Assert.AreEqual(9, OutputWriter.GetCount, 'third evaluate response missing');
+      Text := OutputWriter.GetLine(8);
+      Assert.IsTrue(Text.Contains(IntToStr(Seed)), 'evaluate ASeed, got: ' + Text);
+      Assert.IsFalse(Text.Contains('Note: '), 'a parameter has no note, got: ' + Text);
     finally
       Server.Free;
       InputReader.Free;

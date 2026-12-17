@@ -25,6 +25,7 @@ type
   TVariableEvaluator = class
   private
     FHost: IEvalProcessAccess;
+    FNote: String;
     function GetReader: TRsmReader; inline;
     function GetTd32Reader: TTd32Reader; inline;
     function GetTargetIs32Bit: Boolean; inline;
@@ -80,6 +81,7 @@ type
     function IsClosureInstance(AAddress: UIntPtr): Boolean;
     function NamesSeveralLocals(const ALocals: TArray<TLocalVar>; const AName: String;
       out AHint: String): Boolean;
+    function OutOfScopeNote(const ALocal: TLocalVar): String;
     function TryRewriteCapturedVariable(const ALocals: TArray<TLocalVar>;
       const AName: String; ALocalIdx: Integer; out ARewritten: String;
       out AHint: String): Boolean;
@@ -122,6 +124,9 @@ type
     function Evaluate(const AName: String; var AType: String;
       out AValue, AHint: String; AOnPhase: TProc<String> = nil): Boolean;
     function WithCapturedVariables(const ALocals: TArray<TLocalVar>): TArray<TLocalVar>;
+    /// What a reader of the value of the last successful Evaluate has to
+    /// know about it; empty when there is nothing.
+    property LastNote: String read FNote;
   end;
 
 implementation
@@ -748,6 +753,7 @@ begin
   Result := False;
   AValue := '';
   AHint  := '';
+  FNote  := '';
   FieldKnownSize := 0;
   DottedTerminalIsRecordField := False;
   DottedExpr := AName;
@@ -812,6 +818,10 @@ begin
   end;
   if not IsCaptured then
     DottedExpr := AName;
+  // The only inline variable of its name is read on every line of the
+  // routine; outside its scope the reader has to know what the value is.
+  if (not IsCaptured) and (LeadingLocalIdx >= 0) then
+    FNote := OutOfScopeNote(Locals[LeadingLocalIdx]);
   for I := 0 to High(Locals) do
   begin
     if IsCaptured then Break;
@@ -2481,8 +2491,9 @@ end;
 ///   information records the blocks, GetLocals has left only the one the
 ///   name stands for; several are left when the blocks are not known --
 ///   the .rsm does not say which part of a routine's code an inline
-///   variable belongs to -- or when the paused line stands in front of all
-///   of them. The hint names each with its type and frame offset.
+///   variable belongs to -- or when the paused line is in the scope of
+///   none of them: in front of all, or behind one and in front of the
+///   next. The hint names each with its type and frame offset.
 ///   Locals of one name that the .rsm does not mark as inline variables
 ///   are the exception variables of several handlers (<c>on E: ...</c>).
 ///   Neither file records the code of a handler; the name is left to the
@@ -2491,6 +2502,7 @@ end;
 function TVariableEvaluator.NamesSeveralLocals(const ALocals: TArray<TLocalVar>; const AName: String;
   out AHint: String): Boolean;
 var
+  AllAhead   : Boolean;
   BlocksKnown: Boolean;
   Count      : Integer;
   Described  : String;
@@ -2500,12 +2512,15 @@ begin
   Count := 0;
   Described := '';
   BlocksKnown := True;
+  AllAhead := True;
   for var I: Integer := 0 to High(ALocals) do
   begin
     if not (ALocals[I].BlockScoped and SameText(ALocals[I].Name, AName)) then Continue;
     Inc(Count);
     if ALocals[I].BlockScope = lbsNoBlock then
       BlocksKnown := False;
+    if ALocals[I].BlockScope <> lbsBefore then
+      AllAhead := False;
     TypeName := ALocals[I].TypeName;
     if TypeName = '' then
       TypeName := 'unknown type';
@@ -2517,13 +2532,36 @@ begin
   if not Result then Exit;
   AHint := Format('"%s" names %d local variables (%s). They are inline variables of one name from ' +
     'different blocks, ', [AName, Count, Described]);
-  if BlocksKnown then
+  if BlocksKnown and AllAhead then
     AHint := AHint + 'and the paused line is in front of all of those blocks: none of them is ' +
       'declared yet.'
+  else if BlocksKnown then
+    AHint := AHint + 'and the paused line is outside all of those blocks: each of them is out of ' +
+      'scope or not declared yet.'
   else
     AHint := AHint + 'and the .rsm does not say which block a line belongs to (the TD32 information ' +
-      'of a .tds file, or of the executable itself, does; none is loaded for them).';
+      'of a .tds file, or of the executable itself, does; none is at hand for these variables).';
   AHint := AHint + ' get_locals lists them with their bytes.';
+end;
+
+/// <summary>
+///   What a reader of the value of <paramref name="ALocal"/> has to know
+///   when the paused line is outside the scope of that inline variable;
+///   empty when it is in scope or no scope is known. The variable is read
+///   all the same -- it is the only one of its name.
+/// </summary>
+function TVariableEvaluator.OutOfScopeNote(const ALocal: TLocalVar): String;
+begin
+  case ALocal.BlockScope of
+    lbsBefore:
+      Result := Format('"%s" is an inline variable, and the paused line is in front of its declaration: ' +
+        'the value is what its storage holds, not one the program gave it.', [ALocal.Name]);
+    lbsAfter:
+      Result := Format('"%s" is an inline variable, and the paused line is behind the end of its block: ' +
+        'it is out of scope, and the value is the one it had last.', [ALocal.Name]);
+  else
+    Result := '';
+  end;
 end;
 
 /// <summary>
