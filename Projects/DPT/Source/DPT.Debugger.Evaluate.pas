@@ -78,6 +78,8 @@ type
       out AWidth: Integer; out ASigned: Boolean): String;
     function ClosureClassOf(ASourceFileIdx: Integer; ATypeIdx: UInt32): Integer;
     function IsClosureInstance(AAddress: UIntPtr): Boolean;
+    function NamesSeveralLocals(const ALocals: TArray<TLocalVar>; const AName: String;
+      out AHint: String): Boolean;
     function TryRewriteCapturedVariable(const ALocals: TArray<TLocalVar>;
       const AName: String; ALocalIdx: Integer; out ARewritten: String;
       out AHint: String): Boolean;
@@ -794,6 +796,10 @@ begin
       LeadingLocalIdx := I;
       Break;
     end;
+  // More than one local of the name is left: inline variables of
+  // different blocks, and nothing says which of them the paused line
+  // belongs to. Reading the first would be a guess.
+  if NamesSeveralLocals(Locals, LeadingName, AHint) then Exit;
   var CapturedHint: String;
   var IsCaptured: Boolean := TryRewriteCapturedVariable(Locals, AName, LeadingLocalIdx, DottedExpr,
     CapturedHint);
@@ -2468,6 +2474,59 @@ begin
 end;
 
 /// <summary>
+///   True, with <paramref name="AHint"/> set, when <paramref name="ALocals"/>
+///   -- the locals as a name is resolved against them (TDebugger.GetLocals)
+///   -- has more than one inline variable called <paramref name="AName"/>:
+///   different blocks of the routine each declare one. Where the TD32
+///   information records the blocks, GetLocals has left only the one the
+///   name stands for; several are left when the blocks are not known --
+///   the .rsm does not say which part of a routine's code an inline
+///   variable belongs to -- or when the paused line stands in front of all
+///   of them. The hint names each with its type and frame offset.
+///   Locals of one name that the .rsm does not mark as inline variables
+///   are the exception variables of several handlers (<c>on E: ...</c>).
+///   Neither file records the code of a handler; the name is left to the
+///   first of them, as before (DPT.Rsm.Format.md §6.86).
+/// </summary>
+function TVariableEvaluator.NamesSeveralLocals(const ALocals: TArray<TLocalVar>; const AName: String;
+  out AHint: String): Boolean;
+var
+  BlocksKnown: Boolean;
+  Count      : Integer;
+  Described  : String;
+  TypeName   : String;
+begin
+  AHint := '';
+  Count := 0;
+  Described := '';
+  BlocksKnown := True;
+  for var I: Integer := 0 to High(ALocals) do
+  begin
+    if not (ALocals[I].BlockScoped and SameText(ALocals[I].Name, AName)) then Continue;
+    Inc(Count);
+    if ALocals[I].BlockScope = lbsNoBlock then
+      BlocksKnown := False;
+    TypeName := ALocals[I].TypeName;
+    if TypeName = '' then
+      TypeName := 'unknown type';
+    if Described <> '' then
+      Described := Described + ', ';
+    Described := Described + Format('%s at bp offset %d', [TypeName, ALocals[I].BpOffset]);
+  end;
+  Result := Count > 1;
+  if not Result then Exit;
+  AHint := Format('"%s" names %d local variables (%s). They are inline variables of one name from ' +
+    'different blocks, ', [AName, Count, Described]);
+  if BlocksKnown then
+    AHint := AHint + 'and the paused line is in front of all of those blocks: none of them is ' +
+      'declared yet.'
+  else
+    AHint := AHint + 'and the .rsm does not say which block a line belongs to (the TD32 information ' +
+      'of a .tds file, or of the executable itself, does; none is loaded for them).';
+  AHint := AHint + ' get_locals lists them with their bytes.';
+end;
+
+/// <summary>
 ///   Rewrites a name whose first identifier is a variable an anonymous
 ///   method captured into the field chain that reads it. Such a variable
 ///   is a field of the class of captured variables (<c>...$ActRec</c>): the
@@ -2486,9 +2545,14 @@ end;
 ///   (IsClosureInstance), takes precedence over it.
 ///   A local of the name that is no parameter is another variable: an
 ///   inline variable of a block whose namesake in another block was
-///   captured. Nothing in the symbol file says which block a line belongs
-///   to, so the name is not rewritten and <paramref name="AHint"/> names
-///   both.
+///   captured. The captured one has no block in the debug information;
+///   that of the local decides where it is known
+///   (<c>TLocalVar.BlockScope</c>): inside it the name is the local and
+///   is not rewritten, in front of it the local is not declared yet and
+///   the name is the captured variable. Otherwise -- behind the block, or
+///   without TD32 information -- nothing says which of the two the line
+///   belongs to: the name is not rewritten and <paramref name="AHint"/>
+///   names both.
 ///   Two inline variables of one name that two blocks of a routine declare
 ///   are two fields of one name in that class, and nothing in the symbol
 ///   file says which block a line belongs to. Such a name -- written alone
@@ -2672,10 +2736,18 @@ begin
           if SameText(LocalsReader.Classes[CurClsIdx].Members[M].Name, TargetField) then
           begin
             if LocalOfThatName and not LocalIsParameter then
-            begin
-              HintLocalAndFields(CurClsIdx, TargetField, Prefix);
-              Exit;
-            end;
+              case ALocals[ALocalIdx].BlockScope of
+                lbsInside:
+                  // Paused in the block of the local: the name is the local.
+                  Exit;
+                lbsBefore:
+                  // The local is not declared yet: the name is the captured
+                  // variable.
+                  ;
+              else
+                HintLocalAndFields(CurClsIdx, TargetField, Prefix);
+                Exit;
+              end;
             if NamesSeveralFields(CurClsIdx, TargetField) or
                ChainNamesSeveralFields(ClosureClassOf(LocalsReader.Classes[CurClsIdx].Members[M].SourceFileIdx,
                  LocalsReader.Classes[CurClsIdx].Members[M].UnitTypeIdx), Rest) then

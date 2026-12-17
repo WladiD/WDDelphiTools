@@ -23,6 +23,7 @@ uses
   Test.DPT.Rsm.SubRecords,
   Test.DPT.Rsm.TypeDefs,
   Test.DPT.Rsm.Closures,
+  Test.DPT.InlineBlocks,
   Test.DPT.Rsm.GenericInstances,
   Test.DPT.Rsm.TypeIndex,
   Test.DPT.Rsm.UnitEnums,

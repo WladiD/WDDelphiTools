@@ -121,6 +121,15 @@ type
     /// </summary>
     Form: Word;
     /// <summary>
+    ///   The record is marked as belonging to a block of the routine
+    ///   (<c>n = 1</c> in the sub-record grammar): an inline variable, or a
+    ///   temporary of the compiler. Several blocks can each declare an
+    ///   inline variable of one name, so a routine can have more than one
+    ///   such local of a name; the record does not say which part of the
+    ///   routine's code is the block.
+    /// </summary>
+    BlockScoped: Boolean;
+    /// <summary>
     ///   File offset of the sub-record's tag byte (<c>$20</c> ..
     ///   <c>$22</c>) in the RSM symbol stream, so a reader of the model can
     ///   go back to the bytes the entry was decoded from.

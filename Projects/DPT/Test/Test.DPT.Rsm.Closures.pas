@@ -36,6 +36,7 @@ uses
   DUnitX.TestFramework,
 
   DPT.Debugger,
+  DPT.Debugger.Types,
   DPT.Rsm.Model,
   DPT.Rsm.Reader,
   DPT.Rsm.Scanner,
@@ -1804,8 +1805,12 @@ end;
 ///   A captured inline variable and an inline variable of the same name
 ///   that another block declares and no anonymous method captures: a field
 ///   and a local. The local is no parameter, so the field does not take
-///   its place -- the list has both, and evaluate does not choose between
-///   them: the symbol file does not say which block a line belongs to.
+///   its place -- the list has both. The .rsm does not say which block a
+///   line belongs to, so without TD32 evaluate does not choose between
+///   them. The TD32 information records the block of the local (the
+///   captured variable has none): in front of it the local is not declared
+///   yet and the name is the captured variable, inside it the name is the
+///   local (Test.DPT.InlineBlocks has the blocks themselves).
 ///   Written behind __frame the name is the field. In the body of the
 ///   anonymous method there is only the field. And on the first line of a
 ///   routine, before the instance exists, nothing is listed as captured.
@@ -1816,9 +1821,18 @@ var
   List    : TArray<TLocalVar>;
 
   procedure ExpectBoth(const AWhere: String; ALocalAssigned: Boolean);
+  const
+    // Where the paused line is, seen from the block of the local: in
+    // front of it in the first block, inside it in the second.
+    LocalScope: array[Boolean] of TLocalBlockScope = (lbsBefore, lbsInside);
+    ReadValue : array[Boolean] of Integer = (Seed + 91, Seed + 92);
   var
-    Actual: String;
+    Actual  : String;
+    Expected: TLocalBlockScope;
   begin
+    Expected := lbsNoBlock;
+    if AUseTd32 then
+      Expected := LocalScope[ALocalAssigned];
     ExpectListed(List, MixField, FrameLocal, 'Integer', Seed + 91, 4);
     ExpectCapturedCount(List, 1);
     ExpectPlain(List, [MixField, 'ASeed', 'LClFunc', FrameLocal]);
@@ -1829,12 +1843,20 @@ var
           FMismatches.Add(Format('The local %s has the type "%s", expected Int64', [MixField, Entry.TypeName]));
         if ALocalAssigned and ((Length(Entry.RawBytes) < 8) or (RawValue(Entry.RawBytes, 8) <> Seed + 92)) then
           FMismatches.Add(Format('The local %s does not have the value of the second block', [MixField]));
+        if Entry.BlockScope <> Expected then
+          FMismatches.Add(Format('The local %s is listed with another position relative to its block ' +
+            'than expected (%d / %d)', [MixField, Ord(Entry.BlockScope), Ord(Expected)]));
       end;
-    Actual := TryEvaluate(Debugger, MixField);
-    if not (Actual.StartsWith('<failed: "' + MixField + '" names ') and Actual.Contains('Int64') and
-            Actual.Contains('Integer') and Actual.Contains(FrameLocal + '.' + MixField)) then
-      FMismatches.Add(Format('%s: expected to be declined with the local and the field named, got "%s"',
-        [MixField, Actual]));
+    if AUseTd32 then
+      Expect(Debugger, MixField, IntToStr(ReadValue[ALocalAssigned]))
+    else
+    begin
+      Actual := TryEvaluate(Debugger, MixField);
+      if not (Actual.StartsWith('<failed: "' + MixField + '" names ') and Actual.Contains('Int64') and
+              Actual.Contains('Integer') and Actual.Contains(FrameLocal + '.' + MixField)) then
+        FMismatches.Add(Format('%s: expected to be declined with the local and the field named, got "%s"',
+          [MixField, Actual]));
+    end;
     Expect(Debugger, FrameLocal + '.' + MixField, IntToStr(Seed + 91));
     Expect(Debugger, 'ASeed', IntToStr(Seed));
     ExpectNoMismatch(AWhere);
