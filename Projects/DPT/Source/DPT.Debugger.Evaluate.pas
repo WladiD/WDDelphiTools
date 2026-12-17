@@ -76,8 +76,10 @@ type
       const AMember: TRsmClassMember): String;
     function FormatterForImportedType(const ATypeName: String;
       out AWidth: Integer; out ASigned: Boolean): String;
+    function ClosureClassOf(ASourceFileIdx: Integer; ATypeIdx: UInt32): Integer;
+    function IsClosureInstance(AAddress: UIntPtr): Boolean;
     function TryRewriteCapturedVariable(const ALocals: TArray<TLocalVar>;
-      const AName: String; ALocalOfThatName: Boolean; out ARewritten: String;
+      const AName: String; ALocalIdx: Integer; out ARewritten: String;
       out AHint: String): Boolean;
     // --- TD32-preferred dotted walk (§6.45 follow-up) -----------------
     /// Authoritative, convention-free dotted-walk over the TD32 reader's
@@ -117,9 +119,15 @@ type
     /// recovery hint in AHint on failure.
     function Evaluate(const AName: String; var AType: String;
       out AValue, AHint: String; AOnPhase: TProc<String> = nil): Boolean;
+    function WithCapturedVariables(const ALocals: TArray<TLocalVar>): TArray<TLocalVar>;
   end;
 
 implementation
+
+const
+  // The local in which a routine that creates an anonymous method holds
+  // the instance of its class of captured variables.
+  ClosureFrameLocal = '__frame';
 
 constructor TVariableEvaluator.Create(const AHost: IEvalProcessAccess);
 begin
@@ -779,17 +787,20 @@ begin
   var LeadingName: String := AName;
   if AName.IndexOf('.') > 0 then
     LeadingName := AName.Substring(0, AName.IndexOf('.'));
-  var LeadingIsLocal: Boolean := False;
+  var LeadingLocalIdx: Integer := -1;
   for I := 0 to High(Locals) do
     if SameText(Locals[I].Name, LeadingName) then
-      LeadingIsLocal := True;
+    begin
+      LeadingLocalIdx := I;
+      Break;
+    end;
   var CapturedHint: String;
-  var IsCaptured: Boolean := TryRewriteCapturedVariable(Locals, AName, LeadingIsLocal, DottedExpr,
+  var IsCaptured: Boolean := TryRewriteCapturedVariable(Locals, AName, LeadingLocalIdx, DottedExpr,
     CapturedHint);
   if CapturedHint <> '' then
   begin
-    // The name stands for more than one captured variable: reading any
-    // of them would be a guess.
+    // The name stands for more than one variable -- captured ones, or a
+    // captured one and a local: reading any of them would be a guess.
     AHint := CapturedHint;
     Exit;
   end;
@@ -817,7 +828,7 @@ begin
     // A name that starts with a local ("Local.Field") is a field chain,
     // even where a unit of the local's name declares a variable called
     // like the field.
-    var StartsWithLocal: Boolean := LeadingIsLocal and (AName.IndexOf('.') > 0);
+    var StartsWithLocal: Boolean := (LeadingLocalIdx >= 0) and (AName.IndexOf('.') > 0);
     if (not StartsWithLocal) and (not IsCaptured) then
       case FHost.ResolveUnitVariable(LastThreadHit, AName, UnitVar, Addr, UnitVarHint) of
         uvmFound:
@@ -2273,6 +2284,190 @@ begin
 end;
 
 /// <summary>
+///   The class of captured variables (<c>...$ActRec</c>) that the type
+///   index <paramref name="ATypeIdx"/> of the unit
+///   <paramref name="ASourceFileIdx"/> stands for, as an index into the
+///   reader's classes; -1 for any other type.
+/// </summary>
+function TVariableEvaluator.ClosureClassOf(ASourceFileIdx: Integer; ATypeIdx: UInt32): Integer;
+var
+  Desc: TRsmTypeDescription;
+begin
+  Result := -1;
+  if (ATypeIdx = 0) or not Assigned(LocalsReader) then Exit;
+  Desc := LocalsReader.DescribeUnitType(ASourceFileIdx, ATypeIdx);
+  if (Desc.StructIdx >= 0) and (LocalsReader.Classes[Desc.StructIdx].Kind = skClass) and
+     RsmIsClosureClassName(LocalsReader.Classes[Desc.StructIdx].Name) then
+    Result := Desc.StructIdx;
+end;
+
+/// <summary>
+///   True when <paramref name="AAddress"/> is an instance of a class of
+///   captured variables in the paused program: the class it names itself
+///   as is one. The local <c>__frame</c> holds such an instance only once
+///   the routine's first statements have run; on the routine's first line
+///   it is whatever the stack had there.
+/// </summary>
+function TVariableEvaluator.IsClosureInstance(AAddress: UIntPtr): Boolean;
+var
+  RuntimeName: String;
+begin
+  Result := (AAddress <> 0) and ReadRuntimeClassName(AAddress, RuntimeName) and
+    RsmIsClosureClassName(RuntimeName);
+end;
+
+/// <summary>
+///   The list of a paused routine's variables: its locals
+///   <paramref name="ALocals"/> together with the variables anonymous
+///   methods captured, which are no locals but fields of an instance of a
+///   class of captured variables (DPT.Rsm.Format.md, "Classes of captured
+///   variables").
+///   The instances are those the locals <c>__frame</c> (in the routine
+///   that creates the anonymous method) and <c>Self</c> (in its body)
+///   refer to, and from there those of the enclosing routines, reached
+///   through the field that is typed with such a class. An instance two
+///   ways lead to is listed once, under the shorter way. Every field of an
+///   instance is an entry (<c>Captured</c>, with the way to the instance
+///   in <c>CapturedIn</c>, its offset there and the bytes read from it),
+///   except the fields that only link an instance to the enclosing one.
+///   Two captured inline variables of one name are two entries.
+///   A parameter that <c>__frame</c> has a field for is a captured
+///   parameter: the routine copies it into the instance on entry and works
+///   with the copy, so its entry is the field and the local is left out.
+///   A local that is no parameter stays, also beside a field of its name:
+///   that is an inline variable of another block.
+///   A reference that is not an instance of such a class in the paused
+///   program (IsClosureInstance) contributes nothing.
+/// </summary>
+function TVariableEvaluator.WithCapturedVariables(const ALocals: TArray<TLocalVar>): TArray<TLocalVar>;
+const
+  FrameLocalNames: array[0..1] of String = (ClosureFrameLocal, 'Self');
+  // The reference that keeps the enclosing instance alive.
+  ParentLifeField = '___ParentLife';
+  MaxInstances    = 16;
+  ReadSize        = 8;
+type
+  TInstance = record
+    Address: UIntPtr;
+    ClsIdx : Integer;
+    Path   : String;
+  end;
+var
+  Count    : Integer;
+  FrameIdx : Integer;
+  Instances: array[0..MaxInstances - 1] of TInstance;
+  Loc      : TLocalVar;
+  Member   : TRsmClassMember;
+  ResultList: IList<TLocalVar>;
+
+  procedure AddInstance(AAddress: UIntPtr; AClsIdx: Integer; const APath: String);
+  begin
+    if Count >= MaxInstances then Exit;
+    for var K: Integer := 0 to Count - 1 do
+      if Instances[K].Address = AAddress then Exit;
+    if not IsClosureInstance(AAddress) then Exit;
+    Instances[Count].Address := AAddress;
+    Instances[Count].ClsIdx := AClsIdx;
+    Instances[Count].Path := APath;
+    Inc(Count);
+  end;
+
+  function ReferenceIn(const ARawBytes: TBytes): UIntPtr;
+  begin
+    Result := 0;
+    if Length(ARawBytes) < TargetPointerSize then Exit;
+    if TargetPointerSize = SizeOf(Cardinal) then
+      Result := PCardinal(@ARawBytes[0])^
+    else
+      Result := UIntPtr(PUInt64(@ARawBytes[0])^);
+  end;
+
+  function IsLink(AClsIdx: Integer; const AMember: TRsmClassMember): Boolean;
+  // The field that leads to the instance of the enclosing routine, and
+  // the reference beside it that keeps that instance alive.
+  begin
+    Result := ClosureClassOf(AMember.SourceFileIdx, AMember.UnitTypeIdx) >= 0;
+    if Result or not SameText(AMember.Name, ParentLifeField) then Exit;
+    for var K: Integer := 0 to LocalsReader.Classes[AClsIdx].Members.Count - 1 do
+      if ClosureClassOf(LocalsReader.Classes[AClsIdx].Members[K].SourceFileIdx,
+           LocalsReader.Classes[AClsIdx].Members[K].UnitTypeIdx) >= 0 then
+        Exit(True);
+  end;
+
+  function FrameHasField(const AName: String): Boolean;
+  begin
+    Result := False;
+    if FrameIdx < 0 then Exit;
+    for var K: Integer := 0 to LocalsReader.Classes[Instances[FrameIdx].ClsIdx].Members.Count - 1 do
+      if SameText(LocalsReader.Classes[Instances[FrameIdx].ClsIdx].Members[K].Name, AName) and
+         not IsLink(Instances[FrameIdx].ClsIdx, LocalsReader.Classes[Instances[FrameIdx].ClsIdx].Members[K]) then
+        Exit(True);
+  end;
+
+begin
+  Result := ALocals;
+  if (Length(ALocals) = 0) or not Assigned(LocalsReader) then Exit;
+
+  Count := 0;
+  FrameIdx := -1;
+  for var FrameLocal: String in FrameLocalNames do
+    for var I: Integer := 0 to High(ALocals) do
+      if SameText(ALocals[I].Name, FrameLocal) then
+      begin
+        if ALocals[I].TypeOrigin <> tioUnknown then
+        begin
+          var ClsIdx: Integer := ClosureClassOf(ALocals[I].TypeSourceFileIdx, ALocals[I].TypeIdx);
+          if ClsIdx >= 0 then
+          begin
+            AddInstance(ReferenceIn(ALocals[I].RawBytes), ClsIdx, ALocals[I].Name);
+            if SameText(FrameLocal, ClosureFrameLocal) and (Count > 0) then
+              FrameIdx := Count - 1;
+          end;
+        end;
+        Break;
+      end;
+  if Count = 0 then Exit;
+
+  // The instances of the enclosing routines, nearest first.
+  var Next: Integer := 0;
+  while Next < Count do
+  begin
+    for var M: Integer := 0 to LocalsReader.Classes[Instances[Next].ClsIdx].Members.Count - 1 do
+    begin
+      Member := LocalsReader.Classes[Instances[Next].ClsIdx].Members[M];
+      var LinkedIdx: Integer := ClosureClassOf(Member.SourceFileIdx, Member.UnitTypeIdx);
+      if LinkedIdx >= 0 then
+        AddInstance(ReadTargetPointer(Pointer(Instances[Next].Address + Member.Offset)), LinkedIdx,
+          Instances[Next].Path + '.' + Member.Name);
+    end;
+    Inc(Next);
+  end;
+
+  ResultList := Collections.NewPlainList<TLocalVar>;
+  for var I: Integer := 0 to High(ALocals) do
+    if not ((ALocals[I].Kind in [lkRegister, lkStackParam]) and FrameHasField(ALocals[I].Name)) then
+      ResultList.Add(ALocals[I]);
+  for var I: Integer := 0 to Count - 1 do
+    for var M: Integer := 0 to LocalsReader.Classes[Instances[I].ClsIdx].Members.Count - 1 do
+    begin
+      Member := LocalsReader.Classes[Instances[I].ClsIdx].Members[M];
+      if IsLink(Instances[I].ClsIdx, Member) then Continue;
+      Loc := Default(TLocalVar);
+      Loc.Name := Member.Name;
+      Loc.Captured := True;
+      Loc.CapturedIn := Instances[I].Path;
+      Loc.FieldOffset := Member.Offset;
+      Loc.RawBytes := ReadProcessMemory(Pointer(Instances[I].Address + Member.Offset), ReadSize);
+      Loc.TypeIdx := Member.UnitTypeIdx;
+      Loc.TypeSourceFileIdx := Member.SourceFileIdx;
+      if Member.UnitTypeIdx <> 0 then
+        Loc.TypeOrigin := LocalsReader.ResolveUnitTypeIndex(Member.SourceFileIdx, Member.UnitTypeIdx, Loc.TypeName);
+      ResultList.Add(Loc);
+    end;
+  Result := ResultList.AsArray;
+end;
+
+/// <summary>
 ///   Rewrites a name whose first identifier is a variable an anonymous
 ///   method captured into the field chain that reads it. Such a variable
 ///   is a field of the class of captured variables (<c>...$ActRec</c>): the
@@ -2282,12 +2477,18 @@ end;
 ///   reached through the field that is typed with that routine's class of
 ///   captured variables (<c>___Parent</c>); a type is always followed in
 ///   the numbering of the unit its record stands in.
-///   <paramref name="ALocalOfThatName"/> says that the routine has a local
-///   of the name as well. That is a captured parameter: the routine copies
-///   it into the instance on entry and works with the copy from then on,
-///   so the field is the variable and the parameter a value that is no
-///   longer written. Only a field of the class of <c>__frame</c> itself,
-///   and only once the instance exists, takes precedence over a local.
+///   <paramref name="ALocalIdx"/> is the routine's local of the name, -1
+///   when it has none. A parameter of the name is a captured parameter:
+///   the routine copies it into the instance on entry and works with the
+///   copy from then on, so the field is the variable and the parameter a
+///   value that is no longer written. Only a field of the class of
+///   <c>__frame</c> itself, and only once the instance exists
+///   (IsClosureInstance), takes precedence over it.
+///   A local of the name that is no parameter is another variable: an
+///   inline variable of a block whose namesake in another block was
+///   captured. Nothing in the symbol file says which block a line belongs
+///   to, so the name is not rewritten and <paramref name="AHint"/> names
+///   both.
 ///   Two inline variables of one name that two blocks of a routine declare
 ///   are two fields of one name in that class, and nothing in the symbol
 ///   file says which block a line belongs to. Such a name -- written alone
@@ -2296,49 +2497,41 @@ end;
 ///   not read any of them.
 /// </summary>
 function TVariableEvaluator.TryRewriteCapturedVariable(const ALocals: TArray<TLocalVar>;
-  const AName: String; ALocalOfThatName: Boolean; out ARewritten: String;
+  const AName: String; ALocalIdx: Integer; out ARewritten: String;
   out AHint: String): Boolean;
 const
-  FrameLocalNames: array[0..1] of String = ('__frame', 'Self');
   MaxFrameDepth = 8;
 
-  function ClosureClassOf(ASourceFileIdx: Integer; ATypeIdx: UInt32): Integer;
+  function IsInstance(const ARawBytes: TBytes): Boolean;
+  // True when the reference in ARawBytes is an instance of a class of
+  // captured variables in the paused program.
   var
-    Desc: TRsmTypeDescription;
+    Reference: UIntPtr;
   begin
-    Result := -1;
-    if ATypeIdx = 0 then Exit;
-    Desc := LocalsReader.DescribeUnitType(ASourceFileIdx, ATypeIdx);
-    if (Desc.StructIdx >= 0) and (LocalsReader.Classes[Desc.StructIdx].Kind = skClass) and
-       RsmIsClosureClassName(LocalsReader.Classes[Desc.StructIdx].Name) then
-      Result := Desc.StructIdx;
+    Result := False;
+    if Length(ARawBytes) < TargetPointerSize then Exit;
+    if TargetPointerSize = SizeOf(Cardinal) then
+      Reference := PCardinal(@ARawBytes[0])^
+    else
+      Reference := UIntPtr(PUInt64(@ARawBytes[0])^);
+    Result := IsClosureInstance(Reference);
   end;
 
-  function IsNilReference(const ARawBytes: TBytes): Boolean;
-  begin
-    Result := True;
-    for var B: Integer := 0 to TargetPointerSize - 1 do
-      if (B < Length(ARawBytes)) and (ARawBytes[B] <> 0) then
-        Exit(False);
-  end;
-
-  function NamesSeveralFields(AClsIdx: Integer; const AField: String): Boolean;
-  // True, with AHint set, when the class AClsIdx has more than one field
-  // called AField.
+  function FieldsNamed(AClsIdx: Integer; const AField: String; out ACount: Integer): String;
+  // The fields of the class AClsIdx that are called AField, each as
+  // "<type> at offset <n>".
   var
-    Count   : Integer;
     Desc    : TRsmTypeDescription;
-    Fields  : String;
     Field   : TRsmClassMember;
     TypeName: String;
   begin
-    Count := 0;
-    Fields := '';
+    ACount := 0;
+    Result := '';
     for var K: Integer := 0 to LocalsReader.Classes[AClsIdx].Members.Count - 1 do
     begin
       Field := LocalsReader.Classes[AClsIdx].Members[K];
       if not SameText(Field.Name, AField) then Continue;
-      Inc(Count);
+      Inc(ACount);
       TypeName := '';
       if Field.UnitTypeIdx <> 0 then
       begin
@@ -2347,15 +2540,43 @@ const
       end;
       if TypeName = '' then
         TypeName := 'unknown type';
-      if Fields <> '' then
-        Fields := Fields + ', ';
-      Fields := Fields + Format('%s at offset %d', [TypeName, Integer(Field.Offset)]);
+      if Result <> '' then
+        Result := Result + ', ';
+      Result := Result + Format('%s at offset %d', [TypeName, Integer(Field.Offset)]);
     end;
+  end;
+
+  function NamesSeveralFields(AClsIdx: Integer; const AField: String): Boolean;
+  // True, with AHint set, when the class AClsIdx has more than one field
+  // called AField.
+  var
+    Count : Integer;
+    Fields: String;
+  begin
+    Fields := FieldsNamed(AClsIdx, AField, Count);
     Result := Count > 1;
     if Result then
       AHint := Format('"%s" names %d variables that anonymous methods of this routine captured ' +
         '(%s). They are inline variables of one name from different blocks, and the symbol ' +
         'file does not say which block a line belongs to.', [AField, Count, Fields]);
+  end;
+
+  procedure HintLocalAndFields(AClsIdx: Integer; const AField, AFrameLocal: String);
+  // The name is a local that is no parameter, and a field of the class
+  // AClsIdx of the routine's own instance as well.
+  var
+    Count    : Integer;
+    Fields   : String;
+    LocalType: String;
+  begin
+    Fields := FieldsNamed(AClsIdx, AField, Count);
+    LocalType := ALocals[ALocalIdx].TypeName;
+    if LocalType = '' then
+      LocalType := 'unknown type';
+    AHint := Format('"%s" names a local variable (%s) and a variable that an anonymous method of ' +
+      'this routine captured (%s). They are inline variables of one name from different blocks, ' +
+      'and the symbol file does not say which block a line belongs to. %s.%s reads the captured ' +
+      'one; get_locals lists both with their bytes.', [AField, LocalType, Fields, AFrameLocal, AField]);
   end;
 
   function ChainNamesSeveralFields(AClsIdx: Integer; const AChain: String): Boolean;
@@ -2387,6 +2608,8 @@ const
     end;
   end;
 
+const
+  FrameLocalNames: array[0..1] of String = (ClosureFrameLocal, 'Self');
 var
   CandIdx    : Integer;
   CurClsIdx  : Integer;
@@ -2394,6 +2617,8 @@ var
   FirstDot   : Integer;
   FrameLocal : String;
   I, M       : Integer;
+  LocalIsParameter: Boolean;
+  LocalOfThatName : Boolean;
   Member     : TRsmClassMember;
   NextClsIdx : Integer;
   Prefix     : String;
@@ -2404,6 +2629,8 @@ begin
   ARewritten := '';
   AHint := '';
   if (AName = '') or not Assigned(LocalsReader) then Exit;
+  LocalOfThatName := (ALocalIdx >= 0) and (ALocalIdx <= High(ALocals));
+  LocalIsParameter := LocalOfThatName and (ALocals[ALocalIdx].Kind in [lkRegister, lkStackParam]);
   FirstDot := AName.IndexOf('.');
   if FirstDot > 0 then
   begin
@@ -2437,13 +2664,18 @@ begin
       if ALocals[I].TypeOrigin = tioUnknown then Break;
       CurClsIdx := ClosureClassOf(ALocals[I].TypeSourceFileIdx, ALocals[I].TypeIdx);
       if CurClsIdx < 0 then Break;
-      if ALocalOfThatName and IsNilReference(ALocals[I].RawBytes) then Break;
+      if LocalOfThatName and not IsInstance(ALocals[I].RawBytes) then Break;
       Prefix := ALocals[I].Name;
       for Depth := 1 to MaxFrameDepth do
       begin
         for M := 0 to LocalsReader.Classes[CurClsIdx].Members.Count - 1 do
           if SameText(LocalsReader.Classes[CurClsIdx].Members[M].Name, TargetField) then
           begin
+            if LocalOfThatName and not LocalIsParameter then
+            begin
+              HintLocalAndFields(CurClsIdx, TargetField, Prefix);
+              Exit;
+            end;
             if NamesSeveralFields(CurClsIdx, TargetField) or
                ChainNamesSeveralFields(ClosureClassOf(LocalsReader.Classes[CurClsIdx].Members[M].SourceFileIdx,
                  LocalsReader.Classes[CurClsIdx].Members[M].UnitTypeIdx), Rest) then
@@ -2451,7 +2683,7 @@ begin
             ARewritten := Prefix + '.' + LocalsReader.Classes[CurClsIdx].Members[M].Name + Rest;
             Exit(True);
           end;
-        if ALocalOfThatName then Break;
+        if LocalOfThatName then Break;
         NextClsIdx := -1;
         for M := 0 to LocalsReader.Classes[CurClsIdx].Members.Count - 1 do
         begin
@@ -2470,7 +2702,7 @@ begin
       Break;
     end;
     // A local of the name gives way to a field of __frame only.
-    if ALocalOfThatName then Break;
+    if LocalOfThatName then Break;
   end;
 end;
 

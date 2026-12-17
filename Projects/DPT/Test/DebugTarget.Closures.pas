@@ -30,6 +30,8 @@
 //   * ClNoCapture -- an anonymous method that captures nothing.
 //   * ClTwins -- two blocks that each declare an inline variable LClTwin
 //     and capture it: one class with two fields of one name.
+//   * ClMixed -- two blocks that each declare an inline variable LClMix;
+//     only the first is captured: a field and a local of one name.
 //   * ClosuresProbe -- the routine DebugTarget.dpr calls. Its argument is
 //     the seed every value the tests expect follows from.
 //
@@ -131,7 +133,7 @@ var
   LClPoint : TClPoint;
   LClShort : ShortInt;
   LClText  : string;
-begin
+begin // CL-BP: entry
   LClCount := ASeed + 1;
   LClPoint.ClX := ASeed + 2;
   LClPoint.ClY := ASeed + 3;
@@ -266,7 +268,7 @@ begin
     begin
       Result := 7;
     end;
-  Result := LClFunc();
+  Result := LClFunc(); // CL-BP: no capture
 end;
 
 function ClTwins(ASeed: Integer): Integer;
@@ -293,6 +295,28 @@ begin
         Result := Integer(LClTwin); // CL-BP: twin second body
       end;
     Inc(Result, LClFunc()); // CL-BP: twin second outer
+  end;
+end;
+
+function ClMixed(ASeed: Integer): Integer;
+var
+  LClFunc: TClFunc;
+begin
+  Result := 0;
+  if ASeed > 0 then
+  begin
+    var LClMix: Integer := ASeed + 91;
+    LClFunc :=
+      function: Integer
+      begin
+        Result := LClMix; // CL-BP: mixed body
+      end;
+    Inc(Result, LClFunc()); // CL-BP: mixed first
+  end;
+  if ASeed > 1 then
+  begin
+    var LClMix: Int64 := Int64(ASeed) + 92;
+    Inc(Result, Integer(LClMix)); // CL-BP: mixed second
   end;
 end;
 
@@ -332,6 +356,7 @@ begin
   end;
   Inc(GClSink, ClNoCapture);
   Inc(GClSink, ClTwins(ASeed));
+  Inc(GClSink, ClMixed(ASeed));
   if GClSink = -1 then
     Writeln('ClNever');
   Writeln('ClDone');

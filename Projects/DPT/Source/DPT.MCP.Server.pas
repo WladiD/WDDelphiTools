@@ -885,7 +885,8 @@ begin
   var ToolLocals := TJSONObject.Create;
   ToolLocals.AddPair('name', 'get_locals');
   ToolLocals.AddPair('description', 'Returns the named local variables of the procedure that contains the current PC, as a JSON object with "procedure" and a "locals" array. Each local has "name", "bp_offset" (signed, EBP/RBP-relative), "hex" (8 raw little-endian bytes read from the live process) and "type" (the name of the declared Delphi type; absent when the symbol file does not name it, e.g. for an anonymous type). ' +
-    'Interpret the hex per that type: first 4 bytes for Integer/Cardinal, all 8 bytes for Int64/Pointer/Double; for a record or a string the bytes are only the start of the value or a pointer to it - use evaluate for the value. Requires the .rsm Remote Debug Symbols sidecar next to the EXE - emitted by linker options -V -VR but absent from -release- binaries. The tool returns a clear error message when no debug info is available, when the current PC is not inside a covered procedure (e.g. inside an RTL routine), or when the procedure has no recorded locals. Prefer this over get_stack_slots whenever possible: it gives source-level names and skips heuristic guessing. Only callable when state is "paused".');
+    'Interpret the hex per that type: first 4 bytes for Integer/Cardinal, all 8 bytes for Int64/Pointer/Double; for a record or a string the bytes are only the start of the value or a pointer to it - use evaluate for the value. ' +
+    'A variable that an anonymous method captured is listed too. It is a field of a heap instance and has no frame slot, so it carries "captured_in" (the expression for that instance: "__frame" in the routine that creates the anonymous method, "Self" in its body, "Self.___Parent" for a variable of an enclosing routine) and "field_offset" in place of "bp_offset"; evaluate reads it by its plain name or as <captured_in>.<name>. A captured parameter is listed once, with the value of the captured copy the routine works with. Two entries of one name are inline variables of different blocks; the symbol file does not say which block the current line belongs to. Requires the .rsm Remote Debug Symbols sidecar next to the EXE - emitted by linker options -V -VR but absent from -release- binaries. The tool returns a clear error message when no debug info is available, when the current PC is not inside a covered procedure (e.g. inside an RTL routine), or when the procedure has no recorded locals. Prefer this over get_stack_slots whenever possible: it gives source-level names and skips heuristic guessing. Only callable when state is "paused".');
   ToolLocals.AddPair('inputSchema', TJSONObject.Create.AddPair('type', 'object').AddPair('properties', TJSONObject.Create));
   ToolsArr.Add(ToolLocals);
 
@@ -2476,7 +2477,7 @@ begin
       'Step or continue until a breakpoint inside debugged user code, then ' +
       'call get_locals again.'));
 
-  Locals := FDebugger.GetLocals(FDebugger.LastThreadHit);
+  Locals := FDebugger.GetLocalsAndCaptured(FDebugger.LastThreadHit);
   if Length(Locals) = 0 then
     Exit(MakeTextResult(Format(
       'Procedure "%s" has no recorded local variables in the .rsm ' +
@@ -2499,7 +2500,15 @@ begin
       end;
       LocObj := TJSONObject.Create;
       LocObj.AddPair('name', Loc.Name);
-      LocObj.AddPair('bp_offset', TJSONNumber.Create(Loc.BpOffset));
+      if Loc.Captured then
+      begin
+        // A variable an anonymous method captured: a field of an
+        // instance, without a place in the frame.
+        LocObj.AddPair('captured_in', Loc.CapturedIn);
+        LocObj.AddPair('field_offset', TJSONNumber.Create(Int64(Loc.FieldOffset)));
+      end
+      else
+        LocObj.AddPair('bp_offset', TJSONNumber.Create(Loc.BpOffset));
       LocObj.AddPair('hex', Hex);
       // The declared type, where the routine's unit names it.
       if Loc.TypeName <> '' then

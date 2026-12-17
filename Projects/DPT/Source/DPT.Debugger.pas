@@ -509,6 +509,7 @@ type
     function  GetCapturedOutputCount: Integer;
     function  GetCurrentProcedureName(AThreadHandle: THandle): String;
     function  GetLocals(AThreadHandle: THandle): TArray<TLocalVar>;
+    function  GetLocalsAndCaptured(AThreadHandle: THandle): TArray<TLocalVar>;
     /// <summary>
     ///   Resolves a named local of the procedure that contains the
     ///   current PC to its runtime address (EBP/RBP + signed offset,
@@ -2739,6 +2740,7 @@ begin
   ResultList := Collections.NewPlainList<TLocalVar>;
   for I := 0 to Proc.Locals.Count - 1 do
   begin
+    Loc := Default(TLocalVar);
     Loc.BpOffset := Proc.Locals[I].BpOffset;
     Loc.Name     := Proc.Locals[I].Name;
     Loc.Kind     := Proc.Locals[I].Kind;
@@ -2859,6 +2861,18 @@ begin
     ResultList.Add(Loc);
   end;
   Result := ResultList.AsArray;
+end;
+
+/// <summary>
+///   The variables of the routine the thread is paused in: its locals as
+///   <see cref="GetLocals"/> lists them, together with the variables
+///   anonymous methods captured -- fields of an instance and no locals
+///   (TVariableEvaluator.WithCapturedVariables). This is the list for a
+///   reader; whoever resolves a name to a frame slot takes GetLocals.
+/// </summary>
+function TDebugger.GetLocalsAndCaptured(AThreadHandle: THandle): TArray<TLocalVar>;
+begin
+  Result := FEvaluator.WithCapturedVariables(GetLocals(AThreadHandle));
 end;
 
 function TDebugger.GetAddressFromUnitLine(const AUnitName: string; ALineNumber: Integer): Pointer;

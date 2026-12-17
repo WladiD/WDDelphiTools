@@ -56,6 +56,15 @@ type
     /// reader's SourceFiles); only meaningful while <c>TypeOrigin</c> is
     /// not <c>tioUnknown</c>.
     TypeSourceFileIdx: Integer;
+    /// True for a variable an anonymous method captured (Format.md
+    /// §4.22). It has no slot in the frame: it is the field at
+    /// <c>FieldOffset</c> of the instance the expression
+    /// <c>CapturedIn</c> stands for ('__frame', 'Self',
+    /// 'Self.___Parent' ...), <c>RawBytes</c> are read from there and
+    /// <c>BpOffset</c> is 0. Only TDebugger.GetLocalsAndCaptured sets it.
+    Captured   : Boolean;
+    CapturedIn : String;
+    FieldOffset: UInt32;
   end;
 
   /// <summary>
