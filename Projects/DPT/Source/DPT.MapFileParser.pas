@@ -99,6 +99,7 @@ type
     procedure SortArrays;
   public
     constructor Create(const AMapFileName: string);
+    function LineIndexFromAddr(Addr: UInt64): Integer;
     function LineNumberFromAddr(Addr: UInt64): Integer; overload;
     function LineNumberFromAddr(Addr: UInt64; out Offset: Integer): Integer; overload;
     function ModuleNameFromAddr(Addr: UInt64): string;
@@ -727,6 +728,35 @@ begin
   end;
 end;
 
+/// <summary>
+///   The index of the line entry whose code <paramref name="Addr"/>
+///   belongs to -- the last one at or in front of the address, in the
+///   order of the addresses (<c>LineNumberByIndex</c>); -1 when the
+///   address is in front of the first entry. The code of an entry reaches
+///   to the address of the next one.
+/// </summary>
+function TMapFileParser.LineIndexFromAddr(Addr: UInt64): Integer;
+var
+  L: Integer;
+  R: Integer;
+begin
+  // Binary search: find largest VA <= Addr
+  Result := -1;
+  L := 0;
+  R := FLineNumbers.Count - 1;
+  while L <= R do
+  begin
+    var Mid := L + (R - L) div 2;
+    if FLineNumbers[Mid].VA <= Addr then
+    begin
+      Result := Mid;
+      L := Mid + 1;
+    end
+    else
+      R := Mid - 1;
+  end;
+end;
+
 function TMapFileParser.LineNumberFromAddr(Addr: UInt64): Integer;
 var
   Dummy: Integer;
@@ -736,30 +766,13 @@ end;
 
 function TMapFileParser.LineNumberFromAddr(Addr: UInt64; out Offset: Integer): Integer;
 var
-  L       : Integer;
   M       : Integer;
   ModStart: UInt64;
-  R       : Integer;
 begin
   Result := 0;
   Offset := 0;
   ModStart := ModuleStartFromAddr(Addr);
-
-  // Binary search: find largest VA <= Addr
-  L := 0;
-  R := FLineNumbers.Count - 1;
-  M := -1;
-  while L <= R do
-  begin
-    var Mid := L + (R - L) div 2;
-    if FLineNumbers[Mid].VA <= Addr then
-    begin
-      M := Mid;
-      L := Mid + 1;
-    end
-    else
-      R := Mid - 1;
-  end;
+  M := LineIndexFromAddr(Addr);
 
   if (M >= 0) and (FLineNumbers[M].VA >= ModStart) then
   begin

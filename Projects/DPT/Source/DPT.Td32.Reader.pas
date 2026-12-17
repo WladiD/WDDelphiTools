@@ -18,9 +18,9 @@ uses
 type
 
   /// <summary>
-  ///   A single local variable extracted from a TD32 BPREL32 symbol record.
-  ///   The offset is signed and relative to the procedure's base pointer
-  ///   (EBP on x86, RBP on x64).
+  ///   A single local variable extracted from a TD32 BPREL32 or REGISTER
+  ///   symbol record. The offset of a BPREL32 local is signed and relative
+  ///   to the procedure's base pointer (EBP on x86, RBP on x64).
   /// </summary>
   TTd32Local = record
     Name    : String;
@@ -30,18 +30,27 @@ type
     ///   The code range of the block of an inline variable: the offset of
     ///   its first byte, counted like <c>TTd32Proc.SegmentOffset</c>, and
     ///   its length. The range begins at the declaration and ends with the
-    ///   block that contains the declaration; that of a for loop's
-    ///   variable ends where the body of the loop begins.
+    ///   statement list that contains the declaration. That of a for
+    ///   loop's variable ends where the body begins, where the body is a
+    ///   single statement, and where the code of the body's end begins
+    ///   otherwise; in most loop forms that leaves out the code that steps
+    ///   the loop.
     ///   <c>BlockSize</c> is 0 for a local of the routine's var section
     ///   and for a parameter.
     /// </summary>
     BlockOffset: UInt32;
     BlockSize  : UInt32;
+    /// <summary>
+    ///   True for a local the optimiser keeps in a register (a REGISTER
+    ///   record); <c>BpOffset</c> means nothing then.
+    /// </summary>
+    InRegister: Boolean;
   end;
 
   /// <summary>
   ///   A procedure scope extracted from a TD32 GPROC32 / LPROC32 record,
-  ///   together with all its BPREL32 children up to the matching END.
+  ///   together with its BPREL32 and REGISTER children up to the matching
+  ///   END, in the order of the records -- the order of the source.
   ///   <c>SegmentOffset</c> is segment-relative; for a Delphi PE this is
   ///   the RVA from the start of the code segment (typically image-base
   ///   plus $1000 yields the runtime VA).
@@ -150,7 +159,6 @@ type
     ///   range contains <c>ASegmentOffset</c>, or -1 when no match is found.
     /// </summary>
     function  FindProcContaining(ASegmentOffset: UInt32): Integer;
-    function  FindLocalInScope(AProcIdx: Integer; ASegmentOffset: UInt32; const AName: String): Integer;
     /// <summary>
     ///   Returns the index of the first procedure whose name matches
     ///   <c>AName</c> exactly (case-insensitive), or -1 when none.
@@ -221,6 +229,17 @@ type
   // (matching the convention used by other Borland symbol records like
   // TSymbolDataInfo). Total payload is 12 bytes; total record including
   // the size+rectyp prefix is 16 bytes.
+  // REGISTER record payload: a variable the optimiser keeps in a register.
+  // Where the compiler follows the record with a record $0211 -- the code
+  // range in which the variable is in the register, and which register --
+  // Register is 0 here.
+  PSymbolRegisterInfo = ^TSymbolRegisterInfo;
+  TSymbolRegisterInfo = packed record
+    TypeIndex: UInt32;
+    Register : Word;
+    NameIndex: UInt32;
+  end;
+
   PSymbolBpRelInfo = ^TSymbolBpRelInfo;
   TSymbolBpRelInfo = packed record
     Offset   : Int32;
@@ -492,6 +511,7 @@ var
   pProc        : PSymbolProcInfo;
   pBlock       : PSymbolBlockInfo;
   pBp          : PSymbolBpRelInfo;
+  pReg         : PSymbolRegisterInfo;
 
   function NameAt(AIdx: UInt32): String;
   begin
@@ -511,6 +531,22 @@ var
     ScopeStack[StackTop].BlockSize := ABlockSize;
     if AProcIdx >= 0 then
       CurProcIdx := AProcIdx;
+  end;
+
+  // Adds a local to the routine that is open. The innermost open scope
+  // is the block that declares it, unless that is the routine itself.
+  procedure AddLocal(var ALocal: TTd32Local);
+  begin
+    if StackTop >= 0 then
+    begin
+      ALocal.BlockOffset := ScopeStack[StackTop].BlockOffset;
+      ALocal.BlockSize := ScopeStack[StackTop].BlockSize;
+    end;
+    // The IList<TTd32Proc> stores records by value, but the Locals
+    // field is an interface (IList<TTd32Local>) that points at the
+    // same backing list, so adding via Procs[idx].Locals reaches
+    // the original record's collection without write-back.
+    FProcs[CurProcIdx].Locals.Add(ALocal);
   end;
 
   procedure PopScope;
@@ -577,18 +613,20 @@ begin
           Loc.Name := NameAt(pBp.NameIndex);
           Loc.BpOffset := pBp.Offset;
           Loc.TypeIdx := pBp.TypeIndex;
-          // The innermost open scope is the block that declares the local,
-          // unless it is the routine itself.
-          if StackTop >= 0 then
-          begin
-            Loc.BlockOffset := ScopeStack[StackTop].BlockOffset;
-            Loc.BlockSize := ScopeStack[StackTop].BlockSize;
-          end;
-          // The IList<TTd32Proc> stores records by value, but the Locals
-          // field is an interface (IList<TTd32Local>) that points at the
-          // same backing list, so adding via Procs[idx].Locals reaches
-          // the original record's collection without write-back.
-          FProcs[CurProcIdx].Locals.Add(Loc);
+          AddLocal(Loc);
+        end;
+      SYMBOL_TYPE_REGISTER:
+        if CurProcIdx >= 0 then
+        begin
+          // A variable the optimiser keeps in a register -- a parameter,
+          // Result or a local; an inline variable stands in a block of its
+          // own like one in the frame.
+          pReg := PSymbolRegisterInfo(NativeUInt(P) + SizeOf(TSymbolHeader));
+          Loc := Default(TTd32Local);
+          Loc.Name := NameAt(pReg.NameIndex);
+          Loc.TypeIdx := pReg.TypeIndex;
+          Loc.InRegister := True;
+          AddLocal(Loc);
         end;
       SYMBOL_TYPE_END:
         PopScope;
@@ -940,48 +978,6 @@ begin
        (ASegmentOffset < FProcs[I].SegmentOffset + FProcs[I].Size) then
       Exit(I);
   Result := -1;
-end;
-
-/// <summary>
-///   The local of the routine <paramref name="AProcIdx"/> that the name
-///   <paramref name="AName"/> stands for at the code address
-///   <paramref name="ASegmentOffset"/>, as an index into the routine's
-///   <c>Locals</c>; -1 when the routine has no local of the name.
-///   Blocks of a routine can each declare an inline variable of one name,
-///   but never a block and a block it contains: the ranges of namesakes
-///   follow one another. The name therefore stands for the namesake whose
-///   block began last at or in front of the address. A range that is over
-///   does not rule a local out: the range of a for loop's variable ends
-///   where the body of the loop begins. Where no block of a namesake has
-///   begun, the result is the first local of the name.
-/// </summary>
-function TTd32Reader.FindLocalInScope(AProcIdx: Integer; ASegmentOffset: UInt32;
-  const AName: String): Integer;
-var
-  Began    : Boolean;
-  BeganAt  : UInt32;
-  Local    : TTd32Local;
-  Locals   : IList<TTd32Local>;
-begin
-  Result := -1;
-  if (AProcIdx < 0) or (AProcIdx >= FProcs.Count) then Exit;
-  Locals := FProcs[AProcIdx].Locals;
-  Began := False;
-  BeganAt := 0;
-  for var I: Integer := 0 to Locals.Count - 1 do
-  begin
-    Local := Locals[I];
-    if not SameText(Local.Name, AName) then Continue;
-    if Result < 0 then
-      Result := I;
-    if (Local.BlockSize > 0) and (Local.BlockOffset <= ASegmentOffset) and
-       ((not Began) or (Local.BlockOffset > BeganAt)) then
-    begin
-      Result := I;
-      Began := True;
-      BeganAt := Local.BlockOffset;
-    end;
-  end;
 end;
 
 function TTd32Reader.FindProcByName(const AName: String): Integer;

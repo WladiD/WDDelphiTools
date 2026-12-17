@@ -4805,7 +4805,7 @@ unit variable:
   of the first block and the `Int64` local of the second). The `.rsm`
   does not say which of the two a line means; the hint names the
   local's type and the field, and `__frame.LClMix` still reads the
-  field. With TD32 information the block of the local decides where it
+  field. With TD32 information the scope of the local decides where it
   can (§4.23): inside it the name is the local, in front of it the
   captured variable. Behind it the name is still declined (§6.84).
 
@@ -5001,7 +5001,7 @@ u16 length   u16 $0207 (BLOCK32)   u32 parent   u32 end   u32 size   u32 offset 
 
 `offset` counts like the offset of the routine's own record, `size` is
 the length of the code range; the name is empty. The record of the
-variable (`BPREL32`) follows the block record.
+variable follows the block record.
 
 * A block is **the scope of one variable**, not a `begin … end` of the
   source. Its range begins with the declaration and ends with the
@@ -5009,73 +5009,142 @@ variable (`BPREL32`) follows the block record.
   the same list is a block inside the first that ends at the same
   address (`I21InlineTypes`: seven blocks, each inside the one before,
   all ending at one address).
-* The block of a **`for` loop's variable** ends where the body of the
-  loop begins: in `IbLoops` (Win32) the block is `[E81DE, E81F5)` and
-  the line of the body starts at `E81F5`. A line of the body is behind
-  the range of its own loop's variable.
+* A block **begins and ends where the code of a line begins** in the
+  `.map` — or at the end of its routine. That holds for all 143 blocks
+  of either fixture build.
+* The block of a **`for` loop's variable** ends where the body begins,
+  where the body is a single statement, and where the code of the
+  body's `end` begins otherwise — where the `end` has no code, where
+  the next line's code begins. The code that steps the loop belongs to
+  the line of the loop. In most loop forms it stands behind the code of
+  the `end`, so the block leaves it out; where it comes first, it is
+  inside:
+
+  | Loop (Win32) | block | where the block ends | the loop's line again |
+  |------|------|------|------|
+  | `IbLoops`, body a single statement | `[E81DE, E81F5)` | the body, `E81F5` | `E81FE`, outside |
+  | `IbLoopForms`, counting down, body in `begin … end` | `[E884B, E8868)` | its `end`, `E8868` | `E886B`, outside |
+  | `IbLoopForms`, over a string | `[E8899, E88EC)` | the `end` has no code; the next line, `E88EC` | `E88E1`, inside |
+  | `IbLoopEnumerator`, over a list, body in `begin … end` | `[E8AA7, E8B48)` | its `end`, `E8B48`, the code that frees the enumerator | `E8B0D`, inside |
+
+  In a loop in a loop, each with a single statement as its body
+  (`IbLoopNested`), the blocks of both variables end where the innermost
+  statement begins.
+* A `for` loop **written on one line** has no record at all — neither a
+  block nor the variable (`LIbOne` of `IbLoopNested`, the first `LIbHop`
+  of `IbLoopLines`) — while the `.rsm` lists the variable as an inline
+  variable.
+* An inline variable the optimiser keeps **in a register** has a block
+  like one in the frame, with a `REGISTER` record (`$0002`) in it:
+
+  ```
+  u16 length   u16 $0002 (REGISTER)   u32 type   u16 register   u32 name   00 00 00 00
+  u16 length   u16 $0211              u16 count   { u32 start   u32 length   u16 register }
+  ```
+
+  In the fixture's own optimised routines the compiler follows every
+  `REGISTER` record — of an inline variable, a parameter, `Result` or
+  another local alike — with a record `$0211`: 28 such pairs in the
+  Win32 build, 31 in the Win64 one, `count` 1 in all of them. The
+  register field of the first is 0 then, and the second says in which
+  register the variable is and for which part of the code: `start`
+  counts from the start of the routine. For the first `LIbReg` of
+  `IbRegisters` (Win32) the block is `[E8C75, E8C7F)` and that range
+  `[E8C7F, E8C85)`: the body and the code that steps the loop. The
+  `REGISTER` records of the run-time library carry their register
+  themselves and have no such record — all but three of the Win64
+  build (§6.87).
 * No block: a captured inline variable — it is a field (§4.22) — and
   the exception variable of a handler (§6.86). A local outside every
   block is a local of the `var` section or a parameter.
 
 [`TTd32Reader.WalkAlignSymbols`](DPT.Td32.Reader.pas) gives a block a
 scope of its own and notes its range on the local it holds
-(`TTd32Local.BlockOffset` / `BlockSize`; 0 outside every block). Until
-then the reader knew no scope but the routine: the `END` of the first
-block closed the routine, and every local behind it was lost — the
-second `LIbTwin`, and the loop variable `LI21Run` of
-`TI21Window.Arrange`, which stands behind the block of `LI21Size`
-(§6.59).
+(`TTd32Local.BlockOffset` / `BlockSize`; 0 outside every block); a
+`REGISTER` record is a local as well (`InRegister`). The record `$0211`
+is not read (§6.87). Until then the reader knew no scope but the
+routine: the `END` of the first block closed the routine, and every
+local behind it was lost — the second `LIbTwin`, and the loop variable
+`LI21Run` of `TI21Window.Arrange`, which stands behind the block of
+`LI21Size` (§6.59).
+
+#### The scope of a variable
+
+The scope the debugger works with is the block, **up to the last code
+of a loop**: the code that steps a loop belongs to the line of the
+loop, which is the line of the declaration. So where the line at which
+a block begins has code again, and that code reaches behind the block,
+the scope reaches to the end of that code
+([`TDebugger.Td32ScopeEnd`](DPT.Debugger.pas), with the line table of
+the `.map`; the first such code behind the block is taken, and none
+behind the routine's end). That adds the body and the stepping code of
+a loop and nothing to another block: the line of an ordinary
+declaration has no code behind its block. The rule rests on a block
+beginning where the code of the declaration's line begins: without a
+`.map`, or where no line of it begins at the block, the scope is the
+block as recorded.
+
+`TLocalVar.BlockScope` says where the paused address is, seen from that
+scope: `lbsBefore`, `lbsInside`, `lbsAfter`, and `lbsNoBlock` where no
+block is known (no TD32 information, a local outside every block, or a
+local TD32 has no record for). Over MCP an inline variable with a known
+block has `"block"`: `"before"`, `"inside"` or `"after"`.
 
 #### Which variable a name stands for
 
-The blocks of namesakes follow one another, and a range that is over
-does not say the variable is gone (the `for` loop). So:
+Blocks that declare one name never contain one another, so at most one
+of the namesakes is in scope:
 
-> a name stands for the namesake whose block began last, at or in front
-> of the paused address
-
-([`TTd32Reader.FindLocalInScope`](DPT.Td32.Reader.pas)).
+> a name stands for the namesake whose scope the paused address is in;
+> every other local of the name gives way to it
 
 | Paused | the name is |
 |--------|-------------|
 | in front of every block of the name | undecided — none is declared yet |
-| in the block of one | that one |
-| in the body of a `for` loop | the loop's variable, although its range is over |
-| behind a block, in front of the next of the name | the variable of the block that is over — out of scope in the source, and the only one that was ever assigned |
+| in the scope of one | that one |
+| in the body of a `for` loop, or on the code that steps it | the loop's variable |
+| behind a scope and in front of the next, or behind all | undecided — one is out of scope, the next not declared |
 
-On the debugger's side
-([DPT.Debugger.pas](DPT.Debugger.pas)):
+On the debugger's side ([DPT.Debugger.pas](DPT.Debugger.pas)):
 
-* `Td32LocalOf` finds the TD32 record of a `.rsm` local by name and
-  frame offset. The two files agree in both, and inline variables of one
-  name never share a slot.
-* `LocalBlockScope` says where the paused address is, seen from the
-  block of a local — `TLocalVar.BlockScope`: `lbsBefore`, `lbsInside`,
-  `lbsAfter`, and `lbsNoBlock` where no block is known (no TD32
-  information, or a local outside every block).
-* `LocalGivesWay` is true for a local whose name stands for a namesake.
-  It needs the block of both; otherwise nothing is decided.
+* `Td32LocalOf` finds the TD32 record of a `.rsm` local. For a local in
+  the frame by name and frame offset: the two files agree in both, and
+  inline variables of one name never share a slot. A register variable
+  has no offset, and two of one name can live in one register (both
+  `LIbReg`); both files list the locals of a routine in the order of the
+  source, so it is the record with the same position among the register
+  locals of its name — provided both files have equally many of them.
+* `Td32LocalInScope` is the record of the name whose scope has the
+  address; `LocalBlockScope` the position of the address for one local.
+* `LocalGivesWay` is true for a local whose name stands for a namesake
+  — also for one whose own block is not known (the variable of a loop
+  on one line, while the program is in the other loop of the name). The
+  namesake must be the record of another local of the routine; a record
+  that cannot be told among the locals decides nothing (two register
+  variables of one name of which TD32 has one: `IbRegisterLines`).
 * `GetLocals` — the list a name is resolved against — leaves out the
   locals that give way. `GetLocalAddress` and
   `TryGetTd32FrameLocalTypeIdx` make the same choice, so the slot and
   the type of a field chain's first name belong to one variable.
 * `GetLocalsAndCaptured` — the list for a reader — keeps every local,
-  with its `BlockScope`. Over MCP an inline variable with a known block
-  has `"block"`: `"before"`, `"inside"` or `"after"`.
+  with its `BlockScope`.
 
 #### What `evaluate` does
 
-[`TVariableEvaluator.NamesSeveralLocals`](DPT.Debugger.Evaluate.pas):
-
-* one local of the name is left: it is read, wherever the paused line
-  is — also a variable whose block is over or not reached;
-* several **inline variables** of the name are left: the name is
-  declined, and the hint names each with type and frame offset. That is
-  the case **without TD32 information** on every line of the routine
-  (the hint says that the `.rsm` does not record the blocks), and with
-  it on the lines in front of all those blocks;
+* **one inline variable of the name** in the routine: it is read on
+  every line. Outside its scope the value is what the storage holds —
+  not yet set, or the last value — and the call leaves a note that says
+  so ([`TVariableEvaluator.OutOfScopeNote`](DPT.Debugger.Evaluate.pas),
+  `TDebugger.LastEvaluateNote`; over MCP a line `Note: …` under the
+  value);
+* **several** ([`NamesSeveralLocals`](DPT.Debugger.Evaluate.pas)): in
+  the scope of one the name is that variable. Otherwise the name is
+  declined, and the hint names each with type and frame offset and says
+  why: the line is in front of all those blocks; or outside all of them;
+  or the blocks are not known — **without TD32 information** on every
+  line of the routine, and for a variable TD32 has no record for;
 * a local beside a **captured variable** of its name (§4.22 "Reading a
-  captured variable"): inside the local's block the name is the local,
+  captured variable"): inside the local's scope the name is the local,
   in front of it the captured variable; behind it, and without TD32
   information, the name is declined as before;
 * several locals of one name that are **no inline variables** — the
@@ -5093,7 +5162,7 @@ Within one name the locals agree in the mark `n = 1`; the temporaries
 of the compiler, all called `.`, do not and are left aside. No two
 inline variables of one name share a frame slot.
 
-TD32 block records: 128 in each fixture build, the run-time library's
+TD32 block records: 143 in each fixture build, the run-time library's
 included; seventy of them are those of the fixture routine `IbMany`,
 each inside the one before. In the `.tds` of a later TFW build
 (Delphi 12, counted with a script, not by a test): 11,839 blocks in
@@ -5104,9 +5173,10 @@ the variables beyond it took the block of the 63rd, and the surplus
 `END` records closed the routine before its own. Two of them — both in
 `CAccountBookingAnalysisReport.EnsureDefinitionLoaded` — stand inside a
 block whose range is over where theirs begins: the block of a loop
-variable, with the blocks of the body's variables written inside it.
-So the nesting of the records knows the body of a loop, where the range
-does not; the reader does not use that (§6.84).
+variable whose body is a single statement, with the blocks of the
+body's variables written inside it. Whether the scope taken from the
+line table covers them has not been checked: no `.map` of that build is
+at hand (§6.84).
 
 #### Pins
 
@@ -5118,19 +5188,44 @@ live tests run with and without TD32:
   order of the blocks, with the types of their blocks, different
   offsets, the mark of a block, and the same bytes in front of the type.
 * `TestTd32BlocksOfTheFile` — every local in a block has a block within
-  its routine; the 79 variables of the fixture routines are all there
-  (a block does not end its routine).
+  its routine; the 94 variables of the fixture routines are all there
+  (a block does not end its routine; a register variable is a local).
+* `TestScopesOfTheFile` — every block of the file begins and ends where
+  a line's code begins; every scope lies between the end of its block
+  and the end of its routine; the scopes of one name in a routine never
+  overlap; 12 scopes of the fixture unit reach
+  beyond their blocks, all of them of loops — not the two loops whose
+  blocks hold the code that steps them.
 * `TestDeepNesting` — seventy inline variables declared one after the
   other: each has a block of its own that begins behind the one before,
   and all end at one address.
 * `TestSiblings` — four stops: in front of both blocks (declined), in
-  the first, between them (the first, its range over), in the second
-  (an `Int64` beyond 32 bits, so a read with the other one's type
+  the first, between them (declined, with the other reason), in the
+  second (an `Int64` beyond 32 bits, so a read with the other one's type
   shows); the position of each block in the list of variables; how many
   locals of the name are left for resolving it.
-* `TestNested` — a block in a block and a third of the inner one's name.
-* `TestLoops` — in the body of either loop the range of its own
-  variable is over, and the name is that variable.
+* `TestNested` — a block in a block and a third of the inner one's
+  name; the only variable of a name read behind its block, with the
+  note.
+* `TestLoops` — a single statement as the body: the recorded range of
+  the loop's variable is over on the line of the body, the scope is
+  not, and the name is that variable.
+* `TestLoopForms` — loops counting down, over an array, over a string
+  and counting up, with a body in `begin … end`: in each body that
+  loop's variable, between two loops and behind the last none (the
+  leakage guard of the scope taken from the line table); a variable of
+  the body read with a note in front of its declaration and behind its
+  block.
+* `TestLoopEnumerator` — loops over a list, whose enumerator the loop
+  frees: the code for that stands behind the loop, on Win64 at the end
+  of the routine, and is not part of the scope.
+* `TestLoopNested` — a loop in a loop; and the loop on one line, which
+  has no TD32 record.
+* `TestRegisters` — two loops and two blocks of an optimised routine
+  with register variables: TD32 has the blocks, and the position among
+  the locals of the name ties them to the `.rsm`.
+* `TestNamesakeWithoutRecord` — a namesake TD32 has no record for gives
+  way to the one in scope; with register variables nothing is decided.
 * `TestRecords` — a field chain from a local of two blocks: slot and
   type of the same variable (`LIbRec.B` is another field at another
   offset in either record type).
@@ -5141,7 +5236,11 @@ live tests run with and without TD32:
 [Test.DPT.Rsm.Closures.pas `TestListMixed`](../Test/Test.DPT.Rsm.Closures.pas)
 pins the local beside a captured variable, with and without TD32;
 [Test.DPT.MCP.Server.pas `TestMcpGetLocalsInlineVariableBlocks`](../Test/Test.DPT.MCP.Server.pas)
-the `"block"` of `get_locals` and the value `evaluate` reads;
+the `"block"` of `get_locals` and the value `evaluate` reads,
+`TestMcpEvaluateNotesInlineVariableOutOfScope` the note in the answer
+of `evaluate`;
+[Test.DPT.MapFileParser.pas `LineIndexFromAddr32/64`](../Test/Test.DPT.MapFileParser.pas)
+the lookup of the line entry an address belongs to;
 [Test.DPT.Rsm.Taifun.pas `TestTfwLocalsOfOneName`](../Test/Test.DPT.Rsm.Taifun.pas)
 the first table and the two statements under it, for both TFW files.
 
@@ -5634,8 +5733,8 @@ leakage/non-vacuity: a cross-unit homonym still survives).
 > §6.56 – §6.67 are open as well. §6.48 — the width heuristics of the
 > classic parameter / local forms — and §6.55 — register forms — are
 > closed and removed; their content is in §4.2, §4.4 and §4.5.) The
-> highest §6 number ever used is **§6.86**; the next
-> gap discovered MUST be numbered **§6.87**. Numbers are never reused or recycled — commit
+> highest §6 number ever used is **§6.88**; the next
+> gap discovered MUST be numbered **§6.89**. Numbers are never reused or recycled — commit
 > messages, code comments, and pin docstrings reference closed §6.N entries
 > by their original number long after the §6 entry itself is gone, and
 > renumbering would silently invalidate those references.
@@ -7492,7 +7591,7 @@ debugger chooses by it (§4.23). Open:
   `Test.DPT.Rsm.Closures.TestTwinInlineVariables32/64` and
   `TestTwinLive32/64`.
 * **One captured, one a local** (`ClMixed`). Decided inside the local's
-  block and in front of it. Behind the block the name is declined: the
+  scope and in front of it. Behind it the name is declined: the
   captured namesake has no block, so whether its block comes later is
   not known. `TestListMixed32/64`.
 * **Without TD32 information** nothing is decided: the `.rsm` has no
@@ -7500,26 +7599,28 @@ debugger chooses by it (§4.23). Open:
   declines the name on every line of the routine. Not looked at:
   whether the scope trailer of the proc record (§6.50) or the item `$17`
   behind some locals (§6.73) says more.
-* **An inline variable in a register.** TD32 writes a `REGISTER` record
-  (`$0002`) for a local the optimiser keeps in a register, and
-  `TTd32Reader` reads frame locals only. Such a variable has no block
-  for the debugger; with a namesake the name is declined. In the `.tds`
-  of TFW no register record stands inside a block at all, so whether
-  such a variable has a block is not known either. In the TFW `.rsm`
-  files 6 (Win32) and 1 (Win64) of the 132 names have a namesake in a
-  register.
-* **A range that is over.** The name still stands for the variable of
-  the block that began last (§4.23), because the range of a `for`
-  loop's variable ends where the body begins and nothing in the block
-  record tells such a block from another. On a line between two blocks
-  the debugger therefore reads a variable that is out of scope. The
-  nesting of the block records would tell: the blocks of a loop body's
-  variables stand inside the block of the loop variable (two cases in
-  the `.tds` of TFW). The reader keeps the range of the innermost block
-  only.
-* **A single inline variable** is read on every line of its routine,
-  also in front of its declaration; only the list says where the line
-  is (`"block"`).
+* **The scope of a loop variable is an inference** (§4.23 "The scope of
+  a variable"). TD32 ends the block of a loop variable in front of the
+  code that steps the loop in most loop forms, and the debugger adds
+  the code up to the last code of the loop's line from the line table. That holds for every loop of the fixture — counting
+  up and down, over an array, a string and a list, nested, with either
+  kind of body, on both platforms. Not checked: a large program (the
+  `.tds` of TFW at hand has no `.map` of its build), and whether another
+  statement than a loop gives the line of a declaration code behind its
+  block. The scope ends with the first code of that line behind the
+  block; in the fixture the line has no later code, so whether a later
+  one would belong to the scope as well is not known. Without a `.map`
+  the body of a loop that is a single statement is outside the scope;
+  with a namesake the name is declined there.
+* **A loop written on one line** has no TD32 record, so nothing is
+  known about the scope of its variable: it is read on every line
+  without a note, and with a namesake the name is declined on the line
+  of that loop (`IbLoopLines`).
+* **Register variables of one name of which TD32 lacks one** — a loop
+  on one line among them — cannot be tied to their records, and the
+  name is declined on every line (`IbRegisterLines`). The record
+  `$0211` names the register; whether that would tie them has not been
+  looked at (§6.87).
 
 ### 6.85 In the body of an anonymous method `Self` is the class of captured variables (`UNCERTAIN`)
 
@@ -7568,6 +7669,44 @@ name for `GetLocals`, `GetLocalAddress` and
 `TryGetTd32FrameLocalTypeIdx` alike. Pinned as it is by
 `Test.DPT.InlineBlocks.TestHandlerVariables32/64` and counted by
 `Test.DPT.Rsm.Taifun.TestTfwLocalsOfOneName`.
+
+### 6.87 TD32 says where a register variable is in its register; the debugger does not read it (`GAP`)
+
+[DPT.Td32.Reader.pas `WalkAlignSymbols`](DPT.Td32.Reader.pas),
+[DPT.Debugger.pas `ReadLocals`](DPT.Debugger.pas) — a variable the
+optimiser keeps in a register is read from that register on every line
+of its routine. The register holds the variable for a part of the code
+only; elsewhere the value shown is that of whatever else is in it. For
+the units compiled with the fixture, TD32 follows the `REGISTER` record
+with a record `$0211` that gives the range and the register (§4.23
+"What the TD32 information says"): `01 00 13 00 00 00 06 00 00 00 13 00`
+for the first `LIbReg` of `IbRegisters` (Win32) — one range, from
+offset `$13` of the routine, 6 bytes long, register code `$13`. The
+reader skips the record. Open: the meaning of the register codes
+(`$04` and `$11`–`$18` in the Win32 fixture, `$02`–`$06` and
+`$11`–`$18` in the Win64 one), whether a `count` above 1 occurs (28 / 31
+records, all with 1), whether the `.rsm` has the range too, and what the
+consumer does with it — `get_locals` could say that a register variable
+is not in its register on the paused line, as `"block"` says for the
+scope. The `REGISTER` records of the run-time library have no such
+record: 12,228 of 12,256 (Win32) and 11,660 of 11,694 (Win64) carry the
+register in the record itself. Not understood: three records of the
+Win64 run-time library have the register 0 and no `$0211` either —
+`Left` of `Compare_R4` and of `Equals_R4`, `Value` of `GetHashCode_R4`
+(counted with a script, not by a test).
+
+### 6.88 `evaluate` cannot type a `Char` local by itself (`GAP`)
+
+[DPT.Debugger.Evaluate.pas `FormatterForImportedType`](DPT.Debugger.Evaluate.pas)
+— the name of the declared type picks the formatter of a local, and
+`Char` is not among the names it knows. `evaluate LIbItem` in the third
+loop of `IbLoopForms` (a `for var LIbItem: Char in …`) answers "could
+not be auto-typed", with the right bytes (`6F 00` for `'o'`) at the
+right address; `get_locals` lists the variable with the type `Char`.
+Not looked at: `AnsiChar` / `WideChar`, and whether a formatter for a
+single character exists that the type could be routed to.
+`Test.DPT.InlineBlocks.TestLoopForms32/64` therefore checks that
+variable through the local the name is resolved to.
 
 ---
 

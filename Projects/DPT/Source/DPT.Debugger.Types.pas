@@ -31,15 +31,15 @@ uses
 type
 
   /// <summary>
-  ///   Where the paused code address is, seen from the code range the TD32
-  ///   information records for the block of an inline variable -- from the
-  ///   declaration to the end of the block that contains it.
+  ///   Where a code address is, seen from the scope of an inline variable
+  ///   -- the code range the TD32 information records for it, from the
+  ///   declaration to the end of the statement list that contains it; for
+  ///   the variable of a for loop to the end of the loop.
   ///   <c>lbsNoBlock</c>: no such range is known (a local of the routine's
   ///   var section, a parameter, or no TD32 record for the local).
   ///   <c>lbsBefore</c>: the declaration is not reached, the variable is
-  ///   not in scope. <c>lbsInside</c>: in scope. <c>lbsAfter</c>: the range
-  ///   is over -- out of scope, except for the variable of a for loop,
-  ///   whose range ends where the body of the loop begins.
+  ///   not in scope. <c>lbsInside</c>: in scope. <c>lbsAfter</c>: the
+  ///   scope is over.
   /// </summary>
   TLocalBlockScope = (lbsNoBlock, lbsBefore, lbsInside, lbsAfter);
 

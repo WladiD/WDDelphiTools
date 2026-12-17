@@ -45,6 +45,12 @@ type
     [Test]
     procedure LineNumberIteration64;
 
+    // The line entry an address belongs to
+    [Test]
+    procedure LineIndexFromAddr32;
+    [Test]
+    procedure LineIndexFromAddr64;
+
     // Edge cases
     [Test]
     procedure NonExistentFile;
@@ -263,6 +269,52 @@ begin
   finally
     Parser.Free;
   end;
+end;
+
+/// <summary>
+///   LineIndexFromAddr gives the line entry whose code an address belongs
+///   to: for the address of an entry an entry at that address, for an
+///   address between two entries the one in front of it, and -1 in front
+///   of the first entry.
+/// </summary>
+procedure CheckLineIndexFromAddr(const AMapPath: String);
+var
+  Checked: Integer;
+  Next   : UInt64;
+  Parser : TMapFileParser;
+  VA     : UInt64;
+begin
+  Parser := TMapFileParser.Create(AMapPath);
+  try
+    Assert.IsTrue(Parser.LineNumbersCnt > 1, 'The map is expected to have line entries');
+    VA := Parser.LineNumberByIndex[0].VA;
+    Assert.IsTrue(VA > 0, 'The first line entry is expected behind address 0');
+    Assert.AreEqual(-1, Parser.LineIndexFromAddr(VA - 1), 'in front of the first entry');
+    Checked := 0;
+    for var I: Integer := 0 to Parser.LineNumbersCnt - 2 do
+    begin
+      VA := Parser.LineNumberByIndex[I].VA;
+      Next := Parser.LineNumberByIndex[I + 1].VA;
+      Assert.IsTrue(Next >= VA, 'The line entries are in the order of their addresses');
+      if Next = VA then Continue;
+      Assert.AreEqual(I, Parser.LineIndexFromAddr(VA), Format('the entry at %x', [VA]));
+      Assert.AreEqual(I, Parser.LineIndexFromAddr(Next - 1), Format('the last address in front of %x', [Next]));
+      Inc(Checked);
+    end;
+    Assert.IsTrue(Checked > 1000, 'Line entries with code of their own');
+  finally
+    Parser.Free;
+  end;
+end;
+
+procedure TTestMapFileParser.LineIndexFromAddr32;
+begin
+  CheckLineIndexFromAddr(MapPath32);
+end;
+
+procedure TTestMapFileParser.LineIndexFromAddr64;
+begin
+  CheckLineIndexFromAddr(MapPath64);
 end;
 
 procedure TTestMapFileParser.LineNumberFromAddr64;
