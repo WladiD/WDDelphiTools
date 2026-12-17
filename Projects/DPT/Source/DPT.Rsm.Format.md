@@ -4783,11 +4783,25 @@ unit variable:
   a class of captured variables is followed, up to eight levels;
 * a **captured parameter** is read from the field, although a local of
   the name exists — but only from the class of `__frame` itself, and
-  only once `__frame` is not nil (at the first line of the routine the
-  instance does not exist yet);
+  only once `__frame` holds an instance
+  ([`IsClosureInstance`](DPT.Debugger.Evaluate.pas): the reference is
+  not nil and the object names its own class as a class of captured
+  variables). On the first line of the routine it does not: the
+  instance is made by the routine's first statements, and until then
+  the slot holds what the stack had there — in the Win32 fixture a
+  value other than nil, which a check for nil alone let through;
 * a name that two fields of the class have — alone, or written out as
   `__frame.LClTwin` / `Self.LClTwin` — is **declined**: the hint names
-  both fields with type and offset, and no value is read.
+  both fields with type and offset, and no value is read;
+* a name that a field of the class of `__frame` has and a **local that
+  is no parameter** as well is declined too. The proc record marks a
+  parameter (`$21` / `$22`: `lkRegister`, `lkStackParam`) apart from a
+  local (`$20`), and a local of a captured variable's name is another
+  variable: an inline variable of a block whose namesake in another
+  block was captured (`ClMixed` of the fixture: `LClMix` is the field
+  of the first block and the `Int64` local of the second). Which of the
+  two a line means is not known (§6.84); the hint names the local's
+  type and the field, and `__frame.LClMix` still reads the field.
 
 Every type on the way is followed in the numbering of the unit its
 record stands in (`DescribeUnitType` with the local's or the member's
@@ -4806,6 +4820,66 @@ things it did not do before:
 In the body of an anonymous method `Self` is the instance of the class
 of captured variables. The object of the method that made it is the
 field `Self` of that instance: `Self.Self.FClBase` (§6.85).
+
+#### Listing the variables of a paused routine
+
+`get_locals` answers with
+[`TDebugger.GetLocalsAndCaptured`](DPT.Debugger.pas): the locals of the
+proc record (`GetLocals`, unchanged — it stays the list a name is
+resolved to a frame slot with) and, added by
+[`TVariableEvaluator.WithCapturedVariables`](DPT.Debugger.Evaluate.pas),
+the captured variables. Until then the list showed `__frame` and `$life`
+in their place, and for a captured parameter the slot with the value the
+routine was called with (§6.83, closed).
+
+* **Which instances.** The locals `__frame` and `Self` whose type index
+  leads to a class of captured variables, and from there the instances
+  of the enclosing routines, through the field that is typed with such a
+  class (`___Parent`), nearest first. An instance two ways lead to is
+  listed once, under the shorter way: in the body in the middle of
+  `ClNested` the variables of `ClNested` are those of `Self`, which
+  `__frame.___Parent` is as well. A reference that is no instance in the
+  paused program (`IsClosureInstance`) contributes nothing, so on the
+  first line of a routine the list is that of the locals.
+* **Which fields.** Every field of an instance is an entry, with the
+  type of its field record and the eight bytes read at its offset.
+  Left out are the links: the field typed with a class of captured
+  variables, and `___ParentLife` beside it.
+* **How an entry is marked.** `TLocalVar.Captured`, with `CapturedIn`
+  (the way to the instance: `__frame`, `Self`, `Self.___Parent` …) and
+  `FieldOffset`; it has no frame offset. Over MCP: `"captured_in"` and
+  `"field_offset"` in place of `"bp_offset"`.
+* **Captured parameter.** A parameter that the class of `__frame` has a
+  field for is listed once, as that field; the local with the call
+  value is left out. In a method that holds for `Self` too: the class
+  captures the object, and the list has the field. In the body of the
+  anonymous method there are two entries `Self` — the local, the
+  instance of the class, and the captured object (§6.85).
+* **Two entries of one name.** Two captured inline variables of one
+  name (`ClTwins`) are two entries, told apart by type and offset; a
+  captured one beside a local that is no parameter (`ClMixed`) likewise.
+  Listing both states what is there; choosing one is what `evaluate`
+  declines (§6.84).
+
+The answer for `ClCaptures` of the Win32 fixture, paused behind the
+creation of the anonymous method:
+
+```
+ASeed      bp_offset -4          Integer
+AText      bp_offset -8          UnicodeString
+LClFunc    bp_offset -16         TClFunc
+LClNarrow  bp_offset -22         TClNarrow
+LClPlain   bp_offset -28         Integer
+__frame    bp_offset -32         ClCaptures$ActRec
+$life      bp_offset -36         IInterface
+AStep      captured_in __frame   field_offset 12   Integer
+LClText    captured_in __frame   field_offset 16   UnicodeString
+LClByte    captured_in __frame   field_offset 20   Byte
+LClShort   captured_in __frame   field_offset 21   ShortInt
+LClColor   captured_in __frame   field_offset 22   TClColor
+LClPoint   captured_in __frame   field_offset 24   TClPoint
+LClCount   captured_in __frame   field_offset 32   Integer
+```
 
 #### Numbers
 
@@ -4855,6 +4929,26 @@ for Win32 and Win64, on the fixture units `DebugTarget.Closures` and
   changed captured parameter, narrow signed fields, a string, an enum, a
   record field, both passes of a loop, every overload, both units,
   three levels of nesting, `Self` of a method, and the declined name.
+* `TestListCaptured`, `TestListNested`, `TestListTwins` — the list of
+  variables in a paused program: the fields of `__frame` in the routine
+  and of `Self` in the body with type, offset and bytes; the captured
+  parameter once, with the changed value; `Self` of a method; inline
+  variables in both passes of a loop; the variables of enclosing
+  routines once and under the shortest way, without the link fields; a
+  generic method's body; both twins; and a routine whose anonymous
+  method captures nothing, which has the list of its locals. At every
+  stop the entries that are no captured variables are compared with
+  `GetLocals`.
+* `TestListMixed`, with and without TD32 — a captured inline variable
+  beside a local of its name: both listed, the plain name declined by
+  `evaluate`, `__frame.LClMix` read; and the first line of a routine,
+  where nothing is listed as captured and `evaluate` reads the
+  parameter from its own place.
+
+[Test.DPT.MCP.Server.pas `TestMcpGetLocalsCapturedVariables`](../Test/Test.DPT.MCP.Server.pas)
+pins the answer of `get_locals` for `ClCaptures`: `captured_in` and
+`field_offset` on the captured parameter, with the changed value and no
+`bp_offset`, and an uncaptured local as before.
 
 [Test.DPT.Rsm.Taifun.pas `TestTfwClosureClasses`](../Test/Test.DPT.Rsm.Taifun.pas)
 prints the numbers above for both TFW files and asserts: no parent, no
@@ -5351,8 +5445,8 @@ leakage/non-vacuity: a cross-unit homonym still survives).
 > §6.56 – §6.67 are open as well. §6.48 — the width heuristics of the
 > classic parameter / local forms — and §6.55 — register forms — are
 > closed and removed; their content is in §4.2, §4.4 and §4.5.) The
-> highest §6 number ever used is **§6.82**; the next
-> gap discovered MUST be numbered **§6.83**. Numbers are never reused or recycled — commit
+> highest §6 number ever used is **§6.85**; the next
+> gap discovered MUST be numbered **§6.86**. Numbers are never reused or recycled — commit
 > messages, code comments, and pin docstrings reference closed §6.N entries
 > by their original number long after the §6 entry itself is gone, and
 > renumbering would silently invalidate those references.
@@ -7181,19 +7275,7 @@ Counted with a script, not pinned. Next step: read the head up to the
 `$70` record at the three program units of the fixture, and look in it
 and at the end of the unit for the offset of the type-definition run.
 
-### 6.83 `get_locals` does not list captured variables (`GAP`)
-
-[DPT.Debugger.pas `GetLocals`](DPT.Debugger.pas),
-[DPT.Debugger.Evaluate.pas `TryRewriteCapturedVariable`](DPT.Debugger.Evaluate.pas)
-— a variable an anonymous method captured is a field of the routine's
-class of captured variables and no local (§4.22). `evaluate` finds it by
-its plain name; the list of locals shows `__frame` and `$life` instead,
-and for a captured parameter the slot with the value the routine was
-called with. The fields of the class `__frame` (or, in the body, `Self`)
-stands for would have to be added to the list, with the stale parameter
-slot replaced. Not done.
-
-### 6.84 Two captured inline variables of one name cannot be told apart (`GAP`)
+### 6.84 Inline variables of one name from different blocks cannot be told apart (`GAP`)
 
 [DPT.Debugger.Evaluate.pas `TryRewriteCapturedVariable`](DPT.Debugger.Evaluate.pas)
 — two blocks of a routine that each declare an inline variable of the
@@ -7212,6 +7294,17 @@ fixture) are in an order or a range that the scope records of the
 routine (§4.10) or the line table (§6.29) could be matched with. Pinned
 as it is by `Test.DPT.Rsm.Closures.TestTwinInlineVariables32/64` and
 `TestTwinLive32/64`.
+
+The same holds when only one of the two is captured (`ClMixed` of the
+fixture): the captured one is a field, the other a `$20` local of the
+same name, and `evaluate` declines the plain name with both named
+(`TestListMixed32/64`). `get_locals` lists all of them in either case
+(§4.22 "Listing the variables of a paused routine"). Not looked at: two
+inline variables of one name of which **neither** is captured — two
+locals of one name, of which `evaluate` takes the first the proc record
+lists — and whether the proc record says which part of the routine's
+code a `$20` local of a nested block belongs to; that would decide the
+case of `ClMixed` without a guess.
 
 ### 6.85 In the body of an anonymous method `Self` is the class of captured variables (`UNCERTAIN`)
 

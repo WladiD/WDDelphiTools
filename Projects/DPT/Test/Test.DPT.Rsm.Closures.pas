@@ -21,6 +21,10 @@ unit Test.DPT.Rsm.Closures;
 // declare the routines. Breakpoint lines are looked up through the
 // "// CL-BP: <name>" marker comments; the expected values follow from the
 // seeds DebugTarget.dpr passes to the two probes.
+//
+// The list of a paused routine's variables (TDebugger.GetLocalsAndCaptured,
+// what get_locals answers with) names the captured variables as well: the
+// TestList... tests.
 
 interface
 
@@ -45,6 +49,14 @@ type
     FMismatches: TStringList;
     FReader    : TRsmReader;
     FUnitIdx   : Integer;
+    FUse64Bit  : Boolean;
+    procedure CheckListAgainstLocals(ADebugger: TDebugger; const AList: TArray<TLocalVar>);
+    procedure ExpectCapturedCount(const AList: TArray<TLocalVar>; ACount: Integer);
+    procedure ExpectListed(const AList: TArray<TLocalVar>; const AName, ACapturedIn, ATypeName: String;
+      AValue: Int64; AWidth: Integer);
+    procedure ExpectNoPlain(const AList: TArray<TLocalVar>; const ANames: array of String);
+    procedure ExpectPlain(const AList: TArray<TLocalVar>; const ANames: array of String);
+    function  ListAt(ADebugger: TDebugger; const AMarker: String): TArray<TLocalVar>;
     function  BodyStructs(const AClassName: String): TArray<Integer>;
     procedure Expect(ADebugger: TDebugger; const AName, AExpected: String);
     procedure ExpectMembers(AStructIdx: Integer; const ANames: array of String);
@@ -75,6 +87,10 @@ type
     procedure DoTestSameNamedLive(AUse64Bit, AUseTd32: Boolean);
     procedure DoTestNestedLive(AUse64Bit, AUseTd32: Boolean);
     procedure DoTestMethodAndGenericLive(AUse64Bit, AUseTd32: Boolean);
+    procedure DoTestListCaptured(AUse64Bit: Boolean);
+    procedure DoTestListNested(AUse64Bit: Boolean);
+    procedure DoTestListTwins(AUse64Bit: Boolean);
+    procedure DoTestListMixed(AUse64Bit, AUseTd32: Boolean);
   public
     [Setup]
     procedure Setup;
@@ -120,6 +136,16 @@ type
     procedure TestMethodAndGenericLive32;
     [Test]
     procedure TestMethodAndGenericLiveRsmOnly32;
+    [Test]
+    procedure TestListCaptured32;
+    [Test]
+    procedure TestListNested32;
+    [Test]
+    procedure TestListTwins32;
+    [Test]
+    procedure TestListMixed32;
+    [Test]
+    procedure TestListMixedRsmOnly32;
 {$IFDEF CPUX64}
     [Test]
     procedure TestCapturedVariablesAreFields64;
@@ -161,6 +187,16 @@ type
     procedure TestMethodAndGenericLive64;
     [Test]
     procedure TestMethodAndGenericLiveRsmOnly64;
+    [Test]
+    procedure TestListCaptured64;
+    [Test]
+    procedure TestListNested64;
+    [Test]
+    procedure TestListTwins64;
+    [Test]
+    procedure TestListMixed64;
+    [Test]
+    procedure TestListMixedRsmOnly64;
 {$ENDIF}
   end;
 
@@ -184,6 +220,13 @@ const
   LeadInline   = '04 00 01 04';
   // The inline variable two blocks of ClTwins declare.
   TwinField    = 'LClTwin';
+  // The inline variable two blocks of ClMixed declare; only the first is
+  // captured.
+  MixField     = 'LClMix';
+  // The fields that lead from a class of captured variables to that of
+  // the enclosing routine; no variables of the program.
+  ParentField     = '___Parent';
+  ParentLifeField = '___ParentLife';
 
 /// <summary>
 ///   The bytes a record carries for the type number ANumber: the prefix
@@ -613,6 +656,202 @@ begin
 end;
 
 /// <summary>
+///   The little-endian signed value of the first AWidth bytes of ABytes.
+/// </summary>
+function RawValue(const ABytes: TBytes; AWidth: Integer): Int64;
+var
+  Value: UInt64;
+begin
+  Value := 0;
+  for var I: Integer := AWidth - 1 downto 0 do
+    Value := (Value shl 8) or ABytes[I];
+  case AWidth of
+    1: Result := ShortInt(Value);
+    2: Result := SmallInt(Value);
+    4: Result := Integer(Value);
+  else
+    Result := Int64(Value);
+  end;
+end;
+
+function SameBytes(const ALeft, ARight: TBytes): Boolean;
+begin
+  Result := Length(ALeft) = Length(ARight);
+  if Result and (Length(ALeft) > 0) then
+    Result := CompareMem(@ALeft[0], @ARight[0], Length(ALeft));
+end;
+
+/// <summary>
+///   The list of variables at the pause on AMarker, checked against the
+///   plain list of locals.
+/// </summary>
+function TRsmClosureTests.ListAt(ADebugger: TDebugger; const AMarker: String): TArray<TLocalVar>;
+begin
+  WaitForMarker(ADebugger, FUse64Bit, AMarker);
+  Result := ADebugger.GetLocalsAndCaptured(ADebugger.LastThreadHit);
+  CheckListAgainstLocals(ADebugger, Result);
+end;
+
+/// <summary>
+///   What the list of variables and the list of locals have in common:
+///   an entry that is no captured variable is a local, unchanged; every
+///   local is in the list, as itself or -- a captured parameter -- as the
+///   field of __frame that took its place; and the fields that only link
+///   one class of captured variables to the next are no entries.
+/// </summary>
+procedure TRsmClosureTests.CheckListAgainstLocals(ADebugger: TDebugger; const AList: TArray<TLocalVar>);
+var
+  Found : Boolean;
+  Locals: TArray<TLocalVar>;
+  Plain : Integer;
+begin
+  Locals := ADebugger.GetLocals(ADebugger.LastThreadHit);
+  Plain := 0;
+  for var Entry: TLocalVar in AList do
+  begin
+    if SameText(Entry.Name, ParentField) or SameText(Entry.Name, ParentLifeField) then
+      FMismatches.Add(Format('%s is listed as a variable', [Entry.Name]));
+    if Entry.Captured then
+    begin
+      if Entry.CapturedIn = '' then
+        FMismatches.Add(Format('%s: captured, but not said where', [Entry.Name]));
+      Continue;
+    end;
+    Inc(Plain);
+    if (Entry.CapturedIn <> '') or (Entry.FieldOffset <> 0) then
+      FMismatches.Add(Format('%s: a local with the marks of a captured variable', [Entry.Name]));
+    Found := False;
+    for var Local: TLocalVar in Locals do
+      if (Local.Name = Entry.Name) and (Local.BpOffset = Entry.BpOffset) then
+      begin
+        Found := True;
+        if not SameBytes(Local.RawBytes, Entry.RawBytes) then
+          FMismatches.Add(Format('%s: other bytes than the local has', [Entry.Name]));
+        if Local.TypeName <> Entry.TypeName then
+          FMismatches.Add(Format('%s: type "%s", the local has "%s"', [Entry.Name, Entry.TypeName, Local.TypeName]));
+        Break;
+      end;
+    if not Found then
+      FMismatches.Add(Format('%s: listed as a local, but the routine has no such local', [Entry.Name]));
+  end;
+  for var Local: TLocalVar in Locals do
+  begin
+    Found := False;
+    for var Entry: TLocalVar in AList do
+      if SameText(Entry.Name, Local.Name) and
+         ((not Entry.Captured) or (Entry.CapturedIn = FrameLocal)) then
+      begin
+        Found := True;
+        Break;
+      end;
+    if not Found then
+      FMismatches.Add(Format('%s: a local that the list lacks', [Local.Name]));
+  end;
+  if Plain > Length(Locals) then
+    FMismatches.Add(Format('%d entries that are no captured variables, the routine has %d locals',
+      [Plain, Length(Locals)]));
+end;
+
+/// <summary>
+///   Notes a mismatch unless AList has exactly one captured variable
+///   AName: a field, behind what an instance begins with, of the instance
+///   ACapturedIn stands for, of the type ATypeName, with no place in the
+///   frame, whose first AWidth bytes are AValue. AWidth 0 is a reference:
+///   the bytes are then only expected not to be nil.
+/// </summary>
+procedure TRsmClosureTests.ExpectListed(const AList: TArray<TLocalVar>; const AName, ACapturedIn,
+  ATypeName: String; AValue: Int64; AWidth: Integer);
+var
+  Entry  : TLocalVar;
+  Hits   : Integer;
+  PtrSize: Integer;
+begin
+  Hits := 0;
+  for var Candidate: TLocalVar in AList do
+    if Candidate.Captured and SameText(Candidate.Name, AName) then
+    begin
+      Inc(Hits);
+      Entry := Candidate;
+    end;
+  if Hits <> 1 then
+  begin
+    FMismatches.Add(Format('%s: %d captured variables of that name, expected 1', [AName, Hits]));
+    Exit;
+  end;
+  if Entry.CapturedIn <> ACapturedIn then
+    FMismatches.Add(Format('%s: captured in "%s", expected "%s"', [AName, Entry.CapturedIn, ACapturedIn]));
+  if Entry.TypeName <> ATypeName then
+    FMismatches.Add(Format('%s: type "%s", expected "%s"', [AName, Entry.TypeName, ATypeName]));
+  if Entry.FieldOffset < HeaderSize(FUse64Bit) then
+    FMismatches.Add(Format('%s: field offset %d lies in what an instance begins with', [AName, Entry.FieldOffset]));
+  if Entry.BpOffset <> 0 then
+    FMismatches.Add(Format('%s: frame offset %d, a captured variable has none', [AName, Entry.BpOffset]));
+  if FUse64Bit then
+    PtrSize := 8
+  else
+    PtrSize := 4;
+  if AWidth = 0 then
+  begin
+    if (Length(Entry.RawBytes) < PtrSize) or (RawValue(Entry.RawBytes, PtrSize) = 0) then
+      FMismatches.Add(Format('%s: no reference read (%d bytes)', [AName, Length(Entry.RawBytes)]));
+  end
+  else if Length(Entry.RawBytes) < AWidth then
+    FMismatches.Add(Format('%s: %d bytes read, expected at least %d', [AName, Length(Entry.RawBytes), AWidth]))
+  else if RawValue(Entry.RawBytes, AWidth) <> AValue then
+    FMismatches.Add(Format('%s: value %d, expected %d', [AName, RawValue(Entry.RawBytes, AWidth), AValue]));
+end;
+
+/// <summary>
+///   Notes a mismatch unless AList has exactly ACount captured variables.
+/// </summary>
+procedure TRsmClosureTests.ExpectCapturedCount(const AList: TArray<TLocalVar>; ACount: Integer);
+var
+  Count: Integer;
+  Names: String;
+begin
+  Count := 0;
+  Names := '';
+  for var Entry: TLocalVar in AList do
+    if Entry.Captured then
+    begin
+      Inc(Count);
+      Names := Names + ' ' + Entry.CapturedIn + '.' + Entry.Name;
+    end;
+  if Count <> ACount then
+    FMismatches.Add(Format('%d captured variables listed, expected %d:%s', [Count, ACount, Names]));
+end;
+
+/// <summary>
+///   Notes a mismatch for every name in ANames that AList does not have
+///   exactly once as a local.
+/// </summary>
+procedure TRsmClosureTests.ExpectPlain(const AList: TArray<TLocalVar>; const ANames: array of String);
+var
+  Hits: Integer;
+begin
+  for var Name: String in ANames do
+  begin
+    Hits := 0;
+    for var Entry: TLocalVar in AList do
+      if (not Entry.Captured) and SameText(Entry.Name, Name) then
+        Inc(Hits);
+    if Hits <> 1 then
+      FMismatches.Add(Format('%s: listed %d times as a local, expected 1', [Name, Hits]));
+  end;
+end;
+
+/// <summary>
+///   Notes a mismatch for every name in ANames that AList has as a local.
+/// </summary>
+procedure TRsmClosureTests.ExpectNoPlain(const AList: TArray<TLocalVar>; const ANames: array of String);
+begin
+  for var Name: String in ANames do
+    for var Entry: TLocalVar in AList do
+      if (not Entry.Captured) and SameText(Entry.Name, Name) then
+        FMismatches.Add(Format('%s: listed as a local, although the routine works with the captured copy', [Name]));
+end;
+
+/// <summary>
 ///   The variables an anonymous method captures are the fields of the
 ///   class the type index of __frame stands for -- each with the type it
 ///   was declared with -- and no locals of the routine any more; what the
@@ -872,8 +1111,8 @@ const
   // Routines of DebugTarget.Closures with an anonymous method, one class
   // each: ClMake, ClGetter (the Integer instance), ClCaptures, ClInline,
   // ClOverload (three), ClSameName, ClNested and its body, ClNoCapture,
-  // ClTwins.
-  ClassesInUnit      = 12;
+  // ClTwins, ClMixed.
+  ClassesInUnit      = 13;
   ClassesInOtherUnit = 1;   // ClSameName
 var
   Cls       : TRsmClassInfo;
@@ -1346,6 +1585,296 @@ begin
   end;
 end;
 
+/// <summary>
+///   The list of variables of a paused routine names what an anonymous
+///   method captured. In the routine that creates the anonymous method
+///   these are the fields of the instance in __frame, in the body of the
+///   anonymous method those of Self, each with its declared type and the
+///   bytes read from the instance. A captured parameter is listed once,
+///   with the value of the field the routine works with and not with the
+///   value it was called with. What is not captured stays the local it
+///   is. In a method the class captures Self: in the method that is the
+///   one Self of the list, in the body there are two -- the instance of
+///   the class, a local, and the object, captured.
+/// </summary>
+procedure TRsmClosureTests.DoTestListCaptured(AUse64Bit: Boolean);
+var
+  Debugger: TDebugger;
+  List    : TArray<TLocalVar>;
+
+  procedure ExpectCapturesOf(const ACapturedIn: String);
+  begin
+    ExpectListed(List, 'LClCount', ACapturedIn, 'Integer', Seed + 1, 4);
+    ExpectListed(List, 'LClPoint', ACapturedIn, 'TClPoint', Seed + 2, 4);
+    ExpectListed(List, 'LClColor', ACapturedIn, 'TClColor', 1, 1);
+    ExpectListed(List, 'LClShort', ACapturedIn, 'ShortInt', -Seed - 4, 1);
+    ExpectListed(List, 'LClByte', ACapturedIn, 'Byte', Seed + 5, 1);
+    ExpectListed(List, 'LClText', ACapturedIn, 'UnicodeString', 0, 0);
+    ExpectListed(List, 'AStep', ACapturedIn, 'Integer', Seed + 7 + 1000, 4);
+    ExpectCapturedCount(List, 7);
+  end;
+
+  procedure ExpectCapturesOfMethod(const ACapturedIn: String);
+  begin
+    ExpectListed(List, 'Self', ACapturedIn, 'TClHost', 0, 0);
+    ExpectListed(List, 'AAdd', ACapturedIn, 'Integer', Seed + 72, 4);
+    ExpectListed(List, 'LClLocal', ACapturedIn, 'Integer', Seed + 73, 4);
+    ExpectCapturedCount(List, 3);
+  end;
+
+begin
+  FUse64Bit := AUse64Bit;
+  // In the order the program reaches them.
+  Debugger := StartSession(AUse64Bit, True, ['outer', 'body', 'method outer', 'method body']);
+  try
+    List := ListAt(Debugger, 'outer');
+    ExpectCapturesOf(FrameLocal);
+    ExpectPlain(List, ['ASeed', 'AText', 'LClFunc', 'LClNarrow', 'LClPlain', FrameLocal, '$life']);
+    ExpectNoPlain(List, ['AStep', 'LClCount']);
+    ExpectNoMismatch('outer');
+    Debugger.ResumeExecution;
+
+    List := ListAt(Debugger, 'body');
+    ExpectCapturesOf('Self');
+    ExpectPlain(List, ['Self']);
+    ExpectNoMismatch('body');
+    Debugger.ResumeExecution;
+
+    List := ListAt(Debugger, 'method outer');
+    ExpectCapturesOfMethod(FrameLocal);
+    ExpectPlain(List, [FrameLocal]);
+    ExpectNoPlain(List, ['Self', 'AAdd']);
+    ExpectNoMismatch('method outer');
+    Debugger.ResumeExecution;
+
+    List := ListAt(Debugger, 'method body');
+    ExpectCapturesOfMethod('Self');
+    ExpectPlain(List, ['Self']);
+    for var Entry: TLocalVar in List do
+      if SameText(Entry.Name, 'Self') and not Entry.Captured then
+      begin
+        if not Entry.TypeName.Contains(ClosureMark) then
+          FMismatches.Add(Format('The local Self has the type "%s", expected a class of captured variables',
+            [Entry.TypeName]));
+        for var Other: TLocalVar in List do
+          if SameText(Other.Name, 'Self') and Other.Captured and SameBytes(Other.RawBytes, Entry.RawBytes) then
+            FMismatches.Add('The captured Self and the local Self are the same reference');
+      end;
+    ExpectNoMismatch('method body');
+  finally
+    Debugger.Free;
+  end;
+end;
+
+/// <summary>
+///   The list of variables where anonymous methods are nested, and for
+///   captured inline variables. The variables of an enclosing routine are
+///   listed too, each once, with the shortest way to the instance that
+///   holds them: in the body in the middle through Self, in the innermost
+///   body through the field of Self that leads to the enclosing class.
+///   That field itself is no variable and no entry.
+/// </summary>
+procedure TRsmClosureTests.DoTestListNested(AUse64Bit: Boolean);
+var
+  Debugger: TDebugger;
+  List    : TArray<TLocalVar>;
+begin
+  FUse64Bit := AUse64Bit;
+  Debugger := StartSession(AUse64Bit, True, ['inline outer', 'nested outer', 'nested middle', 'nested inner']);
+  try
+    for var Pass: Integer := 1 to 2 do
+    begin
+      List := ListAt(Debugger, 'inline outer');
+      ExpectListed(List, 'LClTop', FrameLocal, 'Integer', Seed + 21, 4);
+      ExpectListed(List, 'LClBlock', FrameLocal, 'Integer', Seed + 22 + Pass, 4);
+      ExpectCapturedCount(List, 2);
+      ExpectPlain(List, ['ASeed', 'LClFunc', 'LClIndex', FrameLocal]);
+      ExpectNoMismatch(Format('inline outer, pass %d', [Pass]));
+      Debugger.ResumeExecution;
+    end;
+
+    List := ListAt(Debugger, 'nested outer');
+    ExpectListed(List, 'LClOuterVar', FrameLocal, 'Integer', Seed + 61, 4);
+    ExpectListed(List, 'ASeed', FrameLocal, 'Integer', Seed, 4);
+    ExpectCapturedCount(List, 2);
+    ExpectPlain(List, ['LClOuterFunc', FrameLocal]);
+    ExpectNoPlain(List, ['ASeed']);
+    ExpectNoMismatch('nested outer');
+    Debugger.ResumeExecution;
+
+    List := ListAt(Debugger, 'nested middle');
+    ExpectListed(List, 'LClInnerVar', FrameLocal, 'Integer', Seed + 62, 4);
+    ExpectListed(List, 'LClOuterVar', 'Self', 'Integer', Seed + 61, 4);
+    ExpectListed(List, 'ASeed', 'Self', 'Integer', Seed, 4);
+    ExpectCapturedCount(List, 3);
+    ExpectPlain(List, ['LClInnerFunc', 'Self', FrameLocal]);
+    ExpectNoMismatch('nested middle');
+    Debugger.ResumeExecution;
+
+    List := ListAt(Debugger, 'nested inner');
+    ExpectListed(List, 'LClInnerVar', 'Self', 'Integer', Seed + 62, 4);
+    ExpectListed(List, 'LClOuterVar', 'Self.' + ParentField, 'Integer', Seed + 61, 4);
+    ExpectListed(List, 'ASeed', 'Self.' + ParentField, 'Integer', Seed, 4);
+    ExpectCapturedCount(List, 3);
+    ExpectPlain(List, ['Self']);
+    ExpectNoMismatch('nested inner');
+  finally
+    Debugger.Free;
+  end;
+end;
+
+/// <summary>
+///   Two captured inline variables of one name are two entries of the
+///   list, told apart by type and field offset, each with its own value:
+///   listing both is no guess. And the guard: a routine whose anonymous
+///   method captures nothing has the list of its locals, nothing more.
+///   On the way there, the body of an anonymous method that a method of
+///   a generic class creates.
+/// </summary>
+procedure TRsmClosureTests.DoTestListTwins(AUse64Bit: Boolean);
+var
+  Debugger: TDebugger;
+  List    : TArray<TLocalVar>;
+
+  procedure ExpectTwins(const ACapturedIn: String);
+  var
+    Narrow: Integer;
+    Wide  : Integer;
+  begin
+    Narrow := -1;
+    Wide := -1;
+    for var I: Integer := 0 to High(List) do
+      if List[I].Captured and SameText(List[I].Name, TwinField) and (List[I].CapturedIn = ACapturedIn) then
+        if List[I].TypeName = 'Integer' then
+          Narrow := I
+        else if List[I].TypeName = 'Int64' then
+          Wide := I;
+    ExpectCapturedCount(List, 2);
+    if (Narrow < 0) or (Wide < 0) then
+    begin
+      FMismatches.Add(Format('%s: expected an Integer and an Int64 captured in %s', [TwinField, ACapturedIn]));
+      Exit;
+    end;
+    if List[Narrow].FieldOffset = List[Wide].FieldOffset then
+      FMismatches.Add(TwinField + ': both entries have the same field offset');
+    if (Length(List[Narrow].RawBytes) < 4) or (RawValue(List[Narrow].RawBytes, 4) <> Seed + 31) then
+      FMismatches.Add(TwinField + ': the Integer does not have the value of the first block');
+    if (Length(List[Wide].RawBytes) < 8) or (RawValue(List[Wide].RawBytes, 8) <> Seed + 32) then
+      FMismatches.Add(TwinField + ': the Int64 does not have the value of the second block');
+  end;
+
+begin
+  FUse64Bit := AUse64Bit;
+  Debugger := StartSession(AUse64Bit, True, ['generic body', 'no capture', 'twin second outer',
+    'twin second body']);
+  try
+    // The body of an anonymous method of a generic class's method.
+    List := ListAt(Debugger, 'generic body');
+    ExpectListed(List, 'Self', 'Self', BoxOfInt, 0, 0);
+    ExpectListed(List, 'ACount', 'Self', 'Integer', Seed + 82, 4);
+    ExpectCapturedCount(List, 2);
+    ExpectPlain(List, ['Self']);
+    ExpectNoMismatch('generic body');
+    Debugger.ResumeExecution;
+
+    List := ListAt(Debugger, 'no capture');
+    ExpectCapturedCount(List, 0);
+    ExpectPlain(List, ['LClFunc']);
+    if Length(List) <> Length(Debugger.GetLocals(Debugger.LastThreadHit)) then
+      FMismatches.Add('The list is not the list of the locals');
+    ExpectNoMismatch('no capture');
+    Debugger.ResumeExecution;
+
+    List := ListAt(Debugger, 'twin second outer');
+    ExpectTwins(FrameLocal);
+    ExpectPlain(List, ['ASeed', 'LClFunc', FrameLocal]);
+    ExpectNoMismatch('twin second outer');
+    Debugger.ResumeExecution;
+
+    List := ListAt(Debugger, 'twin second body');
+    ExpectTwins('Self');
+    ExpectPlain(List, ['Self']);
+    ExpectNoMismatch('twin second body');
+  finally
+    Debugger.Free;
+  end;
+end;
+
+/// <summary>
+///   A captured inline variable and an inline variable of the same name
+///   that another block declares and no anonymous method captures: a field
+///   and a local. The local is no parameter, so the field does not take
+///   its place -- the list has both, and evaluate does not choose between
+///   them: the symbol file does not say which block a line belongs to.
+///   Written behind __frame the name is the field. In the body of the
+///   anonymous method there is only the field. And on the first line of a
+///   routine, before the instance exists, nothing is listed as captured.
+/// </summary>
+procedure TRsmClosureTests.DoTestListMixed(AUse64Bit, AUseTd32: Boolean);
+var
+  Debugger: TDebugger;
+  List    : TArray<TLocalVar>;
+
+  procedure ExpectBoth(const AWhere: String; ALocalAssigned: Boolean);
+  var
+    Actual: String;
+  begin
+    ExpectListed(List, MixField, FrameLocal, 'Integer', Seed + 91, 4);
+    ExpectCapturedCount(List, 1);
+    ExpectPlain(List, [MixField, 'ASeed', 'LClFunc', FrameLocal]);
+    for var Entry: TLocalVar in List do
+      if SameText(Entry.Name, MixField) and not Entry.Captured then
+      begin
+        if Entry.TypeName <> 'Int64' then
+          FMismatches.Add(Format('The local %s has the type "%s", expected Int64', [MixField, Entry.TypeName]));
+        if ALocalAssigned and ((Length(Entry.RawBytes) < 8) or (RawValue(Entry.RawBytes, 8) <> Seed + 92)) then
+          FMismatches.Add(Format('The local %s does not have the value of the second block', [MixField]));
+      end;
+    Actual := TryEvaluate(Debugger, MixField);
+    if not (Actual.StartsWith('<failed: "' + MixField + '" names ') and Actual.Contains('Int64') and
+            Actual.Contains('Integer') and Actual.Contains(FrameLocal + '.' + MixField)) then
+      FMismatches.Add(Format('%s: expected to be declined with the local and the field named, got "%s"',
+        [MixField, Actual]));
+    Expect(Debugger, FrameLocal + '.' + MixField, IntToStr(Seed + 91));
+    Expect(Debugger, 'ASeed', IntToStr(Seed));
+    ExpectNoMismatch(AWhere);
+  end;
+
+begin
+  FUse64Bit := AUse64Bit;
+  // In the order the program reaches them.
+  Debugger := StartSession(AUse64Bit, AUseTd32, ['entry', 'mixed first', 'mixed body', 'mixed second']);
+  try
+    List := ListAt(Debugger, 'entry');
+    ExpectCapturedCount(List, 0);
+    ExpectPlain(List, ['ASeed', 'AStep', 'AText', 'LClPlain', FrameLocal]);
+    // evaluate reads the parameter as the list has it, and not a field of
+    // whatever __frame holds before the routine has made its instance.
+    for var Entry: TLocalVar in List do
+      if SameText(Entry.Name, 'AStep') and (not Entry.Captured) and (Length(Entry.RawBytes) >= 4) then
+        Expect(Debugger, 'AStep', IntToStr(RawValue(Entry.RawBytes, 4)));
+    ExpectNoMismatch('entry');
+    Debugger.ResumeExecution;
+
+    List := ListAt(Debugger, 'mixed first');
+    ExpectBoth('mixed first', False);
+    Debugger.ResumeExecution;
+
+    List := ListAt(Debugger, 'mixed body');
+    ExpectListed(List, MixField, 'Self', 'Integer', Seed + 91, 4);
+    ExpectCapturedCount(List, 1);
+    ExpectNoPlain(List, [MixField]);
+    Expect(Debugger, MixField, IntToStr(Seed + 91));
+    ExpectNoMismatch('mixed body');
+    Debugger.ResumeExecution;
+
+    List := ListAt(Debugger, 'mixed second');
+    ExpectBoth('mixed second', True);
+  finally
+    Debugger.Free;
+  end;
+end;
+
 procedure TRsmClosureTests.TestCapturedVariablesAreFields32;
 begin
   DoTestCapturedVariablesAreFields(False);
@@ -1444,6 +1973,31 @@ end;
 procedure TRsmClosureTests.TestMethodAndGenericLiveRsmOnly32;
 begin
   DoTestMethodAndGenericLive(False, False);
+end;
+
+procedure TRsmClosureTests.TestListCaptured32;
+begin
+  DoTestListCaptured(False);
+end;
+
+procedure TRsmClosureTests.TestListNested32;
+begin
+  DoTestListNested(False);
+end;
+
+procedure TRsmClosureTests.TestListTwins32;
+begin
+  DoTestListTwins(False);
+end;
+
+procedure TRsmClosureTests.TestListMixed32;
+begin
+  DoTestListMixed(False, True);
+end;
+
+procedure TRsmClosureTests.TestListMixedRsmOnly32;
+begin
+  DoTestListMixed(False, False);
 end;
 
 {$IFDEF CPUX64}
@@ -1545,6 +2099,31 @@ end;
 procedure TRsmClosureTests.TestMethodAndGenericLiveRsmOnly64;
 begin
   DoTestMethodAndGenericLive(True, False);
+end;
+
+procedure TRsmClosureTests.TestListCaptured64;
+begin
+  DoTestListCaptured(True);
+end;
+
+procedure TRsmClosureTests.TestListNested64;
+begin
+  DoTestListNested(True);
+end;
+
+procedure TRsmClosureTests.TestListTwins64;
+begin
+  DoTestListTwins(True);
+end;
+
+procedure TRsmClosureTests.TestListMixed64;
+begin
+  DoTestListMixed(True, True);
+end;
+
+procedure TRsmClosureTests.TestListMixedRsmOnly64;
+begin
+  DoTestListMixed(True, False);
 end;
 {$ENDIF}
 

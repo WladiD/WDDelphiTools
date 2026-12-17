@@ -43,6 +43,8 @@ type
     [Test]
     procedure TestMcpGetLocalsNoLocalsInProcedure;
     [Test]
+    procedure TestMcpGetLocalsCapturedVariables;
+    [Test]
     procedure TestMcpGetLocalsListedInTools;
     [Test]
     procedure TestMcpGetOutputReturnsCapturedLines;
@@ -779,6 +781,136 @@ begin
   end;
 end;
 
+/// <summary>
+///   get_locals in a routine that creates an anonymous method
+///   (ClCaptures of DebugTarget.Closures.pas): a captured variable is in
+///   the answer with "captured_in" and "field_offset" in place of
+///   "bp_offset"; the captured parameter once, with the value the routine
+///   changed it to and not the one it was called with; a variable that is
+///   not captured as before.
+/// </summary>
+procedure TMcpServerTests.TestMcpGetLocalsCapturedVariables;
+const
+  // The argument DebugTarget.dpr passes to ClosuresProbe; ClCaptures is
+  // called with AStep = seed + 7 and adds 1000 to it.
+  Seed        = 110;
+  FixtureFile = 'DebugTarget.Closures.pas';
+  Marker      = '// CL-BP: outer';
+var
+  BpLine      : Integer;
+  ContentArr  : TJSONArray;
+  Debugger    : TDebugger;
+  ExePath     : String;
+  Inner       : TJSONObject;
+  InputReader : TStringTextReader;
+  LJSON       : TJSONObject;
+  Locals      : TJSONArray;
+  OutputWriter: TStringTextWriter;
+  Server      : TMcpServer;
+  Source      : TStringList;
+  StepHex     : String;
+  StepSeen    : Integer;
+  PlainSeen   : Integer;
+  StepValue   : Cardinal;
+begin
+  ExePath := ResolveTargetPath('DebugTarget.exe', False);
+  BpLine := 0;
+  Source := TStringList.Create;
+  try
+    Source.LoadFromFile(ExpandFileName(ExtractFilePath(ExePath) + '..\' + FixtureFile));
+    for var I: Integer := 0 to Source.Count - 1 do
+      if Source[I].TrimRight.EndsWith(Marker) then
+        BpLine := I + 1;
+  finally
+    Source.Free;
+  end;
+  Assert.IsTrue(BpLine > 0, 'Marker not found in ' + FixtureFile);
+
+  InputReader := TStringTextReader.Create(
+    '{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}}' + sLineBreak +
+    Format('{"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "set_breakpoint", "arguments": {"unit": "%s", "line": %d}}}',
+      [FixtureFile, BpLine]) + sLineBreak +
+    '{"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "ignore_exception", "arguments": {"class_name": "Exception"}}}' + sLineBreak +
+    '{"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "continue", "arguments": {}}}');
+
+  Debugger := TDebugger.Create;
+  try
+    Debugger.LoadMapFile(ChangeFileExt(ExePath, '.map'));
+    Debugger.LoadDebugInfoFromExe(ExePath);
+    TDebuggerThread.Create(Debugger, ExePath);
+
+    OutputWriter := TStringTextWriter.Create;
+    Server := TMcpServer.Create(Debugger, InputReader, OutputWriter);
+    try
+      Server.RunOnce; // init
+      Server.RunOnce; // set_bp
+      Server.RunOnce; // ignore_exc
+      Server.RunOnce; // continue (async)
+
+      WaitForOutput(OutputWriter, 6); // stopped notification + sampling request
+
+      InputReader.FLines.Add('{"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "get_locals", "arguments": {}}}');
+      Server.RunOnce;
+
+      Assert.AreEqual(7, OutputWriter.GetCount, 'get_locals response missing');
+      LJSON := TJSONObject.ParseJSONValue(OutputWriter.GetLine(6)) as TJSONObject;
+      try
+        ContentArr := (LJSON.GetValue('result') as TJSONObject).GetValue('content') as TJSONArray;
+        Inner := TJSONObject.ParseJSONValue(
+          (ContentArr.Items[0] as TJSONObject).GetValue('text').Value) as TJSONObject;
+        try
+          Assert.IsTrue(Inner.GetValue('procedure').Value.Contains('ClCaptures'),
+            'procedure should be ClCaptures, got: ' + Inner.GetValue('procedure').Value);
+          Locals := Inner.GetValue('locals') as TJSONArray;
+          Assert.IsNotNull(Locals, 'locals array missing');
+          StepValue := Seed + 7 + 1000;
+          StepHex := Format('%.2X %.2X %.2X %.2X', [StepValue and $FF, (StepValue shr 8) and $FF,
+            (StepValue shr 16) and $FF, (StepValue shr 24) and $FF]);
+          StepSeen := 0;
+          PlainSeen := 0;
+          for var I: Integer := 0 to Locals.Count - 1 do
+          begin
+            var Entry: TJSONObject := Locals.Items[I] as TJSONObject;
+            var Name: String := Entry.GetValue('name').Value;
+            if Name = 'AStep' then
+            begin
+              Inc(StepSeen);
+              Assert.IsNotNull(Entry.GetValue('captured_in'), 'AStep: no "captured_in"');
+              Assert.AreEqual('__frame', Entry.GetValue('captured_in').Value, 'AStep: captured_in');
+              Assert.IsNotNull(Entry.GetValue('field_offset'), 'AStep: no "field_offset"');
+              Assert.IsTrue((Entry.GetValue('field_offset') as TJSONNumber).AsInt > 0, 'AStep: field_offset');
+              Assert.IsNull(Entry.GetValue('bp_offset'), 'AStep: a captured variable has no "bp_offset"');
+              Assert.IsTrue(Entry.GetValue('hex').Value.ToUpper.StartsWith(StepHex),
+                Format('AStep: hex must start with "%s", got: %s', [StepHex, Entry.GetValue('hex').Value]));
+              Assert.IsNotNull(Entry.GetValue('type'), 'AStep: no "type"');
+              Assert.AreEqual('Integer', Entry.GetValue('type').Value, 'AStep: type');
+            end
+            else if Name = 'LClPlain' then
+            begin
+              Inc(PlainSeen);
+              Assert.IsNotNull(Entry.GetValue('bp_offset'), 'LClPlain: no "bp_offset"');
+              Assert.IsNull(Entry.GetValue('captured_in'), 'LClPlain is not captured');
+              Assert.IsNull(Entry.GetValue('field_offset'), 'LClPlain is not captured');
+            end;
+          end;
+          Assert.AreEqual(1, StepSeen, 'AStep must be listed once');
+          Assert.AreEqual(1, PlainSeen, 'LClPlain must be listed once');
+        finally
+          Inner.Free;
+        end;
+      finally
+        LJSON.Free;
+      end;
+    finally
+      Server.Free;
+      InputReader.Free;
+      OutputWriter.Free;
+    end;
+  finally
+    Debugger.Free;
+  end;
+end;
+
 procedure TMcpServerTests.TestMcpGetLocalsListedInTools;
 var
   Debugger    : TDebugger;
@@ -819,6 +951,8 @@ begin
           Found := True;
           Assert.IsTrue(T.GetValue('description').Value.Length > 50,
             'get_locals must have a non-trivial description');
+          Assert.IsTrue(T.GetValue('description').Value.Contains('captured_in'),
+            'get_locals must say how a captured variable is listed');
           Break;
         end;
       end;
