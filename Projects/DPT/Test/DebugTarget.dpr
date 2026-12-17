@@ -3,7 +3,7 @@ program DebugTarget;
 {$O-}
 {$D+}
 {$STACKFRAMES ON}
-uses System.SysUtils, System.Classes, Winapi.Windows, DebugTarget.EnumAlpha, DebugTarget.EnumBeta, DebugTarget.EnumGamma, DebugTarget.RecTypes, DebugTarget.IfaceProbe, DebugTarget.ComplexRec, DebugTarget.SharedHdr, DebugTarget.Issue21, DebugTarget.SubRecords, DebugTarget.UnitEnums, DebugTarget.TypeIndex, DebugTarget.TypeDefs, DebugTarget.TypeDefs.Members, DebugTarget.TypeDefs.LongUnitNameBeyondSixtyFourCharactersInTheFileName, DebugTarget.GenericInstances, DebugTarget.GenericInstances.Other, DebugTarget.Closures, DebugTarget.Closures.Other;
+uses System.SysUtils, System.Classes, Winapi.Windows, DebugTarget.EnumAlpha, DebugTarget.EnumBeta, DebugTarget.EnumGamma, DebugTarget.RecTypes, DebugTarget.IfaceProbe, DebugTarget.ComplexRec, DebugTarget.SharedHdr, DebugTarget.Issue21, DebugTarget.SubRecords, DebugTarget.UnitEnums, DebugTarget.TypeIndex, DebugTarget.TypeDefs, DebugTarget.TypeDefs.Members, DebugTarget.TypeDefs.LongUnitNameBeyondSixtyFourCharactersInTheFileName, DebugTarget.GenericInstances, DebugTarget.GenericInstances.Other, DebugTarget.Closures, DebugTarget.Closures.Other, DebugTarget.InlineBlocks;
 var
   GGlobalInt: Integer = Integer($87654321);
   GGlobalString: string = 'Hello Global';
@@ -1365,6 +1365,9 @@ begin
     // (separate units -- see DebugTarget.Closures.pas).
     ClosuresProbe(110);
     ClosuresOtherProbe(140);
+    // Inline variables of one name in several blocks of a routine
+    // (separate unit -- see DebugTarget.InlineBlocks.pas).
+    InlineBlocksProbe(170);
   finally
     GGlobalOuter.FOuterInner.Free;
     GGlobalOuter.Free;

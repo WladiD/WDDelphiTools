@@ -45,6 +45,8 @@ type
     [Test]
     procedure TestMcpGetLocalsCapturedVariables;
     [Test]
+    procedure TestMcpGetLocalsInlineVariableBlocks;
+    [Test]
     procedure TestMcpGetLocalsListedInTools;
     [Test]
     procedure TestMcpGetOutputReturnsCapturedLines;
@@ -911,6 +913,141 @@ begin
   end;
 end;
 
+/// <summary>
+///   get_locals in a routine with two blocks that each declare an inline
+///   variable of one name (IbSiblings of DebugTarget.InlineBlocks.pas),
+///   paused in the second block: both variables are in the answer, each
+///   with "block" -- where the paused line is, seen from the code range
+///   the TD32 information records for the variable. A local of the
+///   routine's var section has no "block". evaluate reads the name as the
+///   variable of the second block.
+/// </summary>
+procedure TMcpServerTests.TestMcpGetLocalsInlineVariableBlocks;
+const
+  // The argument DebugTarget.dpr passes to InlineBlocksProbe; the second
+  // LIbTwin is an Int64 with the value seed + 12 + 2^32.
+  Seed        = 170;
+  FixtureFile = 'DebugTarget.InlineBlocks.pas';
+  Marker      = '// IB-BP: sibling second';
+var
+  BpLine      : Integer;
+  ContentArr  : TJSONArray;
+  Debugger    : TDebugger;
+  ExePath     : String;
+  Inner       : TJSONObject;
+  InputReader : TStringTextReader;
+  InsideSeen  : Integer;
+  AfterSeen   : Integer;
+  LJSON       : TJSONObject;
+  Locals      : TJSONArray;
+  OutputWriter: TStringTextWriter;
+  Server      : TMcpServer;
+  Source      : TStringList;
+  Text        : String;
+begin
+  ExePath := ResolveTargetPath('DebugTarget.exe', False);
+  BpLine := 0;
+  Source := TStringList.Create;
+  try
+    Source.LoadFromFile(ExpandFileName(ExtractFilePath(ExePath) + '..\' + FixtureFile));
+    for var I: Integer := 0 to Source.Count - 1 do
+      if Source[I].TrimRight.EndsWith(Marker) then
+        BpLine := I + 1;
+  finally
+    Source.Free;
+  end;
+  Assert.IsTrue(BpLine > 0, 'Marker not found in ' + FixtureFile);
+
+  InputReader := TStringTextReader.Create(
+    '{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}}' + sLineBreak +
+    Format('{"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "set_breakpoint", "arguments": {"unit": "%s", "line": %d}}}',
+      [FixtureFile, BpLine]) + sLineBreak +
+    '{"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "ignore_exception", "arguments": {"class_name": "Exception"}}}' + sLineBreak +
+    '{"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "continue", "arguments": {}}}');
+
+  Debugger := TDebugger.Create;
+  try
+    Debugger.LoadMapFile(ChangeFileExt(ExePath, '.map'));
+    Debugger.LoadDebugInfoFromExe(ExePath);
+    Assert.IsNotNull(Debugger.Td32Reader, 'The fixture is expected to carry TD32 information');
+    TDebuggerThread.Create(Debugger, ExePath);
+
+    OutputWriter := TStringTextWriter.Create;
+    Server := TMcpServer.Create(Debugger, InputReader, OutputWriter);
+    try
+      Server.RunOnce; // init
+      Server.RunOnce; // set_bp
+      Server.RunOnce; // ignore_exc
+      Server.RunOnce; // continue (async)
+
+      WaitForOutput(OutputWriter, 6); // stopped notification + sampling request
+
+      InputReader.FLines.Add('{"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "get_locals", "arguments": {}}}');
+      Server.RunOnce;
+
+      Assert.AreEqual(7, OutputWriter.GetCount, 'get_locals response missing');
+      LJSON := TJSONObject.ParseJSONValue(OutputWriter.GetLine(6)) as TJSONObject;
+      try
+        ContentArr := (LJSON.GetValue('result') as TJSONObject).GetValue('content') as TJSONArray;
+        Inner := TJSONObject.ParseJSONValue(
+          (ContentArr.Items[0] as TJSONObject).GetValue('text').Value) as TJSONObject;
+        try
+          Assert.IsTrue(Inner.GetValue('procedure').Value.Contains('IbSiblings'),
+            'procedure should be IbSiblings, got: ' + Inner.GetValue('procedure').Value);
+          Locals := Inner.GetValue('locals') as TJSONArray;
+          Assert.IsNotNull(Locals, 'locals array missing');
+          InsideSeen := 0;
+          AfterSeen := 0;
+          for var I: Integer := 0 to Locals.Count - 1 do
+          begin
+            var Entry: TJSONObject := Locals.Items[I] as TJSONObject;
+            var Name: String := Entry.GetValue('name').Value;
+            if Name = 'LIbTwin' then
+            begin
+              Assert.IsNotNull(Entry.GetValue('block'), 'LIbTwin: no "block"');
+              Assert.IsNotNull(Entry.GetValue('type'), 'LIbTwin: no "type"');
+              if Entry.GetValue('block').Value = 'inside' then
+              begin
+                Inc(InsideSeen);
+                Assert.AreEqual('Int64', Entry.GetValue('type').Value, 'the LIbTwin of the block the program is in');
+                Assert.IsTrue(Entry.GetValue('hex').Value.ToUpper.StartsWith(Format('%.2X 00 00 00 01 00 00 00', [Seed + 12])),
+                  'LIbTwin of the second block: hex is ' + Entry.GetValue('hex').Value);
+              end
+              else
+              begin
+                Inc(AfterSeen);
+                Assert.AreEqual('after', Entry.GetValue('block').Value, 'the LIbTwin of the first block');
+                Assert.AreEqual('Integer', Entry.GetValue('type').Value, 'the LIbTwin of the first block');
+              end;
+            end
+            else if Name = 'Result' then
+              Assert.IsNull(Entry.GetValue('block'), 'Result is no inline variable and has no "block"');
+          end;
+          Assert.AreEqual(1, InsideSeen, 'one LIbTwin whose block the program is in');
+          Assert.AreEqual(1, AfterSeen, 'one LIbTwin whose block is over');
+        finally
+          Inner.Free;
+        end;
+      finally
+        LJSON.Free;
+      end;
+
+      InputReader.FLines.Add('{"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "evaluate", "arguments": {"name": "LIbTwin"}}}');
+      Server.RunOnce;
+      Assert.AreEqual(8, OutputWriter.GetCount, 'evaluate response missing');
+      Text := OutputWriter.GetLine(7);
+      Assert.IsTrue(Text.Contains(IntToStr(Int64(Seed) + 12 + Int64($100000000))),
+        'evaluate LIbTwin must read the variable of the second block, got: ' + Text);
+    finally
+      Server.Free;
+      InputReader.Free;
+      OutputWriter.Free;
+    end;
+  finally
+    Debugger.Free;
+  end;
+end;
+
 procedure TMcpServerTests.TestMcpGetLocalsListedInTools;
 var
   Debugger    : TDebugger;
@@ -953,6 +1090,8 @@ begin
             'get_locals must have a non-trivial description');
           Assert.IsTrue(T.GetValue('description').Value.Contains('captured_in'),
             'get_locals must say how a captured variable is listed');
+          Assert.IsTrue(T.GetValue('description').Value.Contains('"block"'),
+            'get_locals must say what "block" of an inline variable means');
           Break;
         end;
       end;

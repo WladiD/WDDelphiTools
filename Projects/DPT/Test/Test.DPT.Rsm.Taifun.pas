@@ -378,6 +378,8 @@ type
 
     [Test]
     procedure TestTfwUnitBoundaries;
+    [Test]
+    procedure TestTfwLocalsOfOneName;
 
     [Test]
     procedure TestTfwRoutineNamesMatchMap;
@@ -2431,6 +2433,111 @@ end;
 ///   printed, with the header byte +$17 the boundaries repeat (the
 ///   version of the compiler that built the file).
 /// </summary>
+/// <summary>
+///   Guard on the large corpus for the routines that have several locals
+///   of one name. The debugger does not read such a name as the first of
+///   them when they are inline variables of different blocks, and it
+///   knows them by the mark of the local record (TRsmLocal.BlockScoped):
+///   so the locals of one name must agree in that mark. The ones without
+///   it are the exception variables of several handlers of a routine
+///   (DPT.Rsm.Format.md §6.86). The temporaries of the compiler, all
+///   called ".", are counted apart: nobody asks for them by name, and
+///   they do not agree in the mark.
+///   Two inline variables of one name never share a frame slot, although
+///   their blocks do not overlap. The debugger finds the TD32 record of a
+///   local by its name and frame offset (TDebugger.Td32LocalOf), which
+///   rests on that. The numbers are printed.
+/// </summary>
+procedure TRsmTfwTests.TestTfwLocalsOfOneName;
+
+  procedure Check(AReader: TRsmReader; const ATag: String);
+  var
+    Count      : Integer;
+    Earlier    : Boolean;
+    FirstMixed : String;
+    InlineVars : Integer;
+    Mixed      : Integer;
+    Plain      : Integer;
+    Proc       : TRsmProc;
+    Scoped     : Integer;
+    SharedSlots: Integer;
+    FirstShared: String;
+    Temporaries: Integer;
+  begin
+    SharedSlots := 0;
+    FirstShared := '';
+    InlineVars := 0;
+    Plain := 0;
+    Mixed := 0;
+    Temporaries := 0;
+    FirstMixed := '';
+    for var P: Integer := 0 to AReader.Procs.Count - 1 do
+    begin
+      Proc := AReader.Procs[P];
+      for var I: Integer := 0 to Proc.Locals.Count - 2 do
+      begin
+        Earlier := False;
+        for var J: Integer := 0 to I - 1 do
+          if SameText(Proc.Locals[J].Name, Proc.Locals[I].Name) then
+          begin
+            Earlier := True;
+            Break;
+          end;
+        if Earlier then Continue;
+        Count := 0;
+        Scoped := 0;
+        for var J: Integer := I to Proc.Locals.Count - 1 do
+          if SameText(Proc.Locals[J].Name, Proc.Locals[I].Name) then
+          begin
+            Inc(Count);
+            if Proc.Locals[J].BlockScoped then
+              Inc(Scoped);
+          end;
+        if Count < 2 then Continue;
+        if Proc.Locals[I].Name = '.' then
+          Inc(Temporaries)
+        else if (Scoped <> 0) and (Scoped <> Count) then
+        begin
+          Inc(Mixed);
+          if FirstMixed = '' then
+            FirstMixed := Proc.Name + ': ' + Proc.Locals[I].Name;
+        end
+        else if Scoped = Count then
+        begin
+          Inc(InlineVars);
+          for var J: Integer := I to Proc.Locals.Count - 1 do
+            for var K: Integer := J + 1 to Proc.Locals.Count - 1 do
+              if (Proc.Locals[J].Kind = lkBpRel) and (Proc.Locals[K].Kind = lkBpRel) and
+                 (Proc.Locals[J].BpOffset = Proc.Locals[K].BpOffset) and
+                 SameText(Proc.Locals[J].Name, Proc.Locals[I].Name) and
+                 SameText(Proc.Locals[K].Name, Proc.Locals[I].Name) then
+              begin
+                Inc(SharedSlots);
+                if FirstShared = '' then
+                  FirstShared := Proc.Name + ': ' + Proc.Locals[I].Name;
+              end;
+        end
+        else
+          Inc(Plain);
+      end;
+    end;
+    Writeln(Format('  [%s] names of several locals of a routine: %d of inline variables, %d of locals ' +
+      'without the mark of a block, %d of temporaries', [ATag, InlineVars, Plain, Temporaries]));
+    Assert.AreEqual(0, Mixed, ATag + ': locals of one name that differ in the mark of a block, first: ' + FirstMixed);
+    Assert.AreEqual(0, SharedSlots, ATag + ': inline variables of one name in one frame slot, first: ' + FirstShared);
+    Assert.IsTrue(InlineVars >= 100, Format('%s: only %d names of several inline variables', [ATag, InlineVars]));
+    Assert.IsTrue(Plain >= 50, Format('%s: only %d names of several locals without the mark', [ATag, Plain]));
+  end;
+
+begin
+  if ShouldSkip then Exit;
+  Check(FReader, 'TFW Win32');
+  {$IFDEF CPUX64}
+  if not ShouldSkipWin64 then
+    Check(FReaderWin64, 'TFW Win64');
+  {$ENDIF}
+end;
+
 procedure TRsmTfwTests.TestTfwUnitBoundaries;
 
   procedure Check(AReader: TRsmReader; const ATag: String);

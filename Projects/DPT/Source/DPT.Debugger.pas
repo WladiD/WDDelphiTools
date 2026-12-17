@@ -336,6 +336,13 @@ type
     /// Never raises -- TD32 is an accelerator, not a requirement.
     procedure LoadTd32IfAvailable(const AExePath: string;
       AOnPhase: TProc<String>);
+    function  Td32ProcAt(ASegmentOffset: NativeUInt): Integer;
+    function  Td32LocalOf(ATd32ProcIdx: Integer; const AProc: TRsmProc; ALocalIdx: Integer): Integer;
+    function  LocalBlockScope(ATd32ProcIdx: Integer; ASegmentOffset: NativeUInt; const AProc: TRsmProc;
+      ALocalIdx: Integer): TLocalBlockScope;
+    function  LocalGivesWay(ATd32ProcIdx: Integer; ASegmentOffset: NativeUInt; const AProc: TRsmProc;
+      ALocalIdx: Integer): Boolean;
+    function  ReadLocals(AThreadHandle: THandle; AWithNamesakes: Boolean): TArray<TLocalVar>;
     function  ReadTargetPointer(AAddress: Pointer): UIntPtr;
     /// Returns True (with the record's type name) when the type index of
     /// a local or unit-level variable is a record. Used by
@@ -2331,12 +2338,104 @@ begin
   // so FindProcContaining is authoritative without a .map cross-check.
   ProcIdx := FTd32Reader.FindProcContaining(SegmentOff);
   if ProcIdx < 0 then Exit;
-  for I := 0 to FTd32Reader.Procs[ProcIdx].Locals.Count - 1 do
-    if SameText(FTd32Reader.Procs[ProcIdx].Locals[I].Name, AName) then
-    begin
-      ATypeIdx := FTd32Reader.Procs[ProcIdx].Locals[I].TypeIdx;
-      Exit(True);
-    end;
+  // Of several inline variables of the name, the one of the block the
+  // address is in -- the same choice GetLocals and GetLocalAddress make.
+  I := FTd32Reader.FindLocalInScope(ProcIdx, SegmentOff, AName);
+  if I < 0 then Exit;
+  ATypeIdx := FTd32Reader.Procs[ProcIdx].Locals[I].TypeIdx;
+  Result := True;
+end;
+
+/// <summary>
+///   The TD32 routine that contains the code address
+///   <paramref name="ASegmentOffset"/>; -1 without TD32 information or
+///   when no routine of it does.
+/// </summary>
+function TDebugger.Td32ProcAt(ASegmentOffset: NativeUInt): Integer;
+begin
+  if GetTd32Reader = nil then
+    Result := -1
+  else
+    Result := FTd32Reader.FindProcContaining(ASegmentOffset);
+end;
+
+/// <summary>
+///   The TD32 record of the local <paramref name="ALocalIdx"/> of the .rsm
+///   routine <paramref name="AProc"/>, as an index into the locals of the
+///   TD32 routine <paramref name="ATd32ProcIdx"/>; -1 when there is none.
+///   The two files agree in the name and the frame offset of a local, and
+///   inline variables of one name do not share a slot
+///   (TestTfwLocalsOfOneName), so the pair of both identifies the record.
+///   A local the optimiser keeps in a register has no such record.
+/// </summary>
+function TDebugger.Td32LocalOf(ATd32ProcIdx: Integer; const AProc: TRsmProc; ALocalIdx: Integer): Integer;
+var
+  Td32Local : TTd32Local;
+  Td32Locals: IList<TTd32Local>;
+begin
+  Result := -1;
+  if (ATd32ProcIdx < 0) or (AProc.Locals[ALocalIdx].Kind <> lkBpRel) then Exit;
+  Td32Locals := FTd32Reader.Procs[ATd32ProcIdx].Locals;
+  for var I: Integer := 0 to Td32Locals.Count - 1 do
+  begin
+    Td32Local := Td32Locals[I];
+    if (Td32Local.BpOffset = AProc.Locals[ALocalIdx].BpOffset) and
+       SameText(Td32Local.Name, AProc.Locals[ALocalIdx].Name) then
+      Exit(I);
+  end;
+end;
+
+/// <summary>
+///   Where the code address <paramref name="ASegmentOffset"/> is, seen from
+///   the block of the local <paramref name="ALocalIdx"/> of
+///   <paramref name="AProc"/> (TLocalBlockScope). The .rsm does not say
+///   which part of a routine's code an inline variable belongs to; the
+///   TD32 information does, so without it -- and for a local it has no
+///   block for -- the answer is <c>lbsNoBlock</c>.
+/// </summary>
+function TDebugger.LocalBlockScope(ATd32ProcIdx: Integer; ASegmentOffset: NativeUInt;
+  const AProc: TRsmProc; ALocalIdx: Integer): TLocalBlockScope;
+var
+  Td32Local: TTd32Local;
+  Td32Idx  : Integer;
+begin
+  Result := lbsNoBlock;
+  Td32Idx := Td32LocalOf(ATd32ProcIdx, AProc, ALocalIdx);
+  if Td32Idx < 0 then Exit;
+  Td32Local := FTd32Reader.Procs[ATd32ProcIdx].Locals[Td32Idx];
+  if Td32Local.BlockSize = 0 then Exit;
+  if ASegmentOffset < Td32Local.BlockOffset then
+    Result := lbsBefore
+  else if ASegmentOffset < NativeUInt(Td32Local.BlockOffset) + Td32Local.BlockSize then
+    Result := lbsInside
+  else
+    Result := lbsAfter;
+end;
+
+/// <summary>
+///   True when the name of the local <paramref name="ALocalIdx"/> of
+///   <paramref name="AProc"/> stands for another local at the code address
+///   <paramref name="ASegmentOffset"/>: an inline variable of that name
+///   from another block, whose block began later
+///   (TTd32Reader.FindLocalInScope). Such a local is not what a name is
+///   resolved to. False whenever the block of either is not known -- then
+///   nothing is decided, and both stay.
+/// </summary>
+function TDebugger.LocalGivesWay(ATd32ProcIdx: Integer; ASegmentOffset: NativeUInt;
+  const AProc: TRsmProc; ALocalIdx: Integer): Boolean;
+var
+  Mine  : Integer;
+  Winner: Integer;
+  Td32Locals: IList<TTd32Local>;
+begin
+  Result := False;
+  Mine := Td32LocalOf(ATd32ProcIdx, AProc, ALocalIdx);
+  if Mine < 0 then Exit;
+  Td32Locals := FTd32Reader.Procs[ATd32ProcIdx].Locals;
+  if Td32Locals[Mine].BlockSize = 0 then Exit;
+  Winner := FTd32Reader.FindLocalInScope(ATd32ProcIdx, ASegmentOffset, AProc.Locals[ALocalIdx].Name);
+  Result := (Winner <> Mine) and (Td32Locals[Winner].BlockSize > 0) and
+    (Td32Locals[Winner].BlockOffset <= ASegmentOffset);
 end;
 
 function TDebugger.MapCorrectedProcIdx(ASegmentOffset: NativeUInt;
@@ -2595,6 +2694,7 @@ var
   Regs        : TRegisters;
   SegmentOff  : NativeUInt;
   ProcStartOff: NativeUInt;
+  Td32ProcIdx : Integer;
   I           : Integer;
 begin
   Result := False;
@@ -2633,8 +2733,11 @@ begin
     // locals off ESP (the frame bottom the TD32 offsets are anchored to).
     BaseAddr := NativeInt(Regs.Esp);
 
+  // Of several inline variables of the name, the one GetLocals keeps.
+  Td32ProcIdx := Td32ProcAt(SegmentOff);
   for I := 0 to Proc.Locals.Count - 1 do
-    if SameText(Proc.Locals[I].Name, AName) then
+    if SameText(Proc.Locals[I].Name, AName) and
+       not LocalGivesWay(Td32ProcIdx, SegmentOff, Proc, I) then
     begin
       // Register-passed locals (Self, register params) have no stack
       // slot -- they live in a CPU register, so BpOffset is 0 (a
@@ -2661,7 +2764,27 @@ begin
     end;
 end;
 
+/// <summary>
+///   The locals of the routine the thread is paused in, as a name is
+///   resolved against them: of several inline variables of one name that
+///   different blocks declare, only the one the name stands for at the
+///   paused address, where the TD32 information says which that is
+///   (LocalGivesWay). Where it does not, all of them are in the list, and
+///   whoever resolves the name must not pick one.
+/// </summary>
 function TDebugger.GetLocals(AThreadHandle: THandle): TArray<TLocalVar>;
+begin
+  Result := ReadLocals(AThreadHandle, False);
+end;
+
+/// <summary>
+///   Reads the locals of the routine the thread is paused in, each with
+///   the position of the paused address relative to its block
+///   (LocalBlockScope). <paramref name="AWithNamesakes"/> keeps the inline
+///   variables whose name stands for a namesake of another block at that
+///   address; GetLocals leaves them out.
+/// </summary>
+function TDebugger.ReadLocals(AThreadHandle: THandle; AWithNamesakes: Boolean): TArray<TLocalVar>;
 const
   // PE code section is conventionally placed at RVA $1000. TD32 stores
   // procedure offsets segment-relative, so to map current EIP/RIP into
@@ -2688,6 +2811,7 @@ var
   SpillDisp : Integer;
   SpillWidth: Integer;
   StackParamBase: NativeInt;
+  Td32ProcIdx: Integer;
   I         : Integer;
 begin
   Result := nil;
@@ -2705,6 +2829,7 @@ begin
   ProcIdx := MapCorrectedProcIdx(SegmentOff, ProcIdx, ProcStartOff);   // §6.39: .map-authoritative PC->proc
   if ProcIdx < 0 then
     Exit;
+  Td32ProcIdx := Td32ProcAt(SegmentOff);
 
   // Compute the base for BPREL resolution. On x86 Delphi the prologue is
   //   push ebp; mov ebp, esp; sub esp, N
@@ -2740,7 +2865,11 @@ begin
   ResultList := Collections.NewPlainList<TLocalVar>;
   for I := 0 to Proc.Locals.Count - 1 do
   begin
+    if (not AWithNamesakes) and LocalGivesWay(Td32ProcIdx, SegmentOff, Proc, I) then
+      Continue;
     Loc := Default(TLocalVar);
+    Loc.BlockScope := LocalBlockScope(Td32ProcIdx, SegmentOff, Proc, I);
+    Loc.BlockScoped := Proc.Locals[I].BlockScoped;
     Loc.BpOffset := Proc.Locals[I].BpOffset;
     Loc.Name     := Proc.Locals[I].Name;
     Loc.Kind     := Proc.Locals[I].Kind;
@@ -2864,15 +2993,17 @@ begin
 end;
 
 /// <summary>
-///   The variables of the routine the thread is paused in: its locals as
-///   <see cref="GetLocals"/> lists them, together with the variables
-///   anonymous methods captured -- fields of an instance and no locals
-///   (TVariableEvaluator.WithCapturedVariables). This is the list for a
-///   reader; whoever resolves a name to a frame slot takes GetLocals.
+///   The variables of the routine the thread is paused in: all its
+///   locals -- every inline variable of a name that several blocks
+///   declare, each with its <c>BlockScope</c> -- together with the
+///   variables anonymous methods captured, which are fields of an instance
+///   and no locals (TVariableEvaluator.WithCapturedVariables). This is the
+///   list for a reader; whoever resolves a name to a frame slot takes
+///   GetLocals.
 /// </summary>
 function TDebugger.GetLocalsAndCaptured(AThreadHandle: THandle): TArray<TLocalVar>;
 begin
-  Result := FEvaluator.WithCapturedVariables(GetLocals(AThreadHandle));
+  Result := FEvaluator.WithCapturedVariables(ReadLocals(AThreadHandle, True));
 end;
 
 function TDebugger.GetAddressFromUnitLine(const AUnitName: string; ALineNumber: Integer): Pointer;

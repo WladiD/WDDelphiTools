@@ -26,6 +26,17 @@ type
     Name    : String;
     BpOffset: Int32;
     TypeIdx : UInt32;
+    /// <summary>
+    ///   The code range of the block of an inline variable: the offset of
+    ///   its first byte, counted like <c>TTd32Proc.SegmentOffset</c>, and
+    ///   its length. The range begins at the declaration and ends with the
+    ///   block that contains the declaration; that of a for loop's
+    ///   variable ends where the body of the loop begins.
+    ///   <c>BlockSize</c> is 0 for a local of the routine's var section
+    ///   and for a parameter.
+    /// </summary>
+    BlockOffset: UInt32;
+    BlockSize  : UInt32;
   end;
 
   /// <summary>
@@ -139,6 +150,7 @@ type
     ///   range contains <c>ASegmentOffset</c>, or -1 when no match is found.
     /// </summary>
     function  FindProcContaining(ASegmentOffset: UInt32): Integer;
+    function  FindLocalInScope(AProcIdx: Integer; ASegmentOffset: UInt32; const AName: String): Integer;
     /// <summary>
     ///   Returns the index of the first procedure whose name matches
     ///   <c>AName</c> exactly (case-insensitive), or -1 when none.
@@ -224,6 +236,20 @@ type
 
   // JCL declares TSymbolProcInfo but not its pointer alias.
   PSymbolProcInfo = ^TSymbolProcInfo;
+
+  // BLOCK32 record payload: a block of a routine that declares a variable
+  // of its own (an inline variable). Offset counts like the Offset of the
+  // routine's own record; the variable records up to the matching END are
+  // those of the block.
+  PSymbolBlockInfo = ^TSymbolBlockInfo;
+  TSymbolBlockInfo = packed record
+    Parent   : UInt32;
+    EndPtr   : UInt32;
+    Size     : UInt32;
+    Offset   : UInt32;
+    Segment  : Word;
+    NameIndex: UInt32;
+  end;
 
 constructor TTd32Reader.Create;
 begin
@@ -443,16 +469,28 @@ end;
 procedure TTd32Reader.WalkAlignSymbols(APtr: Pointer; ASize: Integer;
   const ANames: TArray<String>);
 const
-  MaxScopeDepth = 64;
+  // What the scope stack starts with. It grows: inline variables declared
+  // one after the other are blocks one inside the other, and a large
+  // routine has far more than a hundred of them.
+  InitialScopeDepth = 64;
+type
+  // What an END record closes: a routine, or a block of one. A block
+  // carries the routine it belongs to, and its code range.
+  TScope = record
+    ProcIdx    : Integer;
+    BlockOffset: UInt32;
+    BlockSize  : UInt32;
+  end;
 var
   P, PEnd      : PByte;
   Hdr          : PSymbolHeader;
-  ScopeStack   : array[0..MaxScopeDepth - 1] of Integer;
+  ScopeStack   : TArray<TScope>;
   StackTop     : Integer;
   CurProcIdx   : Integer;
   Proc         : TTd32Proc;
   Loc          : TTd32Local;
   pProc        : PSymbolProcInfo;
+  pBlock       : PSymbolBlockInfo;
   pBp          : PSymbolBpRelInfo;
 
   function NameAt(AIdx: UInt32): String;
@@ -463,15 +501,16 @@ var
       Result := '';
   end;
 
-  procedure PushProc(AIdx: Integer);
+  procedure PushScope(AProcIdx: Integer; ABlockOffset, ABlockSize: UInt32);
   begin
-    if StackTop < High(ScopeStack) then
-    begin
-      Inc(StackTop);
-      ScopeStack[StackTop] := AIdx;
-    end;
-    if AIdx >= 0 then
-      CurProcIdx := AIdx;
+    Inc(StackTop);
+    if StackTop > High(ScopeStack) then
+      SetLength(ScopeStack, 2 * Length(ScopeStack));
+    ScopeStack[StackTop].ProcIdx := AProcIdx;
+    ScopeStack[StackTop].BlockOffset := ABlockOffset;
+    ScopeStack[StackTop].BlockSize := ABlockSize;
+    if AProcIdx >= 0 then
+      CurProcIdx := AProcIdx;
   end;
 
   procedure PopScope;
@@ -483,9 +522,9 @@ var
       Dec(StackTop);
       CurProcIdx := -1;
       for K := StackTop downto 0 do
-        if ScopeStack[K] >= 0 then
+        if ScopeStack[K].ProcIdx >= 0 then
         begin
-          CurProcIdx := ScopeStack[K];
+          CurProcIdx := ScopeStack[K].ProcIdx;
           Break;
         end;
     end;
@@ -500,6 +539,7 @@ begin
   P := PByte(NativeUInt(APtr) + SizeOf(UInt32));
   PEnd := PByte(NativeUInt(APtr) + UInt32(ASize));
   StackTop := -1;
+  SetLength(ScopeStack, InitialScopeDepth);
   CurProcIdx := -1;
 
   while NativeUInt(P) + SizeOf(TSymbolHeader) <= NativeUInt(PEnd) do
@@ -519,15 +559,31 @@ begin
           Proc.Size := pProc.Size;
           Proc.Locals := Collections.NewPlainList<TTd32Local>;
           FProcs.Add(Proc);
-          PushProc(FProcs.Count - 1);
+          PushScope(FProcs.Count - 1, 0, 0);
+        end;
+      SYMBOL_TYPE_BLOCK32:
+        begin
+          // A block has an END of its own. Without a scope for it that END
+          // closed the routine, and the variables of every further block
+          // of the routine were lost.
+          pBlock := PSymbolBlockInfo(NativeUInt(P) + SizeOf(TSymbolHeader));
+          PushScope(CurProcIdx, pBlock.Offset, pBlock.Size);
         end;
       SYMBOL_TYPE_BPREL32:
         if CurProcIdx >= 0 then
         begin
           pBp := PSymbolBpRelInfo(NativeUInt(P) + SizeOf(TSymbolHeader));
+          Loc := Default(TTd32Local);
           Loc.Name := NameAt(pBp.NameIndex);
           Loc.BpOffset := pBp.Offset;
           Loc.TypeIdx := pBp.TypeIndex;
+          // The innermost open scope is the block that declares the local,
+          // unless it is the routine itself.
+          if StackTop >= 0 then
+          begin
+            Loc.BlockOffset := ScopeStack[StackTop].BlockOffset;
+            Loc.BlockSize := ScopeStack[StackTop].BlockSize;
+          end;
           // The IList<TTd32Proc> stores records by value, but the Locals
           // field is an interface (IList<TTd32Local>) that points at the
           // same backing list, so adding via Procs[idx].Locals reaches
@@ -884,6 +940,48 @@ begin
        (ASegmentOffset < FProcs[I].SegmentOffset + FProcs[I].Size) then
       Exit(I);
   Result := -1;
+end;
+
+/// <summary>
+///   The local of the routine <paramref name="AProcIdx"/> that the name
+///   <paramref name="AName"/> stands for at the code address
+///   <paramref name="ASegmentOffset"/>, as an index into the routine's
+///   <c>Locals</c>; -1 when the routine has no local of the name.
+///   Blocks of a routine can each declare an inline variable of one name,
+///   but never a block and a block it contains: the ranges of namesakes
+///   follow one another. The name therefore stands for the namesake whose
+///   block began last at or in front of the address. A range that is over
+///   does not rule a local out: the range of a for loop's variable ends
+///   where the body of the loop begins. Where no block of a namesake has
+///   begun, the result is the first local of the name.
+/// </summary>
+function TTd32Reader.FindLocalInScope(AProcIdx: Integer; ASegmentOffset: UInt32;
+  const AName: String): Integer;
+var
+  Began    : Boolean;
+  BeganAt  : UInt32;
+  Local    : TTd32Local;
+  Locals   : IList<TTd32Local>;
+begin
+  Result := -1;
+  if (AProcIdx < 0) or (AProcIdx >= FProcs.Count) then Exit;
+  Locals := FProcs[AProcIdx].Locals;
+  Began := False;
+  BeganAt := 0;
+  for var I: Integer := 0 to Locals.Count - 1 do
+  begin
+    Local := Locals[I];
+    if not SameText(Local.Name, AName) then Continue;
+    if Result < 0 then
+      Result := I;
+    if (Local.BlockSize > 0) and (Local.BlockOffset <= ASegmentOffset) and
+       ((not Began) or (Local.BlockOffset > BeganAt)) then
+    begin
+      Result := I;
+      Began := True;
+      BeganAt := Local.BlockOffset;
+    end;
+  end;
 end;
 
 function TTd32Reader.FindProcByName(const AName: String): Integer;

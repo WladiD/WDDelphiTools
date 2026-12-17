@@ -1386,6 +1386,7 @@ begin
   Loc.Name         := Name;
   Loc.Form         := Rec.Form;
   Loc.TypeIdx      := Rec.TypeIdx;
+  Loc.BlockScoped  := Rec.IsBlockScoped;
   Loc.CpuRegIndex  := $FF;
   if Rec.InRegister then
   begin

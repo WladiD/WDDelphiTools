@@ -31,6 +31,19 @@ uses
 type
 
   /// <summary>
+  ///   Where the paused code address is, seen from the code range the TD32
+  ///   information records for the block of an inline variable -- from the
+  ///   declaration to the end of the block that contains it.
+  ///   <c>lbsNoBlock</c>: no such range is known (a local of the routine's
+  ///   var section, a parameter, or no TD32 record for the local).
+  ///   <c>lbsBefore</c>: the declaration is not reached, the variable is
+  ///   not in scope. <c>lbsInside</c>: in scope. <c>lbsAfter</c>: the range
+  ///   is over -- out of scope, except for the variable of a for loop,
+  ///   whose range ends where the body of the loop begins.
+  /// </summary>
+  TLocalBlockScope = (lbsNoBlock, lbsBefore, lbsInside, lbsAfter);
+
+  /// <summary>
   ///   A named local variable resolved from the live stack frame plus the
   ///   .rsm symbols. <c>RawBytes</c> are 8 little-endian bytes read at
   ///   <c>BpOffset</c> from EBP/RBP; callers interpret them per the
@@ -65,6 +78,12 @@ type
     Captured   : Boolean;
     CapturedIn : String;
     FieldOffset: UInt32;
+    /// Where the paused code address is, seen from the block of an inline
+    /// variable; known for a local the TD32 information has a record for.
+    BlockScope : TLocalBlockScope;
+    /// The .rsm marks the local as belonging to a block of the routine: an
+    /// inline variable (TRsmLocal.BlockScoped).
+    BlockScoped: Boolean;
   end;
 
   /// <summary>

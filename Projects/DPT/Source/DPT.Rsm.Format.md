@@ -1263,7 +1263,9 @@ The type index and the frame offset are prefix varints (§2), so the
 record's extent is known without looking at what follows it. The
 compiler's unnamed temporaries (name `.`) use the same form, and so does
 an inline variable the optimiser keeps in a register (`LSrInline 16 00
-01 04 02 0A`: EDI).
+01 04 02 0A`: EDI). The reader keeps the mark as `TRsmLocal.BlockScoped`;
+what it is needed for — several inline variables of one name in one
+routine — is §4.23.
 
 * **type** — the per-unit type index (§4.17 "Type index"); one byte for
   an index below 128, two for a larger one.
@@ -4722,7 +4724,8 @@ members from the field records alone
 because one class can have two fields of one name: two blocks of a
 routine that each declare `var LClTwin` give two field records
 `LClTwin`, with their own types and offsets and the same lead. Nothing
-found so far says which block a field belongs to (§6.84).
+found so far says which block a field belongs to (§6.84); for inline
+variables that are not captured the TD32 information does (§4.23).
 
 #### Finding the class of a type number
 
@@ -4799,9 +4802,12 @@ unit variable:
   local (`$20`), and a local of a captured variable's name is another
   variable: an inline variable of a block whose namesake in another
   block was captured (`ClMixed` of the fixture: `LClMix` is the field
-  of the first block and the `Int64` local of the second). Which of the
-  two a line means is not known (§6.84); the hint names the local's
-  type and the field, and `__frame.LClMix` still reads the field.
+  of the first block and the `Int64` local of the second). The `.rsm`
+  does not say which of the two a line means; the hint names the
+  local's type and the field, and `__frame.LClMix` still reads the
+  field. With TD32 information the block of the local decides where it
+  can (§4.23): inside it the name is the local, in front of it the
+  captured variable. Behind it the name is still declined (§6.84).
 
 Every type on the way is followed in the numbering of the unit its
 record stands in (`DescribeUnitType` with the local's or the member's
@@ -4825,8 +4831,9 @@ field `Self` of that instance: `Self.Self.FClBase` (§6.85).
 
 `get_locals` answers with
 [`TDebugger.GetLocalsAndCaptured`](DPT.Debugger.pas): the locals of the
-proc record (`GetLocals`, unchanged — it stays the list a name is
-resolved to a frame slot with) and, added by
+proc record (all of them; `GetLocals`, the list a name is resolved to a
+frame slot with, leaves out an inline variable whose name stands for a
+namesake of another block, §4.23) and, added by
 [`TVariableEvaluator.WithCapturedVariables`](DPT.Debugger.Evaluate.pas),
 the captured variables. Until then the list showed `__frame` and `$life`
 in their place, and for a captured parameter the slot with the value the
@@ -4857,9 +4864,11 @@ routine was called with (§6.83, closed).
   instance of the class, and the captured object (§6.85).
 * **Two entries of one name.** Two captured inline variables of one
   name (`ClTwins`) are two entries, told apart by type and offset; a
-  captured one beside a local that is no parameter (`ClMixed`) likewise.
-  Listing both states what is there; choosing one is what `evaluate`
-  declines (§6.84).
+  captured one beside a local that is no parameter (`ClMixed`) likewise,
+  and so are two inline variables of one name of which none is captured
+  (§4.23) — the list keeps the locals that a name is not resolved to.
+  Listing all states what is there; choosing one is what `evaluate`
+  does only where the blocks are known (§6.84).
 
 The answer for `ClCaptures` of the Win32 fixture, paused behind the
 creation of the anonymous method:
@@ -4940,8 +4949,10 @@ for Win32 and Win64, on the fixture units `DebugTarget.Closures` and
   stop the entries that are no captured variables are compared with
   `GetLocals`.
 * `TestListMixed`, with and without TD32 — a captured inline variable
-  beside a local of its name: both listed, the plain name declined by
-  `evaluate`, `__frame.LClMix` read; and the first line of a routine,
+  beside a local of its name: both listed, `__frame.LClMix` read; the
+  plain name declined without TD32, and with it the captured variable
+  in front of the local's block and the local inside it; and the first
+  line of a routine,
   where nothing is listed as captured and `evaluate` reads the
   parameter from its own place.
 
@@ -4955,6 +4966,184 @@ prints the numbers above for both TFW files and asserts: no parent, no
 field without a type index or twice at one offset, no declared struct
 with such a parent, and floors for the counts and for the share of
 `__frame` and `Self` that lead to such a class.
+
+### 4.23 Inline variables and their blocks
+
+An inline variable (`var X := …` in a statement list, `for var I …`) is
+a local of its routine like any other: a `$20` record with `n = 1`
+(§4.4 "Inline-declared var form"), which the reader keeps as
+`TRsmLocal.BlockScoped`. What differs is its scope. Blocks that do not
+contain one another can each declare a variable of the same name — a
+block and a block inside it cannot (E2004) — so one routine can have
+**several locals of one name**. The proc record lists them in the order
+of the source, each with its own type and its own frame slot, also where
+the types are the same (the loop variables of two `for` loops). Until
+this was read, a name meant the first of them on every line of the
+routine: in the second block of `IbRecords` of the fixture
+`LIbRec.B` showed the field of the first block's record.
+
+#### What the `.rsm` says
+
+Nothing about the block. The records of two such locals are alike up to
+the type — `66 00 01 04` in both — and differ in type and offset only.
+Looked for in the Win32 fixture file and not found: the address of the
+first or of the last byte of a block of `IbSiblings`, as a 4-byte varint
+or as four raw bytes.
+
+#### What the TD32 information says
+
+The symbol stream of a routine has a **block record** per inline
+variable, closed by an `END` (`$0006`) of its own:
+
+```
+u16 length   u16 $0207 (BLOCK32)   u32 parent   u32 end   u32 size   u32 offset   u16 segment   u32 name
+```
+
+`offset` counts like the offset of the routine's own record, `size` is
+the length of the code range; the name is empty. The record of the
+variable (`BPREL32`) follows the block record.
+
+* A block is **the scope of one variable**, not a `begin … end` of the
+  source. Its range begins with the declaration and ends with the
+  statement list that contains the declaration. A second declaration in
+  the same list is a block inside the first that ends at the same
+  address (`I21InlineTypes`: seven blocks, each inside the one before,
+  all ending at one address).
+* The block of a **`for` loop's variable** ends where the body of the
+  loop begins: in `IbLoops` (Win32) the block is `[E81DE, E81F5)` and
+  the line of the body starts at `E81F5`. A line of the body is behind
+  the range of its own loop's variable.
+* No block: a captured inline variable — it is a field (§4.22) — and
+  the exception variable of a handler (§6.86). A local outside every
+  block is a local of the `var` section or a parameter.
+
+[`TTd32Reader.WalkAlignSymbols`](DPT.Td32.Reader.pas) gives a block a
+scope of its own and notes its range on the local it holds
+(`TTd32Local.BlockOffset` / `BlockSize`; 0 outside every block). Until
+then the reader knew no scope but the routine: the `END` of the first
+block closed the routine, and every local behind it was lost — the
+second `LIbTwin`, and the loop variable `LI21Run` of
+`TI21Window.Arrange`, which stands behind the block of `LI21Size`
+(§6.59).
+
+#### Which variable a name stands for
+
+The blocks of namesakes follow one another, and a range that is over
+does not say the variable is gone (the `for` loop). So:
+
+> a name stands for the namesake whose block began last, at or in front
+> of the paused address
+
+([`TTd32Reader.FindLocalInScope`](DPT.Td32.Reader.pas)).
+
+| Paused | the name is |
+|--------|-------------|
+| in front of every block of the name | undecided — none is declared yet |
+| in the block of one | that one |
+| in the body of a `for` loop | the loop's variable, although its range is over |
+| behind a block, in front of the next of the name | the variable of the block that is over — out of scope in the source, and the only one that was ever assigned |
+
+On the debugger's side
+([DPT.Debugger.pas](DPT.Debugger.pas)):
+
+* `Td32LocalOf` finds the TD32 record of a `.rsm` local by name and
+  frame offset. The two files agree in both, and inline variables of one
+  name never share a slot.
+* `LocalBlockScope` says where the paused address is, seen from the
+  block of a local — `TLocalVar.BlockScope`: `lbsBefore`, `lbsInside`,
+  `lbsAfter`, and `lbsNoBlock` where no block is known (no TD32
+  information, or a local outside every block).
+* `LocalGivesWay` is true for a local whose name stands for a namesake.
+  It needs the block of both; otherwise nothing is decided.
+* `GetLocals` — the list a name is resolved against — leaves out the
+  locals that give way. `GetLocalAddress` and
+  `TryGetTd32FrameLocalTypeIdx` make the same choice, so the slot and
+  the type of a field chain's first name belong to one variable.
+* `GetLocalsAndCaptured` — the list for a reader — keeps every local,
+  with its `BlockScope`. Over MCP an inline variable with a known block
+  has `"block"`: `"before"`, `"inside"` or `"after"`.
+
+#### What `evaluate` does
+
+[`TVariableEvaluator.NamesSeveralLocals`](DPT.Debugger.Evaluate.pas):
+
+* one local of the name is left: it is read, wherever the paused line
+  is — also a variable whose block is over or not reached;
+* several **inline variables** of the name are left: the name is
+  declined, and the hint names each with type and frame offset. That is
+  the case **without TD32 information** on every line of the routine
+  (the hint says that the `.rsm` does not record the blocks), and with
+  it on the lines in front of all those blocks;
+* a local beside a **captured variable** of its name (§4.22 "Reading a
+  captured variable"): inside the local's block the name is the local,
+  in front of it the captured variable; behind it, and without TD32
+  information, the name is declined as before;
+* several locals of one name that are **no inline variables** — the
+  exception variables of several handlers — are not declined: the name
+  is read as the first, as before (§6.86).
+
+#### Numbers
+
+| File | names of a routine with several inline variables | names with several locals that are none | routines with several temporaries `.` |
+|------|------|------|------|
+| TFW Win32 (`.rsm`) | 132 | 105 | 65,155 |
+| TFW Win64 (`.rsm`) | 132 | 105 | 64,165 |
+
+Within one name the locals agree in the mark `n = 1`; the temporaries
+of the compiler, all called `.`, do not and are left aside. No two
+inline variables of one name share a frame slot.
+
+TD32 block records: 128 in each fixture build, the run-time library's
+included; seventy of them are those of the fixture routine `IbMany`,
+each inside the one before. In the `.tds` of a later TFW build
+(Delphi 12, counted with a script, not by a test): 11,839 blocks in
+5,151 routines, each with exactly one frame local and none with a
+register local; nested up to 149 deep. `WalkAlignSymbols` therefore
+keeps its open scopes on a stack that grows: with a fixed depth of 64
+the variables beyond it took the block of the 63rd, and the surplus
+`END` records closed the routine before its own. Two of them — both in
+`CAccountBookingAnalysisReport.EnsureDefinitionLoaded` — stand inside a
+block whose range is over where theirs begins: the block of a loop
+variable, with the blocks of the body's variables written inside it.
+So the nesting of the records knows the body of a loop, where the range
+does not; the reader does not use that (§6.84).
+
+#### Pins
+
+[Test.DPT.InlineBlocks.pas](../Test/Test.DPT.InlineBlocks.pas), each for
+Win32 and Win64, on the fixture unit `DebugTarget.InlineBlocks`; the
+live tests run with and without TD32:
+
+* `TestRecordsCarryNoBlock` — two locals of one name per routine, in the
+  order of the blocks, with the types of their blocks, different
+  offsets, the mark of a block, and the same bytes in front of the type.
+* `TestTd32BlocksOfTheFile` — every local in a block has a block within
+  its routine; the 79 variables of the fixture routines are all there
+  (a block does not end its routine).
+* `TestDeepNesting` — seventy inline variables declared one after the
+  other: each has a block of its own that begins behind the one before,
+  and all end at one address.
+* `TestSiblings` — four stops: in front of both blocks (declined), in
+  the first, between them (the first, its range over), in the second
+  (an `Int64` beyond 32 bits, so a read with the other one's type
+  shows); the position of each block in the list of variables; how many
+  locals of the name are left for resolving it.
+* `TestNested` — a block in a block and a third of the inner one's name.
+* `TestLoops` — in the body of either loop the range of its own
+  variable is over, and the name is that variable.
+* `TestRecords` — a field chain from a local of two blocks: slot and
+  type of the same variable (`LIbRec.B` is another field at another
+  offset in either record type).
+* `TestHandlerVariables` — two exception variables `E`: no mark of a
+  block in the `.rsm`, no block in TD32, both listed, the name not
+  declined.
+
+[Test.DPT.Rsm.Closures.pas `TestListMixed`](../Test/Test.DPT.Rsm.Closures.pas)
+pins the local beside a captured variable, with and without TD32;
+[Test.DPT.MCP.Server.pas `TestMcpGetLocalsInlineVariableBlocks`](../Test/Test.DPT.MCP.Server.pas)
+the `"block"` of `get_locals` and the value `evaluate` reads;
+[Test.DPT.Rsm.Taifun.pas `TestTfwLocalsOfOneName`](../Test/Test.DPT.Rsm.Taifun.pas)
+the first table and the two statements under it, for both TFW files.
 
 ---
 
@@ -5445,8 +5634,8 @@ leakage/non-vacuity: a cross-unit homonym still survives).
 > §6.56 – §6.67 are open as well. §6.48 — the width heuristics of the
 > classic parameter / local forms — and §6.55 — register forms — are
 > closed and removed; their content is in §4.2, §4.4 and §4.5.) The
-> highest §6 number ever used is **§6.85**; the next
-> gap discovered MUST be numbered **§6.86**. Numbers are never reused or recycled — commit
+> highest §6 number ever used is **§6.86**; the next
+> gap discovered MUST be numbered **§6.87**. Numbers are never reused or recycled — commit
 > messages, code comments, and pin docstrings reference closed §6.N entries
 > by their original number long after the §6 entry itself is gone, and
 > renumbering would silently invalidate those references.
@@ -6736,9 +6925,11 @@ name means. Still on the old footing:
 inline for-loop variable of `TI21Window.Arrange`) was not typed through
 TD32 and fell to the RSM auto-detect, while the parameters of the same
 routine and the block-scoped inline variables of `I21InlineTypes` were.
-Whether the loop variable is missing from the TD32 frame locals (a
-nested block scope the reader does not descend into) or has a type the
-formatter table does not know was not looked at. Separately, the TD32
+The cause is found and removed: the loop variable stands in the second
+block record of the routine, and the reader lost every local behind the
+first block (§4.23 "What the TD32 information says"). Not checked
+again: whether `evaluate LI21Run` is now typed through TD32. What is
+left of this entry: the TD32
 path chooses `int` for `ShortInt` / `Word` / `Byte` without a width; the
 evaluator now corrects that by the imported type's name when the `.rsm`
 resolves it (§4.17 consumer note), and not otherwise.
@@ -7275,36 +7466,60 @@ Counted with a script, not pinned. Next step: read the head up to the
 `$70` record at the three program units of the fixture, and look in it
 and at the end of the unit for the offset of the type-definition run.
 
-### 6.84 Inline variables of one name from different blocks cannot be told apart (`GAP`)
+### 6.84 Inline variables of one name: what is still not told apart (`GAP`)
 
-[DPT.Debugger.Evaluate.pas `TryRewriteCapturedVariable`](DPT.Debugger.Evaluate.pas)
-— two blocks of a routine that each declare an inline variable of the
-same name, both captured, give one class with two fields of that name
-(§4.22 "Fields"; `ClTwins` of the fixture; in TFW
-`CSIA451Builder.WriteFile[0]$ActRec.RecordType` and
-`CVacationRequestsOverviewTreeData.Reload$ActRec.NeedBreak`). The two
-field records have the same lead `04 00 01 04` and differ in type,
-offset and symbol number only; the routine's proc record lists neither,
-and its bodies `$0$Body` / `$1$Body` have the one class as `Self`.
-Nothing read so far ties a field to a block or to a body, so `evaluate`
-declines the name and names both fields with type and offset in the
-hint; there is no syntax to ask for one of them. Not looked at: whether
-the symbol numbers of the fields (`5D 06` and `61 06` in the Win32
-fixture) are in an order or a range that the scope records of the
-routine (§4.10) or the line table (§6.29) could be matched with. Pinned
-as it is by `Test.DPT.Rsm.Closures.TestTwinInlineVariables32/64` and
-`TestTwinLive32/64`.
+[DPT.Debugger.Evaluate.pas `TryRewriteCapturedVariable`, `NamesSeveralLocals`](DPT.Debugger.Evaluate.pas),
+[DPT.Debugger.pas `LocalGivesWay`](DPT.Debugger.pas) — several blocks of
+a routine can each declare an inline variable of one name. For the ones
+that are locals the TD32 information records the block, and the
+debugger chooses by it (§4.23). Open:
 
-The same holds when only one of the two is captured (`ClMixed` of the
-fixture): the captured one is a field, the other a `$20` local of the
-same name, and `evaluate` declines the plain name with both named
-(`TestListMixed32/64`). `get_locals` lists all of them in either case
-(§4.22 "Listing the variables of a paused routine"). Not looked at: two
-inline variables of one name of which **neither** is captured — two
-locals of one name, of which `evaluate` takes the first the proc record
-lists — and whether the proc record says which part of the routine's
-code a `$20` local of a nested block belongs to; that would decide the
-case of `ClMixed` without a guess.
+* **Both captured.** Two blocks whose namesakes are both captured give
+  one class with two fields of that name (§4.22 "Fields"; `ClTwins` of
+  the fixture; in TFW
+  `CSIA451Builder.WriteFile[0]$ActRec.RecordType` and
+  `CVacationRequestsOverviewTreeData.Reload$ActRec.NeedBreak`). The two
+  field records have the same lead `04 00 01 04` and differ in type,
+  offset and symbol number only; the routine's proc record lists
+  neither, its bodies `$0$Body` / `$1$Body` have the one class as
+  `Self`, and TD32 has no block for a captured variable. Nothing read so
+  far ties a field to a block or to a body, so `evaluate` declines the
+  name and names both fields with type and offset in the hint; there is
+  no syntax to ask for one of them. Not looked at: whether the symbol
+  numbers of the fields (`5D 06` and `61 06` in the Win32 fixture) are
+  in an order or a range that the scope records of the routine (§4.10)
+  or the line table (§6.29) could be matched with. Pinned as it is by
+  `Test.DPT.Rsm.Closures.TestTwinInlineVariables32/64` and
+  `TestTwinLive32/64`.
+* **One captured, one a local** (`ClMixed`). Decided inside the local's
+  block and in front of it. Behind the block the name is declined: the
+  captured namesake has no block, so whether its block comes later is
+  not known. `TestListMixed32/64`.
+* **Without TD32 information** nothing is decided: the `.rsm` has no
+  block for an inline variable as far as it is read, and `evaluate`
+  declines the name on every line of the routine. Not looked at:
+  whether the scope trailer of the proc record (§6.50) or the item `$17`
+  behind some locals (§6.73) says more.
+* **An inline variable in a register.** TD32 writes a `REGISTER` record
+  (`$0002`) for a local the optimiser keeps in a register, and
+  `TTd32Reader` reads frame locals only. Such a variable has no block
+  for the debugger; with a namesake the name is declined. In the `.tds`
+  of TFW no register record stands inside a block at all, so whether
+  such a variable has a block is not known either. In the TFW `.rsm`
+  files 6 (Win32) and 1 (Win64) of the 132 names have a namesake in a
+  register.
+* **A range that is over.** The name still stands for the variable of
+  the block that began last (§4.23), because the range of a `for`
+  loop's variable ends where the body begins and nothing in the block
+  record tells such a block from another. On a line between two blocks
+  the debugger therefore reads a variable that is out of scope. The
+  nesting of the block records would tell: the blocks of a loop body's
+  variables stand inside the block of the loop variable (two cases in
+  the `.tds` of TFW). The reader keeps the range of the innermost block
+  only.
+* **A single inline variable** is read on every line of its routine,
+  also in front of its declaration; only the list says where the line
+  is (`"block"`).
 
 ### 6.85 In the body of an anonymous method `Self` is the class of captured variables (`UNCERTAIN`)
 
@@ -7321,6 +7536,38 @@ is not looked up through `Self` in any routine, so `FClBase` alone is
 not found here either.) Whether `Self` in a body should mean the
 captured object, with the instance reachable under another name, is a
 decision that was not taken.
+
+### 6.86 The exception variables of several handlers of one routine cannot be told apart (`GAP`)
+
+[DPT.Debugger.Evaluate.pas `NamesSeveralLocals`](DPT.Debugger.Evaluate.pas),
+[DPT.Debugger.pas `GetLocalAddress`](DPT.Debugger.pas) — a routine with
+two handlers `on E: EAbort do … on E: Exception do …` has two locals
+`E` (`IbHandlers` of the fixture). Each has its own `$20` record with
+the type of its handler and its own frame slot — Win32: `20 01 45 66 00
+00 1C E0` and `20 01 45 66 00 00 20 D8`, offsets −16 and −20 — and
+neither has the mark of a block (`n = 0`). TD32 has two `BPREL32`
+records for them and **no block record**. So neither file says which
+handler a line belongs to. In TFW 105 names of a routine (either
+platform) stand for several such locals; the commonest by far is `E`.
+
+`evaluate` reads the name as the first of them, as it always did: right
+in the first handler, and in every other handler the slot of another
+handler, which holds whatever it held last. (In the fixture it happens
+to hold the very object: the first call of `IbHandlers` leaves its
+exception's address in the slot, and the memory manager gives the next
+exception the same address.) `get_locals` lists all of them with their
+bytes. The name is not declined, unlike that of several inline
+variables: declining would take away the first handler too, and there
+is no syntax to ask for one of the slots.
+
+Ideas not tried: the slot of the running handler holds an object whose
+class is, or descends from, the type of that local, which the other
+slots need not; and the exception being handled is the head of the
+thread's raise list. Either needs one place that picks the local of a
+name for `GetLocals`, `GetLocalAddress` and
+`TryGetTd32FrameLocalTypeIdx` alike. Pinned as it is by
+`Test.DPT.InlineBlocks.TestHandlerVariables32/64` and counted by
+`Test.DPT.Rsm.Taifun.TestTfwLocalsOfOneName`.
 
 ---
 
@@ -7365,7 +7612,7 @@ uniformly without nil checks.
 
 | Field on `TRsmReader` / `TRsmScanner` | Source pass                       | Key                                     | Value                          |
 |--------------------------------------|-----------------------------------|-----------------------------------------|--------------------------------|
-| `Procs: IList<TRsmProc>`             | `HandleProcRecord`; `Locals` by `HandleParamRecord` / `HandleLocalRecord` | (index)       | `TRsmProc { Name, SegmentOffset, Size, Locals }`; a local is `TRsmLocal { Name, Kind, Form, TypeIdx, BpOffset, RegParamIdx, CpuRegIndex, StreamOffset }` |
+| `Procs: IList<TRsmProc>`             | `HandleProcRecord`; `Locals` by `HandleParamRecord` / `HandleLocalRecord` | (index)       | `TRsmProc { Name, SegmentOffset, Size, Locals }`; a local is `TRsmLocal { Name, Kind, Form, BlockScoped, TypeIdx, BpOffset, RegParamIdx, CpuRegIndex, StreamOffset }` |
 | `Classes: IList<TRsmClassInfo>`      | `TRsmStructDiscoverer.Run`        | (index)                                 | `TRsmClassInfo { Name, TypeIdx, Kind, Members, ParentName, ParentRawId, Size }`; a member is `TRsmClassMember { Name, Offset, Size, TypeIdx, PointerTargetTypeIdx, PrimitiveTypeId, UnitTypeIdx, SourceFileIdx }` |
 | `ProcByName`                         | `HandleProcRecord`                | lower(name) + lower(stripped `@`) + lower(stripped `{Unit}`) | `Procs` index                  |
 | `ClassByName`                        | `TRsmStructDiscoverer.Run`        | lower(name)                             | `Classes` index                |

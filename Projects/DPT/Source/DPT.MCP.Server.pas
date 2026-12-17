@@ -21,6 +21,7 @@ uses
 
   DPT.Build.Task,
   DPT.Debugger,
+  DPT.Debugger.Types,
   DPT.Logger,
   DPT.Types;
 
@@ -886,7 +887,9 @@ begin
   ToolLocals.AddPair('name', 'get_locals');
   ToolLocals.AddPair('description', 'Returns the named local variables of the procedure that contains the current PC, as a JSON object with "procedure" and a "locals" array. Each local has "name", "bp_offset" (signed, EBP/RBP-relative), "hex" (8 raw little-endian bytes read from the live process) and "type" (the name of the declared Delphi type; absent when the symbol file does not name it, e.g. for an anonymous type). ' +
     'Interpret the hex per that type: first 4 bytes for Integer/Cardinal, all 8 bytes for Int64/Pointer/Double; for a record or a string the bytes are only the start of the value or a pointer to it - use evaluate for the value. ' +
-    'A variable that an anonymous method captured is listed too. It is a field of a heap instance and has no frame slot, so it carries "captured_in" (the expression for that instance: "__frame" in the routine that creates the anonymous method, "Self" in its body, "Self.___Parent" for a variable of an enclosing routine) and "field_offset" in place of "bp_offset"; evaluate reads it by its plain name or as <captured_in>.<name>. A captured parameter is listed once, with the value of the captured copy the routine works with. Two entries of one name are inline variables of different blocks; the symbol file does not say which block the current line belongs to. Requires the .rsm Remote Debug Symbols sidecar next to the EXE - emitted by linker options -V -VR but absent from -release- binaries. The tool returns a clear error message when no debug info is available, when the current PC is not inside a covered procedure (e.g. inside an RTL routine), or when the procedure has no recorded locals. Prefer this over get_stack_slots whenever possible: it gives source-level names and skips heuristic guessing. Only callable when state is "paused".');
+    'A variable that an anonymous method captured is listed too. It is a field of a heap instance and has no frame slot, so it carries "captured_in" (the expression for that instance: "__frame" in the routine that creates the anonymous method, "Self" in its body, "Self.___Parent" for a variable of an enclosing routine) and "field_offset" in place of "bp_offset"; evaluate reads it by its plain name or as <captured_in>.<name>. A captured parameter is listed once, with the value of the captured copy the routine works with. ' +
+    'Two entries of one name are inline variables of different blocks. With TD32 information (a .tds file, or built into the EXE) an inline variable carries "block": where the current line is, seen from the code range recorded for the variable - "inside" (in scope), "before" (not declared yet) or "after" (the range is over: out of scope, except for the variable of a for loop, whose range ends where the loop body begins). evaluate reads such a name as the variable whose block began last. Without TD32 information nothing says which block the current line belongs to, and evaluate declines the name. ' +
+    'Requires the .rsm Remote Debug Symbols sidecar next to the EXE - emitted by linker options -V -VR but absent from -release- binaries. The tool returns a clear error message when no debug info is available, when the current PC is not inside a covered procedure (e.g. inside an RTL routine), or when the procedure has no recorded locals. Prefer this over get_stack_slots whenever possible: it gives source-level names and skips heuristic guessing. Only callable when state is "paused".');
   ToolLocals.AddPair('inputSchema', TJSONObject.Create.AddPair('type', 'object').AddPair('properties', TJSONObject.Create));
   ToolsArr.Add(ToolLocals);
 
@@ -898,7 +901,8 @@ begin
 
   var ToolStart := TJSONObject.Create;
   ToolStart.AddPair('name', 'start_debug_session');
-  ToolStart.AddPair('description', 'Builds a Delphi project (.dproj) with forced debug switches and starts a debug session against the resolved output executable. The build is incremental (only rebuilds when sources changed) but forces a full rebuild when the .map/.rsm/.tds sidecars are missing or out of sync next to the exe, and runs in the BACKGROUND: this call returns immediately with state "building". Poll wait_until_paused until the session reaches "paused" (build succeeded and the process is launched and paused at the entry point) or "build_failed". Forced msbuild switches guarantee the debug dependencies even if the .dproj omits them: /p:DCC_MapFile=3 (.map for source-level breakpoints), /p:DCC_RemoteDebug=true (.rsm for get_locals / evaluate) and /p:DCC_DebugInfoInTds=true (TD32/CodeView debug info in a separate .tds for cross-unit member->type resolution). The Config and Platform actually used are reported in the "paused" message (taken from the parameters or derived from the .dproj). Breakpoints can be queued before or during the build with set_breakpoint. Only callable when state is "no_session", "exited" or "build_failed".');
+  ToolStart.AddPair('description', 'Builds a Delphi project (.dproj) with forced debug switches and starts a debug session against the resolved output executable. The build is incremental (only rebuilds when sources changed) but forces a full rebuild when the .map/.rsm/.tds sidecars are missing or out of sync next to the exe, and runs in the BACKGROUND: this call returns immediately with state "building". Poll wait_until_paused until the session reaches "paused" (build succeeded and the process is launched and paused at the entry point) or "build_failed". ' +
+    'Forced msbuild switches guarantee the debug dependencies even if the .dproj omits them: /p:DCC_MapFile=3 (.map for source-level breakpoints), /p:DCC_RemoteDebug=true (.rsm for get_locals / evaluate) and /p:DCC_DebugInfoInTds=true (TD32/CodeView debug info in a separate .tds for cross-unit member->type resolution). The Config and Platform actually used are reported in the "paused" message (taken from the parameters or derived from the .dproj). Breakpoints can be queued before or during the build with set_breakpoint. Only callable when state is "no_session", "exited" or "build_failed".');
   var SchemaStart := TJSONObject.Create;
   SchemaStart.AddPair('type', 'object');
   var PropStart := TJSONObject.Create;
@@ -2440,6 +2444,8 @@ begin
 end;
 
 function TMcpServer.HandleGetLocals(AParams: TJSONObject): TJSONObject;
+const
+  BlockScopeNames: array[TLocalBlockScope] of String = ('', 'before', 'inside', 'after');
 var
   ContentArr: TJSONArray;
   Hex       : String;
@@ -2509,6 +2515,10 @@ begin
       end
       else
         LocObj.AddPair('bp_offset', TJSONNumber.Create(Loc.BpOffset));
+      // An inline variable whose block the debug information records:
+      // where the paused line is, seen from that block.
+      if Loc.BlockScope <> lbsNoBlock then
+        LocObj.AddPair('block', BlockScopeNames[Loc.BlockScope]);
       LocObj.AddPair('hex', Hex);
       // The declared type, where the routine's unit names it.
       if Loc.TypeName <> '' then
