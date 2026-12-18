@@ -5,6 +5,7 @@ interface
 uses
   DUnitX.TestFramework,
   System.Classes,
+  System.Generics.Collections,
   System.IOUtils,
   System.SysUtils,
   DPT.MapFileParser;
@@ -50,6 +51,12 @@ type
     procedure LineIndexFromAddr32;
     [Test]
     procedure LineIndexFromAddr64;
+
+    // The routines a line of a source file has code in
+    [Test]
+    procedure RoutinesOfSourceLine32;
+    [Test]
+    procedure RoutinesOfSourceLine64;
 
     // Edge cases
     [Test]
@@ -315,6 +322,157 @@ end;
 procedure TTestMapFileParser.LineIndexFromAddr64;
 begin
   CheckLineIndexFromAddr(MapPath64);
+end;
+
+/// <summary>
+///   RoutinesOfSourceLine gives for a line of a source file one entry per
+///   routine the line has code in: the name of the routine and the lowest
+///   address of the line in it, in the order of the addresses. Expected
+///   values come from the text of the .map: the entries of the sections
+///   whose source file in parentheses is the file, grouped by the routine
+///   ProcNameFromAddr gives for them; every line of the file is checked, so
+///   an entry of another file with the same line number is a mismatch. The
+///   files hold a generic method, whose line has code once per instance,
+///   one of them in a section of another unit, and loops, whose line has
+///   code at two places of one routine; the test makes sure both occur. A
+///   file named without extension or with a path is the same file.
+/// </summary>
+procedure CheckRoutinesOfSourceLine(const AMapPath: String);
+const
+  Files: array[0..2] of String = (
+    'DebugTarget.GenericInstances.pas', 'DebugTarget.GenericInstances.Other.pas', 'DebugTarget.InlineBlocks.pas');
+  HeaderPrefix = 'Line numbers for ';
+var
+  Actual       : TArray<TMapLineRoutine>;
+  Entries      : TDictionary<String, Integer>;
+  Expected     : TDictionary<String, UInt64>;
+  Fields       : TArray<String>;
+  Key          : String;
+  Line         : Integer;
+  MapLines     : TArray<String>;
+  MaxLine      : Integer;
+  MostRoutines : Integer;
+  MostLine     : Integer;
+  Offset       : Integer;
+  Parser       : TMapFileParser;
+  Routines     : Integer;
+  Source       : String;
+  TwiceInRoutine: Integer;
+  VA           : UInt64;
+  Idx          : Integer;
+begin
+  MapLines := TFile.ReadAllLines(AMapPath);
+  Parser := TMapFileParser.Create(AMapPath);
+  Entries := TDictionary<String, Integer>.Create;
+  Expected := TDictionary<String, UInt64>.Create;
+  try
+    MostRoutines := 0;
+    MostLine := 0;
+    TwiceInRoutine := 0;
+    for var FileName: String in Files do
+    begin
+      Expected.Clear;
+      Entries.Clear;
+      MaxLine := 0;
+      var I: Integer := 0;
+      while I < Length(MapLines) do
+      begin
+        var Header: String := MapLines[I];
+        Inc(I);
+        if not Header.StartsWith(HeaderPrefix) or not Header.EndsWith(') segment .text') then
+          Continue;
+        Source := Header.Substring(Header.IndexOf('(') + 1);
+        Source := ExtractFileName(Source.Substring(0, Source.LastIndexOf(')')));
+        if not SameText(Source, FileName) then
+          Continue;
+        while (I < Length(MapLines)) and (MapLines[I].Trim = '') do
+          Inc(I);
+        while (I < Length(MapLines)) and (MapLines[I].Trim <> '') do
+        begin
+          Fields := MapLines[I].Trim.Split([' '], TStringSplitOptions.ExcludeEmpty);
+          for var F: Integer := 0 to Length(Fields) div 2 - 1 do
+          begin
+            Line := StrToInt(Fields[2 * F]);
+            Assert.IsTrue(Fields[2 * F + 1].StartsWith('0001:'), 'An entry of the code segment: ' + Fields[2 * F + 1]);
+            VA := StrToUInt64('$' + Fields[2 * F + 1].Substring(5));
+            // The entries of the code segment are at the address the .map gives
+            Idx := Parser.LineIndexFromAddr(VA);
+            Assert.IsTrue((Idx >= 0) and (Parser.LineNumberByIndex[Idx].VA = VA), Format('An entry at %x', [VA]));
+            Parser.ProcNameFromAddr(VA, Offset);
+            Key := Format('%d|%x', [Line, VA - UInt64(Offset)]);
+            if not Expected.ContainsKey(Key) or (Expected[Key] > VA) then
+              Expected.AddOrSetValue(Key, VA);
+            if Entries.ContainsKey(Key) then
+              Entries[Key] := Entries[Key] + 1
+            else
+              Entries.Add(Key, 1);
+            if Line > MaxLine then
+              MaxLine := Line;
+          end;
+          Inc(I);
+        end;
+      end;
+      Assert.IsTrue(MaxLine > 0, 'The .map is expected to have lines of ' + FileName);
+      for var Count: Integer in Entries.Values do
+        if Count > 1 then
+          Inc(TwiceInRoutine);
+
+      for Line := 1 to MaxLine + 5 do
+      begin
+        Actual := Parser.RoutinesOfSourceLine(FileName, Line);
+        Routines := 0;
+        for Key in Expected.Keys do
+          if Key.StartsWith(IntToStr(Line) + '|') then
+            Inc(Routines);
+        Assert.AreEqual(Routines, Integer(Length(Actual)), Format('Routines of %s line %d', [FileName, Line]));
+        for var R: Integer := 0 to High(Actual) do
+        begin
+          Assert.AreEqual(Parser.ProcNameFromAddr(Actual[R].VA, Offset), Actual[R].Name,
+            Format('Name of routine %d of %s line %d', [R, FileName, Line]));
+          Key := Format('%d|%x', [Line, Actual[R].VA - UInt64(Offset)]);
+          Assert.IsTrue(Expected.ContainsKey(Key), Format('%s line %d has no code in %s', [FileName, Line, Actual[R].Name]));
+          Assert.IsTrue(Expected[Key] = Actual[R].VA, Format('Lowest address of %s line %d in %s: %x expected, got %x',
+            [FileName, Line, Actual[R].Name, Expected[Key], Actual[R].VA]));
+          if R > 0 then
+            Assert.IsTrue(Actual[R].VA > Actual[R - 1].VA, Format('Order of the routines of %s line %d', [FileName, Line]));
+        end;
+        if Length(Actual) > MostRoutines then
+        begin
+          MostRoutines := Length(Actual);
+          MostLine := Line;
+          Source := FileName;
+        end;
+      end;
+    end;
+    Assert.IsTrue(MostRoutines > 2, 'A line of the generic method has code in each instance');
+    Assert.IsTrue(TwiceInRoutine > 0, 'A loop line has code at two places of its routine');
+
+    // The file named without extension or with a path
+    Actual := Parser.RoutinesOfSourceLine(Source, MostLine);
+    var Bare: TArray<TMapLineRoutine> := Parser.RoutinesOfSourceLine(ChangeFileExt(Source, ''), MostLine);
+    var WithPath: TArray<TMapLineRoutine> := Parser.RoutinesOfSourceLine('C:\Elsewhere\' + Source, MostLine);
+    Assert.AreEqual(Integer(Length(Actual)), Integer(Length(Bare)), 'Without extension');
+    Assert.AreEqual(Integer(Length(Actual)), Integer(Length(WithPath)), 'With a path');
+    for var R: Integer := 0 to High(Actual) do
+    begin
+      Assert.IsTrue(Actual[R].VA = Bare[R].VA, 'Without extension');
+      Assert.IsTrue(Actual[R].VA = WithPath[R].VA, 'With a path');
+    end;
+  finally
+    Expected.Free;
+    Entries.Free;
+    Parser.Free;
+  end;
+end;
+
+procedure TTestMapFileParser.RoutinesOfSourceLine32;
+begin
+  CheckRoutinesOfSourceLine(MapPath32);
+end;
+
+procedure TTestMapFileParser.RoutinesOfSourceLine64;
+begin
+  CheckRoutinesOfSourceLine(MapPath64);
 end;
 
 procedure TTestMapFileParser.LineNumberFromAddr64;

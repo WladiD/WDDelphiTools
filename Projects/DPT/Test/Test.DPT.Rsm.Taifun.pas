@@ -31,6 +31,7 @@ interface
 uses
   System.Classes,
   System.Diagnostics,
+  System.Generics.Collections,
   System.IOUtils,
   System.SysUtils,
 
@@ -383,6 +384,9 @@ type
 
     [Test]
     procedure TestTfwRoutineNamesMatchMap;
+
+    [Test]
+    procedure TestTfwRoutinesOfSourceLines;
 
     /// <summary>
     ///   §4.9 pin on the large corpus: the type of a field comes from the
@@ -2535,6 +2539,99 @@ begin
   {$IFDEF CPUX64}
   if not ShouldSkipWin64 then
     Check(FReaderWin64, 'TFW Win64');
+  {$ENDIF}
+end;
+
+/// <summary>
+///   The lines of generic types on the large corpus. A breakpoint holds
+///   one routine per routine its line has code in
+///   (TMapFileParser.RoutinesOfSourceLine); a line of a generic collection
+///   has code in tens of thousands of them. The line with the most
+///   routines must come back with all of them, counted here from the line
+///   entries, and within RoutinesBudgetMs: the routines are told apart
+///   while the entries are walked once. The numbers of lines with code in
+///   several routines and in more than the four debug registers hold
+///   (DPT.Rsm.Format.md §6.81) are printed.
+/// </summary>
+procedure TRsmTfwTests.TestTfwRoutinesOfSourceLines;
+const
+  RoutinesBudgetMs = 1000;
+
+  procedure Check(AMap: TMapFileParser; const ATag: String);
+  var
+    BestCount: Integer;
+    BestKey  : String;
+    Counts   : TDictionary<String, Integer>;
+    Key      : String;
+    LastStart: TDictionary<String, UInt64>;
+    LineInfo : TMapLineNumber;
+    Offset   : Integer;
+    Routines : TArray<TMapLineRoutine>;
+    Several  : Integer;
+    Beyond   : Integer;
+    Start    : UInt64;
+    SW       : TStopwatch;
+  begin
+    Counts := TDictionary<String, Integer>.Create;
+    LastStart := TDictionary<String, UInt64>.Create;
+    try
+      // The entries are in the order of their addresses, so the entries of
+      // one line in one routine follow each other among those of the line.
+      for var I: Integer := 0 to AMap.LineNumbersCnt - 1 do
+      begin
+        LineInfo := AMap.LineNumberByIndex[I];
+        Key := LowerCase(LineInfo.SourceName) + '|' + IntToStr(LineInfo.LineNumber);
+        AMap.ProcNameFromAddr(LineInfo.VA, Offset);
+        Start := LineInfo.VA - UInt64(Offset);
+        var Last: UInt64;
+        if LastStart.TryGetValue(Key, Last) and (Last = Start) then
+          Continue;
+        LastStart.AddOrSetValue(Key, Start);
+        if Counts.ContainsKey(Key) then
+          Counts[Key] := Counts[Key] + 1
+        else
+          Counts.Add(Key, 1);
+      end;
+      BestCount := 0;
+      Several := 0;
+      Beyond := 0;
+      for var Pair: System.Generics.Collections.TPair<String, Integer> in Counts do
+      begin
+        if Pair.Value > 1 then
+          Inc(Several);
+        if Pair.Value > 4 then
+          Inc(Beyond);
+        if Pair.Value > BestCount then
+        begin
+          BestCount := Pair.Value;
+          BestKey := Pair.Key;
+        end;
+      end;
+
+      SW := TStopwatch.StartNew;
+      Routines := AMap.RoutinesOfSourceLine(BestKey.Substring(0, BestKey.IndexOf('|')),
+        StrToInt(BestKey.Substring(BestKey.IndexOf('|') + 1)));
+      SW.Stop;
+      Writeln(Format('  [%s] %d source lines with code, %d in several routines, %d in more than four; ' +
+        'most: %s in %d routines, found in %d ms', [ATag, Counts.Count, Several, Beyond, BestKey, BestCount,
+        SW.ElapsedMilliseconds]));
+      Assert.IsTrue(BestCount >= 1000, Format('%s: the line with the most routines has only %d', [ATag, BestCount]));
+      Assert.AreEqual(BestCount, Integer(Length(Routines)), ATag + ': routines of ' + BestKey);
+      Assert.IsTrue(SW.ElapsedMilliseconds < RoutinesBudgetMs,
+        Format('%s: the routines of %s took %d ms', [ATag, BestKey, SW.ElapsedMilliseconds]));
+    finally
+      LastStart.Free;
+      Counts.Free;
+    end;
+  end;
+
+begin
+  if ShouldSkip then Exit;
+  Assert.IsNotNull(FMap, 'TFW.map is expected next to TFW.exe');
+  Check(FMap, 'TFW Win32');
+  {$IFDEF CPUX64}
+  if not ShouldSkipWin64 and Assigned(FMapWin64) then
+    Check(FMapWin64, 'TFW Win64');
   {$ENDIF}
 end;
 

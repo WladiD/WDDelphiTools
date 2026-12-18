@@ -17,8 +17,21 @@ type
   TMapLineNumber = record
     LineNumber: Integer;
     Segment   : Word;
+    /// The file the line is in, without path: the source file the section
+    /// header names in parentheses. A unit that instantiates a generic type
+    /// of another unit has sections with the source file of that type.
+    SourceName: string;
     UnitName  : string;
     VA        : UInt64;
+  end;
+
+  /// <summary>
+  ///   A routine a source line has code in: the routine's name as the .map
+  ///   lists it and the lowest address of the line in the routine.
+  /// </summary>
+  TMapLineRoutine = record
+    Name: String;
+    VA  : UInt64;
   end;
 
   TMapProcName = record
@@ -105,6 +118,7 @@ type
     function ModuleNameFromAddr(Addr: UInt64): string;
     function ProcNameFromAddr(Addr: UInt64): string; overload;
     function ProcNameFromAddr(Addr: UInt64; out Offset: Integer): string; overload;
+    function RoutinesOfSourceLine(const ASourceFile: String; ALineNumber: Integer): TArray<TMapLineRoutine>;
     function VAFromUnitAndProcName(const AUnitName, AProcName: string): UInt64;
     function VAsFromUnitAndProcName(const AUnitName, AProcName: string): TArray<UInt64>;
     /// <summary>
@@ -503,12 +517,13 @@ procedure TMapFileParser.ParseLineNumbers(var P: PAnsiChar; EndP: PAnsiChar);
 const
   LineNumberPrefix: RawByteString = 'Line numbers for ';
 var
-  LineNum : Integer;
-  Offset  : UInt64;
-  Seg     : Word;
-  SegIndex: Integer;
-  UnitName: string;
-  VA      : UInt64;
+  LineNum   : Integer;
+  Offset    : UInt64;
+  Seg       : Word;
+  SegIndex  : Integer;
+  SourceName: string;
+  UnitName  : string;
+  VA        : UInt64;
 begin
   while SyncToPrefix(P, EndP, LineNumberPrefix) do
   begin
@@ -520,6 +535,17 @@ begin
     while (P < EndP) and (P^ <> '(') and (P^ <> #13) and (P^ <> #10) do
       Inc(P);
     SetString(UnitName, Start, P - Start);
+    // The source file in parentheses: the program has it with its path
+    SourceName := UnitName;
+    if (P < EndP) and (P^ = '(') then
+    begin
+      Inc(P);
+      Start := P;
+      while (P < EndP) and (P^ <> ')') and (P^ <> #13) and (P^ <> #10) do
+        Inc(P);
+      SetString(SourceName, Start, P - Start);
+      SourceName := ExtractFileName(SourceName);
+    end;
     SkipToNextLine(P, EndP);
 
     // Skip empty lines
@@ -572,6 +598,7 @@ begin
       LN.Segment := Seg;
       LN.VA := VA;
       LN.LineNumber := LineNum;
+      LN.SourceName := SourceName;
       LN.UnitName := UnitName;
       FLineNumbers.Add(LN);
     end;
@@ -891,6 +918,66 @@ begin
     else if FProcNames[ExistIdx].IsCode and (not FProcNames[I].IsCode) then
       FSimpleNameIndex[Suffix] := I;
   end;
+end;
+
+/// The name of a source file without path and without the extension
+/// .pas or .dpr; any other extension stays, and so do the dots of a dotted
+/// unit name.
+function SourceStem(const AFileName: String): String;
+var
+  Ext: String;
+begin
+  Result := ExtractFileName(AFileName);
+  Ext := ExtractFileExt(Result);
+  if SameText(Ext, '.pas') or SameText(Ext, '.dpr') then
+    SetLength(Result, Length(Result) - Length(Ext));
+end;
+
+/// <summary>
+///   The routines line <paramref name="ALineNumber"/> of source file
+///   <paramref name="ASourceFile"/> has code in, in the order of their
+///   addresses, each with the lowest address of the line in it. The file
+///   is matched against the source file of the line entries, not their
+///   unit: a method of a generic type has code in each unit that
+///   instantiates the type, in a section with the source file of the type,
+///   and a unit has sections with the source files of the generic types it
+///   instantiates. The file may be given with a path and without its
+///   extension. A line has code at several places of one routine when it
+///   heads a loop; the first place is where it begins.
+/// </summary>
+function TMapFileParser.RoutinesOfSourceLine(const ASourceFile: String; ALineNumber: Integer): TArray<TMapLineRoutine>;
+var
+  Count    : Integer;
+  LastStart: UInt64;
+  LineInfo : TMapLineNumber;
+  Offset   : Integer;
+  Search   : String;
+  Start    : UInt64;
+begin
+  Result := nil;
+  Count := 0;
+  LastStart := 0;
+  Search := SourceStem(ASourceFile);
+  // The entries are in the order of their addresses and a routine is one
+  // range of them, so the entries of the line in one routine follow each
+  // other, and the first of them is the lowest.
+  for var I: Integer := 0 to FLineNumbers.Count - 1 do
+  begin
+    LineInfo := FLineNumbers[I];
+    if (LineInfo.LineNumber <> ALineNumber) or not SameText(SourceStem(LineInfo.SourceName), Search) then
+      Continue;
+    var Name: String := ProcNameFromAddr(LineInfo.VA, Offset);
+    Start := LineInfo.VA - UInt64(Offset);
+    if (Count > 0) and (Start = LastStart) then
+      Continue;
+    LastStart := Start;
+    if Count = Length(Result) then
+      SetLength(Result, Count * 2 + 1);
+    Result[Count].Name := Name;
+    Result[Count].VA := LineInfo.VA;
+    Inc(Count);
+  end;
+  SetLength(Result, Count);
 end;
 
 function TMapFileParser.VAFromSimpleName(const AProcName: string): UInt64;

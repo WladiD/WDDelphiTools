@@ -92,6 +92,7 @@ type
     procedure DoTestRoutineNamesMatchMap(AUse64Bit: Boolean);
     procedure DoTestOperatorLive(AUse64Bit, AUseTd32: Boolean);
     procedure DoTestInstanceLeakageGuards(AUse64Bit: Boolean);
+    procedure DoTestBreakpointRoutinesOfGenericMethod(AUse64Bit: Boolean);
   public
     [Setup]
     procedure Setup;
@@ -125,6 +126,8 @@ type
     procedure TestOperatorLiveRsmOnly32;
     [Test]
     procedure TestInstanceLeakageGuards32;
+    [Test]
+    procedure TestBreakpointRoutinesOfGenericMethod32;
 {$IFDEF CPUX64}
     [Test]
     procedure TestInstanceIsATypeOfItsUnit64;
@@ -154,6 +157,8 @@ type
     procedure TestOperatorLiveRsmOnly64;
     [Test]
     procedure TestInstanceLeakageGuards64;
+    [Test]
+    procedure TestBreakpointRoutinesOfGenericMethod64;
 {$ENDIF}
   end;
 
@@ -892,11 +897,11 @@ end;
 /// <summary>
 ///   At a stop in a generic method Self is the instance the method belongs
 ///   to: its fields are read with the layout of that instance. The line of
-///   the method belongs to one routine per instance, but a breakpoint has
-///   one address, so the target stops in one of them only
-///   (DPT.Rsm.Format.md §6.81); which one, the routine of the stop says.
-///   The fixture calls the method on the Byte instance and on the record
-///   instance, with different values.
+///   the method has code in one routine per instance, and the breakpoint
+///   holds all of them, so the target stops in each instance the fixture
+///   calls: first in the Byte instance, then in the record instance, with
+///   different values. Before, the breakpoint had the address of the first
+///   routine only.
 /// </summary>
 procedure TRsmGenericInstanceTests.DoTestGenericMethodLive(AUse64Bit, AUseTd32: Boolean);
 var
@@ -907,27 +912,109 @@ begin
   try
     WaitForMarker(Debugger, AUse64Bit, 'method');
     Routine := Debugger.GetCurrentProcedureName(Debugger.LastThreadHit);
-    if Routine.Contains(BoxOfByte + '.GiCount') then
-    begin
-      Expect(Debugger, 'Self.FGiCount', IntToStr(Seed + 44));
-      Expect(Debugger, 'Self.FGiValue', IntToStr(Seed + 43));
-      Expect(Debugger, 'Self.FGiColor', 'gicGreen (1)');
-      Expect(Debugger, 'Self.FGiSlot.GiTag', IntToStr(Seed + 144));
-      Expect(Debugger, 'Self.FGiSlot.GiItem', IntToStr(Seed + 43));
-    end
-    else if Routine.Contains(BoxOfPoint + '.GiCount') then
-    begin
-      Expect(Debugger, 'Self.FGiCount', IntToStr(Seed + 45));
-      Expect(Debugger, 'Self.FGiValue.GiX', IntToStr(Seed + 41));
-      Expect(Debugger, 'Self.FGiColor', 'gicBlue (2)');
-      Expect(Debugger, 'Self.FGiSlot.GiTag', IntToStr(Seed + 145));
-      Expect(Debugger, 'Self.FGiSlot.GiItem.GiY', IntToStr(Seed + 42));
-    end
-    else
-      FMismatches.Add('The stop is in "' + Routine + '", which is neither instance the fixture calls');
-    ExpectNoMismatch('method');
+    Assert.IsTrue(Routine.Contains(BoxOfByte + '.GiCount'), 'The first stop is in the Byte instance, got: ' + Routine);
+    Expect(Debugger, 'Self.FGiCount', IntToStr(Seed + 44));
+    Expect(Debugger, 'Self.FGiValue', IntToStr(Seed + 43));
+    Expect(Debugger, 'Self.FGiColor', 'gicGreen (1)');
+    Expect(Debugger, 'Self.FGiSlot.GiTag', IntToStr(Seed + 144));
+    Expect(Debugger, 'Self.FGiSlot.GiItem', IntToStr(Seed + 43));
+    ExpectNoMismatch('method of the Byte instance');
+
+    Debugger.ResumeExecution;
+    WaitForMarker(Debugger, AUse64Bit, 'method');
+    Routine := Debugger.GetCurrentProcedureName(Debugger.LastThreadHit);
+    Assert.IsTrue(Routine.Contains(BoxOfPoint + '.GiCount'), 'The second stop is in the record instance, got: ' + Routine);
+    Expect(Debugger, 'Self.FGiCount', IntToStr(Seed + 45));
+    Expect(Debugger, 'Self.FGiValue.GiX', IntToStr(Seed + 41));
+    Expect(Debugger, 'Self.FGiColor', 'gicBlue (2)');
+    Expect(Debugger, 'Self.FGiSlot.GiTag', IntToStr(Seed + 145));
+    Expect(Debugger, 'Self.FGiSlot.GiItem.GiY', IntToStr(Seed + 42));
+    ExpectNoMismatch('method of the record instance');
   finally
     Debugger.Free;
+  end;
+end;
+
+/// <summary>
+///   The line of the generic method has code in the routine of each
+///   instance of TGiBox: the three of the fixture unit and the Word
+///   instance, which the other unit compiles into a section of its own
+///   that names the source file of the generic type. These four routines
+///   are what a breakpoint on the line holds, and the debugger takes them
+///   from the .map as they are. Set before the process exists, the
+///   breakpoint keeps the .map address of each routine; slots kept free
+///   for later breakpoints limit the routines armed, but one is armed in
+///   any case. A line without code has no routine: with the .map loaded a
+///   breakpoint that needs an address is refused, one that does not stays
+///   without address.
+/// </summary>
+procedure TRsmGenericInstanceTests.DoTestBreakpointRoutinesOfGenericMethod(AUse64Bit: Boolean);
+var
+  Armed   : Integer;
+  Debugger: TDebugger;
+  Expected: TStringList;
+  Found   : TStringList;
+  Line    : Integer;
+  Map     : TMapFileParser;
+  Offset  : Integer;
+  Routines: TArray<TMapLineRoutine>;
+  UnitFile: String;
+begin
+  Line := MarkerLine(AUse64Bit, 'method', UnitFile);
+  Assert.AreEqual(FixtureUnitFile, UnitFile, 'The method is in the unit of the generic type');
+  Expected := TStringList.Create;
+  Found := TStringList.Create;
+  Map := TMapFileParser.Create(ChangeFileExt(ResolveExePath(AUse64Bit), '.map'));
+  Debugger := TDebugger.Create;
+  try
+    Expected.Sorted := True;
+    Found.Sorted := True;
+    Expected.Add(FixtureUnitName + '.' + Prefix + BoxOfByte + '.GiCount');
+    Expected.Add(FixtureUnitName + '.' + Prefix + BoxOfPoint + '.GiCount');
+    Expected.Add(FixtureUnitName + '.' + Prefix + BoxOfInt64 + '.GiCount');
+    Expected.Add(FixtureOtherName + '.' + Prefix + BoxOfWord + '.GiCount');
+
+    Routines := Map.RoutinesOfSourceLine(UnitFile, Line);
+    for var R: TMapLineRoutine in Routines do
+    begin
+      Found.Add(R.Name);
+      Map.ProcNameFromAddr(R.VA, Offset);
+      Assert.IsTrue(Offset > 0, 'The line is behind the start of ' + R.Name);
+    end;
+    Assert.AreEqual(Expected.CommaText, Found.CommaText, 'Routines of the method line');
+
+    Debugger.LoadMapFile(ChangeFileExt(ResolveExePath(AUse64Bit), '.map'));
+    Routines := Debugger.RoutinesOfLine(UnitFile, Line);
+    Found.Clear;
+    for var R: TMapLineRoutine in Routines do
+      Found.Add(R.Name);
+    Assert.AreEqual(Expected.CommaText, Found.CommaText, 'Routines of the method line from the debugger');
+
+    Assert.IsTrue(Debugger.SetBreakpoint(UnitFile, Line, False, 1, Armed), 'Breakpoint on the method line');
+    Assert.AreEqual(3, Armed, 'One slot stays free');
+    Assert.AreEqual(3, Integer(Debugger.Breakpoints.Count), 'One breakpoint per routine armed');
+    for var I: Integer := 0 to 2 do
+    begin
+      Assert.IsNull(Debugger.Breakpoints[I].Address, 'No address before the process exists');
+      Assert.IsTrue(Debugger.Breakpoints[I].MapVA = Routines[I].VA, 'The .map address of routine ' + Routines[I].Name);
+      Assert.AreEqual(Routines[I].Name, Debugger.Breakpoints[I].RoutineName, 'Routine of breakpoint ' + IntToStr(I));
+    end;
+    Assert.IsTrue(Debugger.SetBreakpoint(UnitFile, Line, False, 3, Armed), 'The last slot');
+    Assert.AreEqual(1, Armed, 'One routine is armed in any case');
+    Assert.IsFalse(Debugger.SetBreakpoint(UnitFile, Line, False, 0, Armed), 'All four slots are taken');
+    Debugger.ClearAllBreakpoints;
+
+    Assert.AreEqual(0, Integer(Length(Debugger.RoutinesOfLine(UnitFile, 1))), 'Line 1 has no code');
+    Assert.IsFalse(Debugger.SetBreakpoint(UnitFile, 1, True, 0, Armed), 'A line without code, the address required');
+    Assert.IsTrue(Debugger.SetBreakpoint(UnitFile, 1, False, 0, Armed), 'A line without code, pending');
+    Assert.AreEqual(0, Armed, 'No routine armed');
+    Assert.AreEqual(1, Integer(Debugger.Breakpoints.Count), 'The breakpoint without address');
+    Assert.IsTrue(Debugger.Breakpoints[0].MapVA = 0, 'No .map address');
+  finally
+    Debugger.Free;
+    Map.Free;
+    Found.Free;
+    Expected.Free;
   end;
 end;
 
@@ -1378,6 +1465,11 @@ begin
   DoTestInstanceLeakageGuards(False);
 end;
 
+procedure TRsmGenericInstanceTests.TestBreakpointRoutinesOfGenericMethod32;
+begin
+  DoTestBreakpointRoutinesOfGenericMethod(False);
+end;
+
 {$IFDEF CPUX64}
 procedure TRsmGenericInstanceTests.TestRoutinesOfInstancesAndOperators64;
 begin
@@ -1447,6 +1539,11 @@ end;
 procedure TRsmGenericInstanceTests.TestInstanceLeakageGuards64;
 begin
   DoTestInstanceLeakageGuards(True);
+end;
+
+procedure TRsmGenericInstanceTests.TestBreakpointRoutinesOfGenericMethod64;
+begin
+  DoTestBreakpointRoutinesOfGenericMethod(True);
 end;
 {$ENDIF}
 

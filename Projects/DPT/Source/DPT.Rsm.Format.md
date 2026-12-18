@@ -4524,6 +4524,32 @@ it:
   registers an `IsInstance` entry with the **exact** `{Unit}Name<Arguments>`
   string — preventing a same-named generic type of another unit from
   being bound.
+* Every instance has its own routines: a method of the generic type is
+  compiled once per instance, into the unit that instantiates it. The
+  `.map` lists the lines of such a routine in a section of the
+  instantiating unit whose header names the **source file of the generic
+  type** — `Line numbers for DebugTarget.GenericInstances.Other(DebugTarget.GenericInstances.pas)`
+  for `TGiBox<Word>` — and a unit has sections with the source files of
+  the RTL generics it instantiates (`System.Generics.Collections.pas`).
+  So a line of a source file is found by the source file of the line
+  entries, not by their unit ([DPT.MapFileParser.pas `RoutinesOfSourceLine`](DPT.MapFileParser.pas),
+  `TMapLineNumber.SourceName`): it has code in one routine per instance,
+  and in each at the lowest address of the line in that routine (a line
+  that heads a loop has code at two places of one routine). A breakpoint
+  on the line holds one hardware breakpoint per routine
+  ([DPT.Debugger.pas `SetBreakpoint`](DPT.Debugger.pas), the `.map`
+  address in `TBreakpoint.MapVA` until the process exists, the routine in
+  `RoutineName`), so the target stops in every instance; before, it held
+  the first entry whose *unit* matched — one instance, and for a line
+  without code of its own (line 47 of `DebugTarget.GenericInstances.pas`,
+  the head of a record) the code of an RTL generic the unit
+  instantiates. When the free slots of the four do not reach, the first
+  routines are armed; pending breakpoints leave one slot for each pending
+  line after them (`AKeepFree`), and MCP `set_breakpoint` says how many
+  routines the line has, how many are armed and names the others
+  ([DPT.MCP.Server.pas `DescribeBreakpoint`](DPT.MCP.Server.pas));
+  `list_breakpoints` gives the routine of each address. What is left is
+  §6.81.
 
 #### What the reader offers
 
@@ -4652,8 +4678,17 @@ each for Win32 and Win64, on the fixture units
 * `TestInstancesLive`, `TestGenericMethodLive`, `TestOperatorLive` and
   their `RsmOnly` twins — live evaluation of instance locals, fields
   (including narrow/signed fields in front of alignment padding on TD32),
-  `Self` inside an instantiated generic method (§6.81) and locals inside
-  an operator routine, with and without TD32.
+  `Self` inside an instantiated generic method — the breakpoint on its
+  line stops in the Byte instance and then in the record instance — and
+  locals inside an operator routine, with and without TD32.
+* `TestBreakpointRoutinesOfGenericMethod` — the line of the generic
+  method has code in the four `TGiBox` instances, the Word one in a
+  section of the other unit; `Test.DPT.MapFileParser.RoutinesOfSourceLine32/64`
+  checks every line of the three fixture units against the `.map` text,
+  `Test.DPT.MCP.Server.TestMcpBreakpointOnGenericMethodLine`,
+  `TestMcpPendingBreakpointsShareSlots` and
+  `TestMcpDescribeBreakpointNamesTenRoutines` the MCP side, and
+  `Test.DPT.Rsm.Taifun.TestTfwRoutinesOfSourceLines` the large corpus.
 * `TestRoutinesOfInstancesAndOperators`, `TestRoutineNamesMatchMap` —
   `$28` records with `{`, `}`, `` ` ``, `&`, `(`, `)` in their names and
   offset-0 agreement with the `.map`.
@@ -6312,7 +6347,7 @@ code address is simply not present in the container in any DWORD form. The 73
 **Fix — consumer-side `.map` fallback, NOT a decode tweak (IMPLEMENTED;
 live-verification pending).** Since the address isn't in the `.rsm`, no decode
 change can recover it. The debugger already loads the `.map` (`FMapScanner`) and
-uses it authoritatively for breakpoints (`GetAddressFromUnitLine`). Implemented
+uses it authoritatively for breakpoints (`RoutinesOfSourceLine`). Implemented
 in [DPT.Debugger.pas `MapCorrectedProcIdx`](DPT.Debugger.pas): after
 `FindProcContaining`, resolve the proc the `.map` says is at the PC via
 `FMapScanner.ProcNameFromAddr(SegOff)` (ProcNames[].VA and the line table share
@@ -6900,7 +6935,9 @@ back at the return address with the call's stack slot popped. Correct
 (pinned by
 `Test.DPT.Issue21.TestStepOverWithAllBreakpointSlotsTaken32/64`), but a
 callee that runs millions of instructions makes that step take
-correspondingly long. A software breakpoint (`$CC`) at the return
+correspondingly long. A breakpoint on a line of a generic method takes
+one register per instance (§4.21), so all four are taken sooner. A
+software breakpoint (`$CC`) at the return
 address — the mechanism the §6.37 call injection already has a
 trampoline for — would remove the limit.
 
@@ -7523,21 +7560,26 @@ A file name of 255 characters or more would be written as `$FF` and a
 32-bit length, as other names are; no sample has one, and the `$70`
 handler rejects the byte.
 
-### 6.81 A breakpoint on a line of a generic routine sets one address only (`GAP`)
+### 6.81 A line with code in more routines than free debug registers arms only some of them (`GAP`)
 
-[DPT.Debugger.pas `SetBreakpoint`, `GetAddressFromUnitLine`](DPT.Debugger.pas)
-— a source line inside a method of a generic type (`TGiBox<T>.GiCount`
-in `DebugTarget.GenericInstances`) compiles into a separate routine per
-instantiation, and the `.map` line table lists that line once in each
-instantiated routine at its own code address. `GetAddressFromUnitLine`
-returns only the first matching address and `TBreakpoint` holds a single
-`Address`, so setting a breakpoint on `(Unit, Line)` arms only one of
-the instantiations; calls on other instances of the same generic type
-run past the line without stopping (observed and accommodated in
-`Test.DPT.Rsm.GenericInstances.TestGenericMethodLive32/64`). Arming
-every instantiation requires collecting all distinct routine addresses
-for `(Unit, Line)` — up to the four hardware debug-register slots or via
-software breakpoints (§6.52).
+[DPT.Debugger.pas `SetBreakpoint`](DPT.Debugger.pas) — a breakpoint on
+a line holds one hardware breakpoint per routine the line has code in
+(§4.21, *Instances of generic types*), and there are four debug
+registers. A line of a method of a generic type with more instances
+than free registers stops in the first routines only, in the order of
+their addresses; the others run past it. MCP `set_breakpoint` says so
+and names them, but cannot arm them. On TFW
+(`Test.DPT.Rsm.Taifun.TestTfwRoutinesOfSourceLines`) 9229 of 1343634
+source lines with code have code in several routines and 5818 in more
+than four, up to 5334 for line 47 of `System.Generics.Defaults.pas`
+(Win32) and 3690 for line 5588 of `Spring.Collections.Base.pas` (Win64).
+Software breakpoints
+(`$CC`, §6.52) would lift the limit. Also seen on TFW Win32: one entry of
+that line stands in a section of `Business.UI.Select.Extensions` at an
+address the segment table gives to `Business.UI.Widgets.Calls.Form`, in
+front of the first public symbol of that module, so `ProcNameFromAddr`
+names no routine for it and the entry counts as a routine of its own,
+without a name.
 
 ### 6.82 Module record: the head behind the size is not decoded, and the chain is not used (`GAP`, `unused`)
 

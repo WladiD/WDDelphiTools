@@ -44,9 +44,15 @@ type
   public
     Address   : Pointer;
     IsActive  : Boolean;
-    LineNumber: Integer;
-    Slot      : Integer; // 0..3 for DR0..DR3
-    UnitName  : String;
+    LineNumber : Integer;
+    /// The address of the breakpoint in the .map, without the base address
+    /// of the module: set when the line was found in the .map, so that the
+    /// address can be given once the process exists; 0 otherwise.
+    MapVA      : UInt64;
+    /// The routine of the address, as the .map names it
+    RoutineName: String;
+    Slot       : Integer; // 0..3 for DR0..DR3
+    UnitName   : String;
     constructor Create(const AUnitName: string; ALineNumber: Integer; AAddress: Pointer);
   end;
 
@@ -495,7 +501,6 @@ type
     procedure ClearAllBreakpoints;
     procedure Detach;
     function  GetAddressFromSymbol(const ASymbolName: string): Pointer;
-    function  GetAddressFromUnitLine(const AUnitName: string; ALineNumber: Integer): Pointer;
     /// §6.39: returns the .rsm proc index for a code segment offset, using the
     /// .map as the authoritative PC->proc source when the .rsm proc-address
     /// decode disagrees. The .rsm does not always carry a usable code address
@@ -576,6 +581,9 @@ type
     procedure ResumeExecution;
     function  SetBreakpoint(const AUnitName: string; ALineNumber: Integer): Boolean; overload;
     function  SetBreakpoint(const AUnitName: string; ALineNumber: Integer; ARequireAddress: Boolean): Boolean; overload;
+    function  SetBreakpoint(const AUnitName: string; ALineNumber: Integer; ARequireAddress: Boolean; AKeepFree: Integer;
+      out AArmed: Integer): Boolean; overload;
+    function  RoutinesOfLine(const AUnitName: string; ALineNumber: Integer): TArray<TMapLineRoutine>;
     function  SetThreadFocus(AThreadId: Cardinal): Boolean;
     procedure StartDebugging(const AExecutablePath: string);
     procedure StepInto;
@@ -3133,35 +3141,6 @@ begin
   Result := FEvaluator.WithCapturedVariables(ReadLocals(AThreadHandle, True));
 end;
 
-function TDebugger.GetAddressFromUnitLine(const AUnitName: string; ALineNumber: Integer): Pointer;
-var
-  Ext       : String;
-  LineInfo  : TMapLineNumber;
-  SearchUnit: String;
-begin
-  Result := nil;
-  if not Assigned(FMapScanner) then
-    Exit;
-
-  // Normalize input: strip path, then strip only .pas/.dpr extension.
-  // ChangeFileExt must not be used unconditionally — dotted unit names like
-  // 'My.Dotted.Unit' would otherwise have their last dot-segment stripped.
-  SearchUnit := ExtractFileName(AUnitName);
-  Ext := ExtractFileExt(SearchUnit);
-  if SameText(Ext, '.pas') or SameText(Ext, '.dpr') then
-    SearchUnit := Copy(SearchUnit, 1, Length(SearchUnit) - Length(Ext));
-
-  for var I: Integer := 0 to FMapScanner.LineNumbersCnt - 1 do
-  begin
-    LineInfo := FMapScanner.LineNumberByIndex[I];
-    if (LineInfo.LineNumber = ALineNumber) and SameText(LineInfo.UnitName, SearchUnit) then
-    begin
-      Result := Pointer(FBaseAddress + $1000 + LineInfo.VA);
-      Exit;
-    end;
-  end;
-end;
-
 function TDebugger.GetAddressFromSymbol(const ASymbolName: string): Pointer;
 var
   DotPos    : Integer;
@@ -3673,26 +3652,78 @@ begin
   Result := SetBreakpoint(AUnitName, ALineNumber, False);
 end;
 
+/// <summary>
+///   The routines line <paramref name="ALineNumber"/> of source file
+///   <paramref name="AUnitName"/> has code in, from the .map
+///   (TMapFileParser.RoutinesOfSourceLine); empty without a .map.
+/// </summary>
+function TDebugger.RoutinesOfLine(const AUnitName: string; ALineNumber: Integer): TArray<TMapLineRoutine>;
+begin
+  Result := nil;
+  if Assigned(FMapScanner) then
+    Result := FMapScanner.RoutinesOfSourceLine(AUnitName, ALineNumber);
+end;
+
 function TDebugger.SetBreakpoint(const AUnitName: string; ALineNumber: Integer; ARequireAddress: Boolean): Boolean;
 var
-  Addr: Pointer;
-  BP  : TBreakpoint;
+  Armed: Integer;
 begin
+  Result := SetBreakpoint(AUnitName, ALineNumber, ARequireAddress, 0, Armed);
+end;
+
+/// <summary>
+///   Sets a breakpoint on line <paramref name="ALineNumber"/> of source
+///   file <paramref name="AUnitName"/>: one hardware breakpoint per routine
+///   the line has code in, at the lowest address of the line in it. A line
+///   of a method of a generic type has code in the routine of each
+///   instance. When the free slots of the four do not reach, the first
+///   routines are armed, but <paramref name="AKeepFree"/> slots stay free
+///   for breakpoints still to be set; one routine is armed in any case.
+///   <paramref name="AArmed"/> is the number of routines armed. A line the
+///   .map does not have gives a breakpoint without address and no routine,
+///   unless <paramref name="ARequireAddress"/> is set and the .map is
+///   loaded or the process runs; then, as when all slots are taken,
+///   nothing is set.
+///   The addresses are those of the .map until the process exists, then
+///   they are given the base address.
+/// </summary>
+function TDebugger.SetBreakpoint(const AUnitName: string; ALineNumber: Integer; ARequireAddress: Boolean;
+  AKeepFree: Integer; out AArmed: Integer): Boolean;
+var
+  BP      : TBreakpoint;
+  Slots   : Integer;
+  Routines: TArray<TMapLineRoutine>;
+begin
+  AArmed := 0;
   FBreakpointLock.Enter;
   try
     if FBreakpoints.Count >= 4 then
       Exit(False);
 
-    Addr := nil;
-    if FBaseAddress <> 0 then
+    Routines := RoutinesOfLine(AUnitName, ALineNumber);
+    if Length(Routines) = 0 then
     begin
-      Addr := GetAddressFromUnitLine(AUnitName, ALineNumber);
-      if ARequireAddress and (Addr = nil) then
+      if ARequireAddress and (Assigned(FMapScanner) or (FBaseAddress <> 0)) then
         Exit(False);
+      FBreakpoints.Add(TBreakpoint.Create(AUnitName, ALineNumber, nil));
+      Exit(True);
     end;
 
-    BP := TBreakpoint.Create(AUnitName, ALineNumber, Addr);
-    FBreakpoints.Add(BP);
+    Slots := 4 - FBreakpoints.Count - AKeepFree;
+    if Slots < 1 then
+      Slots := 1;
+    for var I: Integer := 0 to High(Routines) do
+    begin
+      if AArmed = Slots then
+        Break;
+      BP := TBreakpoint.Create(AUnitName, ALineNumber, nil);
+      BP.MapVA := Routines[I].VA;
+      BP.RoutineName := Routines[I].Name;
+      if FBaseAddress <> 0 then
+        BP.Address := Pointer(FBaseAddress + $1000 + BP.MapVA);
+      FBreakpoints.Add(BP);
+      Inc(AArmed);
+    end;
     Result := True;
   finally
     FBreakpointLock.Leave;
@@ -3752,8 +3783,8 @@ begin
 
   for var I: Integer := 0 to FBreakpoints.Count - 1 do
   begin
-    if not Assigned(FBreakpoints[I].Address) then
-      FBreakpoints[I].Address := GetAddressFromUnitLine(FBreakpoints[I].UnitName, FBreakpoints[I].LineNumber);
+    if not Assigned(FBreakpoints[I].Address) and (FBreakpoints[I].MapVA <> 0) then
+      FBreakpoints[I].Address := Pointer(FBaseAddress + $1000 + FBreakpoints[I].MapVA);
   end;
 end;
 

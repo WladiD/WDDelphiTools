@@ -6,6 +6,7 @@ uses
   Winapi.Windows,
   DUnitX.TestFramework,
   DPT.Debugger,
+  DPT.MapFileParser,
   System.SysUtils,
   System.Classes,
   System.IOUtils,
@@ -140,12 +141,15 @@ end;
 
 function TDebuggerTests.WriteDottedMapFixture(AUse64Bit: Boolean): string;
 const
+  // The section of the program's code, renamed into one of a dotted unit
+  // in a source file of the same name, as the .map has it for a unit
   OldHeader: RawByteString = 'Line numbers for DebugTarget(';
-  NewHeader: RawByteString = 'Line numbers for My.Dotted.DebugTarget(';
+  NewHeader: RawByteString = 'Line numbers for My.Dotted.DebugTarget(My.Dotted.DebugTarget.pas)';
 var
   Bytes  : TBytes;
   Content: RawByteString;
   P      : Integer;
+  Q      : Integer;
 begin
   Bytes := TFile.ReadAllBytes(ResolveMapPath(AUse64Bit));
   SetLength(Content, Length(Bytes));
@@ -154,7 +158,8 @@ begin
 
   P := Pos(OldHeader, Content);
   Assert.IsTrue(P > 0, 'Fixture must contain "Line numbers for DebugTarget("');
-  Delete(Content, P, Length(OldHeader));
+  Q := Pos(')', Content, P);
+  Delete(Content, P, Q - P + 1);
   Insert(NewHeader, Content, P);
 
   Result := TPath.Combine(TPath.GetTempPath,
@@ -331,12 +336,19 @@ begin
 end;
 
 procedure TDebuggerTests.DoTestResolveDottedUnitLine(AUse64Bit: Boolean);
+
+  function FirstVA(ADebugger: TDebugger; const AUnitName: String): UInt64;
+  var
+    Routines: TArray<TMapLineRoutine>;
+  begin
+    Routines := ADebugger.RoutinesOfLine(AUnitName, 15);
+    if Length(Routines) = 0 then
+      Exit(0);
+    Result := Routines[0].VA;
+  end;
+
 var
-  AddrDotted : Pointer;
-  AddrPath   : Pointer;
-  AddrStem   : Pointer;
-  AddrUnknown: Pointer;
-  AddrWithPas: Pointer;
+  AddrDotted : UInt64;
   Debugger   : TDebugger;
   FixturePath: string;
 begin
@@ -347,31 +359,26 @@ begin
       Debugger.LoadMapFile(FixturePath);
 
       // Dotted unit name must resolve verbatim.
-      AddrDotted := Debugger.GetAddressFromUnitLine('My.Dotted.DebugTarget', 15);
-      Assert.IsTrue(AddrDotted <> nil,
+      AddrDotted := FirstVA(Debugger, 'My.Dotted.DebugTarget');
+      Assert.IsTrue(AddrDotted <> 0,
         'Dotted unit name must resolve (regression: ChangeFileExt stripped ".DebugTarget")');
 
       // Appending .pas must yield the same address (extension is stripped explicitly,
       // not via ChangeFileExt on the whole name).
-      AddrWithPas := Debugger.GetAddressFromUnitLine('My.Dotted.DebugTarget.pas', 15);
-      Assert.AreEqual(NativeUInt(AddrDotted), NativeUInt(AddrWithPas),
+      Assert.IsTrue(AddrDotted = FirstVA(Debugger, 'My.Dotted.DebugTarget.pas'),
         'Appending .pas must not change the resolved address');
 
       // Full path with .pas must also resolve to the same address.
-      AddrPath := Debugger.GetAddressFromUnitLine(
-        'C:\SomeDir\My.Dotted.DebugTarget.pas', 15);
-      Assert.AreEqual(NativeUInt(AddrDotted), NativeUInt(AddrPath),
+      Assert.IsTrue(AddrDotted = FirstVA(Debugger, 'C:\SomeDir\My.Dotted.DebugTarget.pas'),
         'Path-qualified .pas must resolve identically');
 
       // Truncated dotted name must NOT resolve (this was the buggy lookup result).
-      AddrStem := Debugger.GetAddressFromUnitLine('My.Dotted', 15);
-      Assert.IsTrue(AddrStem = nil,
+      Assert.IsTrue(FirstVA(Debugger, 'My.Dotted') = 0,
         'Partial dotted name must not resolve');
 
-      // Completely unknown unit must return nil.
-      AddrUnknown := Debugger.GetAddressFromUnitLine('Does.Not.Exist', 15);
-      Assert.IsTrue(AddrUnknown = nil,
-        'Unknown unit must return nil');
+      // Completely unknown unit must return nothing.
+      Assert.IsTrue(FirstVA(Debugger, 'Does.Not.Exist') = 0,
+        'Unknown unit must not resolve');
     finally
       Debugger.Free;
     end;
