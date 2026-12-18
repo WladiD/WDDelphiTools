@@ -1139,18 +1139,6 @@ procedure TInlineBlockTests.DoTestLoopForms(AUse64Bit, AUseTd32: Boolean);
 var
   Debugger: TDebugger;
 
-  // The local the name is resolved to is the Char of the third loop.
-  // evaluate has no formatter it picks for a Char by itself, so the
-  // variable is checked where the name is resolved.
-  procedure ExpectCharItem(AChar: Char);
-  begin
-    for var Entry: TLocalVar in Debugger.GetLocals(Debugger.LastThreadHit) do
-      if SameText(Entry.Name, ItemName) and
-         ((Entry.TypeName <> 'Char') or (Length(Entry.RawBytes) < 2) or
-          (Entry.RawBytes[0] <> Ord(AChar)) or (Entry.RawBytes[1] <> 0)) then
-        FMismatches.Add(Format('LIbItem is resolved to a %s, expected the Char "%s"', [Entry.TypeName, AChar]));
-  end;
-
   procedure ExpectItems(const AScopes: array of TLocalBlockScope; const AValue: String; AChar: Char = #0);
   begin
     for var I: Integer := 0 to 3 do
@@ -1161,7 +1149,8 @@ var
         ExpectListedNth(Debugger, ItemName, I + 1, AScopes[I]);
       if AChar <> #0 then
       begin
-        ExpectCharItem(AChar);
+        // The Char of the third loop, quoted and followed by its code
+        Expect(Debugger, ItemName, '''' + AChar + '''');
         ExpectResolved(Debugger, ItemName, 1);
       end
       else if AValue <> '' then

@@ -3,7 +3,7 @@ program DebugTarget;
 {$O-}
 {$D+}
 {$STACKFRAMES ON}
-uses System.SysUtils, System.Classes, Winapi.Windows, DebugTarget.EnumAlpha, DebugTarget.EnumBeta, DebugTarget.EnumGamma, DebugTarget.RecTypes, DebugTarget.IfaceProbe, DebugTarget.ComplexRec, DebugTarget.SharedHdr, DebugTarget.Issue21, DebugTarget.SubRecords, DebugTarget.UnitEnums, DebugTarget.TypeIndex, DebugTarget.TypeDefs, DebugTarget.TypeDefs.Members, DebugTarget.TypeDefs.LongUnitNameBeyondSixtyFourCharactersInTheFileName, DebugTarget.GenericInstances, DebugTarget.GenericInstances.Other, DebugTarget.Closures, DebugTarget.Closures.Other, DebugTarget.InlineBlocks;
+uses System.SysUtils, System.Classes, Winapi.Windows, DebugTarget.EnumAlpha, DebugTarget.EnumBeta, DebugTarget.EnumGamma, DebugTarget.RecTypes, DebugTarget.IfaceProbe, DebugTarget.ComplexRec, DebugTarget.SharedHdr, DebugTarget.Issue21, DebugTarget.SubRecords, DebugTarget.UnitEnums, DebugTarget.TypeIndex, DebugTarget.TypeDefs, DebugTarget.TypeDefs.Members, DebugTarget.TypeDefs.LongUnitNameBeyondSixtyFourCharactersInTheFileName, DebugTarget.GenericInstances, DebugTarget.GenericInstances.Other, DebugTarget.Closures, DebugTarget.Closures.Other, DebugTarget.InlineBlocks, DebugTarget.CharTypes, DebugTarget.ClosureSelf;
 var
   GGlobalInt: Integer = Integer($87654321);
   GGlobalString: string = 'Hello Global';
@@ -1368,6 +1368,12 @@ begin
     // Inline variables of one name in several blocks of a routine
     // (separate unit -- see DebugTarget.InlineBlocks.pas).
     InlineBlocksProbe(170);
+    // Variables of the character types (separate unit -- see
+    // DebugTarget.CharTypes.pas).
+    CharTypesProbe(200);
+    // Self in the body of an anonymous method (separate unit -- see
+    // DebugTarget.ClosureSelf.pas).
+    ClosureSelfProbe(230);
   finally
     GGlobalOuter.FOuterInner.Free;
     GGlobalOuter.Free;

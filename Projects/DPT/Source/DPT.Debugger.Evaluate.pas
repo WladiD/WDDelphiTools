@@ -78,10 +78,14 @@ type
     function FormatterForImportedType(const ATypeName: String;
       out AWidth: Integer; out ASigned: Boolean): String;
     function ClosureClassOf(ASourceFileIdx: Integer; ATypeIdx: UInt32): Integer;
+    function HoldsClosureInstance(const ARawBytes: TBytes): Boolean;
     function IsClosureInstance(AAddress: UIntPtr): Boolean;
     function NamesSeveralLocals(const ALocals: TArray<TLocalVar>; const AName: String;
       out AHint: String): Boolean;
     function OutOfScopeNote(const ALocal: TLocalVar): String;
+    function TryRewriteBodySelf(const ALocals: TArray<TLocalVar>;
+      const AName: String; ALocalIdx: Integer; out ARewritten: String;
+      out AHint: String): Boolean;
     function TryRewriteCapturedVariable(const ALocals: TArray<TLocalVar>;
       const AName: String; ALocalIdx: Integer; out ARewritten: String;
       out AHint: String): Boolean;
@@ -641,9 +645,10 @@ function TVariableEvaluator.Td32TerminalFormatterName(ATypeIdx: UInt32): String;
 // of each width map to the same formatter (Delphi's Integer/Cardinal,
 // Int64/UInt64 share one), and both the CV "basic" ($12/$13/$22/$23) and
 // "extended-int" ($74..$77) encodings are covered so the result holds
-// regardless of which the toolchain emits. String/char/array terminals
-// (e.g. a ShortString[40]) fall through to '' on purpose -- the caller
-// resolves those via an explicit type= like the §6.43/§6.44 residual.
+// regardless of which the toolchain emits. A Char / WideChar is the CV
+// wide character ($71), an AnsiChar the "Pascal char" ($61). String/array
+// terminals (e.g. a ShortString[40]) fall through to '' on purpose -- the
+// caller resolves those via an explicit type= like the §6.43/§6.44 residual.
 var
   Idx: Integer;
 begin
@@ -674,6 +679,8 @@ begin
     $0041: Result := 'double';
     $0042: Result := 'extended';
     $0030: Result := 'bool';
+    $0061: Result := 'ansichar';
+    $0071: Result := 'char';
   end;
 end;
 
@@ -807,12 +814,17 @@ begin
   // belongs to. Reading the first would be a guess.
   if NamesSeveralLocals(Locals, LeadingName, AHint) then Exit;
   var CapturedHint: String;
-  var IsCaptured: Boolean := TryRewriteCapturedVariable(Locals, AName, LeadingLocalIdx, DottedExpr,
-    CapturedHint);
+  // Self in the body of an anonymous method is the object the source
+  // means, which is a captured variable itself.
+  var IsCaptured: Boolean := TryRewriteBodySelf(Locals, AName, LeadingLocalIdx, DottedExpr, CapturedHint);
+  if (not IsCaptured) and (CapturedHint = '') then
+    IsCaptured := TryRewriteCapturedVariable(Locals, AName, LeadingLocalIdx, DottedExpr, CapturedHint);
   if CapturedHint <> '' then
   begin
     // The name stands for more than one variable -- captured ones, or a
-    // captured one and a local: reading any of them would be a guess.
+    // captured one and a local -- and reading any of them would be a
+    // guess; or it asks the instance of a body for a member of an object
+    // the body did not capture.
     AHint := CapturedHint;
     Exit;
   end;
@@ -2089,7 +2101,7 @@ begin
     if not Formatters.TryGetValue(LowerCase(AType), UnusedFmt) then
       AHint := Format(
         'Unsupported type "%s". Allowed: int, int64, string, ansistring, ' +
-        'widestring, shortstring, single, double, extended, object.', [AType]);
+        'widestring, shortstring, char, ansichar, single, double, extended, object.', [AType]);
   end;
 end;
 
@@ -2208,8 +2220,8 @@ end;
 ///   and floating-point types and their usual aliases. AWidth is the byte
 ///   width of an integer / Boolean type (0 when the formatter needs none),
 ///   ASigned tells whether a narrow integer is signed. Empty for every
-///   other name -- classes, records, enums, pointers and the character
-///   types have no formatter that could be chosen by name alone.
+///   other name -- classes, records, enums and pointers have no formatter
+///   that could be chosen by name alone.
 /// </summary>
 function TVariableEvaluator.FormatterForImportedType(const ATypeName: String;
   out AWidth: Integer; out ASigned: Boolean): String;
@@ -2279,6 +2291,16 @@ begin
     Result := 'bool';
     AWidth := 1;
   end
+  else if IsOneOf(['Char', 'WideChar']) then
+  begin
+    Result := 'char';
+    AWidth := 2;
+  end
+  else if IsOneOf(['AnsiChar']) then
+  begin
+    Result := 'ansichar';
+    AWidth := 1;
+  end
   else if IsOneOf(['string', 'UnicodeString']) then
     Result := 'string'
   else if IsOneOf(['AnsiString', 'RawByteString', 'UTF8String']) then
@@ -2330,6 +2352,24 @@ var
 begin
   Result := (AAddress <> 0) and ReadRuntimeClassName(AAddress, RuntimeName) and
     RsmIsClosureClassName(RuntimeName);
+end;
+
+/// <summary>
+///   True when the reference in <paramref name="ARawBytes"/> -- the bytes
+///   of a local that is typed with a class of captured variables -- is an
+///   instance of such a class in the paused program (IsClosureInstance).
+/// </summary>
+function TVariableEvaluator.HoldsClosureInstance(const ARawBytes: TBytes): Boolean;
+var
+  Reference: UIntPtr;
+begin
+  Result := False;
+  if Length(ARawBytes) < TargetPointerSize then Exit;
+  if TargetPointerSize = SizeOf(Cardinal) then
+    Reference := PCardinal(@ARawBytes[0])^
+  else
+    Reference := UIntPtr(PUInt64(@ARawBytes[0])^);
+  Result := IsClosureInstance(Reference);
 end;
 
 /// <summary>
@@ -2565,6 +2605,138 @@ begin
 end;
 
 /// <summary>
+///   Rewrites a name that begins with <c>Self</c> in the body of an
+///   anonymous method into the field chain that reads what the source
+///   means by it. The body's own <c>Self</c> is the instance of the class
+///   of captured variables (<c>...$ActRec</c>); the object of the method
+///   the anonymous method is declared in is a captured variable called
+///   <c>Self</c>: a field of that instance, or of the instance of an
+///   enclosing body, which the field typed with that body's class
+///   (<c>___Parent</c>) leads to. In the source <c>Self</c> is the object,
+///   so here <c>Self</c> alone becomes the chain to that field and
+///   <c>Self.X</c> the member <c>X</c> behind it.
+///   One case stays what the symbol file says: a field that the class of
+///   the body's instance declares and the class of the object does not
+///   have is read from the instance (<c>Self.LCsLocal</c>,
+///   <c>Self.___Parent</c>, and <c>Self.Self.X</c>, the chain written
+///   out). A name both classes have is the member of the object; the
+///   captured variable is reached by its name alone.
+///   An anonymous method that does not use the object captures none, and
+///   one in a routine that is no method has none to capture: the name is
+///   not rewritten, <c>Self</c> stays the instance. A field behind it
+///   that the instance does not have is declined, with
+///   <paramref name="AHint"/> naming the reason.
+///   <paramref name="ALocalIdx"/> is the routine's local the name begins
+///   with, -1 when it has none.
+/// </summary>
+function TVariableEvaluator.TryRewriteBodySelf(const ALocals: TArray<TLocalVar>; const AName: String;
+  ALocalIdx: Integer; out ARewritten: String; out AHint: String): Boolean;
+const
+  MaxFrameDepth = 8;
+  SelfName      = 'Self';
+
+  function OwnField(AClsIdx: Integer; const AField: String; out AMember: TRsmClassMember): Boolean;
+  // The field AField the class AClsIdx declares itself.
+  begin
+    Result := False;
+    AMember := Default(TRsmClassMember);
+    for var K: Integer := 0 to LocalsReader.Classes[AClsIdx].Members.Count - 1 do
+      if SameText(LocalsReader.Classes[AClsIdx].Members[K].Name, AField) then
+      begin
+        AMember := LocalsReader.Classes[AClsIdx].Members[K];
+        Exit(True);
+      end;
+  end;
+
+var
+  BodyClsIdx : Integer;
+  CandIdx    : Integer;
+  CurClsIdx  : Integer;
+  Desc       : TRsmTypeDescription;
+  Found      : Boolean;
+  Ignored    : TRsmClassMember;
+  Member     : TRsmClassMember;
+  NextClsIdx : Integer;
+  NextDot    : Integer;
+  ObjectField: TRsmClassMember;
+  Prefix     : String;
+  Rest       : String;
+  Seg        : String;
+  SegInBody  : Boolean;
+begin
+  Result := False;
+  ARewritten := '';
+  AHint := '';
+  if not Assigned(LocalsReader) then Exit;
+  if (ALocalIdx < 0) or (ALocalIdx > High(ALocals)) then Exit;
+  if not SameText(ALocals[ALocalIdx].Name, SelfName) then Exit;
+  if ALocals[ALocalIdx].TypeOrigin = tioUnknown then Exit;
+  BodyClsIdx := ClosureClassOf(ALocals[ALocalIdx].TypeSourceFileIdx, ALocals[ALocalIdx].TypeIdx);
+  if BodyClsIdx < 0 then Exit;
+  if not HoldsClosureInstance(ALocals[ALocalIdx].RawBytes) then Exit;
+
+  // The name is "Self" or "Self.<Seg>[.<more>]".
+  Rest := AName.Substring(Length(SelfName));
+  Seg := '';
+  if Rest <> '' then
+  begin
+    Seg := Rest.Substring(1);
+    NextDot := Seg.IndexOf('.');
+    if NextDot >= 0 then
+      Seg := Seg.Substring(0, NextDot);
+  end;
+  SegInBody := (Seg <> '') and OwnField(BodyClsIdx, Seg, Ignored);
+
+  // The captured object: the field Self of this instance, else of the
+  // instance of an enclosing body.
+  Prefix := ALocals[ALocalIdx].Name;
+  CurClsIdx := BodyClsIdx;
+  Found := False;
+  for var Depth: Integer := 1 to MaxFrameDepth do
+  begin
+    Found := OwnField(CurClsIdx, SelfName, ObjectField);
+    if Found then Break;
+    NextClsIdx := -1;
+    for var M: Integer := 0 to LocalsReader.Classes[CurClsIdx].Members.Count - 1 do
+    begin
+      Member := LocalsReader.Classes[CurClsIdx].Members[M];
+      CandIdx := ClosureClassOf(Member.SourceFileIdx, Member.UnitTypeIdx);
+      if (CandIdx >= 0) and (CandIdx <> CurClsIdx) then
+      begin
+        NextClsIdx := CandIdx;
+        Prefix := Prefix + '.' + Member.Name;
+        Break;
+      end;
+    end;
+    if NextClsIdx < 0 then Break;
+    CurClsIdx := NextClsIdx;
+  end;
+
+  if not Found then
+  begin
+    if (Seg <> '') and not SegInBody then
+      AHint := Format('In the body of an anonymous method "Self" is the instance of the class of ' +
+        'captured variables (%s), and that class has no field "%s". The anonymous method captured no ' +
+        'object: its code does not use the object of the method it is declared in, or it is declared ' +
+        'in a routine that is no method.', [LocalsReader.Classes[BodyClsIdx].Name, Seg]);
+    Exit;
+  end;
+
+  if SegInBody then
+  begin
+    // A field of the instance: it is the member of the object only when
+    // the class of the object has one of that name as well.
+    if ObjectField.UnitTypeIdx = 0 then Exit;
+    Desc := LocalsReader.DescribeUnitType(ObjectField.SourceFileIdx, ObjectField.UnitTypeIdx);
+    if (Desc.StructIdx < 0) or
+       not LocalsReader.FindClassMember(LocalsReader.Classes[Desc.StructIdx].Name, Seg, Ignored) then
+      Exit;
+  end;
+  ARewritten := Prefix + '.' + ObjectField.Name + Rest;
+  Result := True;
+end;
+
+/// <summary>
 ///   Rewrites a name whose first identifier is a variable an anonymous
 ///   method captured into the field chain that reads it. Such a variable
 ///   is a field of the class of captured variables (<c>...$ActRec</c>): the
@@ -2603,21 +2775,6 @@ function TVariableEvaluator.TryRewriteCapturedVariable(const ALocals: TArray<TLo
   out AHint: String): Boolean;
 const
   MaxFrameDepth = 8;
-
-  function IsInstance(const ARawBytes: TBytes): Boolean;
-  // True when the reference in ARawBytes is an instance of a class of
-  // captured variables in the paused program.
-  var
-    Reference: UIntPtr;
-  begin
-    Result := False;
-    if Length(ARawBytes) < TargetPointerSize then Exit;
-    if TargetPointerSize = SizeOf(Cardinal) then
-      Reference := PCardinal(@ARawBytes[0])^
-    else
-      Reference := UIntPtr(PUInt64(@ARawBytes[0])^);
-    Result := IsClosureInstance(Reference);
-  end;
 
   function FieldsNamed(AClsIdx: Integer; const AField: String; out ACount: Integer): String;
   // The fields of the class AClsIdx that are called AField, each as
@@ -2766,7 +2923,7 @@ begin
       if ALocals[I].TypeOrigin = tioUnknown then Break;
       CurClsIdx := ClosureClassOf(ALocals[I].TypeSourceFileIdx, ALocals[I].TypeIdx);
       if CurClsIdx < 0 then Break;
-      if LocalOfThatName and not IsInstance(ALocals[I].RawBytes) then Break;
+      if LocalOfThatName and not HoldsClosureInstance(ALocals[I].RawBytes) then Break;
       Prefix := ALocals[I].Name;
       for Depth := 1 to MaxFrameDepth do
       begin

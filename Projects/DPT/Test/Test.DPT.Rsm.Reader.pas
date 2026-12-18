@@ -1002,13 +1002,26 @@ begin
     Assert.AreEqual<Integer>(0, Info.Members.Count,
       'synthesized interface carries no members');
 
-    // (3) Admitted to the type-id registry and round-trips by id. The raw
-    // id is per-build / per-platform (Win32 $4712 vs Win64 $0312), so we
-    // assert the round-trip RELATIONSHIP, never the literal id.
+    // (3) Admitted to the type-id registry. The raw id is per-build /
+    // per-platform, so the RELATIONSHIP is asserted, never the literal id.
+    // The id is not unique in the file -- a class or record of another
+    // unit can carry the same number -- and ScanTypeRegistry enters an
+    // interface only under an id that is still free: the id leads back to
+    // the interface, or to a class / record whose registry entry carries
+    // the same id. (Which of the two a build has changes with the types
+    // of the fixture: the Win32 build round-tripped until TCtRecord of
+    // DebugTarget.CharTypes took the number of IDbgRecoverable.)
     Assert.AreNotEqual<UInt32>(0, Info.TypeIdx, 'interface TypeIdx must be non-zero');
     Rt := R.FindClassIdxByRsmTypeId(Info.TypeIdx);
-    Assert.AreEqual<Integer>(Ci, Rt,
-      'IDbgRecoverable must round-trip: FindClassIdxByRsmTypeId(TypeIdx) = its index');
+    Assert.IsTrue(Rt >= 0, 'the id of IDbgRecoverable must be in the registry');
+    if Rt <> Ci then
+    begin
+      Assert.AreNotEqual<Integer>(Ord(skInterface), Ord(R.Classes[Rt].Kind),
+        'the id of IDbgRecoverable leads to another interface: ' + R.Classes[Rt].Name);
+      Assert.AreEqual<UInt32>(Info.TypeIdx, R.FindTypeIdByName(R.Classes[Rt].Name),
+        'the id of IDbgRecoverable leads to a struct whose registry entry does not carry it: ' +
+        R.Classes[Rt].Name);
+    end;
 
     // (4) Leakage guards -- interface admission must not reclassify real
     // types. A known record stays skRecord; a known class stays skClass.

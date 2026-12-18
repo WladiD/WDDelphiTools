@@ -204,6 +204,36 @@ type
       out ARecTypeName: String; out AClsIdx: Integer; out AConfirmed: Boolean): Boolean;
   end;
 
+function FormatCharCode(ACode: Word; AAnsi: Boolean): String;
+
 implementation
+
+/// <summary>
+///   How evaluate shows a character: quoted and followed by its code in
+///   parentheses when it prints -- <c>'A' (#65)</c>, an apostrophe doubled
+///   as in source -- and the code alone otherwise (<c>#9</c>). Control
+///   characters (below 32 and 127 to 159), the surrogates and the two
+///   noncharacters at the end of the plane do not print. Of an AnsiChar
+///   (<paramref name="AAnsi"/>) only the ASCII range prints: what a code
+///   beyond 126 stands for depends on a code page the value does not
+///   carry.
+/// </summary>
+function FormatCharCode(ACode: Word; AAnsi: Boolean): String;
+var
+  Prints: Boolean;
+begin
+  if AAnsi then
+    Prints := (ACode >= 32) and (ACode <= 126)
+  else
+    Prints := ((ACode >= 32) and (ACode <= 126)) or
+      ((ACode >= 160) and ((ACode < $D800) or (ACode > $DFFF)) and (ACode < $FFFE));
+  Result := '#' + IntToStr(ACode);
+  if not Prints then
+    Exit;
+  if ACode = Ord('''') then
+    Result := ''''''''' (' + Result + ')'
+  else
+    Result := '''' + Char(ACode) + ''' (' + Result + ')';
+end;
 
 end.

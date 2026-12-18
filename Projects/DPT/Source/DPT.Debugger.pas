@@ -425,6 +425,8 @@ type
     function  FormatDouble     (const ARawBytes: TBytes; AAddr: Pointer; AFieldKnownSize: Integer; out AValue: String): Boolean;
     function  FormatExtended   (const ARawBytes: TBytes; AAddr: Pointer; AFieldKnownSize: Integer; out AValue: String): Boolean;
     function  FormatBool       (const ARawBytes: TBytes; AAddr: Pointer; AFieldKnownSize: Integer; out AValue: String): Boolean;
+    function  FormatChar       (const ARawBytes: TBytes; AAddr: Pointer; AFieldKnownSize: Integer; out AValue: String): Boolean;
+    function  FormatAnsiChar   (const ARawBytes: TBytes; AAddr: Pointer; AFieldKnownSize: Integer; out AValue: String): Boolean;
     function  FormatCurrency   (const ARawBytes: TBytes; AAddr: Pointer; AFieldKnownSize: Integer; out AValue: String): Boolean;
     function  FormatObject     (const ARawBytes: TBytes; AAddr: Pointer; AFieldKnownSize: Integer; out AValue: String): Boolean;
     function  FormatEnum       (const ARawBytes: TBytes; AAddr: Pointer; AFieldKnownSize: Integer; out AValue: String): Boolean;
@@ -724,6 +726,9 @@ begin
   FFormatters['extended']    := FormatExtended;
   FFormatters['bool']        := FormatBool;
   FFormatters['boolean']     := FormatBool;       // alias for the Delphi keyword
+  FFormatters['char']        := FormatChar;
+  FFormatters['widechar']    := FormatChar;       // the same type under its other name
+  FFormatters['ansichar']    := FormatAnsiChar;
   FFormatters['currency']    := FormatCurrency;
   FFormatters['object']      := FormatObject;
   FFormatters['enum']        := FormatEnum;
@@ -5141,6 +5146,34 @@ begin
   Move(ARawBytes[0], IntVal, ReadSize);
   if IntVal = 0 then AValue := 'False' else AValue := 'True';
   Result := True;
+end;
+
+/// <summary>
+///   Char / WideChar: the two bytes of a UTF-16 code unit, shown as
+///   FormatCharCode has it. The width is that of the type, whatever the
+///   caller knows about the field: the gap to the next field is no width.
+/// </summary>
+function TDebugger.FormatChar(const ARawBytes: TBytes; AAddr: Pointer;
+  AFieldKnownSize: Integer; out AValue: String): Boolean;
+begin
+  Result := Length(ARawBytes) >= 2;
+  if Result then
+    AValue := FormatCharCode(ARawBytes[0] or (Word(ARawBytes[1]) shl 8), False)
+  else
+    AValue := '';
+end;
+
+/// <summary>
+///   AnsiChar: one byte, shown as FormatCharCode has it for an AnsiChar.
+/// </summary>
+function TDebugger.FormatAnsiChar(const ARawBytes: TBytes; AAddr: Pointer;
+  AFieldKnownSize: Integer; out AValue: String): Boolean;
+begin
+  Result := Length(ARawBytes) >= 1;
+  if Result then
+    AValue := FormatCharCode(ARawBytes[0], True)
+  else
+    AValue := '';
 end;
 
 /// <summary>
