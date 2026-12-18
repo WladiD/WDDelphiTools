@@ -359,6 +359,7 @@ begin
     ExpectCapturedObject(Debugger, '');
     ExpectDeclined(Debugger, 'Self.FCsBase', 'Could not navigate "Self.FCsBase"');
     ExpectDeclined(Debugger, 'LCsLocal', 'Unknown variable');
+    ExpectDeclined(Debugger, 'FCsBase', 'Unknown variable');
     // Self alone is still the local as it is -- whatever its home holds --
     // and not a chain through it.
     FirstLine := Evaluated(Debugger, 'Self', FirstLineHint);
@@ -378,9 +379,9 @@ begin
     Expect(Debugger, 'Self.LCsLocal', IntToStr(Seed + 11));
     Expect(Debugger, 'Self.Self.FCsBase', IntToStr(HostBase));
     Expect(Debugger, 'Self.Self.FCsPoint.CsX', IntToStr(HostPointX));
-    // A member written without Self is not looked up through Self (the
-    // open point 6.89 of the format reference).
-    ExpectDeclined(Debugger, 'FCsRoot', 'Unknown variable');
+    // A member written without Self is the member of the captured object
+    // (Test.DPT.ImplicitSelf has the cases).
+    Expect(Debugger, 'FCsRoot', IntToStr(HostRoot));
     ExpectNoMismatch('make body');
     Debugger.ResumeExecution;
     WaitForMarker(Debugger, 'nested middle');
@@ -400,6 +401,10 @@ begin
     ExpectObject(Debugger, 'Self', HostClass, '');
     Expect(Debugger, 'LCsOuter', IntToStr(Seed + 22));
     Expect(Debugger, 'LCsMiddle', IntToStr(Seed + 23));
+    // Members without Self: the object is reached through the enclosing
+    // body, for a field and for a property.
+    Expect(Debugger, 'FCsRoot', IntToStr(HostRoot));
+    Expect(Debugger, 'CsBase', IntToStr(HostBase));
     ExpectNoMismatch('nested inner');
   finally
     Debugger.Free;
@@ -437,8 +442,9 @@ begin
     Expect(Debugger, 'Self.FCsBase', IntToStr(HostBase));
     Expect(Debugger, 'Self.FCsPoint.CsY', IntToStr(HostPointY));
     ExpectObject(Debugger, 'Self', HostClass, '');
-    // Not in a method either (6.89).
-    ExpectDeclined(Debugger, 'FCsRoot', 'Unknown variable');
+    // A member written without Self, in a method whose Self is a
+    // captured parameter.
+    Expect(Debugger, 'FCsRoot', IntToStr(HostRoot));
     ExpectNoMismatch('shadow outer');
     Debugger.ResumeExecution;
     WaitForMarker(Debugger, 'shadow');

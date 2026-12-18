@@ -3248,11 +3248,11 @@ caught both.
 > formerly tracked as §6.37), so this fallback is unreliable at TFW scale.
 > Both **published and public** properties avoid it entirely now — they go
 > through path 1, including via the extended-RTTI `PropDataEx` table (§6.38,
-> closed). The only residual is a property emitted on NEITHER RTTI table
-> (e.g. a `strict private` getter the default `{$RTTI}` omits) on a huge
-> binary: it has no collision-free source and may not resolve — a narrow
-> design limit, not a tracked gap, since such properties are rarely the
-> inspection target.
+> closed). The residual is a property emitted on NEITHER RTTI table
+> (a `protected` or `private` one, which the default `{$RTTI}` omits):
+> it is read only where the `$31` record was attached to the right
+> class. That is tracked as §6.90, with the lead that the definition of
+> a class lists its properties (§4.21 "Members").
 >
 > **Call-injection mechanism (shared by both paths).** Because the
 > debuggee is frozen between `WaitForDebugEvent` / `ContinueDebugEvent` and
@@ -4580,6 +4580,11 @@ it:
   definitions of the declaring unit were not found (`DefTag` 0) is a
   pointer type named `PX` still taken to point to the record `TX` of
   its unit.
+* [`TRsmReader.DeclaredClassChain`](DPT.Rsm.Reader.pas) — the structs
+  of a class, record or old-style object and of its ancestors, in that
+  order, by the parent each definition names (`RefNumber`), followed
+  across units. `ParentName` plays no part. The evaluator asks it which
+  members a name without `Self` can stand for (§4.24, "§6.89").
 * [`TRsmReader.TryGetEnumTypeDef`](DPT.Rsm.Reader.pas) resolves a
   **subrange of an enumeration** (`TUeSub = ueGreen..ueBlue`): its
   definition is a `$43` without a first element whose base type is the
@@ -4906,10 +4911,10 @@ the local holds no instance there, and no name is rewritten.)
   of the walk's "could not navigate".
 
 `get_locals` is unchanged: in a body it lists the local `Self`, the
-instance, and the captured `Self`, the object (below). A member written
-without `Self` is still not found (§6.89). This closes §6.85: before,
-`Self.FClBase` failed in a body and `Self.Self.FClBase` had to be
-written.
+instance, and the captured `Self`, the object (below). A member of that
+object written without `Self` is read as well (§4.24, "§6.89"). This
+closes §6.85: before, `Self.FClBase` failed in a body and
+`Self.Self.FClBase` had to be written.
 
 #### Listing the variables of a paused routine
 
@@ -5353,7 +5358,7 @@ the lookup of the line entry an address belongs to;
 [Test.DPT.Rsm.Taifun.pas `TestTfwLocalsOfOneName`](../Test/Test.DPT.Rsm.Taifun.pas)
 the first table and the two statements under it, for both TFW files.
 
-### 4.24 Between the tables and the value: what the evaluator does (former §6.36 – §6.47, §6.88)
+### 4.24 Between the tables and the value: what the evaluator does (former §6.36 – §6.47, §6.88, §6.89)
 
 These points were tracked in §6 and are closed. None of them is an
 undecoded shape: each is a step between what the readers deliver and
@@ -5419,7 +5424,8 @@ records are the fallback. Pinned by
 `TestMcpEvaluateGetterBackedPropertyViaCallInjection`,
 `TestMcpEvaluateFieldBackedPropertyResolvesUnderlyingField` and
 `TestPropertyGetterNameRecovered32`. A property that is in neither RTTI
-table of a large binary is not read (§4.16).
+table is read only where its `$31` record was attached to the right
+class (§4.16, §6.90).
 
 #### §6.39 — the routine of an address, when `.rsm` and `.map` disagree
 
@@ -5624,6 +5630,144 @@ numbers in the TD32 information of the fixture, and that the record
 field is resolved by the walk through TD32).
 `Test.DPT.InlineBlocks.TestLoopForms32/64` reads the `Char` variable of
 a `for … in` loop through `evaluate`.
+
+#### §6.89 — a member of the object written without `Self`
+
+In a method the source lets a name be a member of the object: `FCount`
+for `Self.FCount`. `evaluate` knew a name as a local, a captured
+variable or a unit variable and answered "Unknown variable" for a
+field; the member had to be written with `Self`. Now
+[`TVariableEvaluator.TryRewriteMemberOfSelf`](DPT.Debugger.Evaluate.pas)
+is asked for a name whose first identifier is no local, parameter or
+captured variable of the paused routine, and before a unit variable is
+looked for — the order of the source. Where the identifier is a member,
+`Self.` is put in front and the name is evaluated like any name written
+with `Self`, with the rewrites of §4.22 for the body of an anonymous
+method and for a captured `Self`.
+
+* **Which class decides.** The class the routine has its `Self`
+  declared with: the class the method belongs to, not the class of the
+  object the method runs for. A member only a descendant declares is no
+  name in the source of the method either. In `TIsRoot.IsRootMethod`,
+  called for a `TIsHost`, `GIsTwin` is the unit variable although the
+  object has a field of that name, and `FIsBase` and the properties
+  `IsBase` and `IsPub` are unknown; `Self.GIsTwin`, `Self.FIsBase`,
+  `Self.IsBase` and `Self.IsPub` read the object as before. In the body
+  of an anonymous method the class is the one the captured object is
+  declared with ([`FindCapturedObject`](DPT.Debugger.Evaluate.pas): the
+  field `Self` of the class of captured variables, or of an enclosing
+  one).
+* **The ancestors are those of the definitions.**
+  [`TRsmReader.DeclaredClassChain`](DPT.Rsm.Reader.pas) follows the
+  parent that the definition of a class or of an old-style object names
+  (`RefNumber`, §4.21) from unit to unit and returns the discovered
+  structs on the way: the type itself, its parent, the parent of that.
+  A type that is no discovered struct is left out and the chain goes on
+  behind it. `ParentName` plays no part. For
+  `TIsComp = class(TComponent)` of the fixture the layout pass (§5.2)
+  has `TGiHolder` as parent in the Win32 file and `TStringList` in the
+  Win64 file; the chain is `TIsComp`, `TComponent`, `TPersistent`,
+  `TObject`, and `FGiList` and `FCount` are no names in its method. The
+  parent of `TIsGenChild = class(TIsGen<Integer>)` is the instance
+  `TIsGen<System.Integer>`, which has a class definition of its own;
+  the chain of a class declared inside another begins with
+  `TIsOuter.TIsInner`. Only a type whose definition is a class, a
+  record or an object has a chain: the struct of a type is looked up by
+  the names of the type, and in the unit System of TFW's Win64 file a
+  struct is called `INT16` like `SmallInt`, the `Self` of
+  `TSmallIntHelper`.
+* **Fields.** The name is a member when a struct of the chain declares
+  a field of that name itself.
+* **Properties.** Else it is one when the object has a property of the
+  name in its runtime type information (§6.37 above) at the level of
+  the deciding class or above:
+  [`TDebugger.TryResolveRttiProperty`](DPT.Debugger.pas) takes the name
+  of the chain's first struct as `AFromClass` and passes over the
+  levels in front of it, in the table of the published and in that of
+  the public properties. The runtime type information names a class as
+  the struct is named, also an instance of a generic class
+  (`TIsGen<System.Integer>`) and a class inside a class
+  (`TIsOuter.TIsInner`). The unit in braces that the type list of a
+  unit puts in front of an instance's name is not part of either. A
+  property that is not in the runtime type information is not found
+  this way, and the `$31` records are not asked: §6.90.
+* **What has no such names.** A routine without `Self`. A class method:
+  its `Self` is declared with a metaclass. A method of a helper for a
+  type that is no class and no record: its `Self` is the value. The
+  body of an anonymous method that captured no object. The first line
+  of a body, where the local `Self` holds no instance yet (§6.53). A
+  method of a record or of an old-style object has them: the fields,
+  for an object also those of its parent.
+* **Order.** A local, a parameter or a captured variable of the name
+  comes first: in `TIsHost.IsMethod` the local `FIsRoot` is read and
+  `Self.FIsRoot` is the field of the ancestor; in `TIsHost.IsMake` and
+  in the body it creates, `FIsHidden` is the captured local and
+  `Self.FIsHidden` the field. The member comes before a unit variable:
+  `GIsTwin` in a method of `TIsHost` is the field, and the unit
+  variable is written `DebugTarget.ImplicitSelf.GIsTwin`. A unit
+  variable that no member is named like is read as before.
+
+On TFW (Win32 / Win64) 440,292 / 444,400 routines have a `Self`.
+412,281 / 416,364 of them have a chain, and its first struct is the
+class the routine's name is qualified with for 403,412 / 406,632. The
+other 8,869 / 9,732 begin with an ancestor, because the class itself is
+no discovered struct, or are methods of a helper, whose `Self` is
+declared with the type it helps. 28,011 / 28,036 have no chain: class
+methods, and helpers for a type that is no struct.
+
+**Found on the way: the self pointer of a Win64 VMT.**
+[`TVariableEvaluator.TryReadParentVMT`](DPT.Debugger.Evaluate.pas) —
+the ancestors of the running object, for a field `FindClassMember` does
+not find through `ParentName` — and
+[`TDebugger.StrictObjectClassName`](DPT.Debugger.pas) (§6.36 above)
+confirm a VMT by the pointer to itself it holds, and looked for that
+pointer 176 bytes in front of the VMT of a Win64 target. The Win64
+run-time library is built with `CPP_ABI_SUPPORT`, which moves every
+slot in front of the methods three pointers further away (System.pas,
+`CPP_ABI_ADJUST`): the self pointer is at −200, as the class name is at
+−136 and the parent at −120, which the code had right. So neither
+worked for a Win64 target. An inherited field of a class of another
+unit was "could not navigate" — `Self.FTag` in a method of a
+`TComponent` descendant, where `Self.Tag` was read through the runtime
+type information — and an interface reference was not named by the
+class that implements it. Both had tests for Win32 only.
+
+Pinned by [Test.DPT.ImplicitSelf.pas](../Test/Test.DPT.ImplicitSelf.pas)
+on the fixture unit `DebugTarget.ImplicitSelf`, for Win32 and Win64,
+each with and without TD32:
+
+* `TestMembersOfTheObject…` — in a method, in the method that creates
+  an anonymous method (its `Self` is a captured parameter) and in the
+  body: a field, a field of a record field, a string, an enumeration, a
+  private field, a field of the ancestor, a public and a published
+  property, a chain through an object field; the local and the captured
+  local of the name of a field; the field of the name of a unit
+  variable, and that variable by its qualified name; a name nothing
+  has; the protected property, declined with and without `Self`.
+* `TestInheritedMembers…` — the method of the ancestor called for a
+  descendant; methods of `TComponent` descendants with and without a
+  field of their own (`FTag`, `FName`, `Tag`, `Name`), and the fields
+  of the classes the layout pass makes the parent; the method of a
+  class whose parent is an instance of a generic class; the chain of
+  each.
+* `TestGenericAndNestedClass…` — the method of a generic class itself
+  and of a class inside a class: field, property and chain, and the
+  field of the descendant declined.
+* `TestRoutinesWithoutAnObject…` — a body that captured no object, a
+  class method, a procedure.
+* `TestSelfThatIsNoObject…` — the method of a record, of an old-style
+  object that inherits from another, and of a helper for `SmallInt`.
+
+`Test.DPT.ClosureSelf` reads `FCsRoot` without `Self` in a body and in
+a method whose `Self` is captured — both were pinned as declined — and,
+in the inner body of an anonymous method inside an anonymous method, a
+field and a property; on the first line of a body the name is declined.
+`Test.DPT.Rsm.Taifun.TestTfwDeclaredClassChainOfSelf` counts the chains
+on TFW, asserts the shares above with a margin, and that the `Self` of
+`TSmallIntHelper.ToBoolean` has none. The Win64 offset is pinned by the
+64-bit runs of `TestInheritedMembers…` (`FTag`, `FName`, the field of
+the generic parent) and by
+`TestMcpEvaluateInterfaceLocalNamesImplementor64`.
 
 ---
 
@@ -6115,10 +6259,10 @@ leakage/non-vacuity: a cross-unit homonym still survives).
 > classic parameter / local forms — and §6.55 — register forms — are
 > closed and removed; their content is in §4.2, §4.4 and §4.5. The
 > closed entries §6.36, §6.37, §6.39 and §6.41 – §6.47 stood in this
-> section until 2026-12-18; they are §4.24 now, as is §6.88, and §6.85
-> is the subsection on `Self` in §4.22.) The
-> highest §6 number ever used is **§6.89**; the next
-> gap discovered MUST be numbered **§6.90**. Numbers are never reused or recycled — commit
+> section until 2026-12-18; they are §4.24 now, as are §6.88 and §6.89,
+> and §6.85 is the subsection on `Self` in §4.22.) The
+> highest §6 number ever used is **§6.90**; the next
+> gap discovered MUST be numbered **§6.91**. Numbers are never reused or recycled — commit
 > messages, code comments, and pin docstrings reference closed §6.N entries
 > by their original number long after the §6 entry itself is gone, and
 > renumbering would silently invalidate those references.
@@ -6971,9 +7115,29 @@ and unused:
   them by the unit's constants (§4.20). The run gives the same records
   without a guess, with their numbers.
 * **Parents.** The definition of a class, object and interface names
-  its parent as a type number (`RefNumber`); the parent of a class is
-  still derived from layouts and from two-byte ids (§5.2). How often
-  that is wrong was not counted. A sign of the size: 1,044 declared
+  its parent as a type number (`RefNumber`). One consumer follows it:
+  `TRsmReader.DeclaredClassChain`, for the members a name without
+  `Self` can stand for (§4.24, "§6.89"). `ParentName` is still derived
+  from layouts and from two-byte ids (§5.2), and `FindClassMember`,
+  `FindClassProperty` and with them the field chain of `evaluate`
+  still follow it.
+  `Test.DPT.Rsm.Taifun.TestTfwDeclaredClassChainOfSelf` prints how far
+  the two are apart on TFW. Of the classes that have a method with a
+  chain (Win32 / Win64: 30,457 / 30,499), `ParentName` is the next
+  struct of the chain for 3,847 / 3,816, another struct for 16,082 /
+  14,887 and empty for 10,527 / 11,795. The next struct of the chain is
+  the grandparent where the parent is no discovered struct, so
+  "another" also counts classes whose `ParentName` is right, and how
+  many of those there are was not counted. The samples are not of that
+  kind: `TEncoding` has `INT16` where its definition leads to
+  `TObject`, and `TMBCSEncoding` has `TStringBuilder` where the
+  definition leads to `TEncoding`. In the fixture
+  `TIsComp = class(TComponent)` has `TGiHolder` (Win32) and
+  `TStringList` (Win64). Whether a field chain written out takes a
+  field of such a parent from an object that does not descend from it
+  was not looked at. The next step is to set `ParentName` from the
+  definitions and to keep the layout pass for the classes whose
+  definition was not found. An earlier sign of the size: 1,044 declared
   classes of TFW's Win32 file had a class of captured variables as
   parent until those were taken out of the layout pass (§4.22
   "Parents"), and each of them got another class of the same end offset
@@ -7189,17 +7353,46 @@ Win64 run-time library have the register 0 and no `$0211` either —
 `Left` of `Compare_R4` and of `Equals_R4`, `Value` of `GetHashCode_R4`
 (counted with a script, not by a test).
 
-### 6.89 A field written without `Self` is not looked up through `Self` (`GAP`)
+### 6.90 A property outside the runtime type information: seldom read, and never without `Self` (`GAP`)
 
-[DPT.Debugger.Evaluate.pas `Evaluate`](DPT.Debugger.Evaluate.pas) — a
-name is a local, a captured variable or a unit variable. In a method
-the source also lets it be a member of the object: `FCsRoot` for
-`Self.FCsRoot`. `evaluate` does not try that, in a method or in the
-body of an anonymous method (§4.22, "`Self` in the body of an anonymous
-method"); the member has to be written with `Self`.
-`Test.DPT.ClosureSelf` pins the declined name at both places. Noted in
-the former §6.85 and not looked at further. In the source a name that
-is a member of the object and a unit variable as well means the member.
+[DPT.Rsm.PropertyLinker.pas `TRsmPropertyLinker.Run`](DPT.Rsm.PropertyLinker.pas),
+[DPT.Debugger.Evaluate.pas `TryRewriteMemberOfSelf`](DPT.Debugger.Evaluate.pas)
+— `evaluate` has two sources for a property (§4.16, consumer note): the
+runtime type information of the running object, which holds the
+published and the public properties, and the `$31` records. A
+`protected` or `private` property is in the second only, and so is
+every property of a class compiled with `{$RTTI EXPLICIT
+PROPERTIES([])}`.
+
+* **With `Self`.** The property linker attaches a `$31` record to the
+  class whose `$2C` field block it passed last, and takes the class
+  from the wide parent id of that block (§4.16). For `TIsHost` of the
+  fixture unit `DebugTarget.ImplicitSelf` nothing is attached:
+  `FindClassProperty` finds neither the protected `IsHidden` nor the
+  public `IsBase`, where it finds the properties of `TPropHost` of
+  `DebugTarget.dpr`. So `Self.IsHidden` is "Could not navigate", while
+  `Self.IsBase` is read through the runtime type information. Why the
+  block of `TIsHost` is passed over was not looked at; the linker skips
+  a block whose parent id has the narrow form. On TFW the two-byte ids
+  collide as well (§4.16).
+* **Without `Self`.** `TryRewriteMemberOfSelf` (§4.24, "§6.89") takes a
+  name as a member by the fields of the declared chain and by the
+  runtime type information, and does not ask the `$31` records: they
+  are attached by position, and `FindClassProperty` follows
+  `ParentName` (§6.78 "Parents"), so a hit does not say that the class
+  of the method has the property — and a wrong hit would take the name
+  from a unit variable. Where `Self.X` is read through a `$31` record
+  only, `X` is "Unknown variable". The fixture has no property of that
+  kind that is read at all, so only the declined pair is pinned:
+  `Test.DPT.ImplicitSelf.TestMembersOfTheObject…` expects `Self.IsHidden`
+  and `IsHidden` declined.
+
+The lead: the definition of a class lists its members, the properties
+among them (§4.21 "Members", tag `$31`, nine varints). Read from there,
+a property belongs to its class without a guess, and the chain of the
+definitions gives the ancestors. What the nine varints are — the type,
+the field or the getter that reads — was not worked out; §4.21 walks
+over them.
 
 ---
 

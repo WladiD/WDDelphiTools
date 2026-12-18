@@ -284,6 +284,7 @@ type
     function  SplitUnitVariablePrefix(const AName: String; AFromSourceFileIdx: Integer;
       out AVariablePart, ARest: String): Boolean;
     function  DescribeUnitType(ASourceFileIdx: Integer; ATypeIdx: UInt32): TRsmTypeDescription;
+    function  DeclaredClassChain(ASourceFileIdx: Integer; ATypeIdx: UInt32): TArray<Integer>;
     function  ResolveTypeDefinition(ASourceFileIdx: Integer; ATypeIdx: UInt32;
       out ADefSourceFileIdx: Integer; out ADefTypeNumber: UInt32;
       out ATypeName: String): Boolean;
@@ -989,6 +990,56 @@ var
   TypeName : String;
 begin
   FieldRecordType(ASourceFileIdx, ATypeIdx, Result, TypeName, DefTag, TargetIdx);
+end;
+
+/// <summary>
+///   The structs the type index <paramref name="ATypeIdx"/> of the unit
+///   <paramref name="ASourceFileIdx"/> is declared from, as indices into
+///   <c>Classes</c>: the type itself first, then its parent, the parent of
+///   that and so on. The parent is the one the definition of a class names
+///   (DPT.Rsm.Format.md, type definitions of a unit) -- a type number of
+///   the declaring unit, followed to the unit that declares the parent --
+///   and not the <c>ParentName</c> the layout pass derived, which can be
+///   another class that ends at the same offset. A type on the way that
+///   is no discovered struct is left out, and the chain goes on behind it.
+///   Only a type whose definition is that of a class, a record or an
+///   old-style object counts:
+///   the struct of a type is looked up by the names of the type, and a
+///   struct can have the name of a type that is none (<c>INT16</c>, a
+///   name of <c>SmallInt</c>, in the unit System of a large program).
+///   The chain ends where a definition names no parent -- a record never
+///   does -- and where a definition cannot be read or a parent not
+///   followed to its declaration. Empty when the index itself cannot be
+///   followed to a declaration, and for a type that is none of the three.
+/// </summary>
+function TRsmReader.DeclaredClassChain(ASourceFileIdx: Integer; ATypeIdx: UInt32): TArray<Integer>;
+const
+  MaxDepth = 64;
+var
+  Def       : TRsmTypeDef;
+  DefNumber : UInt32;
+  DefUnit   : Integer;
+  NextNumber: UInt32;
+  NextUnit  : Integer;
+  Number    : UInt32;
+  StructIdx : Integer;
+begin
+  Result := nil;
+  if not (DecodeTypeIndex(ATypeIdx, Number) and
+          FollowTypeNumber(ASourceFileIdx, Number, DefUnit, DefNumber)) then Exit;
+  for var Depth: Integer := 1 to MaxDepth do
+  begin
+    if not FScanner.ReadTypeDef(DefUnit, DefNumber, Def) then Break;
+    if (Def.Tag <> TRsmTypeDefTag.CLASS_TYPE) and (Def.Tag <> TRsmTypeDefTag.RECORD_TYPE) and
+       (Def.Tag <> TRsmTypeDefTag.OBJECT_TYPE) then Break;
+    StructIdx := FindStructByTypeNumber(DefUnit, DefNumber);
+    if StructIdx >= 0 then
+      Result := Result + [StructIdx];
+    if Def.RefNumber = 0 then Break;
+    if not FollowTypeNumber(DefUnit, Def.RefNumber, NextUnit, NextNumber) then Break;
+    DefUnit := NextUnit;
+    DefNumber := NextNumber;
+  end;
 end;
 
 /// <summary>

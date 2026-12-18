@@ -26,6 +26,7 @@ uses
   Test.DPT.InlineBlocks,
   Test.DPT.CharTypes,
   Test.DPT.ClosureSelf,
+  Test.DPT.ImplicitSelf,
   Test.DPT.Rsm.GenericInstances,
   Test.DPT.Rsm.TypeIndex,
   Test.DPT.Rsm.UnitEnums,

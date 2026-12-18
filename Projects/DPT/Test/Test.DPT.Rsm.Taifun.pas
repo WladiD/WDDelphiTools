@@ -501,6 +501,8 @@ type
     procedure TestTfwLocalTypeIndexResolvesViaUnitImports;
     [Test]
     procedure TestTfwEveryLocalMatchesItsRecord;
+    [Test]
+    procedure TestTfwDeclaredClassChainOfSelf;
   end;
 
   /// Tests against the Taifun Test.Lib DUnitX runner (`Test.Lib.exe`,
@@ -2079,6 +2081,173 @@ begin
            'spec''s structural mapping between $67 use-sites and the ' +
            '$25 canonical block requires byte-identity here.',
            [DecodedToken, CanonToken, CanonOff]));
+end;
+
+/// <summary>
+///   The classes a method's Self is declared from on the large corpus
+///   (TRsmReader.DeclaredClassChain): the class the method belongs to,
+///   then the ancestors the definitions of the classes name. The evaluator
+///   decides with them whether a name written without Self is a member of
+///   the object. For the methods of a class or record the chain must be
+///   there in at least MinChainPercent of the cases, and its first struct
+///   must be the one the routine's name is qualified with in at least
+///   MinNamedPercent of those. The rest begins with an ancestor, because
+///   the class itself is no discovered struct, or belongs to a helper,
+///   whose Self is declared with the type it helps.
+///   The Self of a helper for an ordinal type is declared with no class
+///   or record, and so it has no chain -- also where a struct of the name
+///   of the type was discovered (INT16 for SmallInt in the unit System).
+///   Printed besides: for how many classes the parent the layout pass
+///   derived (ParentName) is the struct the chain has behind the class,
+///   another one, or none (DPT.Rsm.Format.md §6.78).
+/// </summary>
+procedure TRsmTfwTests.TestTfwDeclaredClassChainOfSelf;
+const
+  MinChainPercent = 90;
+  MinNamedPercent = 95;
+  MaxSamples      = 6;
+
+  function OwnerOf(const AProcName: String): String;
+  // The part of a routine's name in front of its last dot outside of
+  // angle brackets.
+  var
+    Depth: Integer;
+  begin
+    Result := '';
+    Depth := 0;
+    for var I: Integer := Length(AProcName) downto 1 do
+      case AProcName[I] of
+        '>': Inc(Depth);
+        '<': Dec(Depth);
+        '.': if Depth = 0 then Exit(AProcName.Substring(0, I - 1));
+      end;
+  end;
+
+  function Bare(const AName: String): String;
+  // A name without the unit in braces and the @ in front of it.
+  begin
+    Result := AName;
+    if Result.StartsWith('@') then
+      Result := Result.Substring(1);
+    if Result.StartsWith('{') and (Result.IndexOf('}') > 0) then
+      Result := Result.Substring(Result.IndexOf('}') + 1);
+    if Result.StartsWith('@') then
+      Result := Result.Substring(1);
+  end;
+
+  procedure Check(AReader: TRsmReader; const ATag: String);
+  var
+    Chain      : TArray<Integer>;
+    ClsName    : String;
+    Empty      : Integer;
+    Layout     : String;
+    LayoutNone : Integer;
+    LayoutOther: Integer;
+    LayoutSame : Integer;
+    Methods    : Integer;
+    Named      : Integer;
+    Other      : Integer;
+    Owner      : String;
+    Proc       : TRsmProc;
+    Rootless   : Integer;
+    Samples    : TStringList;
+    Seen       : TDictionary<Integer, Boolean>;
+    SelfIdx    : Integer;
+    Structs    : Integer;
+  begin
+    Seen := TDictionary<Integer, Boolean>.Create;
+    Samples := TStringList.Create;
+    try
+      Methods := 0; Empty := 0; Named := 0; Other := 0; Structs := 0; Rootless := 0;
+      LayoutNone := 0; LayoutSame := 0; LayoutOther := 0;
+      for var P: Integer := 0 to AReader.Procs.Count - 1 do
+      begin
+        Proc := AReader.Procs[P];
+        if (Proc.Locals = nil) or (Proc.SourceFileIdx < 0) then Continue;
+        Owner := OwnerOf(Proc.Name);
+        if Owner = '' then Continue;
+        SelfIdx := -1;
+        for var L: Integer := 0 to Proc.Locals.Count - 1 do
+          if (Proc.Locals[L].Kind = lkRegister) and SameText(Proc.Locals[L].Name, 'Self') then
+          begin
+            SelfIdx := L;
+            Break;
+          end;
+        if SelfIdx < 0 then Continue;
+        Inc(Methods);
+        Chain := AReader.DeclaredClassChain(Proc.SourceFileIdx, Proc.Locals[SelfIdx].TypeIdx);
+        if Length(Chain) = 0 then
+        begin
+          Inc(Empty);
+          if Samples.Count < MaxSamples then
+            Samples.Add('no chain: ' + Proc.Name);
+          Continue;
+        end;
+        ClsName := Bare(AReader.Classes[Chain[0]].Name);
+        Owner := Bare(Owner);
+        if SameText(ClsName, Owner) or Owner.EndsWith('.' + ClsName, True) or ClsName.EndsWith('.' + Owner, True) then
+          Inc(Named)
+        else
+        begin
+          Inc(Other);
+          if (Samples.Count < 5 * MaxSamples) and (Other mod 997 = 1) then
+            Samples.Add('other struct: ' + Proc.Name + ' -> ' + AReader.Classes[Chain[0]].Name);
+        end;
+        if Seen.ContainsKey(Chain[0]) then Continue;
+        Seen.Add(Chain[0], True);
+        if AReader.Classes[Chain[0]].Kind <> skClass then Continue;
+        Inc(Structs);
+        if Length(Chain) < 2 then
+        begin
+          Inc(Rootless);
+          Continue;
+        end;
+        Layout := AReader.Classes[Chain[0]].ParentName;
+        if Layout = '' then
+          Inc(LayoutNone)
+        else if SameText(Layout, AReader.Classes[Chain[1]].Name) then
+          Inc(LayoutSame)
+        else
+        begin
+          Inc(LayoutOther);
+          if Samples.Count < 4 * MaxSamples then
+            Samples.Add(Format('parent: %s has %s, its definition leads to %s',
+              [ClsName, Layout, AReader.Classes[Chain[1]].Name]));
+        end;
+      end;
+      Writeln(Format('  [%s] %d methods with Self; no chain for %d; first struct is the owner for %d, ' +
+        'another for %d', [ATag, Methods, Empty, Named, Other]));
+      Writeln(Format('  [%s] %d classes: chain of the class alone %d; ParentName is the next struct ' +
+        'of the chain %d, another %d, empty %d', [ATag, Structs, Rootless, LayoutSame, LayoutOther, LayoutNone]));
+      for var S: String in Samples do
+        Writeln('    ' + S);
+      Assert.IsTrue(Methods > 0, ATag + ': no methods with Self');
+      var HelperIdx: Integer := AReader.FindProcByName('TSmallIntHelper.ToBoolean');
+      Assert.IsTrue(HelperIdx >= 0, ATag + ': TSmallIntHelper.ToBoolean not found');
+      Proc := AReader.Procs[HelperIdx];
+      Assert.IsTrue((Proc.Locals <> nil) and (Proc.Locals.Count > 0) and SameText(Proc.Locals[0].Name, 'Self'),
+        ATag + ': TSmallIntHelper.ToBoolean has no Self in front');
+      Chain := AReader.DeclaredClassChain(Proc.SourceFileIdx, Proc.Locals[0].TypeIdx);
+      if Length(Chain) > 0 then
+        Assert.Fail(Format('%s: the Self of TSmallIntHelper.ToBoolean has the chain %s...',
+          [ATag, AReader.Classes[Chain[0]].Name]));
+      Assert.IsTrue(Int64(Methods - Empty) * 100 >= Int64(Methods) * MinChainPercent,
+        Format('%s: a chain for only %d of %d methods', [ATag, Methods - Empty, Methods]));
+      Assert.IsTrue(Int64(Named) * 100 >= Int64(Methods - Empty) * MinNamedPercent,
+        Format('%s: the owner is the first struct for only %d of %d chains', [ATag, Named, Methods - Empty]));
+    finally
+      Samples.Free;
+      Seen.Free;
+    end;
+  end;
+
+begin
+  if ShouldSkip then Exit;
+  Check(FReader, 'TFW Win32');
+  {$IFDEF CPUX64}
+  if not ShouldSkipWin64 then
+    Check(FReaderWin64, 'TFW Win64');
+  {$ENDIF}
 end;
 
 procedure TRsmTfwTests.TestTfwSelfTypeIdxIsUnitTypeIndexOfItsClass;

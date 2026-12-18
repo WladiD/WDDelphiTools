@@ -316,10 +316,13 @@ type
     /// from the property type's RTTI kind. Returns False when the property is
     /// on neither table of the instance's class chain (the caller then falls
     /// back to the RSM $31 path). §6.37 round 4 / §6.38.
+    /// With <c>AFromClass</c> only the properties of the class of that name
+    /// and of its ancestors count: the levels of the instance's class chain
+    /// in front of it are passed over.
     function  TryResolveRttiProperty(AObjPtr: UIntPtr;
       const APropName: String; out AIsField: Boolean; out AFieldOffset: UInt32;
       out AGetterAddr: UIntPtr; out AIsStringResult: Boolean;
-      out APrimIdHint: UInt16): Boolean;
+      out APrimIdHint: UInt16; const AFromClass: String = ''): Boolean;
     {$IFDEF CPUX64}
     function  GetContextFlags(AFlags: Cardinal): Cardinal;
     {$ENDIF}
@@ -367,7 +370,7 @@ type
     function  UnitVariableAddress(const AVariable: TRsmUnitVariable): Pointer;
     /// §6.36 recovery support. Validates <paramref name="ACandBase"/> as a
     /// genuine live object base: <c>[ACandBase]</c> is a Delphi VMT whose
-    /// self-pointer anchor (<c>[VMT-88]==VMT</c> Win32 / <c>-176</c> Win64)
+    /// self-pointer anchor (<c>[VMT-88]==VMT</c> Win32 / <c>-200</c> Win64)
     /// points back to itself and whose class-name slot yields a plausible
     /// identifier. Strict enough to drive a backward scan without false hits.
     function  StrictObjectClassName(ACandBase: UIntPtr;
@@ -3460,7 +3463,7 @@ end;
 function TDebugger.TryResolveRttiProperty(AObjPtr: UIntPtr;
   const APropName: String; out AIsField: Boolean; out AFieldOffset: UInt32;
   out AGetterAddr: UIntPtr; out AIsStringResult: Boolean;
-  out APrimIdHint: UInt16): Boolean;
+  out APrimIdHint: UInt16; const AFromClass: String): Boolean;
 // Delphi runtime RTTI layout (System.TypInfo): an object's VMT slot
 // vmtTypeInfo points at the class TTypeInfo; for a tkClass that is
 //   Kind:Byte  Name:ShortString  ClassType:ptr  ParentInfo:^PTypeInfo
@@ -3496,6 +3499,8 @@ var
   PropCountW     : Integer;
   PropGuard      : Integer;
   Mask, FieldMark, VirtMark: UInt64;
+  // The level of AFromClass was reached; True from the start without one.
+  Counts         : Boolean;
 
   // Decode a matched TPropInfo (identical shape in the published PropData
   // table and the extended-RTTI PropDataEx table) into the out-params.
@@ -3569,6 +3574,7 @@ begin
   end;
 
   Depth := 0;
+  Counts := AFromClass = '';
   while (TI <> 0) and (Depth < 64) do
   begin
     Inc(Depth);
@@ -3576,6 +3582,8 @@ begin
     if (Length(KindB) < 1) or (KindB[0] <> tkClass) then Exit;
     // Name ShortString at TI+1 -> TypeData begins after it.
     if not ReadTargetShortString(TI + 1, Name) then Exit;
+    if SameText(Name, AFromClass) then
+      Counts := True;
     NameLen := Length(Name);
     TD := TI + 2 + UIntPtr(NameLen);
     // TypeData: ClassType(ptr) ParentInfo(ptr) PropCount(2) UnitName(sstr)
@@ -3596,7 +3604,7 @@ begin
       var NameFieldOff: UIntPtr := PropOff + UIntPtr(4 * PtrSize) + 10;
       var PName: String;
       if not ReadTargetShortString(NameFieldOff, PName) then Exit;
-      if SameText(PName, APropName) and DecodeMatchedProp(PropOff) then
+      if Counts and SameText(PName, APropName) and DecodeMatchedProp(PropOff) then
         Exit(True);
       // Tail: advance past this TPropInfo (fixed part + ShortString name).
       PropOff := NameFieldOff + 1 + UIntPtr(Length(PName));
@@ -3635,7 +3643,7 @@ begin
           begin
             // Visibility gate: only public/published (low 2 bits >= 2); a
             // private/protected entry stays unreachable (leakage guard).
-            if ((ExFlags and 3) >= 2) and SameText(EName, APropName) and
+            if Counts and ((ExFlags and 3) >= 2) and SameText(EName, APropName) and
                DecodeMatchedProp(InfoPtr) then
               Exit(True);
           end;
@@ -4672,7 +4680,8 @@ function TDebugger.StrictObjectClassName(ACandBase: UIntPtr;
   out AClassName: String): Boolean;
 // STRICT object detector (§6.36 recovery): a slot is a genuine live object
 // reference only when [slot] is a Delphi VMT whose self-pointer anchor
-// (vmtSelfPtr, VMT-88 Win32 / -176 Win64) points back to the VMT itself.
+// (vmtSelfPtr, VMT-88 Win32 / -200 Win64: -176 and the three pointers of
+// CPP_ABI_ADJUST the Win64 RTL is built with) points back to the VMT itself.
 // Random heap/stack bytes that merely happen to be a readable
 // pointer-to-pointer almost never satisfy the self-anchor, so this is safe to
 // drive a backward scan with.
@@ -4685,7 +4694,7 @@ begin
   if ACandBase = 0 then Exit;
   VMT := ReadTargetPointer(Pointer(ACandBase));
   if VMT = 0 then Exit;
-  if FTargetIs32Bit then SelfOfs := 88 else SelfOfs := 176;
+  if FTargetIs32Bit then SelfOfs := 88 else SelfOfs := 200;
   if NativeInt(VMT) <= SelfOfs then Exit;
   SelfPtr := ReadTargetPointer(Pointer(NativeInt(VMT) - SelfOfs));
   if SelfPtr <> VMT then Exit;                  // not a genuine VMT

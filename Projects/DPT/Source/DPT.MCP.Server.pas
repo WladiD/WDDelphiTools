@@ -819,7 +819,11 @@ begin
   ToolEvaluate.AddPair('name', 'evaluate');
   ToolEvaluate.AddPair('description',
     'Evaluates a named variable (local or global) and returns its typed value. ' +
-    'Searches locals first, then globals. Requires active paused debug session. ' +
+    'Searches locals first, then the members of Self, then globals. Requires active paused debug session. ' +
+    'In a method a field or property of the object can be written without Self, as in ' +
+    'the source ("FCount" for "Self.FCount"): a name that is no local is such a member ' +
+    'when the class the method belongs to, or one of its ancestors, has it, and it is ' +
+    'then read in place of a global of the same name (write that one as Unit.VarName). ' +
     'Allowed types: "int" (4-byte signed), "int64" (8-byte signed), "string" ' +
     '(UnicodeString, the default Delphi string type), "ansistring", "widestring" ' +
     '(BSTR), "shortstring" (length-prefixed inline buffer; works for both locals ' +

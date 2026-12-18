@@ -48,7 +48,7 @@ type
     function GetAddressFromSymbol(const ASymbolName: string): Pointer; inline;
     function TryResolveRttiProperty(AObjPtr: UIntPtr; const APropName: String;
       out AIsField: Boolean; out AFieldOffset: UInt32; out AGetterAddr: UIntPtr;
-      out AIsStringResult: Boolean; out APrimIdHint: UInt16): Boolean; inline;
+      out AIsStringResult: Boolean; out APrimIdHint: UInt16; const AFromClass: String = ''): Boolean; inline;
     function TryRecoverReferenceType(ASlotPtr: UIntPtr; out ADesc: String): Boolean; inline;
     function CallTargetFunction(AGetterAddr, ASelf: UIntPtr;
       AStringResult: Boolean; out AOrdinal: UInt64): Boolean; inline;
@@ -78,17 +78,22 @@ type
     function FormatterForImportedType(const ATypeName: String;
       out AWidth: Integer; out ASigned: Boolean): String;
     function ClosureClassOf(ASourceFileIdx: Integer; ATypeIdx: UInt32): Integer;
+    function FindCapturedObject(ABodyClsIdx: Integer; const ASelfName: String; out APrefix: String;
+      out AObjectField: TRsmClassMember; out ALinkOffsets: TArray<UInt32>): Boolean;
     function HoldsClosureInstance(const ARawBytes: TBytes): Boolean;
     function IsClosureInstance(AAddress: UIntPtr): Boolean;
     function NamesSeveralLocals(const ALocals: TArray<TLocalVar>; const AName: String;
       out AHint: String): Boolean;
     function OutOfScopeNote(const ALocal: TLocalVar): String;
+    function OwnFieldOf(AClsIdx: Integer; const AField: String; out AMember: TRsmClassMember): Boolean;
     function TryRewriteBodySelf(const ALocals: TArray<TLocalVar>;
       const AName: String; ALocalIdx: Integer; out ARewritten: String;
       out AHint: String): Boolean;
     function TryRewriteCapturedVariable(const ALocals: TArray<TLocalVar>;
       const AName: String; ALocalIdx: Integer; out ARewritten: String;
       out AHint: String): Boolean;
+    function TryRewriteMemberOfSelf(const ALocals: TArray<TLocalVar>;
+      const AName: String; out ARewritten: String): Boolean;
     // --- TD32-preferred dotted walk (§6.45 follow-up) -----------------
     /// Authoritative, convention-free dotted-walk over the TD32 reader's
     /// real member->type graph. Resolves the terminal field's live address
@@ -139,6 +144,9 @@ const
   // The local in which a routine that creates an anonymous method holds
   // the instance of its class of captured variables.
   ClosureFrameLocal = '__frame';
+  // The local a method has its object in, and the body of an anonymous
+  // method the instance of its class of captured variables.
+  SelfLocalName = 'Self';
 
 constructor TVariableEvaluator.Create(const AHost: IEvalProcessAccess);
 begin
@@ -244,10 +252,10 @@ end;
 
 function TVariableEvaluator.TryResolveRttiProperty(AObjPtr: UIntPtr; const APropName: String;
   out AIsField: Boolean; out AFieldOffset: UInt32; out AGetterAddr: UIntPtr;
-  out AIsStringResult: Boolean; out APrimIdHint: UInt16): Boolean;
-begin 
+  out AIsStringResult: Boolean; out APrimIdHint: UInt16; const AFromClass: String): Boolean;
+begin
   Result := FHost.TryResolveRttiProperty(AObjPtr, APropName, AIsField, AFieldOffset,
-    AGetterAddr, AIsStringResult, APrimIdHint); 
+    AGetterAddr, AIsStringResult, APrimIdHint, AFromClass);
 end;
 
 function TVariableEvaluator.TryRecoverReferenceType(ASlotPtr: UIntPtr; out ADesc: String): Boolean;
@@ -309,7 +317,10 @@ begin
   // parent VMT pointer. The compiler emits this indirection so
   // cross-unit class references can be patched by the linker.
   // We confirm the resolved VMT by checking its self-anchor at
-  // VMT-vmtSelfPtr (-88 / -176).
+  // VMT-vmtSelfPtr (-88 / -200). The Win64 RTL is built with
+  // CPP_ABI_SUPPORT, which moves every VMT slot in front of the methods
+  // three pointers further away (System.pas, CPP_ABI_ADJUST): vmtParent
+  // from -96 to -120, vmtSelfPtr from -176 to -200.
   if TargetIs32Bit then
   begin
     Ofs        := 48;
@@ -318,7 +329,7 @@ begin
   else
   begin
     Ofs        := 120;
-    SelfPtrOfs := 176;
+    SelfPtrOfs := 200;
   end;
   if NativeInt(AVMT) <= Ofs then Exit;
   Indirect := ReadTargetPointer(Pointer(NativeInt(AVMT) - Ofs));
@@ -826,6 +837,16 @@ begin
     // guess; or it asks the instance of a body for a member of an object
     // the body did not capture.
     AHint := CapturedHint;
+    Exit;
+  end;
+  // A name that is no local and no captured variable is a member of the
+  // object of the paused method where its class has one of that name: the
+  // source lets a member be written without Self, and looks there before
+  // it looks for a variable of a unit.
+  var MemberName: String;
+  if (not IsCaptured) and (LeadingLocalIdx < 0) and TryRewriteMemberOfSelf(Locals, AName, MemberName) then
+  begin
+    Result := Evaluate(MemberName, AType, AValue, AHint, AOnPhase);
     Exit;
   end;
   if not IsCaptured then
@@ -2605,6 +2626,74 @@ begin
 end;
 
 /// <summary>
+///   The field <paramref name="AField"/> the class
+///   <paramref name="AClsIdx"/> declares itself; the fields of its
+///   ancestors do not count.
+/// </summary>
+function TVariableEvaluator.OwnFieldOf(AClsIdx: Integer; const AField: String;
+  out AMember: TRsmClassMember): Boolean;
+begin
+  Result := False;
+  AMember := Default(TRsmClassMember);
+  for var K: Integer := 0 to LocalsReader.Classes[AClsIdx].Members.Count - 1 do
+    if SameText(LocalsReader.Classes[AClsIdx].Members[K].Name, AField) then
+    begin
+      AMember := LocalsReader.Classes[AClsIdx].Members[K];
+      Exit(True);
+    end;
+end;
+
+/// <summary>
+///   The object an anonymous method captured, seen from its body.
+///   <paramref name="ABodyClsIdx"/> is the class of captured variables
+///   the body's <c>Self</c> is an instance of. The object of the method
+///   the anonymous method is declared in is the field <c>Self</c> of that
+///   class, or of the class of an enclosing body, which the field typed
+///   with that body's class (<c>___Parent</c>) leads to.
+///   <paramref name="AObjectField"/> is that field,
+///   <paramref name="APrefix"/> the chain to the instance that has it,
+///   beginning with <paramref name="ASelfName"/>, the name of the body's
+///   local, and <paramref name="ALinkOffsets"/> the offsets of the fields
+///   that chain goes through. False when no instance on the way has such
+///   a field: the anonymous method captured no object.
+/// </summary>
+function TVariableEvaluator.FindCapturedObject(ABodyClsIdx: Integer; const ASelfName: String;
+  out APrefix: String; out AObjectField: TRsmClassMember; out ALinkOffsets: TArray<UInt32>): Boolean;
+const
+  MaxFrameDepth = 8;
+var
+  CandIdx   : Integer;
+  CurClsIdx : Integer;
+  Member    : TRsmClassMember;
+  NextClsIdx: Integer;
+begin
+  Result := False;
+  APrefix := ASelfName;
+  ALinkOffsets := nil;
+  CurClsIdx := ABodyClsIdx;
+  for var Depth: Integer := 1 to MaxFrameDepth do
+  begin
+    if OwnFieldOf(CurClsIdx, SelfLocalName, AObjectField) then
+      Exit(True);
+    NextClsIdx := -1;
+    for var M: Integer := 0 to LocalsReader.Classes[CurClsIdx].Members.Count - 1 do
+    begin
+      Member := LocalsReader.Classes[CurClsIdx].Members[M];
+      CandIdx := ClosureClassOf(Member.SourceFileIdx, Member.UnitTypeIdx);
+      if (CandIdx >= 0) and (CandIdx <> CurClsIdx) then
+      begin
+        NextClsIdx := CandIdx;
+        APrefix := APrefix + '.' + Member.Name;
+        ALinkOffsets := ALinkOffsets + [Member.Offset];
+        Break;
+      end;
+    end;
+    if NextClsIdx < 0 then Break;
+    CurClsIdx := NextClsIdx;
+  end;
+end;
+
+/// <summary>
 ///   Rewrites a name that begins with <c>Self</c> in the body of an
 ///   anonymous method into the field chain that reads what the source
 ///   means by it. The body's own <c>Self</c> is the instance of the class
@@ -2631,32 +2720,11 @@ end;
 /// </summary>
 function TVariableEvaluator.TryRewriteBodySelf(const ALocals: TArray<TLocalVar>; const AName: String;
   ALocalIdx: Integer; out ARewritten: String; out AHint: String): Boolean;
-const
-  MaxFrameDepth = 8;
-  SelfName      = 'Self';
-
-  function OwnField(AClsIdx: Integer; const AField: String; out AMember: TRsmClassMember): Boolean;
-  // The field AField the class AClsIdx declares itself.
-  begin
-    Result := False;
-    AMember := Default(TRsmClassMember);
-    for var K: Integer := 0 to LocalsReader.Classes[AClsIdx].Members.Count - 1 do
-      if SameText(LocalsReader.Classes[AClsIdx].Members[K].Name, AField) then
-      begin
-        AMember := LocalsReader.Classes[AClsIdx].Members[K];
-        Exit(True);
-      end;
-  end;
-
 var
   BodyClsIdx : Integer;
-  CandIdx    : Integer;
-  CurClsIdx  : Integer;
   Desc       : TRsmTypeDescription;
-  Found      : Boolean;
   Ignored    : TRsmClassMember;
-  Member     : TRsmClassMember;
-  NextClsIdx : Integer;
+  Links      : TArray<UInt32>;
   NextDot    : Integer;
   ObjectField: TRsmClassMember;
   Prefix     : String;
@@ -2669,14 +2737,14 @@ begin
   AHint := '';
   if not Assigned(LocalsReader) then Exit;
   if (ALocalIdx < 0) or (ALocalIdx > High(ALocals)) then Exit;
-  if not SameText(ALocals[ALocalIdx].Name, SelfName) then Exit;
+  if not SameText(ALocals[ALocalIdx].Name, SelfLocalName) then Exit;
   if ALocals[ALocalIdx].TypeOrigin = tioUnknown then Exit;
   BodyClsIdx := ClosureClassOf(ALocals[ALocalIdx].TypeSourceFileIdx, ALocals[ALocalIdx].TypeIdx);
   if BodyClsIdx < 0 then Exit;
   if not HoldsClosureInstance(ALocals[ALocalIdx].RawBytes) then Exit;
 
   // The name is "Self" or "Self.<Seg>[.<more>]".
-  Rest := AName.Substring(Length(SelfName));
+  Rest := AName.Substring(Length(SelfLocalName));
   Seg := '';
   if Rest <> '' then
   begin
@@ -2685,34 +2753,9 @@ begin
     if NextDot >= 0 then
       Seg := Seg.Substring(0, NextDot);
   end;
-  SegInBody := (Seg <> '') and OwnField(BodyClsIdx, Seg, Ignored);
+  SegInBody := (Seg <> '') and OwnFieldOf(BodyClsIdx, Seg, Ignored);
 
-  // The captured object: the field Self of this instance, else of the
-  // instance of an enclosing body.
-  Prefix := ALocals[ALocalIdx].Name;
-  CurClsIdx := BodyClsIdx;
-  Found := False;
-  for var Depth: Integer := 1 to MaxFrameDepth do
-  begin
-    Found := OwnField(CurClsIdx, SelfName, ObjectField);
-    if Found then Break;
-    NextClsIdx := -1;
-    for var M: Integer := 0 to LocalsReader.Classes[CurClsIdx].Members.Count - 1 do
-    begin
-      Member := LocalsReader.Classes[CurClsIdx].Members[M];
-      CandIdx := ClosureClassOf(Member.SourceFileIdx, Member.UnitTypeIdx);
-      if (CandIdx >= 0) and (CandIdx <> CurClsIdx) then
-      begin
-        NextClsIdx := CandIdx;
-        Prefix := Prefix + '.' + Member.Name;
-        Break;
-      end;
-    end;
-    if NextClsIdx < 0 then Break;
-    CurClsIdx := NextClsIdx;
-  end;
-
-  if not Found then
+  if not FindCapturedObject(BodyClsIdx, ALocals[ALocalIdx].Name, Prefix, ObjectField, Links) then
   begin
     if (Seg <> '') and not SegInBody then
       AHint := Format('In the body of an anonymous method "Self" is the instance of the class of ' +
@@ -2733,6 +2776,108 @@ begin
       Exit;
   end;
   ARewritten := Prefix + '.' + ObjectField.Name + Rest;
+  Result := True;
+end;
+
+/// <summary>
+///   Rewrites a name whose first identifier is a member of the object of
+///   the paused method into that member written behind <c>Self</c>. In a
+///   method the source lets a name be a member of the object:
+///   <c>FCount</c> for <c>Self.FCount</c>. The caller asks this for a
+///   name that is no local, parameter or captured variable of the routine
+///   and before it looks for a variable of a unit, which is the order of
+///   the source.
+///   The class the routine has its <c>Self</c> declared with decides, with
+///   its ancestors. That is the class the method belongs to, not the class
+///   of the object the method runs for: a member only a descendant
+///   declares is no name in the method's source either. A record with
+///   methods is such a class as well. The ancestors are those the
+///   definitions of the classes name (TRsmReader.DeclaredClassChain). A
+///   name is a member when one of these classes declares a field of that
+///   name, or when the object has a property of that name in its runtime
+///   type information that the class or one of its ancestors declares
+///   (the first class of the chain bounds the search; a record has no
+///   such information and a search bound by its name finds nothing).
+///   In the body of an anonymous method <c>Self</c> is the instance of
+///   the class of captured variables; the class that decides is the one
+///   the captured object is declared with (FindCapturedObject). A body
+///   that captured no object has no such names, and neither has a routine
+///   without <c>Self</c> or a class method, whose <c>Self</c> is declared
+///   with no class.
+///   <paramref name="ARewritten"/> is <c>Self.</c> in front of the name;
+///   evaluating it takes the way every name written with <c>Self</c>
+///   takes, including the rewrites for a body and for a captured
+///   <c>Self</c>.
+/// </summary>
+function TVariableEvaluator.TryRewriteMemberOfSelf(const ALocals: TArray<TLocalVar>; const AName: String;
+  out ARewritten: String): Boolean;
+var
+  BodyClsIdx : Integer;
+  Chain      : TArray<Integer>;
+  Found      : Boolean;
+  Ignored    : TRsmClassMember;
+  Links      : TArray<UInt32>;
+  ObjectField: TRsmClassMember;
+  ObjPtr     : UIntPtr;
+  Prefix     : String;
+  RGetterAddr: UIntPtr;
+  RFieldOfs  : UInt32;
+  RIsField   : Boolean;
+  RIsStr     : Boolean;
+  RPrimId    : UInt16;
+  Seg        : String;
+  SelfIdx    : Integer;
+  SrcIdx     : Integer;
+  TypeIdx    : UInt32;
+begin
+  Result := False;
+  ARewritten := '';
+  if not Assigned(LocalsReader) then Exit;
+  SelfIdx := -1;
+  for var I: Integer := 0 to High(ALocals) do
+    if SameText(ALocals[I].Name, SelfLocalName) then
+    begin
+      SelfIdx := I;
+      Break;
+    end;
+  if SelfIdx < 0 then Exit;
+
+  // The object, and the type it is declared with.
+  ObjPtr := 0;
+  if Length(ALocals[SelfIdx].RawBytes) >= TargetPointerSize then
+    Move(ALocals[SelfIdx].RawBytes[0], ObjPtr, TargetPointerSize);
+  SrcIdx := ALocals[SelfIdx].TypeSourceFileIdx;
+  TypeIdx := ALocals[SelfIdx].TypeIdx;
+  BodyClsIdx := ClosureClassOf(SrcIdx, TypeIdx);
+  if BodyClsIdx >= 0 then
+  begin
+    if not IsClosureInstance(ObjPtr) then Exit;
+    if not FindCapturedObject(BodyClsIdx, ALocals[SelfIdx].Name, Prefix, ObjectField, Links) then Exit;
+    for var L: Integer := 0 to High(Links) do
+      ObjPtr := ReadTargetPointer(Pointer(ObjPtr + Links[L]));
+    ObjPtr := ReadTargetPointer(Pointer(ObjPtr + ObjectField.Offset));
+    SrcIdx := ObjectField.SourceFileIdx;
+    TypeIdx := ObjectField.UnitTypeIdx;
+  end;
+
+  Seg := AName;
+  if Seg.IndexOf('.') > 0 then
+    Seg := Seg.Substring(0, Seg.IndexOf('.'));
+  Found := False;
+  Chain := LocalsReader.DeclaredClassChain(SrcIdx, TypeIdx);
+  for var C: Integer := 0 to High(Chain) do
+    if OwnFieldOf(Chain[C], Seg, Ignored) then
+    begin
+      Found := True;
+      Break;
+    end;
+  // The runtime type information names a class as the struct is named,
+  // also the instance of a generic class.
+  if (not Found) and (Length(Chain) > 0) then
+    Found := TryResolveRttiProperty(ObjPtr, Seg, RIsField, RFieldOfs, RGetterAddr, RIsStr, RPrimId,
+      LocalsReader.Classes[Chain[0]].Name);
+  if not Found then Exit;
+  ARewritten := ALocals[SelfIdx].Name + '.' + AName;
   Result := True;
 end;
 

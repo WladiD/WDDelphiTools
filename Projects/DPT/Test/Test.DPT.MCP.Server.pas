@@ -141,6 +141,7 @@ type
     procedure TestMcpEvaluatePublicPropertyViaExtendedRtti;
     [Test]
     procedure TestMcpEvaluateInterfaceLocalNamesImplementor;
+    procedure DoTestMcpEvaluateInterfaceLocalNamesImplementor(AUse64Bit: Boolean);
     [Test]
     procedure TestMcpEvaluateFloatTypes;
     [Test]
@@ -204,6 +205,8 @@ type
     procedure TestMcpProtocolFlow64;
     [Test]
     procedure TestMcpExceptionFlow64;
+    [Test]
+    procedure TestMcpEvaluateInterfaceLocalNamesImplementor64;
     {$ENDIF}
   end;
 
@@ -4224,12 +4227,24 @@ end;
 ///   always-reachable type=object route is what pins the recovery here.
 /// </summary>
 procedure TMcpServerTests.TestMcpEvaluateInterfaceLocalNamesImplementor;
+begin
+  DoTestMcpEvaluateInterfaceLocalNamesImplementor(False);
+end;
+
+{$IFDEF CPUX64}
+procedure TMcpServerTests.TestMcpEvaluateInterfaceLocalNamesImplementor64;
+begin
+  DoTestMcpEvaluateInterfaceLocalNamesImplementor(True);
+end;
+{$ENDIF}
+
+procedure TMcpServerTests.DoTestMcpEvaluateInterfaceLocalNamesImplementor(AUse64Bit: Boolean);
 var
   Fixture: TMcpEvalFixture;
   ExePath: String;
   Line   : String;
 begin
-  ExePath := ResolveTargetPath('DebugTarget.exe', False);
+  ExePath := ResolveTargetPath('DebugTarget.exe', AUse64Bit);
   Fixture := TMcpEvalFixture.CreateAtBreakpoint(
     ExePath, ChangeFileExt(ExePath, '.map'), 'DebugTarget.IfaceProbe.pas', 65);
   try
