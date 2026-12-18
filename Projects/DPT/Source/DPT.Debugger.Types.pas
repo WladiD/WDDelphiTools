@@ -187,9 +187,11 @@ type
       out AHint: String): TRsmUnitVariableMatch;
     /// Resolve a published/extended-RTTI property on the live instance
     /// (field-backed, static getter, or virtual getter). §6.37 / §6.38.
+    /// With <c>AFromClass</c> the properties count from the class of that
+    /// name upwards; those of its descendants are passed over.
     function TryResolveRttiProperty(AObjPtr: UIntPtr; const APropName: String;
       out AIsField: Boolean; out AFieldOffset: UInt32; out AGetterAddr: UIntPtr;
-      out AIsStringResult: Boolean; out APrimIdHint: UInt16): Boolean;
+      out AIsStringResult: Boolean; out APrimIdHint: UInt16; const AFromClass: String = ''): Boolean;
     /// Name the runtime type behind a live reference slot (object or
     /// interface reference). §6.36.
     function TryRecoverReferenceType(ASlotPtr: UIntPtr; out ADesc: String): Boolean;

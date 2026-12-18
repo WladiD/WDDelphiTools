@@ -51,6 +51,7 @@
         <DCCReference Include="DebugTarget.InlineBlocks.pas"/>
         <DCCReference Include="DebugTarget.CharTypes.pas"/>
         <DCCReference Include="DebugTarget.ClosureSelf.pas"/>
+        <DCCReference Include="DebugTarget.ImplicitSelf.pas"/>
         <DCCReference Include="DebugTarget.TypeIndex.pas"/>
         <DCCReference Include="DebugTarget.TypeIndex.Other.pas"/>
         <DCCReference Include="DebugTarget.TypeIndex.Third.pas"/>
