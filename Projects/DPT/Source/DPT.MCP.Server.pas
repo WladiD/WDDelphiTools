@@ -23,6 +23,7 @@ uses
   DPT.Debugger,
   DPT.Debugger.Types,
   DPT.Logger,
+  DPT.MapFileParser,
   DPT.Types;
 
 type
@@ -155,6 +156,8 @@ type
   public
     constructor Create(ADebugger: TDebugger; AInput: TTextReader = nil; AOutput: TTextWriter = nil);
     destructor  Destroy; override;
+    class function DescribeBreakpoint(const AUnit: String; ALine: Integer; const ARoutines: TArray<TMapLineRoutine>;
+      AArmed: Integer): String; static;
     procedure Run;
     procedure RunOnce;
     /// <summary>Bind the Delphi installation used for the production build of
@@ -634,7 +637,7 @@ begin
 
   var ToolSetBP := TJSONObject.Create;
   ToolSetBP.AddPair('name', 'set_breakpoint');
-  ToolSetBP.AddPair('description', 'Sets a hardware breakpoint at a specific line in a Delphi unit. The "unit" parameter is the source file name (e.g. "MyUnit.pas" or just "MyUnit" - the .pas extension is added automatically if omitted). Can be called before start_debug_session (breakpoints will be applied automatically on session start) or during a session. Maximum 4 hardware breakpoints. Returns an error if the unit/line cannot be resolved to a code address. Typical workflow: set_breakpoint -> start_debug_session -> continue -> wait_until_paused -> inspect with get_stack_trace etc.');
+  ToolSetBP.AddPair('description', 'Sets a hardware breakpoint at a specific line in a Delphi unit. The "unit" parameter is the source file name (e.g. "MyUnit.pas" or just "MyUnit" - the .pas extension is added automatically if omitted). Can be called before start_debug_session (breakpoints will be applied automatically on session start) or during a session. Maximum 4 hardware breakpoints. A line with code in several routines (a method of a generic type has one routine per instance) takes one breakpoint per routine; when the free ones do not reach, the first routines are armed and the response names the others. Returns an error if the unit/line cannot be resolved to a code address. Typical workflow: set_breakpoint -> start_debug_session -> continue -> wait_until_paused -> inspect with get_stack_trace etc.');
   var SchemaSetBP := TJSONObject.Create;
   SchemaSetBP.AddPair('type', 'object');
   var PropSetBP := TJSONObject.Create;
@@ -951,8 +954,16 @@ begin
   Result.AddPair('tools', ToolsArr);
 end;
 
+/// <summary>
+///   Sets a breakpoint on a line, pending before a session. A line with
+///   code in several routines (a method of a generic type has one per
+///   instance) takes one slot per routine: the response says how many
+///   routines the line has, and when the free slots do not reach, how many
+///   of them are armed and which are not.
+/// </summary>
 function TMcpServer.HandleSetBreakpoint(AParams: TJSONObject): TJSONObject;
 var
+  Armed: Integer;
   LLine: Integer;
   LUnit: String;
 begin
@@ -974,7 +985,7 @@ begin
   begin
     if not RequireState([dsPaused, dsRunning], Result) then
       Exit;
-    if not FDebugger.SetBreakpoint(LUnit, LLine, True) then
+    if not FDebugger.SetBreakpoint(LUnit, LLine, True, 0, Armed) then
     begin
       if FDebugger.Breakpoints.Count >= 4 then
         Exit(MakeErrorResult('Error: Maximum of 4 hardware breakpoints reached.'));
@@ -1000,7 +1011,42 @@ begin
         'comment, blank line, or var declaration).',
         [LUnit, LLine])));
     end;
-    Result := MakeTextResult(Format('Breakpoint set at %s:%d', [LUnit, LLine]));
+    Result := MakeTextResult(DescribeBreakpoint(LUnit, LLine, FDebugger.RoutinesOfLine(LUnit, LLine), Armed));
+  end;
+end;
+
+/// <summary>
+///   The response of set_breakpoint for a line with code in
+///   <paramref name="ARoutines"/>, of which the first
+///   <paramref name="AArmed"/> are armed. A line of one routine is
+///   reported as before. For a line of several routines the response gives
+///   their number, and when not all of them are armed, the number armed and
+///   the names of the others, at most MaxNamedRoutines of them: a line of a
+///   generic collection has code in thousands of routines.
+/// </summary>
+class function TMcpServer.DescribeBreakpoint(const AUnit: String; ALine: Integer;
+  const ARoutines: TArray<TMapLineRoutine>; AArmed: Integer): String;
+const
+  MaxNamedRoutines = 10;
+begin
+  Result := Format('Breakpoint set at %s:%d', [AUnit, ALine]);
+  if Length(ARoutines) <= 1 then
+    Exit;
+  Result := Result + Format(' in %d routines (the line has code in each of them, ' +
+    'as a method of a generic type has in each instance)', [Length(ARoutines)]);
+  if AArmed >= Length(ARoutines) then
+    Exit;
+  Result := Result + Format('. Only %d of them are armed, the hardware has 4 breakpoint slots; not armed: ', [AArmed]);
+  for var I: Integer := AArmed to High(ARoutines) do
+  begin
+    if I = AArmed + MaxNamedRoutines then
+    begin
+      Result := Result + Format(' and %d more', [Length(ARoutines) - I]);
+      Break;
+    end;
+    if I > AArmed then
+      Result := Result + ', ';
+    Result := Result + ARoutines[I].Name;
   end;
 end;
 
@@ -1060,6 +1106,8 @@ begin
           BPObj.AddPair('unit', FDebugger.Breakpoints[I].UnitName);
           BPObj.AddPair('line', TJSONNumber.Create(FDebugger.Breakpoints[I].LineNumber));
           BPObj.AddPair('address', Format('%p', [FDebugger.Breakpoints[I].Address]));
+          if FDebugger.Breakpoints[I].RoutineName <> '' then
+            BPObj.AddPair('routine', FDebugger.Breakpoints[I].RoutineName);
           BPObj.AddPair('status', 'active');
           BPArr.Add(BPObj);
         end;
@@ -1670,8 +1718,14 @@ begin
       end);
   end;
 
+  // A line with code in several routines must leave a slot for each
+  // pending line after it.
   for I := 0 to FPendingBreakpoints.Count - 1 do
-    FDebugger.SetBreakpoint(FPendingBreakpoints[I].UnitName, FPendingBreakpoints[I].LineNumber);
+  begin
+    var Armed: Integer;
+    FDebugger.SetBreakpoint(FPendingBreakpoints[I].UnitName, FPendingBreakpoints[I].LineNumber, False,
+      FPendingBreakpoints.Count - 1 - I, Armed);
+  end;
   FPendingBreakpoints.Clear;
 
   for I := 0 to FPendingIgnoredExceptions.Count - 1 do

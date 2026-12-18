@@ -18,6 +18,7 @@ uses
   DPT.Build.Task,
   DPT.Debugger,
   DPT.Logger,
+  DPT.MapFileParser,
   DPT.MCP.Server,
   Test.DPT.McpFixture;
 
@@ -48,6 +49,12 @@ type
     procedure TestMcpGetLocalsInlineVariableBlocks;
     [Test]
     procedure TestMcpEvaluateNotesInlineVariableOutOfScope;
+    [Test]
+    procedure TestMcpBreakpointOnGenericMethodLine;
+    [Test]
+    procedure TestMcpPendingBreakpointsShareSlots;
+    [Test]
+    procedure TestMcpDescribeBreakpointNamesTenRoutines;
     [Test]
     procedure TestMcpGetLocalsListedInTools;
     [Test]
@@ -1141,6 +1148,224 @@ begin
     end;
   finally
     Debugger.Free;
+  end;
+end;
+
+const
+  GenericFixtureFile   = 'DebugTarget.GenericInstances.pas';
+  GenericMethodMarker  = '// GI-BP: method';
+  // The routines of the generic method line, one per instance of TGiBox
+  GenericMethodRoutines: array[0..3] of String = (
+    'TGiBox<System.Byte>.GiCount', 'TGiBox<DebugTarget.GenericInstances.TGiPoint>.GiCount',
+    'TGiBox<System.Int64>.GiCount', 'TGiBox<System.Word>.GiCount');
+
+/// The line of the generic method in the fixture unit of DebugTarget.exe at AExePath.
+function GenericMethodLine(const AExePath: String): Integer;
+var
+  Source: TStringList;
+begin
+  Result := 0;
+  Source := TStringList.Create;
+  try
+    Source.LoadFromFile(ExpandFileName(ExtractFilePath(AExePath) + '..\' + GenericFixtureFile));
+    for var I: Integer := 0 to Source.Count - 1 do
+      if Source[I].TrimRight.EndsWith(GenericMethodMarker) then
+        Result := I + 1;
+  finally
+    Source.Free;
+  end;
+  Assert.IsTrue(Result > 0, 'Marker not found in ' + GenericFixtureFile);
+end;
+
+/// How many routines of the generic method line AText names.
+function CountGenericMethodRoutines(const AText: String): Integer;
+begin
+  Result := 0;
+  for var Name: String in GenericMethodRoutines do
+    if AText.Contains(Name) then
+      Inc(Result);
+end;
+
+/// <summary>
+///   A breakpoint on the line of a generic method takes one hardware slot
+///   per routine the line has code in, one per instance. set_breakpoint says
+///   how many routines the line has, and when the free slots do not reach,
+///   how many of them are armed and which are not; list_breakpoints names
+///   the routine of each address, and remove_breakpoint frees all of them.
+///   Set while the process exists, every breakpoint has its address at once.
+/// </summary>
+procedure TMcpServerTests.TestMcpBreakpointOnGenericMethodLine;
+var
+  BpLine      : Integer;
+  Debugger    : TDebugger;
+  ExePath     : String;
+  InputReader : TStringTextReader;
+  Missing     : String;
+  OutputWriter: TStringTextWriter;
+  Server      : TMcpServer;
+  Text        : String;
+begin
+  ExePath := ResolveTargetPath('DebugTarget.exe', False);
+  BpLine := GenericMethodLine(ExePath);
+
+  InputReader := TStringTextReader.Create(
+    '{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}}' + sLineBreak +
+    Format('{"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "set_breakpoint", "arguments": {"unit": "%s", "line": %d}}}',
+      [GenericFixtureFile, BpLine]) + sLineBreak +
+    '{"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "list_breakpoints", "arguments": {}}}' + sLineBreak +
+    Format('{"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "remove_breakpoint", "arguments": {"unit": "%s", "line": %d}}}',
+      [GenericFixtureFile, BpLine]) + sLineBreak +
+    '{"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "set_breakpoint", "arguments": {"unit": "DebugTarget.dpr", "line": 15}}}' + sLineBreak +
+    Format('{"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "set_breakpoint", "arguments": {"unit": "%s", "line": %d}}}',
+      [GenericFixtureFile, BpLine]) + sLineBreak +
+    '{"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "list_breakpoints", "arguments": {}}}' + sLineBreak +
+    Format('{"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "remove_breakpoint", "arguments": {"unit": "%s", "line": %d}}}',
+      [GenericFixtureFile, BpLine]) + sLineBreak +
+    '{"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "list_breakpoints", "arguments": {}}}');
+
+  Debugger := TDebugger.Create;
+  try
+    Debugger.LoadMapFile(ChangeFileExt(ExePath, '.map'));
+    Debugger.LoadDebugInfoFromExe(ExePath);
+    TDebuggerThread.Create(Debugger, ExePath);
+    // The process exists and stands at its first instruction
+    Debugger.WaitForReady(5000);
+
+    OutputWriter := TStringTextWriter.Create;
+    Server := TMcpServer.Create(Debugger, InputReader, OutputWriter);
+    try
+      Server.RunOnce; // init
+
+      Server.RunOnce; // set_breakpoint on the method line, all four slots free
+      Text := OutputWriter.GetLine(1);
+      Assert.IsTrue(Text.Contains(Format('Breakpoint set at %s:%d in 4 routines', [GenericFixtureFile, BpLine])),
+        'set_breakpoint must name the routines of the line, got: ' + Text);
+      Assert.IsFalse(Text.Contains('armed'), 'All routines are armed, got: ' + Text);
+      // Set while the process exists, each breakpoint has its address at once
+      Debugger.BreakpointLock.Enter;
+      try
+        Assert.AreEqual(4, Integer(Debugger.Breakpoints.Count), 'One breakpoint per routine');
+        for var I: Integer := 0 to Debugger.Breakpoints.Count - 1 do
+          Assert.IsTrue(Debugger.Breakpoints[I].Address <> nil, 'Address of ' + Debugger.Breakpoints[I].RoutineName);
+      finally
+        Debugger.BreakpointLock.Leave;
+      end;
+
+      Server.RunOnce; // list_breakpoints
+      Text := OutputWriter.GetLine(2);
+      Assert.AreEqual(4, CountGenericMethodRoutines(Text), 'One entry per routine, got: ' + Text);
+
+      Server.RunOnce; // remove_breakpoint
+      Server.RunOnce; // set_breakpoint DebugTarget.dpr:15
+      Assert.IsTrue(OutputWriter.GetLine(4).Contains('Breakpoint set at DebugTarget.dpr:15'), OutputWriter.GetLine(4));
+      Assert.IsFalse(OutputWriter.GetLine(4).Contains('routines'), 'A line of one routine, got: ' + OutputWriter.GetLine(4));
+
+      Server.RunOnce; // set_breakpoint on the method line, three slots free
+      Text := OutputWriter.GetLine(5);
+      Assert.IsTrue(Text.Contains('in 4 routines') and Text.Contains('Only 3 of them are armed'),
+        'set_breakpoint must say how many routines are armed, got: ' + Text);
+
+      Server.RunOnce; // list_breakpoints
+      Assert.AreEqual(3, CountGenericMethodRoutines(OutputWriter.GetLine(6)), 'Three routines armed, got: ' + OutputWriter.GetLine(6));
+      Missing := '';
+      for var Name: String in GenericMethodRoutines do
+        if not OutputWriter.GetLine(6).Contains(Name) then
+          Missing := Name;
+      Assert.IsTrue(Text.Contains('not armed: ') and
+        Text.Substring(Text.IndexOf('not armed: ')).Contains(Missing),
+        'set_breakpoint must name the routine that is not armed (' + Missing + '), got: ' + Text);
+
+      Server.RunOnce; // remove_breakpoint
+      Server.RunOnce; // list_breakpoints
+      Text := OutputWriter.GetLine(8);
+      Assert.AreEqual(0, CountGenericMethodRoutines(Text), 'remove_breakpoint frees every routine, got: ' + Text);
+      Assert.IsTrue(Text.Contains('DebugTarget.dpr'), 'The other breakpoint stays, got: ' + Text);
+    finally
+      Server.Free;
+      InputReader.Free;
+      OutputWriter.Free;
+    end;
+  finally
+    Debugger.Free;
+  end;
+end;
+
+/// <summary>
+///   A line of a generic collection has code in thousands of routines, so
+///   set_breakpoint names at most ten of those not armed and counts the
+///   rest; a line of one routine is reported as before.
+/// </summary>
+procedure TMcpServerTests.TestMcpDescribeBreakpointNamesTenRoutines;
+var
+  Routines: TArray<TMapLineRoutine>;
+  Text    : String;
+begin
+  SetLength(Routines, 15);
+  for var I: Integer := 0 to High(Routines) do
+  begin
+    Routines[I].Name := Format('Unit.Routine%.2d', [I]);
+    Routines[I].VA := $1000 + UInt64(I) * $10;
+  end;
+  Text := TMcpServer.DescribeBreakpoint('Unit.pas', 7, Routines, 3);
+  Assert.IsTrue(Text.StartsWith('Breakpoint set at Unit.pas:7 in 15 routines'), Text);
+  Assert.IsTrue(Text.Contains('Only 3 of them are armed'), Text);
+  for var I: Integer := 0 to High(Routines) do
+    Assert.AreEqual((I >= 3) and (I < 13), Text.Contains(Routines[I].Name), 'Named: ' + Routines[I].Name + ' in ' + Text);
+  Assert.IsTrue(Text.EndsWith('Unit.Routine12 and 2 more'), Text);
+
+  Assert.AreEqual('Breakpoint set at Unit.pas:7', TMcpServer.DescribeBreakpoint('Unit.pas', 7, Copy(Routines, 0, 1), 1));
+  Assert.IsFalse(TMcpServer.DescribeBreakpoint('Unit.pas', 7, Routines, 15).Contains('armed'), 'All armed');
+end;
+
+/// <summary>
+///   Pending breakpoints share the four slots when the session starts: a
+///   line with more routines than slots must leave one slot for each
+///   pending line after it. The method line comes first and gets three
+///   routines, the line of DebugTarget.dpr the fourth slot.
+/// </summary>
+procedure TMcpServerTests.TestMcpPendingBreakpointsShareSlots;
+var
+  BpLine      : Integer;
+  ExePath     : String;
+  InputReader : TStringTextReader;
+  OutputWriter: TStringTextWriter;
+  Server      : TMcpServer;
+  Text        : String;
+begin
+  ExePath := ResolveTargetPath('DebugTarget.exe', False);
+  BpLine := GenericMethodLine(ExePath);
+
+  InputReader := TStringTextReader.Create(
+    '{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}}' + sLineBreak +
+    Format('{"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "set_breakpoint", "arguments": {"unit": "%s", "line": %d}}}',
+      [GenericFixtureFile, BpLine]) + sLineBreak +
+    '{"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "set_breakpoint", "arguments": {"unit": "DebugTarget.dpr", "line": 15}}}' + sLineBreak +
+    Format('{"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "start_debug_session", "arguments": {"project_file": "%s"}}}', [StringReplace(DebugTargetDProj, '\', '\\', [rfReplaceAll])]) + sLineBreak +
+    '{"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "wait_until_paused", "arguments": {"timeout_ms": 8000}}}' + sLineBreak +
+    '{"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "list_breakpoints", "arguments": {}}}');
+
+  OutputWriter := TStringTextWriter.Create;
+  Server := TMcpServer.Create(nil, InputReader, OutputWriter);
+  Server.ProjectBuilder := TStubProjectBuilder.Create(ExePath);
+  try
+    Server.RunOnce; // init
+    Server.RunOnce; // set_breakpoint on the method line (pending)
+    Assert.IsTrue(OutputWriter.GetLine(1).Contains('pending'), OutputWriter.GetLine(1));
+    Server.RunOnce; // set_breakpoint DebugTarget.dpr:15 (pending)
+    Assert.IsTrue(OutputWriter.GetLine(2).Contains('pending'), OutputWriter.GetLine(2));
+    Server.RunOnce; // start_debug_session
+    Assert.IsTrue(OutputWriter.GetLine(3).Contains('Build started'), OutputWriter.GetLine(3));
+    Server.RunOnce; // wait_until_paused: launch and transfer of the pending breakpoints
+    Assert.IsTrue(OutputWriter.GetLine(4).Contains('Debug session started'), OutputWriter.GetLine(4));
+
+    Server.RunOnce; // list_breakpoints
+    Text := OutputWriter.GetLine(5);
+    Assert.AreEqual(3, CountGenericMethodRoutines(Text), 'The method line gets three slots, got: ' + Text);
+    Assert.IsTrue(Text.Contains('DebugTarget.dpr'), 'The line after it gets the fourth, got: ' + Text);
+  finally
+    Server.Free;
+    InputReader.Free;
+    OutputWriter.Free;
   end;
 end;
 
