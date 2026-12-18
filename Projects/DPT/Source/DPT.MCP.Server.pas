@@ -823,7 +823,9 @@ begin
     'Allowed types: "int" (4-byte signed), "int64" (8-byte signed), "string" ' +
     '(UnicodeString, the default Delphi string type), "ansistring", "widestring" ' +
     '(BSTR), "shortstring" (length-prefixed inline buffer; works for both locals ' +
-    'and globals), "object" (returns "ClassName @ HexAddr" or "nil"), "guid" ' +
+    'and globals), "char" (Char / WideChar, two bytes; shown as ''A'' (#65), or as ' +
+    'the code alone when it does not print), "ansichar" (one byte), ' +
+    '"object" (returns "ClassName @ HexAddr" or "nil"), "guid" ' +
     '(16-byte TGUID, reads the full 16 bytes at the resolved address and ' +
     'formats the canonical {XXXXXXXX-XXXX-...} brace form). FIELD ' +
     'NAVIGATION: dotted names like "MyObj.FField" or "MyObj.FInner.FNested" are ' +
@@ -847,7 +849,7 @@ begin
   SchemaEvaluate.AddPair('type', 'object');
   var PropEvaluate := TJSONObject.Create;
   PropEvaluate.AddPair('name', TJSONObject.Create.AddPair('type', 'string'));
-  PropEvaluate.AddPair('type', TJSONObject.Create.AddPair('type', 'string').AddPair('description', 'Optional. Output type: "int", "int64", "string", "ansistring", "widestring", "shortstring", "single", "double", "extended", "object", or "guid". Omit (or pass empty) to let the server auto-detect from the field''s RSM type id.'));
+  PropEvaluate.AddPair('type', TJSONObject.Create.AddPair('type', 'string').AddPair('description', 'Optional. Output type: "int", "int64", "string", "ansistring", "widestring", "shortstring", "char", "ansichar", "single", "double", "extended", "object", or "guid". Omit (or pass empty) to let the server auto-detect from the field''s RSM type id.'));
   SchemaEvaluate.AddPair('properties', PropEvaluate);
   var ReqEvaluate := TJSONArray.Create;
   ReqEvaluate.Add('name');
@@ -890,7 +892,8 @@ begin
   ToolLocals.AddPair('name', 'get_locals');
   ToolLocals.AddPair('description', 'Returns the named local variables of the procedure that contains the current PC, as a JSON object with "procedure" and a "locals" array. Each local has "name", "bp_offset" (signed, EBP/RBP-relative), "hex" (8 raw little-endian bytes read from the live process) and "type" (the name of the declared Delphi type; absent when the symbol file does not name it, e.g. for an anonymous type). ' +
     'Interpret the hex per that type: first 4 bytes for Integer/Cardinal, all 8 bytes for Int64/Pointer/Double; for a record or a string the bytes are only the start of the value or a pointer to it - use evaluate for the value. ' +
-    'A variable that an anonymous method captured is listed too. It is a field of a heap instance and has no frame slot, so it carries "captured_in" (the expression for that instance: "__frame" in the routine that creates the anonymous method, "Self" in its body, "Self.___Parent" for a variable of an enclosing routine) and "field_offset" in place of "bp_offset"; evaluate reads it by its plain name or as <captured_in>.<name>. A captured parameter is listed once, with the value of the captured copy the routine works with. ' +
+    'A variable that an anonymous method captured is listed too. It is a field of a heap instance and has no frame slot, so it carries "captured_in" (the expression for that instance: "__frame" in the routine that creates the anonymous method, "Self" in its body, "Self.___Parent" for a variable of an enclosing routine) and "field_offset" in place of "bp_offset"; evaluate reads it by its plain name or as <captured_in>.<name>. ' +
+    'In the body of an anonymous method evaluate takes Self the way the source does, as the object of the method the anonymous method is declared in (the captured variable Self): Self.X is a member of that object. Only a name the instance of captured variables has and the class of the object does not have is read from the instance behind Self (Self.<name>, Self.___Parent, Self.Self). A captured parameter is listed once, with the value of the captured copy the routine works with. ' +
     'Two entries of one name are inline variables of different blocks. With TD32 information (a .tds file, or built into the EXE) an inline variable carries "block": where the current line is, seen from the code range recorded for the variable - "inside" (in scope), "before" (not declared yet) or "after" (out of scope). ' +
     'evaluate reads such a name as the variable that is in scope and declines it on a line where none is; a name only one inline variable has is read on every line, with a note when the line is outside its scope. Without TD32 information nothing says which block the current line belongs to, and evaluate declines a name several inline variables have. ' +
     'Requires the .rsm Remote Debug Symbols sidecar next to the EXE - emitted by linker options -V -VR but absent from -release- binaries. The tool returns a clear error message when no debug info is available, when the current PC is not inside a covered procedure (e.g. inside an RTL routine), or when the procedure has no recorded locals. Prefer this over get_stack_slots whenever possible: it gives source-level names and skips heuristic guessing. Only callable when state is "paused".');

@@ -24,6 +24,8 @@ uses
   Test.DPT.Rsm.TypeDefs,
   Test.DPT.Rsm.Closures,
   Test.DPT.InlineBlocks,
+  Test.DPT.CharTypes,
+  Test.DPT.ClosureSelf,
   Test.DPT.Rsm.GenericInstances,
   Test.DPT.Rsm.TypeIndex,
   Test.DPT.Rsm.UnitEnums,

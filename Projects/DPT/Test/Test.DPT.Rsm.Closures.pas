@@ -1551,9 +1551,12 @@ end;
 
 /// <summary>
 ///   A method with an anonymous method in a paused program: in the method
-///   Self is the object, in the body of the anonymous method it is the
-///   class of captured variables, whose field Self is the object. And the
-///   body of an anonymous method of a generic class's method.
+///   Self is the object. In the body of the anonymous method the Self of
+///   the symbol file is the instance of the class of captured variables,
+///   whose field Self is the object; evaluate reads a member of the object
+///   behind Self there as well, and the chain written out still works
+///   (Test.DPT.ClosureSelf has the cases). And the body of an anonymous
+///   method of a generic class's method.
 /// </summary>
 procedure TRsmClosureTests.DoTestMethodAndGenericLive(AUse64Bit, AUseTd32: Boolean);
 var
@@ -1575,11 +1578,14 @@ begin
     Expect(Debugger, 'Self.Self.FClBase', IntToStr(Seed + 71));
     Expect(Debugger, 'Self.Self.FClPoint.ClY', IntToStr(Seed + 73));
     Expect(Debugger, 'Self.Self.FClColor', 'clcBlue (2)');
+    Expect(Debugger, 'Self.FClBase', IntToStr(Seed + 71));
+    Expect(Debugger, 'Self.FClColor', 'clcBlue (2)');
     ExpectNoMismatch('method body');
     Debugger.ResumeExecution;
     WaitForMarker(Debugger, AUse64Bit, 'generic body');
     Expect(Debugger, 'ACount', IntToStr(Seed + 82));
     Expect(Debugger, 'Self.Self.FClItem', IntToStr(Seed + 81));
+    Expect(Debugger, 'Self.FClItem', IntToStr(Seed + 81));
     ExpectNoMismatch('generic body');
   finally
     Debugger.Free;

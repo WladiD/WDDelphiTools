@@ -2028,13 +2028,19 @@ record-hopped into (the §6.36 mis-typing hazard cannot reach an
 `skInterface`). This is a **static**-route win — it surfaces interfaces
 by name + id to the no-process viewer (RsmDesk) and lets a class
 *member* typed as an interface resolve its id to the interface name. It
-does **not** fix the live `Lst: ILazyUniqueList<TObject>` case, whose
-one-byte stack-local type code is lossy (§6.36 mechanism) and reaches
-no interface id at all. Pinned by
+did **not** fix the live `Lst: ILazyUniqueList<TObject>` case, whose
+type number led to no interface id as it was read then (§4.24, "§6.36";
+the number is the type index of the local's unit, §4.17). Pinned by
 [Test.DPT.Rsm.Reader.TestInterfaceDiscoveredAsStruct32/64](../Test/Test.DPT.Rsm.Reader.pas)
-(name → `skInterface`, non-zero id round-trips via
-`FindClassIdxByRsmTypeId`, non-nil empty members; leakage guards:
-`TMixedRec` stays `skRecord`, `TDerived` stays `skClass`).
+(name → `skInterface`; non-nil empty members; leakage guards:
+`TMixedRec` stays `skRecord`, `TDerived` stays `skClass`; and the id:
+`FindClassIdxByRsmTypeId` leads back to the interface, or to a class or
+record whose registry entry carries the same number). The number is not
+unique in the file (§6.63), and the map keeps a class or record in
+front of an interface: since DebugTarget.CharTypes exists, `TCtRecord`
+has the number of `IDbgRecoverable` in the fixture's Win32 build, and
+the id of the interface leads to that record there. In the Win64 build
+it still leads back to the interface.
 
 **Interface METHODS are not surfaceable (recon, not pursued).** The
 synthesized `skInterface` carries an empty `Members` list by design:
@@ -3587,7 +3593,8 @@ are 200 entries `'Integer'`, and a variable of the alias type
 > `evaluate` without a type argument then picks the formatter of a
 > whole-name local by the **name**
 > ([DPT.Debugger.Evaluate.pas `FormatterForImportedType`](DPT.Debugger.Evaluate.pas):
-> integer, Boolean, floating-point, string types, `TGUID`), clamps the
+> integer, Boolean, floating-point, string and character types,
+> `TGUID`; for the character types see §4.24), clamps the
 > read to the type's width (the 8 bytes read from the slot reach into
 > the neighbour for a `Byte` / `Word` / `Boolean`) and sign-extends a
 > `ShortInt` / `SmallInt`. The fixed table is consulted only while the
@@ -4858,9 +4865,51 @@ things it did not do before:
 * a field whose type index leads to the declaration of a record answers
   `record <name>` for the whole field, as a local of that type does.
 
-In the body of an anonymous method `Self` is the instance of the class
-of captured variables. The object of the method that made it is the
-field `Self` of that instance: `Self.Self.FClBase` (§6.85).
+#### `Self` in the body of an anonymous method
+
+In the symbol file the body's `Self` is the instance of the class of
+captured variables. The object of the method the anonymous method is
+declared in is a captured variable called `Self`: a field of that
+instance, or — in the body of an anonymous method inside an anonymous
+method — of the instance of the enclosing body, which `___Parent` leads
+to (`Self.___Parent.Self` in the inner body of `TCsHost.CsNested`). The
+field exists only when the anonymous method uses the object:
+`TCsHost.CsNoSelf$ActRec` has none.
+
+In the source `Self` is the object, and
+[`TVariableEvaluator.TryRewriteBodySelf`](DPT.Debugger.Evaluate.pas)
+makes `evaluate` read it that way. It applies when the paused routine's
+local `Self` is typed with a class of captured variables and holds an
+instance of one, and it runs before `TryRewriteCapturedVariable`. (On
+the first line of a body the parameter is not in its home yet, §6.53:
+the local holds no instance there, and no name is rewritten.)
+
+* `Self` alone becomes the chain to the captured object (`Self.Self`,
+  `Self.___Parent.Self`), and `Self.X` the member `X` behind it — a
+  field, a field of an ancestor, a property, as for any object;
+* one case stays what the symbol file says: a field that the class of
+  the body's instance declares itself and the class of the object does
+  not have is read from the instance. That keeps `Self.LCsLocal`,
+  `Self.___Parent` and the chain written out, `Self.Self.FClBase`,
+  which was the only way to the object before;
+* a name both classes have is the member of the object, as in the
+  source. In `TCsHost.CsShadow` a captured local is called `FCsBase`
+  like a field of the object: `FCsBase` alone reads the local,
+  `Self.FCsBase` the field, in the method and in the body. Whether the
+  object's class has the name is asked of the class the field `Self` is
+  declared with (`DescribeUnitType`, then `FindClassMember`, which
+  follows the ancestors by name);
+* where no object was captured — the anonymous method does not use it,
+  or it is declared in a routine that is no method — nothing is
+  rewritten and `Self` stays the instance. A field behind it that the
+  instance does not have is declined with a hint that says so, in place
+  of the walk's "could not navigate".
+
+`get_locals` is unchanged: in a body it lists the local `Self`, the
+instance, and the captured `Self`, the object (below). A member written
+without `Self` is still not found (§6.89). This closes §6.85: before,
+`Self.FClBase` failed in a body and `Self.Self.FClBase` had to be
+written.
 
 #### Listing the variables of a paused routine
 
@@ -4896,7 +4945,8 @@ routine was called with (§6.83, closed).
   value is left out. In a method that holds for `Self` too: the class
   captures the object, and the list has the field. In the body of the
   anonymous method there are two entries `Self` — the local, the
-  instance of the class, and the captured object (§6.85).
+  instance of the class, and the captured object, which is what
+  `evaluate Self` reads there (above).
 * **Two entries of one name.** Two captured inline variables of one
   name (`ClTwins`) are two entries, told apart by type and offset; a
   captured one beside a local that is no parameter (`ClMixed`) likewise,
@@ -4990,6 +5040,30 @@ for Win32 and Win64, on the fixture units `DebugTarget.Closures` and
   line of a routine,
   where nothing is listed as captured and `evaluate` reads the
   parameter from its own place.
+
+[Test.DPT.ClosureSelf.pas](../Test/Test.DPT.ClosureSelf.pas), on the
+fixture unit `DebugTarget.ClosureSelf`, for Win32 and Win64, each with
+and without TD32:
+
+* `TestObjectOfBody…` — in a body `Self.X` reads a field, a field of a
+  record field, a string, a field of the ancestor and a property of the
+  object; `Self` alone is the object, the same one as `Self.Self`; a
+  captured local is read alone and behind `Self`; the chain written out
+  still reads. In the middle and the inner body of an anonymous method
+  inside an anonymous method the object is reached as well, and the
+  list of variables names where the captured `Self` stands (`Self`,
+  `Self.___Parent`). On the first line of a body nothing is listed as
+  captured, `Self.X` is declined and `Self` alone is the local as it
+  is;
+* `TestNoObjectAndNamesake…` — a body without a captured object: `Self`
+  is the instance, its field is read behind it, the list has no
+  captured `Self`, and a field of the object's class is declined with
+  the hint; and a captured local named like a field of the object, in
+  the method and in the body.
+
+`TestMethodAndGenericLive32/64` of the unit above read `Self.FClBase`
+and, in the body of a generic class's method, `Self.FClItem` beside the
+chains written out.
 
 [Test.DPT.MCP.Server.pas `TestMcpGetLocalsCapturedVariables`](../Test/Test.DPT.MCP.Server.pas)
 pins the answer of `get_locals` for `ClCaptures`: `captured_in` and
@@ -5278,6 +5352,278 @@ of `evaluate`;
 the lookup of the line entry an address belongs to;
 [Test.DPT.Rsm.Taifun.pas `TestTfwLocalsOfOneName`](../Test/Test.DPT.Rsm.Taifun.pas)
 the first table and the two statements under it, for both TFW files.
+
+### 4.24 Between the tables and the value: what the evaluator does (former §6.36 – §6.47, §6.88)
+
+These points were tracked in §6 and are closed. None of them is an
+undecoded shape: each is a step between what the readers deliver and
+the value `evaluate` shows. The numbers are kept in the headings,
+because code comments, commit messages and tests refer to them; a
+reference to §6.36 … §6.47 elsewhere in this document means the
+subsection here. The investigation logs of the entries — live
+addresses, byte dumps of the Test.Lib and TFW builds of the time, the
+leads in the order they were tried — are in the history of this file.
+
+#### §6.36 — a reference-typed local shown as an unrelated record
+
+On Test.Lib a local `Lst: ILazyUniqueList<TObject>` was shown as
+`record TICONDIR`: the local's type number was looked up as a file-wide
+id, where it is the id of that record. (The entry read the number as a
+registry id cut down to one byte. It is the type index in the numbering
+of the local's unit, §4.2 and §4.17; the lookup by that numbering came
+later and has not been measured on that binary.) Two things were done:
+
+* **A guard at the record fallback**
+  ([DPT.Debugger.Evaluate.pas `Evaluate`](DPT.Debugger.Evaluate.pas),
+  with [`TDebugger.TryGetRecordTerminalName`, `TryRecoverReferenceType`
+  and `StrictObjectClassName`](DPT.Debugger.pas)). When a local
+  resolves to a record whose first member is a scalar of one or two
+  bytes at offset 0, and the live slot is a pointer to a readable
+  pointer, the record is not believed: a record that begins with such a
+  scalar cannot look like that. The reference is then named from the
+  running program — an object by its class (`StrictObjectClassName`:
+  the self-pointer of the VMT and a printable class name), an interface
+  reference by the object that implements it, which is searched
+  backwards from the slot on the pointer grid of the target (4 or 8
+  bytes by the target, not by the debugger; the slot of an interface
+  field can be unaligned). When neither is found the name is declined
+  with a hint, never shown as the record. On Test.Lib `evaluate Lst`
+  then answered
+  `interface @ <p> (implemented by CLazyUniqueObjectList<System.TObject> @ <base>)`.
+* **Interfaces are structs of the reader** (§4.8, `skInterface`),
+  pinned by `Test.DPT.Rsm.Reader.TestInterfaceDiscoveredAsStruct32/64`.
+  The file-wide id of an interface leads to it only where no class or
+  record carries the same number (§4.8).
+
+The guard names the class of the object, not the declared interface
+type. A check of the slot alone, without the layout of the resolved
+record, was tried and withdrawn: a record whose first field is a
+reference has the same bytes as a reference. The fixture has no
+collision of that kind; the guard was verified on Test.Lib.
+
+The second half of the entry — the field chain of a record local of
+another unit, `AdrLoc.Anschrift.Str` — is the record bridges of the
+§4.14 consumer note and the offset decode of §4.4, pinned by
+`TestMcpEvaluateCrossUnitRecordLocalDottedWalk`,
+`TestCrossUnitRecordLocalOffsetAndLayout32`,
+`TestMcpEvaluateComplexRecordAndTypedPointer` and
+`TestComplexRecLayoutAndPointerLocalOffset32`.
+
+#### §6.37 — properties
+
+`evaluate Obj.Caption` reads a property: §4.16, consumer note. The
+published and public properties are taken from the RTTI of the running
+program, a getter is called in the paused program, and the `$31`
+records are the fallback. Pinned by
+`TestMcpEvaluatePublishedPropertyViaLiveRtti`,
+`TestMcpEvaluateGetterBackedPropertyViaCallInjection`,
+`TestMcpEvaluateFieldBackedPropertyResolvesUnderlyingField` and
+`TestPropertyGetterNameRecovered32`. A property that is in neither RTTI
+table of a large binary is not read (§4.16).
+
+#### §6.39 — the routine of an address, when `.rsm` and `.map` disagree
+
+[`TDebugger.MapCorrectedProcIdx`](DPT.Debugger.pas), used by
+`GetLocals`, `GetCurrentProcedureName` and `GetLocalAddress`: when the
+`.map` names another routine for the paused address than the `.rsm`,
+the routine of the `.map` is taken, and so is its start, so that the
+prologue is read at the right place. The `.map` name
+`Unit.Class.Method` is matched to the `.rsm` name by dropping leading
+segments. Where both agree nothing changes.
+
+The entry was opened for a Test.Lib build on which only 73 of 69,262
+routine addresses of the `.rsm` matched the `.map`, and it concluded
+that the address is not in the file. Measured again on 2026-12-10, on a
+build whose `.rsm` and `.map` come from one link, the address slot of
+§4.1 equals the `.map` address for 101,181 of 101,947 `$A0 $00`
+records, and the other 766 are records named after a unit. The first
+measurement is best explained by an `.rsm` that did not belong to the
+`.exe` and `.map` beside it; those files no longer exist. The fallback
+stays: it is what makes a stale `.rsm` harmless. It needs the detailed
+`.map` next to the executable.
+
+#### §6.41 – §6.44 — the record of a field chain, by name
+
+The walk first asks the declared type: the type index of the local in
+the numbering of its unit (§4.17, consumer note "the first segment of a
+field chain") and the type number of a field record (§4.9, "Typing the
+member"). What follows is reached only where that gives nothing — a
+local whose type declaration cannot be located, a member that stayed
+untyped. All of it is in
+[DPT.Debugger.Evaluate.pas `Evaluate`](DPT.Debugger.Evaluate.pas):
+
+* **§6.41, §6.42 — the first segment.** A record that the number of
+  the local, or of the unit variable of the same name (§4.4), leads to
+  as a file-wide id is dropped when it does not declare the field asked
+  for. Then a local `X` is taken to be of the record `TX`
+  (`KonsMis: PKonsMis` → `TKonsMis`) when that is a discovered record
+  that declares the field, before the search for the one record with a
+  field of that name (`FindRecordsByMemberName`).
+* **§6.43, §6.44 — a record inside a record.** An untyped member is
+  looked up by its size and the name of the next field
+  (`FindRecordBySizeAndMemberName`). When several records fit, two
+  names are tried in this order: `T<outer stem><member>`
+  (`TComputer.OS` → `TComputerOS`) and `T<member>` (`TUser.RecHeader` →
+  `TRecHeader`). A candidate counts only when it is a discovered record
+  that fits the slot of the member, with less than 8 bytes to spare,
+  and declares the next field.
+
+These are name conventions; §6.78 lists them among what does not use
+the type definitions yet, and whether a field of the test corpora still
+reaches them has not been counted. Pinned by
+`Test.DPT.Rsm.Taifun.TestComputerLocalRecordBridgePreconditions` (what
+the reader delivers for `Computer` on TFW) and
+`TestMcpEvaluateSharedHeaderRecordViaTMemberConvention` (a shared
+header record beside a decoy of the same size).
+
+#### §6.45 — the type of a field of another unit is in the field record
+
+The entry claimed that the `.rsm` does not say which record a field of
+a record type of another unit is, and that only TD32 does. It is
+refuted: §4.9, "Typing the member". The number in the field record is
+the type number of the field in the numbering of the record's unit, and
+[`TRsmReader.FieldRecordType`](DPT.Rsm.Reader.pas) follows it to the
+declaring unit. Measured against TD32 — every field that TD32 types
+with a class or record whose name is unique in the file:
+
+| File | compared | same struct | other struct | untyped | member not listed | struct not listed |
+|------|----------|-------------|--------------|---------|-------------------|-------------------|
+| DebugTarget Win32 (same build) | 415 | 414 | 0 | 0 | 0 | 1 |
+| TFW (`.rsm` of June, `.tds` of October) | 11,097 | 10,059 | 1 | 5 | 147 | 885 |
+
+The comparison matches instances of generic types too: TD32 names
+`%Name__N$args%` with mangled arguments, the `.rsm` `Name<Unit.Arg,…>`,
+and the test helper brings both to one form (`CompareFieldStructTypes`).
+The one field of TFW with another struct is a difference between the
+two builds: TD32 names a type the `.rsm` of June does not contain. The
+struct the fixture comparison does not find is a difference of spelling
+in the helper. 12,501 further fields of TFW were left out because the
+name of the struct is not unique in TD32.
+
+Pinned by
+`Test.DPT.Td32.Reader.RsmFieldStructTypesAgreeWithTd32OnTheFixture`
+(none other, none untyped), `Td32AndRsmResolveCrossUnitMemberTypeEdge`
+and `Test.DPT.Rsm.Taifun.TestTfwFieldTypesAgreeWithTd32`
+(`TComputer.OS` → `TComputerOS`, `TUser.RecHeader` → `TRecHeader` on the
+`.rsm` alone; the whole-file comparison runs when a `TFW.tds` lies next
+to the fixture files, which is not the case in the repository's test
+data).
+
+#### §6.46 — TD32 first, where the binary has it
+
+When TD32 information is loaded,
+[`TVariableEvaluator.TryTd32DottedWalk`](DPT.Debugger.Evaluate.pas)
+runs before the walk over the `.rsm` tables, which stays as it is and
+is the fallback.
+
+* **Loading.** [`TDebugger.LoadTd32IfAvailable`](DPT.Debugger.pas),
+  called by `LoadDebugInfoFromExe`: `<exe>.tds` when it exists, else
+  TD32 information embedded in the executable. The reader is kept only
+  when it has structs, and a file that cannot be read is no error.
+  `Td32Reader = nil` means the session has the `.rsm` alone. The struct
+  kinds of the TD32 reader are `tkClass` / `tkRecord`, so that a unit
+  can use both readers.
+* **Scope: chains of records.** The first segment is a local that is a
+  record or a pointer to one (`Computer: PComputer`); its TD32 type
+  comes from the procedure and frame records of the TD32 information
+  itself (`TryGetTd32FrameLocalTypeIdx`). The offset of a member is
+  added to the base, and a pointer to a record is followed
+  ([`TTd32Reader.TryGetPointerTarget`](DPT.Td32.Reader.pas): the width
+  of the attribute field of a pointer type differs between versions, so
+  the first plausible type index in its record is taken, and the caller
+  accepts it only when it is a struct). The walk declines as soon as a
+  hop touches an instance of a class, as the first segment or as a
+  field, and for an unknown member, a unit variable as the first
+  segment and a nil pointer on the way. The `.rsm` walk, which has the
+  logic for VMT offsets, registers, spill homes and ancestors, then
+  runs. An early version that walked classes through TD32 broke nine
+  MCP tests of the fixture.
+* **Locals and frames** stay with the `.rsm`: `GetLocals`,
+  `GetLocalAddress`, the routine of an address.
+* **The terminal.** Without a type argument
+  `Td32TerminalFormatterName` picks the formatter from the TD32 type: a
+  class → `object`, `TGUID` → `guid`, another record → `record`, the
+  CodeView scalars → `int` / `int64` / `single` / `double` /
+  `extended` / `bool` / `char` / `ansichar`. For the integer and
+  Boolean scalars the width and the sign come from the type and not
+  from the gap to the next member. A string or array terminal has no
+  formatter there: the name is then left to the `.rsm` walk, unless
+  the caller names the type.
+* **Two readers, no common interface.** The `.rsm` walk calls services
+  that mean nothing for TD32 (the file-wide ids, the name conventions
+  above, enum and property resolution), and the member records differ:
+  an `.rsm` member has a size and, in a class, an offset that includes
+  the VMT slot; a TD32 member has name, offset and type index.
+
+The evidence of the entry was TFW with its `.tds` (357 MB, about 1 s to
+load, 62,582 structs): `Computer.OS.Name` → `Windows 11`,
+`Computer.OS.MajorVersion` without a type argument → `10`,
+`Computer.RecHeader.Version` → `26050000`, each checked against
+`read_memory`. In the repository the two readers are compared by the
+tests named under §6.45, and the live tests of the fixture units run
+with and without TD32 (`TDebugger.UseTd32`).
+
+#### §6.47 — a `TGUID` local shown as an enum
+
+On Test.Tfw a local `G: TGUID` was shown as `enum: <unknown> (16)`: its
+type number, taken for a file-wide id, was the id of an enum. That
+lookup no longer exists — an enum is chosen only by the tables of the
+local's unit (§4.20), which say "no enum" for this local, and the
+number is read as the varint it is (§4.2). The guard the entry first
+added, which believed `enum` only when the value named a constant, went
+with the lookup. What stays from the entry:
+
+* the formatter `guid` ([`TDebugger.FormatGuid`](DPT.Debugger.pas)): it
+  reads the 16 bytes at the address — the 8 bytes of a slot are too
+  few — and writes `{4F9A2C10-1111-2222-3333-444455556666}`;
+* a `TGUID` local is typed by itself: by the name of its declared type
+  (§4.17 consumer note) and, with TD32, by `Td32TerminalFormatterName`.
+
+Pinned by `Test.DPT.Rsm.LocalsReader.TestGuidLocalNotEnum32/64`,
+`TestMcpEvaluateGuidLocalWithGuidType` and
+`TestMcpEvaluateGuidLocalAutoDetectedViaTd32`.
+
+#### §6.88 — character types
+
+`evaluate` of a `Char` variable answered "could not be auto-typed": the
+name of the declared type picks the formatter of a variable
+([`FormatterForImportedType`](DPT.Debugger.Evaluate.pas), §4.17
+consumer note), the character types were not among the names, and no
+formatter for a single character existed. Now:
+
+* **Formatters.** `char`, also registered as `widechar`, reads two
+  bytes and `ansichar` one
+  ([`TDebugger.FormatChar`, `FormatAnsiChar`](DPT.Debugger.pas)).
+  [`FormatCharCode`](DPT.Debugger.Types.pas) writes the value: the
+  character in quotes with its code, `'A' (#65)`, an apostrophe doubled
+  as in the source (`'''' (#39)`), and the code alone, `#9`, for what
+  does not print — control characters, the surrogates, `$FFFE` and
+  `$FFFF`, and every `AnsiChar` above 126, whose meaning depends on a
+  code page the value does not carry.
+* **By the type name.** `Char` and `WideChar` → `char`, two bytes;
+  `AnsiChar` → `ansichar`, one byte. That types a local, a parameter, a
+  unit variable and a field of a class or of a record.
+* **By TD32.** `Td32TerminalFormatterName` maps the CodeView types
+  `$71` (wide character: `Char`, `WideChar`) and `$61` (the "Pascal
+  char": `AnsiChar`). The walk through TD32 keeps a terminal only when
+  it can be formatted, so a character field of a record local is
+  resolved there now.
+* **What a record field showed before.** A record field that cannot be
+  typed is shown as an integer as wide as the distance to the next
+  field. For the `AnsiChar` field of `TCtRecord` on Win64 that was two
+  bytes, the character and the padding behind it: `32712 (0x7FC8)` for
+  `#200`.
+
+Pinned by [Test.DPT.CharTypes.pas](../Test/Test.DPT.CharTypes.pas) on
+the fixture unit `DebugTarget.CharTypes`: `TestFormatCharCode`;
+`TestLocals…` (locals, parameters and unit variables, alone and as
+fields of a record, with their neighbours, and the type arguments);
+`TestFields…` (fields of a class and of a record in it), each for Win32
+and Win64, with and without TD32; `TestTd32Types32/64` (the two type
+numbers in the TD32 information of the fixture, and that the record
+field is resolved by the walk through TD32).
+`Test.DPT.InlineBlocks.TestLoopForms32/64` reads the `Char` variable of
+a `for … in` loop through `evaluate`.
 
 ---
 
@@ -5751,12 +6097,12 @@ leakage/non-vacuity: a cross-unit homonym still survives).
 > (an *interface*-typed local auto-detecting as an unrelated record) is now
 > **closed** — the layout-gated live recovery in `EvaluateVariable` /
 > `TryRecoverReferenceType` names the runtime implementing class instead of
-> the bogus record (see the §6.36 entry). Its former static-route residual —
+> the bogus record (§4.24). Its former static-route residual —
 > interface support for the no-process RsmDesk viewer — is **also closed**:
 > `ScanTypeRegistry` now admits `I<Upper>` `$2A` names and synthesizes
 > discovered `skInterface` structs (new `TRsmStructKind` ordinal), pinned by
 > `TestInterfaceDiscoveredAsStruct32/64` and written up in §4.8. (The live
-> `Lst` one-byte-truncation loss remains a documented design limit in §6.36,
+> naming of the declared interface type is a limit documented in §4.24,
 > not an open gap.) **§6.37** (getter-backed / published property
 > evaluation) and **§6.39** (`.rsm` proc `SegmentOffset` drift, fixed
 > consumer-side via the `.map` fallback) are also **closed**. The only
@@ -5767,9 +6113,12 @@ leakage/non-vacuity: a cross-unit homonym still survives).
 > (That status line predates the later entries: §6.25, §6.49 – §6.54 and
 > §6.56 – §6.67 are open as well. §6.48 — the width heuristics of the
 > classic parameter / local forms — and §6.55 — register forms — are
-> closed and removed; their content is in §4.2, §4.4 and §4.5.) The
-> highest §6 number ever used is **§6.88**; the next
-> gap discovered MUST be numbered **§6.89**. Numbers are never reused or recycled — commit
+> closed and removed; their content is in §4.2, §4.4 and §4.5. The
+> closed entries §6.36, §6.37, §6.39 and §6.41 – §6.47 stood in this
+> section until 2026-12-18; they are §4.24 now, as is §6.88, and §6.85
+> is the subsection on `Self` in §4.22.) The
+> highest §6 number ever used is **§6.89**; the next
+> gap discovered MUST be numbered **§6.90**. Numbers are never reused or recycled — commit
 > messages, code comments, and pin docstrings reference closed §6.N entries
 > by their original number long after the §6 entry itself is gone, and
 > renumbering would silently invalidate those references.
@@ -5986,892 +6335,6 @@ Pinned by
 (the §4.19 module-record framing + chain that carries the RTTI bytecode),
 in addition to the integer-form / proc-entry / header pins above.
 
-### 6.36 Cross-unit reference-typed local (interface) mis-typed as an unrelated record (`CLOSED — live recovery names the runtime type`)
-
-[DPT.Debugger.pas AutoDetectFormatterName / TryGetRecordTerminalName /
-EvaluateVariable](DPT.Debugger.pas). A stack local whose declared type is a
-*reference type from another unit* (an interface, or a cross-unit record) is
-auto-detected as an unrelated record, because the one type byte the compact
-`.rsm` stack-local form stores does not carry that cross-unit type — it
-collides with a same-low-id record in the registry.
-
-**Live repro (current `C:\MSE\TEST\Test.Lib.exe`, Jun-20 08:36).** In
-`Test.Base.Collections.TestCLazyUniqueObjectList.AsEnumerable` (source line
-213, `.map` RVA `$02186C2C`) the local `Lst: ILazyUniqueList<TObject>`
-auto-detects as **`record TICONDIR`** (a Windows icon-directory struct). The
-misroute is the **record-terminal fallback** `TryGetRecordTerminalName`
-(`FindClassIdxByRsmTypeId(TypeIdx) → skRecord`), NOT `AutoDetectFormatterName`
-Path 2 (whose `ClassLookup` only ever returns `'object'`, for `skClass`).
-`type=object` → `Object @ <ptr>` (no class — `Lst` is an interface ref so
-`[ptr]` is an IMT, not a VMT, and `ReadRuntimeClassName` fails); `type=int` →
-the raw ref. Bare `evaluate Lst` is therefore **confidently wrong** — worse than
-failing — and `Lst.<Field>` would navigate the bogus record into garbage.
-Value-independent: at line 213 `Lst` is still `nil` (slot all-zero) yet the
-record label still appears, proving the misroute is purely type-side. (The
-gap only became observable after §6.39 — before that the BP mis-mapped to
-`TestHtml.WriteLn`. Sibling `InternalList: IList<TObject>` is a separate
-closure-capture decode gap, not this one.)
-
-**Mechanism — the stack-local type byte is lossy for cross-unit reference
-types (byte-level, this session, live build).** Two local encodings exist and
-behave differently:
-
-* **Register-resident** form `16 00 00 <lo> <hi>` carries the **full 2-byte**
-  type id and resolves correctly. Verified: the closure body's `Self` and the
-  outer `__frame` both decode `$0235` = exactly `AsEnumerable$ActRec`'s `$2A`
-  id; `Result` = `$0229`. (The unit assigns its own types a *sequential*
-  `$02xx` "page": `Add$ActRec`=`$0225`, `AsEnumerable$ActRec`=`$0235`, … +8.)
-* **Stack** form `66 00 00 <type> <offset>` carries only **one type byte**.
-  `Lst` = `66 00 00 FA F0`: type `$FA`, offset `$F0`→`−8` — and `−8` is
-  correct (live, the `EBP−8` slot holds the real interface ref `$0FF6A0C6`,
-  whose `[slot]` is IMT `$021973F8`).
-
-That single byte `$FA` does **not** encode `Lst`'s declared type under any
-scheme tested: it is not the type's full id (`ILazyUniqueList\`1`=`$F4B4`,
-open spec `{Base.Collections}ILazyUniqueList<T>`=`$18CE`); not the low byte of
-either (`$B4`/`$CE` ≠ `$FA`); no `$2A` entry with low byte `$FA` exists in this
-unit's block and the `$02xx` page never reaches `$02FA`; the proc header
-(`… C1 08 02 98 D4 B2 | 21 04 'Self'`) is a signature descriptor, byte-identical
-across procs with different locals, NOT a per-proc local-type table. `$FA`
-simply equals `TICONDIR`'s full id `$00FA`, so `FindClassIdxByRsmTypeId($00FA)`
-returns `TICONDIR`. **The cross-unit type IS in the `.rsm`** — in the registry
-(`ILazyUniqueList\`1`) and in the unit's `$64` import segment (token
-`$1807F4B4`) — but the *stack local's one-byte reference to it* is insufficient
-to reach it. This is the reduced `.rsm` being lossy for reference-typed stack
-locals; the reg-resident and same-unit cases are fine. (Two compounding parser
-limits, both real and independently worth fixing, though neither alone fixes
-`Lst`: (1) `ScanTypeRegistry` admits only `T`/`P`-prefixed `$2A` names into
-`FRsmTypeIdToClassIdx`, dropping every interface; (2) interfaces aren't
-discovered as structs — `TRsmStructDiscoverer` knows only the VMT-class trailer
-and the `$0E` record sentinel, and `TRsmStructKind` has no `skInterface`.)
-
-**Refuted approach — live-slot validation alone (implemented + reverted this
-session).** The obvious tier-1 — at the record-terminal fallback, deref the
-slot and (a) re-route to `object` when `ReadRuntimeClassName` resolves a known
-class, else (b) suppress the record when the slot "looks like a live
-reference" (`P → VMT/IMT → first slot`, three readable pointer hops) — was
-built and **reverted as unsafe**. The slot bytes are **byte-identical**
-between (i) an interface/object reference mis-typed as a record and (ii) a
-*genuine* record whose FIRST field is an object / interface / string
-reference. Suppressing (ii) emits a confidently-wrong `object` for a real
-record — the very failure class this gap is about — and no leakage guard can
-separate the two from the slot alone, so the heuristic merely trades one wrong
-answer for another. (The safe direction does hold and was verified live: a
-scalar-first record like `GGlobalMixed` keeps `record TMixedRec` under the
-heuristic — the hazard is purely the reference-first-field record.)
-
-(§6.39 unblocked observability: before it, the `AsEnumerable` BP mis-mapped to
-`TestHtml.WriteLn` so `Lst` wasn't even in scope. DebugTarget can't host a
-*pinned* repro — its small registry never produces the id collision — so this
-gap needs a live/MCP pin, like §6.38.)
-
-**Working path forward — live recovery, gated by a LAYOUT discriminator (this
-supersedes the "gateless / design limit" framing of earlier passes).** The
-blind slot-validation above was correctly reverted because the slot bytes alone
-can't separate an interface ref from a reference-first record. But we do not
-have to look at the slot blind — we have the **resolved record's own member
-layout** from `TRsmStructDiscoverer`, and the **live slot** is authoritative and
-recoverable (proven: `Lst`→`$0FF6A0C6`, `[Lst]`→IMT `$021973F8`). The gate:
-
-1. When `TryGetRecordTerminalName` resolves a record via a **page-truncated**
-   id (`TypeIdx < $0100`, i.e. the high byte was dropped — the low-confidence
-   case this gap is about), inspect that record's first members. `TICONDIR`
-   begins with `idReserved: Word` / `idType: Word` at offset 0 — non-reference
-   scalars. A live `TICONDIR` therefore starts with small word values; it
-   **cannot** present as a valid double-indirect pointer.
-2. Read the live slot. If it is a valid `P → [P]` double pointer (both into
-   image/heap) while the resolved record's leading members are non-reference
-   scalars, the record id is a **collision** → suppress it.
-3. Recover via the §6.37 live-RTTI mechanism: an interface ref → its
-   implementing object → the object's class RTTI + implemented-interfaces table
-   → a real, collision-free name.
-
-This is **principled** (resolved layout vs actual bytes), not the refuted blind
-guess, and it directly removes the confidently-wrong `record TICONDIR` and the
-`Lst.<Field>`-into-garbage hazard. Its honest limit: RTTI names the *runtime*
-implementing class / interface, not necessarily the exact declared generic
-`ILazyUniqueList<TObject>` — but that is a far better answer than a wrong record,
-and a correct one. Needs a live/MCP pin (no standalone `TRsmReader` test).
-
-**Static-route status — the two parser limits are now CLOSED (§4.8).** Both
-independently-fixable limits this entry tracked are done: (1) `ScanTypeRegistry`
-now admits `I<Upper>` `$2A` names and (2) synthesizes a discovered
-`skInterface` `TRsmClassInfo` (the new `TRsmStructKind` ordinal) for each,
-appended to `FClasses` / `FClassByName` and mapped into `FRsmTypeIdToClassIdx`
-by id. So an interface is now a first-class discovered type (name + id, by-id
-round-trip) for the no-process viewer and for class members typed as an
-interface — pinned by `Test.DPT.Rsm.Reader.TestInterfaceDiscoveredAsStruct32/64`
-(full §4.8 write-up). This does **NOT** fix `Lst`: the deeper blocker for it is the
-one-byte stack-local type code itself (see mechanism above) — a reduced-format
-loss, NOT proof the type is unrecoverable in principle (Delphi's own debugger
-resolves it from richer DCU/TDS info). Leads already checked and refuted so
-future passes don't redo them: a per-proc proc-header type table (the header is
-a fixed signature descriptor, byte-identical across procs with different
-locals); the `$ActRec` field route (the real interface id never sits adjacent
-to an `Lst` field, and `$F4B4`/`$18CE` are reused 56/414× — not collision-free);
-and a unit-`$02xx`-page alias for `$FA` (none exists; the page never reaches
-`$02FA`). The remaining un-refuted static idea is recovering the dropped page
-byte from the unit's `$64` import segment by scope (`ILazyUniqueList\`1` is
-listed there, token `$1807F4B4`) — speculative, given the `$FA`↔`$B4` low-byte
-mismatch, so the live path above is the primary route.
-
-**IMPLEMENTED & live-verified — `evaluate Lst` now NAMES the runtime type.** The
-layout-gated guard ships in
-[DPT.Debugger.pas `EvaluateVariable` / `TryGetRecordTerminalName` /
-`TryRecoverReferenceType` / `StrictObjectClassName`](DPT.Debugger.pas). At the
-record-terminal fallback, for a LOCAL whose resolved record's first member is a
-sub-pointer scalar (1-2 bytes at offset 0) yet whose live slot is a valid
-double-indirect reference (`slot → [slot]`, both readable), the record is
-suppressed and the live reference's runtime type recovered:
-
-* `StrictObjectClassName` validates a candidate as a genuine object by the VMT
-  self-pointer anchor (`[VMT-88]==VMT` Win32 / `-176` Win64) plus a
-  `RsmIsPrintableAscii` name sanity check — strict enough to drive a scan.
-* Direct object reference → named from the slot itself.
-* Interface reference → the implementing object sits a small **pointer-aligned**
-  distance before the (possibly unaligned) interface-field slot. Scan backward
-  on the **target** pointer grid (`FTargetIs32Bit` → 4, else 8 — NOT the Win64
-  debugger's `SizeOf(Pointer)`; and align first, since the slot can be
-  unaligned) for the nearest valid VMT.
-* If neither resolves, decline with a precise hint — never the bogus record.
-
-Live-verified on `C:\MSE\TEST\Test.Lib.exe` at
-`TestCLazyUniqueObjectList.AsEnumerable` line 222 (`Lst` assigned): bare
-`evaluate Lst` now returns
-`interface @ <p> (implemented by CLazyUniqueObjectList<System.TObject> @ <base>)`
-**instead of** `record TICONDIR`. The interface field was at an *unaligned*
-offset 22 inside the object (slot `…A0C6`, base `…A0B0`), which the aligned
-target-grid scan handles. Regression-clean: full DptDebugger suite green both
-platforms (Win64 232/232; Win32 exit-0, record-terminal and §6.36-B pins
-included) — the guard never fires on a legitimate record (a real scalar-first
-record can't present a valid double pointer where its leading bytes are a
-1-2 byte scalar).
-
-**Honest limit (by design, not a gap).** The recovery names the *runtime
-implementing class* (`CLazyUniqueObjectList<System.TObject>`), not the local's
-declared *interface* type (`ILazyUniqueList<TObject>`) — that static binding is
-the truncated stack-local id, unrecoverable here (above). Naming the declared
-interface would need an IMT→interface map from image RTTI; the implementing
-class is the collision-free, useful answer and removes the navigation hazard.
-
-> **Manifestation B (cross-unit record LOCAL dotted walk) is closed.**
-> `Ad: TAdresse` → `Ad.Anschrift.Str` on Test.Lib (and its controlled
-> repro `AdrLoc: DebugTarget.RecTypes.TXAdresse` in
-> `RecordLocalNestedProbe`) needed three pieces, all now landed and
-> documented elsewhere: (1) the §4.4 **Shape-C** offset decode — a
-> cross-unit record local carries a 2-byte type alias (Hi byte not
-> `$2E`/`$2F`) that pushes its BPREL offset to `+5`, so the local's
-> *address* itself failed to decode (synthesized `-10000` sentinel);
-> (2) the first-hop **record-local context bridge**
-> (`FindRecordsByMemberName`) and (3) the nested-hop
-> **inline-record bridge** (`FindRecordBySizeAndMemberName`), both folded
-> into the §4.14 consumer note. Pinned by
-> `TestMcpEvaluateCrossUnitRecordLocalDottedWalk` (live walk →
-> "Hauptstr.", with `Name`/`Ort` nested-layout guards) +
-> `TestCrossUnitRecordLocalOffsetAndLayout32` (the `-153` offset decode +
-> record layout). The Test.Lib symptom there ("(enum) 7" auto-detect)
-> was the same end-user failure reached by a different internal path —
-> the address decoded but the type aliased to an enum; the bridges fix
-> the navigation regardless of which way the bad id lands.
->
-> One residual, documented as a **design limit in §4.14** (not reopened
-> here): the no-`type=` auto-detect still cannot infer the terminal type
-> of these record fields (the RSM carries no primitive id for them), so
-> bare `evaluate AdrLoc.Anschrift.Str` falls back to `int` and bare
-> `evaluate AdrLoc` honestly declines. The contract is to pass
-> `type=shortstring` for record-field terminals; the navigation is what
-> §6.36-B fixed.
-
-### 6.37 Getter-backed / published property evaluation — CLOSED
-
-Closed: `evaluate Obj.Caption`-style property reads now resolve, including on
-large binaries. Mechanism in §4.16 ("Consumer note — the dotted walk
-resolves properties two ways"): **live runtime RTTI** (VMT → `vmtTypeInfo`
-→ published-property table → `GetProc` decode → field read or getter **call
-injection**) is the primary, collision-proof path for published properties,
-with the RSM `$31`/`$2C`/`$2E` records as the small-binary fallback for
-non-published ones. Proven live on TFW (`Result.Caption` →
-`001- Adresse suchen`, the form title the IDE shows) and pinned
-deterministically by `TestMcpEvaluatePublishedPropertyViaLiveRtti`,
-`TestMcpEvaluateGetterBackedPropertyViaCallInjection`,
-`TestMcpEvaluateFieldBackedPropertyResolvesUnderlyingField`, and
-`TestPropertyGetterNameRecovered32`.
-
-The three-round consumer-side attribution investigation that preceded the
-RTTI solution (member-name-set match; owner-from-getter; file-offset
-proximity — all refuted at TFW scale because the RSM Format-A 2-byte id
-cross-references collide in a 30k-class binary) is preserved in git history;
-its conclusion (why RTTI, not RSM, is authoritative for published properties
-at scale) is summarised in §4.16. The narrow residual once noted here — a
-NON-published `public` getter property that the published-only walk missed —
-was closed by §6.38 (the extended-RTTI `PropDataEx` walk added to
-`TryResolveRttiProperty`); see §4.16 path 1. The only remaining limit is a
-property emitted on NEITHER RTTI table (e.g. a `strict private` getter the
-default `{$RTTI}` omits) on a huge binary, a narrow design limit documented in
-§4.16, not a tracked gap.
-
-### 6.39 `.rsm` proc `SegmentOffset` drifts below the true code RVA — CLOSED (consumer-side)
-
-> **Re-measured 2026-12-10 — the "address is not in the `.rsm`"
-> conclusion below does not hold for a consistent build.** On a Test.Lib
-> build whose `.rsm` and `.map` were written by the same link (identical
-> timestamps), the `$A0` address slot at payload+7 — read as the prefix
-> varint of §4.1 — equals the .map address for **101,181 of 101,947**
-> `$A0 $00` records; the remaining 766 are records named after a unit,
-> which the .map lists under another name. The 73-of-69,262 figure of
-> the log below is therefore best explained by a `.rsm` that did **not
-> belong to** the `.exe` / `.map` it was compared with (a stale sidecar;
-> the log itself notes that Test.Lib was rebuilt mid-investigation): a
-> delta that is constant over long runs of units and steps up from
-> region to region is exactly what two different builds of one program
-> produce, and a full-buffer search for the new build's address in the
-> old build's `.rsm` must come back empty. The old files are gone, so
-> this cannot be replayed; the consumer-side fix stays as it is — it is
-> what makes a stale or foreign `.rsm` harmless — but nothing here
-> should be read as a limit of the format.
-
-**Closed (live-verified).** The consumer `.map` PC→proc fallback
-([DPT.Debugger.pas `MapCorrectedProcIdx`](DPT.Debugger.pas), wired into
-`GetLocals`/`GetCurrentProcedureName`/`GetLocalAddress`) resolves the defect.
-Verified live on `C:\MSE\TEST\Test.Lib.exe` (a build with a matching detailed
-`.map`): at a BP in `TestCLazyUniqueObjectList.AsEnumerable`, `get_locals`
-reports `procedure = TestCLazyUniqueObjectList.AsEnumerable` with its real
-locals — **including `Lst`** (`evaluate Lst type=object` → `Object @ 101D67D6`,
-matching the slot). The earlier session observed the opposite on the
-then-current Test.Lib build — the same AsEnumerable PC resolved to
-`TestHtml.WriteLn` with only `Self`/`msg`, `Lst` "Unknown variable" — which is
-the mis-decode this fix targets. (Caveat: that was a different Test.Lib build,
-so this is not a controlled A/B on one binary; the proof here is that the
-consumer path is correct-by-construction — prefer the authoritative `.map` on
-disagreement — and produces the right result live.) Regression-clean (full DPT
-suite green; `TestBreakpointInTarget32` still passes — the override never fires
-on correctly-decoded binaries). The mechanism is summarised in the §4.16-style
-consumer note below; the underlying reader-level `.rsm` proc-address mis-decode
-is NOT repaired (the address is simply absent from the container — see the
-investigation log retained below) but is rendered harmless by the `.map`
-fallback. Two operational notes surfaced while verifying: the target needs a
-detailed `.map` next to it (no `.map` ⇒ `FMapScanner` nil ⇒ no fallback and no
-line breakpoints — rebuild with `/p:DCC_MapFile=3`), and a raw-offset gap
-sentinel was abandoned because Test.Lib rebuilds shift the layout. This also
-unblocks the §6.36 observability (a `public`/interface local is now reachable
-to inspect).
-
---- investigation log (retained) ---
-
-[DPT.Rsm.Scanner.pas `HandleProcRecord` / `DecodeProcAddrPayload`](DPT.Rsm.Scanner.pas)
-→ [DPT.Rsm.Reader.pas `FindProcContaining`](DPT.Rsm.Reader.pas) →
-[DPT.Debugger.pas `GetLocals`](DPT.Debugger.pas). On `Test.Lib` (the §6.31/§6.36
-corpus, committed under `RsmTaifunData`) the proc-address decode records a
-`SegmentOffset` that sits **below** the proc's true code RVA, by a
-**piecewise-constant** delta that steps up by region (see round-2 root cause
-below) — so the live PC→proc lookup
-(`SegmentOff := RIP − base − $1000`, fed to `FindProcContaining`) lands in the
-wrong, lower-drifted **neighbouring** proc. This is what surfaced as the §6.36
-observability blocker: a BP in `TestCLazyUniqueObjectList.AsEnumerable` makes
-`get_locals` report `TestHtml.WriteLn`, hiding the in-scope locals.
-
-Reproduced offline against the then-committed Test.Lib fixture (no live session)
-for `TestCLazyUniqueObjectList.AsEnumerable` — a standalone `TRsmReader` probe
-(`Test.DPT.Rsm.Taifun.TRsmTestLibTests`) showed `FindProcContaining` at the
-proc's true `.map` offset returning the drifted neighbour. (The probe is not
-kept as a committed test: it pinned raw offsets, which the later Test.Lib
-rebuild invalidated — see the verification note at the end of this entry.)
-Figures from that build:
-
-| proc | `.map` RVA | `.rsm` SegmentOffset | delta |
-|---|---|---|---|
-| `TestCLazyUniqueObjectList.AsEnumerable` | `$021960AC` | `$2182648` (size `$3F8`) | **~$13A64** |
-| `TestHtml.WriteLn` | `$021A78DC` | `$219304C` (size `$321C`) | **~$14890** |
-
-`FindProcContaining($21950AC)` — the live offset for AsEnumerable
-(`.map RVA $021960AC − $1000`) — returns **`TestHtml.WriteLn`**, not
-AsEnumerable, exactly reproducing the live mismap. Note the `.rsm` table is
-internally **consistent** (each proc round-trips on its own recorded
-`SegmentOffset`), and the address did **not** fail to decode (it is non-zero) —
-this is distinct from the closed §6.17 (`Size = 0` name-only entries). The two
-deltas differ ($13A64 vs $14890), so it is **not** a constant skew: the decode
-under-counts. Most procs/binaries are unaffected (TFW's locals + §6.38 worked).
-
-**Root-caused (round 2) — the `$A0` form's fixed +7 address slot is wrong for
-extended/forward `$A0` records.** Test.Lib is **Win32** (the `$28` records use
-the `$A0` sub-tag; the `.pdata` segment has length 0 — the earlier "Win64"
-label in §6.36 was wrong). Ground truth is the **EXE itself**: at the `.map`
-RVA `$021970AC` (`= $1000 + segrel $021960AC`) the bytes are
-`55 8B EC 33 C9 51 51 51 51 53 …` — a textbook Win32 Delphi prologue, i.e. the
-real AsEnumerable. At the `.rsm`-decoded RVA `$2183648` the bytes are RTTI/data,
-not code. So **the `.map` is correct and the `.rsm` decode is wrong**.
-
-`DecodeProcAddrPayload`'s `$A0` branch reads the address DWORD at a **fixed
-payload+7** (the decoder of that time, `TryWin32(AStartOff+7)`; today
-the prefix-varint slot of §4.1). Comparing two records (bytes
-from the `$28` tag, payload begins after `$28 NL <name>`):
-
-```
-TSingleRec.InternalGetWords (CORRECT, segOff $982C):
-  payload: A0 00 00 | 3A A4 7A 0C | C7 82 0A 04 | ...     ; +7 = C7 82 0A 04
-           $040A82C7 >>4 - $401000 = $982C   ✓ address IS at +7
-TestCLazyUniqueObjectList.AsEnumerable (WRONG, true segOff $021960AC):
-  payload: A0 00 00 | 2B 67 6B 3A | 87 64 83 25 | C1 08 02 98 | D4 B2 21 04 | 'Self'…
-           +7 = 87 64 83 25 -> $2583648 - $401000 = $2182648  (valid-looking but WRONG)
-```
-
-The true address DWORD (`(VA<<4)|7` for VA `$25970AC` = `C7 0A 97 25`) is
-**absent** — not just from AsEnumerable's record but from the **entire 240 MB
-`.rsm`** (round-3 full-buffer scan below). It is a closure-bearing method
-(locals `Self/Enum/Item/Lst/__frame`, plus a separate
-`…AsEnumerable$ActRec.$0$Body` proc), so its `$A0` record carries extended
-metadata where +7 lands on a non-address field. The piecewise-constant
-**plateaus** in the `.rsm`-vs-`.map` delta (0 at the start, then `$37420` over
-a VCL run, `$dc6c` over a long ImageEn run, `$13094` over FMX, `$13a64` at the
-Test region — identical across dozens of unrelated units, so not join noise)
-are the signature of this: within a region the extended-`$A0` records share a
-shape, so the +7 mis-read is consistently off; across regions the shape (and
-the offset) changes.
-
-**Round 3 — the address is NOT in the `.rsm` at all (decisive).** A survey of
-every `$A0` proc record joined against the `.map` (unique `Class.Method` keys)
-showed the +7 decode matches the true `.map` offset for **only 73 of 69,262**
-procs — it is wrong for **~99.9%**, not a rare edge case. For every wrong proc
-the true address is absent from a 64-byte payload window in all three
-encodings (`(VA<<4)|7`, raw VA, raw segrel). A full-buffer scan of the 240 MB
-`.rsm` for AsEnumerable's address (`C7 0A 97 25` and raw `AC 70 59 02`) returned
-**0 hits**, while a control scan for a known-present address
-(`TSingleRec.InternalGetWords` = `C7 82 0A 04`) returned **1 hit** — so the
-scanner works and the address is genuinely **not stored**. Conclusion: for the
-extended `$A0` form, `DecodeProcAddrPayload` reads a metadata DWORD at +7 that
-*looks* like a valid VA (passes the `&$0F=7` + range checks) but isn't; the real
-code address is simply not present in the container in any DWORD form. The 73
-"correct" procs are the simple `$A0` records that genuinely carry the address at
-+7.
-
-**Fix — consumer-side `.map` fallback, NOT a decode tweak (IMPLEMENTED;
-live-verification pending).** Since the address isn't in the `.rsm`, no decode
-change can recover it. The debugger already loads the `.map` (`FMapScanner`) and
-uses it authoritatively for breakpoints (`RoutinesOfSourceLine`). Implemented
-in [DPT.Debugger.pas `MapCorrectedProcIdx`](DPT.Debugger.pas): after
-`FindProcContaining`, resolve the proc the `.map` says is at the PC via
-`FMapScanner.ProcNameFromAddr(SegOff)` (ProcNames[].VA and the line table share
-one VA space, and the BP resolver uses `base + $1000 + LineInfo.VA`, so
-`SegOff = RIP - base - $1000` queries it in the right space by construction);
-keep `FindProcContaining` when its name already suffix-matches the `.map` name
-(good binaries — no-op, no overload risk), otherwise bridge the `.map`
-`Unit.Class.Method` to the `.rsm` `Class.Method` by stripping leading dotted
-segments until `FindProcByName` hits, and read that proc's locals (whose
-`BpOffset`s are independent of the broken code-address decode). The helper also
-returns the **`.map`-corrected proc-start offset** (`SegOff − ProcNameFromAddr`'s
-offset out-param) so the x86 prologue reads (`ProcUsesEbpFrame` /
-`TryFindRegParamSpillDisp` in `GetLocals`/`GetLocalAddress`) hit real code, not
-the drifted address. Wired into all three consumers. Regression-clean: the full
-DPT suite stays green (DebugTarget's `.rsm` decodes fine, so the override never
-fires there).
-
-**Live verification still pending.** It is consumer-only and live-only, so it
-needs a live session at a mis-decoded proc. This was **not** confirmable this
-turn: the `C:\MSE\TEST` Test.Lib was rebuilt mid-investigation (the prior build
-was TestInsight-conditional), and on the rebuilt binary **no breakpoint in
-`Test.Base.Collections` fires** at all — `AsEnumerable` lines 220/222/227/228
-AND the always-executed standalone `CountItems` (151/154) resolve to `active`
-addresses yet never trigger, though the test runs and passes. (BPs fire normally
-on DebugTarget — `TestBreakpointInTarget32` passes — so this is a property of
-the rebuilt Test.Lib, not the debugger.) A prior raw-offset gap sentinel was
-removed: the rebuild shifted the layout, so its hardcoded `$21950AC` started
-resolving to an unrelated proc — exactly the raw-offset fragility the skill
-warns against. Closure needs a stable Test.Lib build where line breakpoints fire
-(matching `-V -VR` `.rsm` + detailed `.map`, non-TestInsight); then confirm
-`get_locals`/`evaluate Lst` at `AsEnumerable` resolve correctly.
-
-### 6.41 Pointer-to-cross-unit-record `var`-block LOCAL: alias TypeIdx unbound to the record layout — CLOSED (consumer-side `T<localName>` bridge)
-
-> **Later finding.** The local's declared type is in the file: its type
-> index, read in the numbering of its unit, is the import `PKonsMis`,
-> and `TRsmReader.DescribeUnitType` leads from there to `TKonsMis` (§4.17
-> consumer note "the first segment of a field chain"). The walk asks
-> that first; the `T<localName>` bridge described here is reached only
-> for a local whose type declaration cannot be located.
-
-[DPT.Debugger.pas `EvaluateVariable`](DPT.Debugger.pas) (dotted-walk
-first-hop priming). Surfaced
-by the live realtest after §6.40 closed: in TFW's `CKonsMisDict.DataLoad`
-the local `KonsMis: PKonsMis` (`PKonsMis = ^TKonsMis`, `TKonsMis` a
-packed record in the sibling unit `Tfw.Kons.Mis.Typ`) now decodes to the
-**correct** base pointer — `get_locals` → `bp_offset -12`,
-`evaluate KonsMis (int)` → `0xF2498660` (the live record), ground-truth
-`Name` at `+0x49` = the ShortString `Volltextsuche` (verified by
-`read_memory`). **But before the fix below, every field hop failed**:
-`evaluate KonsMis.Name` and even `evaluate KonsMis.Typ` both returned
-`Could not navigate`, and `evaluate KonsMis (object)` returned the
-type-less `Object @ F2498660` (no class/record name).
-
-**Mechanism (confirmed via the standalone-reader disambiguator,
-`TestKonsMisLocalRecordBindingGapPinned`):** the record itself is **not**
-the problem — `FindClassByName('TKonsMis')` resolves a **unique**
-`skRecord` with the full layout (`Typ` at `0x44` size 1, `Name` at `0x49`
-size 41, 29 members). The break is purely the local→record **binding**:
-
-* The scanner records `KonsMis.TypeIdx = $02E5` — read at the time as a
-  "per-proc 2-byte alias"; it is the unit's type index of the imported
-  `PKonsMis` (§4.17, and the §4.2 note on the refuted design limit),
-  **not** a registry primary. `FindClassIdxByRsmTypeId($02E5)` resolves to the **unrelated**
-  record `TLogSharing` (a §6.18-style alias collision), and
-  `FindStructByTypeIdx($02E5)` / `IsRecordTypeIdx($02E5)` find nothing.
-  So the dotted-walk first-hop priming
-  ([DPT.Debugger.pas `EvaluateVariable`](DPT.Debugger.pas)) primes the
-  **wrong** record and the `Name`/`Typ` member lookup fails.
-* The §6.32 VMT-priority override (which rescues *class*-typed locals
-  whose alias collides) cannot help here: a **record** local has no VMT
-  to read a runtime type name from, so `SkipRecordPriming` stays False
-  and the bad alias resolution stands.
-* The §6.36 field-name fallback (`FindRecordsByMemberName(Segments[1])`,
-  accept iff exactly one record matches) is defeated by ambiguity:
-  **321** records carry `Name`, **190** carry `Typ`, **29** carry both —
-  never a unique match. And the `P<X>` type name is itself absent
-  (`FindClassByName('PKonsMis') = -1`).
-
-This is the **record-typed-`var`-block-local manifestation of the §4.2
-per-proc-ref design limit**: the per-proc alias is structurally
-unresolvable to the registry primary, so the local→record binding has to
-come from a different signal.
-
-**Closure — the consumer-side `T<localName>` record bridge.** The reader
-side is left as-is (the §4.2 alias remains a per-proc ref; this is a
-design limit, not a decodable gap). The dotted-walk first-hop priming
-([DPT.Debugger.pas `EvaluateVariable`](DPT.Debugger.pas)) now recovers the
-record by the `P<X>`/`T<X>` naming convention — a local named `X` of type
-`PX` (`= ^TX`) binds to the record `TX` — the same family as the §6.19
-field bridge and the §6.24 enum bridge. Two guarded steps:
-
-1. **Discard a mis-resolved alias.** After `FindClassIdxByRsmTypeId`, if
-   the result is an `skRecord` that does **not** declare the accessed
-   field `Segments[1]`, it is the §6.18 collision (`$02E5 → TLogSharing`,
-   which has no `Name`) — reset `GStructIdx := -1` so the recovery routes
-   below run. (Without this the bad alias short-circuited every fallback.)
-2. **`T<localName>` bridge**, tried before the §6.36 field-name fallback
-   because it is far less ambiguous (one `TKonsMis` vs. 321 records
-   carrying `Name`): bind to `FindClassByName('T' + Segments[0])` iff it
-   is a discovered `skRecord` that declares `Segments[1]`. The existing
-   live-pointer-deref probe (the slot must point at a region the whole
-   record reads back from) is the structural cross-check; class-typed
-   locals never reach here (the §6.32 VMT override set
-   `SkipRecordPriming`).
-
-Verified live against `C:\MSE-26.05-Mongo\TFW\TFW.exe` under the MCP
-debugger: `evaluate KonsMis.Name` (`type=shortstring`) → **`Volltextsuche`**
-and `evaluate KonsMis.Typ` → **`14`**, where both returned
-`Could not navigate` before. Pinned (reader-side preconditions the bridge
-relies on) by
-[`Test.DPT.Rsm.Taifun.TRsmTfwTests.TestKonsMisLocalRecordBindingGapPinned`](../Test/Test.DPT.Rsm.Taifun.pas);
-the dotted-walk path itself is exercised live (no DebugTarget repro — the
-small fixture's field names are unambiguous, so its §6.36 fallback already
-binds and never reaches the bridge). **Residual:** bare
-`evaluate KonsMis.Name` (no `type=`) auto-types the `S_40` ShortString
-member as `int` (`0x6C6F560D` = the `0D 56 6F 6C` length+chars) because the
-record member carries no `PrimitiveTypeId` — the navigation is correct,
-only the auto-formatter guess is off. That is the §6.24-family
-record-member-primitive-type binding, tracked separately; `type=shortstring`
-is the workaround.
-
-### 6.42 Pointer-to-record `var`-block LOCAL: GLOBAL-republished alias re-collides without the §6.41 discard — CLOSED (consumer-side)
-
-> **Later finding.** `Computer` is declared `PComputer`; the walk now
-> takes `TComputer` from that declaration (§4.17 consumer note "the
-> first segment of a field chain") and looks into the by-name map only
-> for a local whose type declaration cannot be located. The collision
-> described here is what the raw number does when it is taken for a
-> file-wide id.
-
-[DPT.Debugger.Evaluate.pas `Evaluate`](DPT.Debugger.Evaluate.pas)
-(dotted-walk first-hop priming). Surfaced by the realtest on
-`C:\MSE-26.05-Mongo\TFW\TFW.exe`: `CComputerDict.DataLoad` has the local
-`Computer: PComputer` (`PComputer = ^TComputer`), and **even the first
-hop** `evaluate Computer.Name` / `Computer.OS` returned `Could not
-navigate`, although the §6.41 `T<localName>` bridge should bind
-`Computer → TComputer` exactly as it binds `KonsMis → TKonsMis`.
-
-**Mechanism (confirmed via `TestComputerLocalRecordBridgePreconditions`).**
-The §6.41 closure applied its "does the resolved record declare the
-accessed field?" discard guard only to the **`FirstLocalTypeIdx`**
-resolution. But the dotted-walk recovery has a *second* registry
-resolution right after it: a `$20` stack-local is also republished into
-the global map (§4.4), so the recovery calls
-`FindGlobalTypeIdx(Segments[0]) → FindClassIdxByRsmTypeId(...)`. For
-`Computer` this returns a **non-zero** id (`$F822`) that
-`FindClassIdxByRsmTypeId` maps to the unrelated record `TKlkKons` (which
-declares neither `OS` nor `Name`) — a §6.18-style alias collision, but on
-the GLOBAL id rather than the local one. With no discard guard there, the
-colliding record (`GStructIdx ≥ 0`) **pre-empted both** the
-`FindBestRecordForGlobalAndField` proximity/`T<global>` recovery (which
-resolves the correct `TComputer`) AND the §6.41 `T<localName>` bridge
-(both gated on `GStructIdx < 0`), so the walk primed `TKlkKons` and every
-field hop failed. `KonsMis` escaped the bug only by luck: its
-republished id resolves to nothing (`-1`), so its recovery proceeded.
-
-**Closure.** Re-apply the §6.41 discard to the global-resolved alias: a
-record alias that does not declare `Segments[1]` is dropped
-(`GStructIdx := -1`) so the recoveries run. Verified live:
-`evaluate Computer.Name (shortstring)` → `NB0374`,
-`evaluate Computer.OS.MajorVersion (int)` → `10`,
-`evaluate Computer.CPU.Name (shortstring)` → the CPU model — all
-previously `Could not navigate`. Pinned (reader-level preconditions) by
-[`Test.DPT.Rsm.Taifun.TRsmTfwTests.TestComputerLocalRecordBridgePreconditions`](../Test/Test.DPT.Rsm.Taifun.pas).
-
-### 6.43 Nested-record member re-prime fails on ambiguous leaf names — CLOSED (consumer-side `T<outerStem><member>` convention)
-
-[DPT.Debugger.Evaluate.pas `Evaluate`](DPT.Debugger.Evaluate.pas)
-(dotted-walk §6.36 nested-record bridge). After §6.42 unblocked the first
-hop, `evaluate Computer.OS.Name` (`type=shortstring`) **still** returned
-`Could not navigate` while `evaluate Computer.OS.MajorVersion` succeeded —
-two leaves of the *same* `TComputerOS` sub-record, differing only in the
-leaf name.
-
-**Mechanism (confirmed via the same pin's §6.43 assertions).** A
-record-typed member of a record (`TComputer.OS : TComputerOS`) carries
-`TypeIdx = 0` (§4.14 record-field-id-is-zero), and its only other type id
-(`PrimitiveTypeId = $C94E`) keys **neither** the registry
-(`FindClassIdxByRsmTypeId = -1`) **nor** a struct file-offset
-(`FindStructByTypeIdx = -1`) — the §4.2 design-limit family. So the
-nested re-prime cannot resolve the sub-record by id and falls to the
-§6.36 `FindRecordBySizeAndMemberName(Member.Size, Segments[I+1])` bridge,
-which disambiguates same-size records **by the next segment's field
-name**. That is unique for a rare leaf (`MajorVersion` → `TComputerOS`)
-but **ambiguous for a common one** — 321 TFW records declare `Name`, so
-`FindRecordBySizeAndMemberName(314, 'Name') = -1`, the re-prime fails, and
-the leaf can't be reached. (`Computer.CPU.Name` worked only because CPU's
-size+`Name` happened to be unique; `Computer.GPU.Name` failed for the
-same reason as OS.)
-
-**Closure.** When the size+next-field bridge is ambiguous (`-1`),
-disambiguate by the nested-record NAME convention: a member `<M>` on
-record `T<Stem>` whose type is the sibling record `T<Stem><M>`
-(`TComputer.OS : TComputerOS`, `.CPU : TComputerCPU`, `.GPU :
-TComputerGPU`). Strictly guarded — the outer name must start with `T`,
-and the candidate must be a discovered `skRecord` whose layout extent
-fits the member's parent slot (the same `<8`-byte alignment tolerance
-`FindRecordBySizeAndMemberName` uses) AND declares the next segment — so a
-convention miss can never mis-prime. Verified live:
-`evaluate Computer.OS.Name` → **`Windows 11`**,
-`Computer.GPU.Name` → `Intel(R) UHD Graphics`,
-`Computer.OS.BuildNumber` → `26200`, plus `DB`/`Memory`/`CPU` leaves —
-all cross-checked against `read_memory`. **Residual:** bare
-`evaluate Computer.OS.Name` (no `type=`) still fails because the record
-member carries no `PrimitiveTypeId` for the auto-formatter — the same
-§6.24-family record-member-primitive-type-binding residual noted under
-§6.41; `type=shortstring` is the workaround. Pinned by the §6.43
-assertions in
-[`Test.DPT.Rsm.Taifun.TRsmTfwTests.TestComputerLocalRecordBridgePreconditions`](../Test/Test.DPT.Rsm.Taifun.pas).
-
-### 6.44 Nested SHARED-record member unreachable by `T<outerStem><member>` — CLOSED (consumer-side `T<member>` convention)
-
-[DPT.Debugger.Evaluate.pas `Evaluate`](DPT.Debugger.Evaluate.pas)
-(dotted-walk §6.36 nested-record bridge). The §6.43 convention closes the
-case where a nested sub-record is *namespaced under its owner*
-(`TComputer.OS : TComputerOS`). But a record just as often embeds a
-**shared** record whose name is **not** built from the owner — the
-canonical case is a record header: `TUser.RecHeader : TRecHeader`,
-`TUser.RecChanges : TRecChanges` (the same `TRecHeader` is reused by
-`TComputer`, `TKonsMis`, hundreds of records). Surfaced by the realtest:
-`evaluate User.RecHeader.Version` (`User: PUser`, BP
-`Base.User.Dict:488`) returned `Could not navigate`, even though every
-direct `User.<field>` resolved (§6.42 first hop) and the ground-truth
-`Version` (`0x018D7DD0`) sat at the record base.
-
-**Mechanism.** Same root as §6.43 — `RecHeader` carries `TypeIdx = 0`
-(§4.14) and an unresolvable type id, so the nested re-prime falls to the
-§6.36 size+next-field bridge, which is ambiguous for the common leaf
-`Version`. The §6.43 `T<outerStem><member>` candidate misses too:
-`'T' + 'User' + 'RecHeader' = 'TUserRecHeader'` does **not** exist
-(the type is the shared `TRecHeader`, not a `TUser`-namespaced sibling).
-
-**Closure.** Add a SECOND name-convention candidate to the same bridge:
-`T<member>` — a member `<M>` whose type is the record `T<M>`
-(`RecHeader → TRecHeader`, `RecChanges → TRecChanges`), the same `T<X>`
-family as §6.19/§6.41 applied to a nested member. Both candidates are
-tried in order of specificity (`T<outerStem><member>` first, so a
-namespaced sub-record still wins when both resolve), each under the
-identical guard: a discovered `skRecord` whose layout extent fits the
-member's parent slot (`<8`-byte alignment tolerance) AND declares the
-next segment — so a convention miss can never mis-prime. Verified live:
-`evaluate User.RecHeader.Version (int)` → **`26050000 (0x018D7DD0)`**,
-byte-matching `read_memory` at the record base. Reproduced and pinned in
-the controlled fixture (a SHARED-header record reached by `T<member>`,
-with a same-extent decoy that also declares `Version` to force the
-size+name bridge ambiguous, in its OWN compiland so the §6.37
-getter-name proximity window stays stable) by
-[`Test.DPT.MCP.Server.TMcpServerTests.TestMcpEvaluateSharedHeaderRecordViaTMemberConvention`](../Test/Test.DPT.MCP.Server.pas)
-(RED before this change with the exact `Could not navigate` string, GREEN
-after). The §6.43 residual applies unchanged: bare `evaluate` (no
-`type=`) of a record member still hits the §6.24-family auto-formatter
-gap; `type=int` is the workaround.
-
-### 6.45 "The `.rsm` cannot carry the cross-unit member→type edge" — REFUTED; the edge is the type number of the field record
-
-This entry claimed, after several rounds on TFW, that a `$2C` field
-record does not say which record a field of a cross-unit record type
-is, that the edge lives only in TD32, and that the `T<X>` name
-conventions of §6.36 / §6.41 / §6.43 / §6.44 were the ceiling of what
-the `.rsm` allows. It is wrong. The edge is in the field record; §4.9
-("Typing the member") describes it:
-
-* The "field id" at `After+3..+4` is the **type number** of the field
-  as a varint, counted through the types of the record's unit: first
-  the unit's import list in order, then its own types (§4.17, §4.20).
-* For a type of the same compilation unit that number happens to be the
-  one its `$2A` entry carries, which is why the old lookup worked there
-  (`TWithHeader.WhdrHeader`). For an imported type it is the position in
-  the import list — "a parent-relative positional value" was the right
-  observation and the wrong conclusion. `TRecHeader` has another number
-  in every unit that imports it (`$2A` for `TComputer.RecHeader`, `$3C`
-  for `TUser.RecHeader`) because each unit has its own import list.
-* "There is no per-unit numeric id and no import-by-id table": the
-  import list (`$64` / `$66` / `$67`) **is** that table; an import's id
-  is its position. `ResolveTypeDefinition` follows the number to the
-  declaring unit and the name there.
-
-`TRsmReader.FieldRecordType` does this for every field record, and the
-struct of that name inside the declaring unit's byte range becomes
-`Member.TypeIdx`. Measured against TD32 as the reference (every field
-TD32 types with a class or record whose name is unique in the file):
-
-| File | compared | same struct | other struct | untyped | member not listed | struct not listed |
-|------|----------|-------------|--------------|---------|-------------------|-------------------|
-| DebugTarget Win32 (same build) | 415 | 414 | 0 | 0 | 0 | 1 |
-| TFW (`.rsm` of June, `.tds` of October) | 11,097 | 10,059 | 1 | 5 | 147 | 885 |
-
-The comparison matches instances of generic types as well: TD32 names
-one `%Name__N$args%` with mangled arguments, the `.rsm`
-`Name<Unit.Arg,…>`, and the test helper brings both to one form
-(`CompareFieldStructTypes`). Before it did, the rows read 406 / 405 and
-7,483 / 7,149, with no field typed with another struct.
-
-The one field of TFW with another struct is a difference between the
-two builds, not of the readers: TD32 names
-`Nullable<…TAccountBookingCache>` for
-`TCorrectionWizardForm.FGivenAccountBooking`, a type the `.rsm` of June
-does not contain anywhere; the reader's `CAccountBooking` is what that
-build declares. The one struct of the fixture the comparison does not
-find is a difference of spelling in the test helper (TD32
-`System_@SYSTEM_LOGICAL_PROCESSOR_INFORMATION`). TFW's untyped fields
-are `TOFNotifyEx.hdr`, `sockaddr_in6_union.sin6_scope_struct`, two of
-`Vcl.Imaging.GIFImg` and one `Current` of an iterator over a `TPair`.
-Its unlisted structs are records the reader does not list
-(`Winapi.UIAutomation.UIAutomationPropertyInfo`) and instances whose
-arguments the helper does not bring to the `.rsm` form (`HWND__`,
-`AnsiStringT`, a method pointer inside a `TPair`); which is which is
-not counted. 12,501 further fields were left out because the struct's
-name is not unique in TD32.
-
-Pins: `Test.DPT.Td32.Reader.RsmFieldStructTypesAgreeWithTd32OnTheFixture`
-(none other, none untyped), `Td32AndRsmResolveCrossUnitMemberTypeEdge`
-(the three named edges, now resolved by both readers),
-`Test.DPT.Rsm.Taifun.TestTfwFieldTypesAgreeWithTd32`
-(`TComputer.OS → TComputerOS`, `TUser.RecHeader → TRecHeader` on the
-`.rsm` alone; the whole-file comparison runs when a `TFW.tds` lies next
-to the fixture files, which is not the case in the repository's test
-data).
-
-**What stays.** TD32 is still the preferred reader of the dotted walk
-when the binary has it (§6.46): it also types scalars, and it does not
-depend on the struct discovery. The name conventions remain in the
-evaluator as the path for members that stayed untyped; whether any
-field of the test corpora still reaches them has not been counted.
-
-### 6.46 TD32 wired in as the PREFERRED dotted-walk reader, `.rsm` the fallback — CLOSED (consumer-side)
-
-[DPT.Debugger.Evaluate.pas `Evaluate` / `TryTd32DottedWalk`](DPT.Debugger.Evaluate.pas),
-[DPT.Debugger.pas](DPT.Debugger.pas) (reader load + seam),
-[DPT.Debugger.Types.pas](DPT.Debugger.Types.pas) (`IEvalProcessAccess`),
-[DPT.Td32.Reader.pas](DPT.Td32.Reader.pas) (LF_POINTER decode). Closes the
-§6.45 follow-up.
-
-**Design decision — selection, not a unified interface.** Two shapes were
-weighed (per the task brief): (1) a common `IDebugSymbolReader` implemented
-by both readers, or (2) selection — prefer TD32 when present, else RSM.
-**Option 2 was chosen** and implemented as a *separate, short, authoritative*
-TD32 dotted-walk (`TryTd32DottedWalk`) that runs FIRST; the existing RSM walk
-is left **byte-for-byte unchanged** and runs only when TD32 is absent or
-declines. Option 1 was rejected: the evaluator calls many RSM-only services
-(`FindGlobalTypeIdx`, `FindClassIdxByRsmTypeId`,
-`FindBestRecordForGlobalAndField`, the §6.36/§6.41/§6.43/§6.44 conventions,
-enum/property resolution) that are *meaningless* for TD32, and the two
-readers' member records differ (RSM `TRsmClassMember` carries
-`Size`/`PrimitiveTypeId`/`PointerTargetTypeIdx` and class offsets that
-already include the VMT slot; TD32 `TTd32ClassMember` carries only
-`Name`/`Offset`/`TypeIdx` with *logical* class offsets). A "common core"
-would not let the existing heuristic walk run on TD32 unchanged — so the
-abstraction does not fit, and the brief's "RSM keeps the heuristic" rules it
-out. The **key simplification** the brief flagged holds: with TD32's real
-type-indices the entire §6.36 size-bridge + §6.42/§6.43/§6.44 convention
-apparatus is UNNECESSARY — the TD32 branch is a direct
-`FindStructByTypeIdx(Member.TypeIdx)` walk.
-
-**Reader selection (host).** `TDebugger.LoadDebugInfoFromExe` additively calls
-`LoadTd32IfAvailable`: it loads `ChangeFileExt(exe, '.tds')` (dcc32 `-VT`,
-preferred) or, absent that, embedded TD32 in the EXE (`-V`); the reader is
-kept only when it parsed a non-empty member→type graph (`Classes.Count > 0`),
-else freed so `Td32Reader = nil` signals "RSM-only". A parse/IO failure is
-swallowed — TD32 is an accelerator, never a requirement. The `.rsm` and
-`.tds` coexist; **locals/frames stay RSM-driven** (`GetLocals` /
-`GetLocalAddress` / proc resolution are unchanged), so the §6.39 `.map`
-SegmentOffset-drift correction and the §6.30/§6.35/§6.40 frame logic are
-untouched. Only the member→type *navigation* is TD32's. `TTd32StructKind`'s
-constants were renamed `skClass/skRecord → tkClass/tkRecord` so a consumer
-unit can `uses` both readers without the bare enum identifiers colliding with
-RSM's `TRsmStructKind`.
-
-**The pointer-to-record first hop needed a new decode.** The live evaluator
-starts the walk from a LOCAL, and the canonical case is `Computer: PComputer`
-(`= ^TComputer`) — a pointer to a record. The reader's struct graph (proven
-in §6.45) starts from a struct *by name*; to bind the local's declared type
-(the `PComputer` pointer) to `TComputer` convention-free, `DPT.Td32.Reader`
-gained **LF_POINTER decoding** (`FPointerTargets` + `TryGetPointerTarget`).
-Because the Borland TD32 pointer record's attribute-field width is
-version-specific, the underlying type-index is recovered by scanning the
-record body for the first plausible large in-range type-index (the
-ptrtype/ptrmode/flags are all small) — a mis-pick fails safe because the
-caller validates the target via `FindStructByTypeIdx` and declines on a
-non-struct. The walk's first hop then derefs the slot and continues
-record-hop. `TryGetTd32FrameLocalTypeIdx` (host) resolves the local's TD32
-type via the `.tds`'s own GPROC32/BPREL stream (its SegmentOffset is the
-direct, drift-free RVA, so no `.map` correction is needed).
-
-**Hop semantics — pure inline-record scope.** Record members carry absolute
-offsets (no VMT slot), so each hop is just `base + Member.Offset`: an
-inline-record field's address IS the nested record's base; a pointer-to-record
-field (`FAd: PAd`) is `TryGetPointerTarget`-resolved and dereffed. The walk
-DECLINES (→ RSM) the moment any hop would touch a CLASS instance — a class
-root (`Self`, a register-passed object), or a class-typed field — because the
-mature RSM walk already owns the VMT-offset/spill-home/register/inheritance
-machinery (§6.30/§6.35/§6.40) this short path does not duplicate. (An early
-cut that DID walk class hops via TD32 regressed nine DebugTarget MCP tests —
-DebugTarget is built `-V`, so its embedded TD32 activated the walk — which is
-how the scope was pinned down.) The terminal field's address feeds the
-existing formatter pipeline;
-an empty `type=` is auto-detected from the TD32 terminal type
-(`Td32TerminalFormatterName`: struct → `object`/`record`; CodeView scalar
-primitive → `int`/`int64`/`single`/`double`/`extended`/`bool`; for scalar
-integer and boolean CodeView primitives `TryTd32DottedWalk` takes width
-and signedness from the type index rather than the gap to the next
-member's offset, sign-extending `ShortInt`/`SmallInt` so alignment
-padding behind a narrow field is not read as part of the value). A
-string/array terminal (e.g. `TComputerOS.Name : S_40 = String[40]`, CodeView
-type `$55385`) is not a scalar primitive, so bare auto-detect falls through to
-`type=shortstring` exactly like the §6.43/§6.44 residual — the *navigation* is
-still fully convention-free.
-
-**Proven (reader-level, real `TFW.tds`, 357 MB, ~1 s load, 62 582 structs).**
-`Test.DPT.Td32.Tfw` (a test unit that is no longer in the repository; the
-TFW comparison of the two readers is now
-`Test.DPT.Rsm.Taifun.TestTfwFieldTypesAgreeWithTd32`, and the `.rsm`
-reader types `TComputer.OS` as well, §6.45): the pointer-to-record
-local `Computer: PComputer ($CB834)` decodes to `TComputer` convention-free;
-`TComputer.OS → TComputerOS`, `TUser.RecHeader → TRecHeader`,
-`TComputerOS.MajorVersion` carries CodeView scalar id `$75` (`T_UINT4` →
-`int`); the same build's `.rsm` returns `TComputer.OS` `TypeIdx = 0` (head to
-head). This reader-level proof on the real build is the authoritative
-evidence the walk resolves the exact LIVE edge convention-free.
-
-**Wired + no regression.** The full unit + reader suites pass on both
-platforms (Win32 210/210, Win64 245/245, 0 failures): the TD32 walk is spliced
-into the live evaluate path ahead of the RSM walk with no regression, because
-the pure-record scope leaves every class / `Self` / register / spill-home /
-enum chain to RSM (an early cut that walked those via TD32 regressed nine
-DebugTarget MCP tests — DebugTarget is built `-V`, so its embedded TD32
-activated the walk; the scope gate is what fixed them).
-
-**Live end-to-end — CONFIRMED.** Against the real **Win32** `TFW.exe` (the
-357 MB `.tds` beside it) under the rebuilt `DPT.exe`, BP
-`Base.Computer.Dict:320`/`:322` in `CComputerDict.DataLoad` (local
-`Computer: PComputer`, hit during the `Dict` init phase — no FitNesse workload
-needed once the Mongo backend is up):
-* `evaluate Computer.OS.Name` (`type=shortstring`) → **`Windows 11`**
-* `evaluate Computer.OS.MajorVersion` **bare** → auto-typed `int` → **`10`**
-  (the `$75`/`T_UINT4` terminal map)
-* `evaluate Computer.RecHeader.Version` → **`26050000` (`0x018D7DD0`)** — the
-  cross-unit SHARED `TComputer.RecHeader → TRecHeader` (§6.44's edge).
-
-All three are pure-record cross-unit chains the `.rsm` types as
-`TComputer.OS TypeIdx = 0`; here they resolve through the `.tds` graph (with a
-`.tds` present the TD32 walk runs first and succeeds, so the RSM `T<X>`
-conventions are never reached). Byte cross-checked via `read_memory` at the
-live `TComputer` base `0xE8437420`: `RecHeader.Version` = `D0 7D 8D 01`
-(offset 0); `OS.Name` = `0A 'Windows 11'`; `OS.MajorVersion` = `0A 00 00 00`
-(offset 41 in `TComputerOS`) — every evaluator value byte-matches memory. The
-record offsets are absolute (TFW is Win32, so pointer reads are 4-byte; the
-pure-record scope never needs the VMT-slot adjust).
-
-### 6.47 Whole-name record/reference LOCAL mis-typed as an enum via a truncated-id collision — CLOSED (consumer-side)
-
-[DPT.Debugger.Evaluate.pas `Evaluate` / `AutoDetectFormatterName`](DPT.Debugger.Evaluate.pas).
-A bare `evaluate G`, where `G` is a `TGUID` stack local (an RTL packed
-record), returned `enum: <unknown> (16)` against the user's `Test.Tfw.exe`.
-Root cause is a §6.36-family collision consumed by the auto-detect path, NOT
-a new encoding gap:
-
-* A whole-name local is typed from `Locals[I].TypeIdx` (the RSM compact
-  stack-local form, which per §6.36 stores only the **LOW byte** of the
-  2-byte type id). For `G` that truncated id is `$0E`.
-* `AutoDetectFormatterName` Path 3 runs `EnumLookup(MatchedLocalTypeIdx)`
-  **before** the record-terminal fallback. `IsEnumTypeId($0E)` is **True** —
-  `$0E` numerically collides with a small enum-secondary id `$000E` — so the
-  whole-name local is classified `'enum'`, `LastEnumTypeId := $0E`, and
-  `FormatEnum` reads ordinal `16` (the GUID's first byte `0x10`), finds no
-  constant, and emits the confidently-wrong `<unknown> (16)`.
-* The truncated id resolves to **no** record/class (`FindClassIdxByRsmTypeId($0E) < 0`
-  and `FindStructByTypeIdx($0E) < 0`), so a reader-side "prefer the record
-  over the enum" fix is impossible — the `.rsm` simply cannot recover that
-  `G` is a `TGUID` from `$0E` alone (only TD32 carries the full id, and the
-  whole-name-local path is RSM-only; TD32 is consulted only on the dotted
-  walk, §6.46).
-
-**Fix (consumer-side, value-corroboration).** After `AutoDetectFormatterName`
-returns `'enum'` for a whole-name **local** whose matched id is the compact
-truncated form (`< $100`) and resolves to no registry class/record, the
-classification is trusted only when the live value actually resolves to one of
-that enum's constants (the same width-probe `FormatEnum` uses). For a genuine
-enum local the ordinal resolves and `'enum'` stands; for the `$0E`/`$000E`
-collision it doesn't, so `AType` is cleared and the record-terminal / hint
-fallbacks run instead of the bogus enum. The guard is surgical: it never fires
-for 2-byte enum local ids (`>= $100`) and never for ids that DO resolve to a
-record, so legitimate enum locals are unaffected. Pinned by the reader-level
-invariant `TestGuidLocalNotEnum32/64` (`Test.DPT.Rsm.LocalsReader.pas`,
-DebugTarget's `GuidLocalProbe`) which guards the common path where a TGUID
-local's id is NOT an enum id. The collision itself is binary-specific — the
-`$0E`/`$000E` clash observed in `Test.Tfw.exe` — so it has no portable fixture
-(the three facts above: truncated id `< $100`, `IsEnumTypeId` True, and no
-record/class resolution were confirmed live against that binary and via the
-`get_locals`/`evaluate` chain).
-
-**Companion: a `guid` formatter.** With the bogus enum gone, a bare
-`evaluate G` correctly declines (the `.rsm` cannot type a TGUID local), so an
-explicit `type=guid` is the way to read the value. `FormatGuid`
-([DPT.Debugger.pas](DPT.Debugger.pas)) reads the full 16 bytes at the resolved
-address (the uniform 8-byte RawBytes slot is too short for a TGUID) and emits
-the canonical `{4F9A2C10-1111-2222-3333-444455556666}` brace form. Pinned live
-by `TestMcpEvaluateGuidLocalWithGuidType` (`Test.DPT.MCP.Server.pas`, BP at
-`GuidLocalProbe`).
-
-**Auto-detect via TD32.** A bare `evaluate G` (no `type=`) now auto-types
-correctly too. The whole-name-local path is RSM-only no longer: when a `.tds` /
-embedded TD32 is loaded it is consulted FIRST for the local's real type (the
-authoritative reader, §6.46), since the RSM compact stack-local id is the
-§6.36-truncated low byte that cannot recover the TGUID type. `FHost.TryGetTd32FrameLocalTypeIdx`
-resolves the local's TD32 type-index and `Td32TerminalFormatterName` maps it to
-a formatter; `TGUID` (a record) is special-cased to `'guid'` so the value is
-formatted rather than surfaced as the generic `record` hint. The TD32 result is
-adopted only when it yields a formatter this evaluator can apply — TD32 doesn't
-decode enums / strings / sets (it returns `''` for those) and `'record'` is not
-a registered formatter, so every other shape falls through to the unchanged RSM
-auto-detect. Pinned by `TestMcpEvaluateGuidLocalAutoDetectedViaTd32`
-(`Test.DPT.MCP.Server.pas`, gated on the DebugTarget `.tds`). When no TD32 is
-present the value-corroboration guard above still removes the bogus enum and the
-hint fallback fires.
-
-**Later change.** The value-corroboration guard is removed together
-with the file-wide enum lookup it guarded (§4.20). `'enum'` is now only
-chosen by the tables of the local's unit, which answer `eaNotEnum` for a
-`TGUID` local, and the local's type number is read as the varint it is
-(§4.2), not as a truncated id — the collision cannot arise.
-`TestGuidLocalNotEnum32/64` still pins the outcome.
-
 ### 6.49 Proc code size is in the record but extents are still estimated (`unused`)
 
 [DPT.Rsm.Scanner.pas `DecodeProcAddrPayload` / `RecomputeProcSizes`](DPT.Rsm.Scanner.pas)
@@ -6937,9 +6400,12 @@ back at the return address with the call's stack slot popped. Correct
 callee that runs millions of instructions makes that step take
 correspondingly long. A breakpoint on a line of a generic method takes
 one register per instance (§4.21), so all four are taken sooner. A
-software breakpoint (`$CC`) at the return
-address — the mechanism the §6.37 call injection already has a
-trampoline for — would remove the limit.
+software breakpoint — `$CC` written into the program's code at the return
+address — would remove the limit, but is no way out here: on the
+developer's machines antivirus software blocks such breakpoints
+(reported 2026-12-18). The `$CC` of the call injection (§4.16) is
+another case: it stands on a page the debugger allocates itself. The
+debugger stays with the four debug registers.
 
 ### 6.53 Stack walk and parameter homes inside a prologue (`GAP`)
 
@@ -7574,7 +7040,9 @@ source lines with code have code in several routines and 5818 in more
 than four, up to 5334 for line 47 of `System.Generics.Defaults.pas`
 (Win32) and 3690 for line 5588 of `Spring.Collections.Base.pas` (Win64).
 Software breakpoints
-(`$CC`, §6.52) would lift the limit. Also seen on TFW Win32: one entry of
+(`$CC`) would lift the limit and are not available: antivirus software
+blocks them on the developer's machines (§6.52), so within the four
+registers the limit stands. Also seen on TFW Win32: one entry of
 that line stands in a section of `Business.UI.Select.Extensions` at an
 address the segment table gives to `Business.UI.Widgets.Calls.Form`, in
 front of the first public symbol of that module, so `ProcNameFromAddr`
@@ -7664,22 +7132,6 @@ debugger chooses by it (§4.23). Open:
   `$0211` names the register; whether that would tie them has not been
   looked at (§6.87).
 
-### 6.85 In the body of an anonymous method `Self` is the class of captured variables (`UNCERTAIN`)
-
-[DPT.Debugger.Evaluate.pas `TryRewriteCapturedVariable`](DPT.Debugger.Evaluate.pas)
-— the body's own `Self` parameter is the instance of the class of
-captured variables; the object of the method that contains the anonymous
-method is the field `Self` of that instance, present only when the
-anonymous method uses the object. In the source, `Self.FClBase` inside
-the anonymous method means the object. `evaluate` takes the name by the
-symbol file: `Self.FClBase` fails there (the class has no such field)
-and `Self.Self.FClBase` reads it, which
-`TestMethodAndGenericLive32/64` pins. (A field written without `Self`
-is not looked up through `Self` in any routine, so `FClBase` alone is
-not found here either.) Whether `Self` in a body should mean the
-captured object, with the instance reachable under another name, is a
-decision that was not taken.
-
 ### 6.86 The exception variables of several handlers of one routine cannot be told apart (`GAP`)
 
 [DPT.Debugger.Evaluate.pas `NamesSeveralLocals`](DPT.Debugger.Evaluate.pas),
@@ -7737,18 +7189,17 @@ Win64 run-time library have the register 0 and no `$0211` either —
 `Left` of `Compare_R4` and of `Equals_R4`, `Value` of `GetHashCode_R4`
 (counted with a script, not by a test).
 
-### 6.88 `evaluate` cannot type a `Char` local by itself (`GAP`)
+### 6.89 A field written without `Self` is not looked up through `Self` (`GAP`)
 
-[DPT.Debugger.Evaluate.pas `FormatterForImportedType`](DPT.Debugger.Evaluate.pas)
-— the name of the declared type picks the formatter of a local, and
-`Char` is not among the names it knows. `evaluate LIbItem` in the third
-loop of `IbLoopForms` (a `for var LIbItem: Char in …`) answers "could
-not be auto-typed", with the right bytes (`6F 00` for `'o'`) at the
-right address; `get_locals` lists the variable with the type `Char`.
-Not looked at: `AnsiChar` / `WideChar`, and whether a formatter for a
-single character exists that the type could be routed to.
-`Test.DPT.InlineBlocks.TestLoopForms32/64` therefore checks that
-variable through the local the name is resolved to.
+[DPT.Debugger.Evaluate.pas `Evaluate`](DPT.Debugger.Evaluate.pas) — a
+name is a local, a captured variable or a unit variable. In a method
+the source also lets it be a member of the object: `FCsRoot` for
+`Self.FCsRoot`. `evaluate` does not try that, in a method or in the
+body of an anonymous method (§4.22, "`Self` in the body of an anonymous
+method"); the member has to be written with `Self`.
+`Test.DPT.ClosureSelf` pins the declined name at both places. Noted in
+the former §6.85 and not looked at further. In the source a name that
+is a member of the object and a unit variable as well means the member.
 
 ---
 
