@@ -70,8 +70,8 @@ while P + 2 < Sz do
 After the symbol-stream walk completes, the scanner runs
 `TRsmStructDiscoverer.Run` (class / record discovery, Format-B field
 walks) and the reader's post-process passes
-(`TRsmFormatALinker.Run` → `TRsmClassParentDeriver.Run` →
-`TRsmCrossUnitParentResolver.Run` → `TRsmPropertyLinker.Run`).
+(`TRsmFormatALinker.Run` → `TRsmPropertyLinker.Run` →
+`TRsmReader.ResolveDeclaredParents`).
 
 ---
 
@@ -2020,8 +2020,8 @@ such name that no discovered class already claims — appended to
 skRecord-only offset/owner indices stay valid), registered in
 `FClassByName`, and mapped into `FRsmTypeIdToClassIdx` under its id
 (only when that id is free). The synthesized entry carries a **non-nil
-empty** `Members` list (`TRsmClassParentDeriver` reads `Members.Count`
-unconditionally) and zero parent id, so every
+empty** `Members` list (consumers read `Members.Count`
+unconditionally) and no parent, and every
 `Kind = skClass` / `Kind = skRecord` consumer branch skips it — an
 interface is neither formatted as `'object'` (§4.16 `ClassLookup`) nor
 record-hopped into (the §6.36 mis-typing hazard cannot reach an
@@ -2566,17 +2566,10 @@ This is the first of the reader's naming-convention crutches to be
 retired; the `IsPrintableAscii` charset and the §4.15 `F`/`T` field-name
 bridges remain conventions for later increments.
 
-Within the trailer-finding loop, the **two bytes immediately before**
-the class name's length byte are captured as `ParentRawId`:
-
-```
-<parent-id-lo>  <parent-id-hi>  <NL>  <name>  ...
-```
-
-This 16-bit id is non-zero only when the class declares a **cross-unit
-parent** (e.g. user class inheriting `TComponent`); same-unit
-inheritance leaves these zero and is resolved by
-`TRsmClassParentDeriver`'s layout heuristic.
+The **two bytes immediately before** the class name's length byte were
+read as the id of a parent of another unit (`ParentRawId`) until the
+parents came from the definitions (§5.2). Nothing reads them now; what
+they hold is open (§6.92).
 
 ### 4.12 `$0E` / `$16` record sentinel (no length-prefixed body)
 
@@ -3008,8 +3001,8 @@ covers every concrete evaluation path the debugger needs.
 **Inheritance visibility for loosely-packed RTL hierarchies** (design
 limitation, §6.12 closure). The `AMinStartOff` cap is the load-bearing
 defence against cross-class leakage on tightly-packed sibling pairs
-(`TDerived → TDeepDerived`) where loosening the cap re-introduces
-`FirstOffs` / `DeriveClassParents` corruption. The trade-off: a parent
+(`TDerived → TDeepDerived`) where loosening the cap lets the fields of
+one class into the member list of the next. The trade-off: a parent
 class whose field records sit *before* the cap (i.e. before the
 parent's own class anchor on the byte stream's previous-class side)
 never gets its `Members` populated by discovery, and the Format-A
@@ -4583,8 +4576,13 @@ it:
 * [`TRsmReader.DeclaredClassChain`](DPT.Rsm.Reader.pas) — the structs
   of a class, record or old-style object and of its ancestors, in that
   order, by the parent each definition names (`RefNumber`), followed
-  across units. `ParentName` plays no part. The evaluator asks it which
-  members a name without `Self` can stand for (§4.24, "§6.89").
+  across units. The evaluator asks it which members a name without
+  `Self` can stand for (§4.24, "§6.89").
+* [`TRsmReader.ResolveDeclaredParents`](DPT.Rsm.Reader.pas) sets the
+  parent of every class and old-style object from the same source:
+  `ParentName`, and [`ParentOf`](DPT.Rsm.Reader.pas), the parent as an
+  index into `Classes` (§5.2). `FindClassMember` and
+  `FindClassProperty` follow `ParentOf`.
 * [`TRsmReader.TryGetEnumTypeDef`](DPT.Rsm.Reader.pas) resolves a
   **subrange of an enumeration** (`TUeSub = ueGreen..ueBlue`): its
   definition is a `$43` without a first element whose base type is the
@@ -4814,10 +4812,13 @@ pass of §5.2 took them for one another and for the parents of declared
 classes: in TFW's Win32 file 2,340 of them had a parent, and 1,044
 declared classes (`TRttiInstMethParameter`, `TOpenPictureDialog` …) had
 one of them as theirs; in the Win64 file 898, four of those through the
-type ids of the whole file (`TLabeledEdit` …). They take no part in
-either pass now. No other struct's parent changed with that. The 1,044
-got another class that ends at the same offset, which need not be the
-right one: the real parent is in the definition of the class (§6.78).
+type ids of the whole file (`TLabeledEdit` …). For a while they were
+kept out of both passes and had no parent. Both passes are gone: every
+parent comes from the definition of the class (§5.2), and the
+definition of such a class names `TInterfacedObject`. That is their
+`ParentName` now — for all 89 of the fixture and 3,048 of the 3,049 of
+TFW's Win32 file; one has no definition. No declared class has one of
+them as its parent, because no definition names one.
 
 #### Reading a captured variable
 
@@ -5663,11 +5664,12 @@ method and for a captured `Self`.
   (`RefNumber`, §4.21) from unit to unit and returns the discovered
   structs on the way: the type itself, its parent, the parent of that.
   A type that is no discovered struct is left out and the chain goes on
-  behind it. `ParentName` plays no part. For
-  `TIsComp = class(TComponent)` of the fixture the layout pass (§5.2)
-  has `TGiHolder` as parent in the Win32 file and `TStringList` in the
-  Win64 file; the chain is `TIsComp`, `TComponent`, `TPersistent`,
-  `TObject`, and `FGiList` and `FCount` are no names in its method. The
+  behind it. (`ParentName` was no help when this was written: for
+  `TIsComp = class(TComponent)` of the fixture the layout pass of the
+  time had `TGiHolder` as parent in the Win32 file and `TStringList` in
+  the Win64 file. It comes from the same definitions since, §5.2.) The
+  chain is `TIsComp`, `TComponent`, `TPersistent`, `TObject`, and
+  `FGiList` and `FCount` are no names in its method. The
   parent of `TIsGenChild = class(TIsGen<Integer>)` is the instance
   `TIsGen<System.Integer>`, which has a class definition of its own;
   the chain of a class declared inside another begins with
@@ -5718,7 +5720,7 @@ methods, and helpers for a type that is no struct.
 **Found on the way: the self pointer of a Win64 VMT.**
 [`TVariableEvaluator.TryReadParentVMT`](DPT.Debugger.Evaluate.pas) —
 the ancestors of the running object, for a field `FindClassMember` does
-not find through `ParentName` — and
+not find through the parents of the struct — and
 [`TDebugger.StrictObjectClassName`](DPT.Debugger.pas) (§6.36 above)
 confirm a VMT by the pointer to itself it holds, and looked for that
 pointer 176 bytes in front of the VMT of a Win64 target. The Win64
@@ -5817,32 +5819,156 @@ The residual cases the ordinal guard cannot reach (a clean-ordinal
 const family attributed to a wrong non-enum `$2A`, and mislabeled
 `TClass.Method` unit names on legit survivors) are tracked in §6.25.
 
-### 5.2 Class parent resolution (three-stage)
+### 5.2 Class parent resolution (from the definitions)
 
-Inheritance is **not** explicitly emitted as a class → parent
-reference. Three complementary passes derive it:
+The definition of a class names its parent: the `T` behind the first
+three values of a `$46` class and of a `$4E` object definition (§4.21
+"What each tag adds"), a type number of the declaring unit, which
+`TRsmTypeDef.RefNumber` holds.
+[`TRsmReader.ResolveDeclaredParents`](DPT.Rsm.Reader.pas) is the last
+post-process pass (phase `DeriveClassParents`) and reads it for every
+class and object definition of every unit:
 
-1. **`ParentRawId` capture** (during `TRsmStructDiscoverer.Run`): the
-   two bytes immediately before the class-name length byte are read as
-   a 16-bit candidate parent id. Cross-unit parents (e.g.
-   `System.Classes.TComponent`) encode here; same-unit parents leave
-   it zero.
-2. **`TRsmClassParentDeriver.Run`** (layout heuristic): for each
-   class `C` with no explicit parent, find the latest preceding class
-   `P` whose computed instance size equals `C`'s first-own-field
-   offset. A 16-byte tolerance fallback handles the RTL-ancestor case
-   where the offset isn't byte-exact. **Tie-breaking is conservative**:
-   when two unrelated classes both end at the same byte boundary,
-   `ParentName` stays empty rather than risk picking the wrong one.
-3. **`TRsmCrossUnitParentResolver.Run`**: for classes with non-zero
-   `ParentRawId` but still-empty `ParentName`, look up the raw id in
-   `FRsmTypeIdToClassIdx` (built by `TRsmFormatALinker.ScanTypeRegistry`)
-   and set `ParentName` from the matching class's name.
+1. The struct the definition defines is looked up
+   (`FindStructByTypeNumber`); a definition without a discovered struct
+   is passed over.
+2. The parent's number is followed to the unit that declares the parent
+   (`FollowTypeNumber`), and from that definition upwards the first
+   discovered struct is taken (`ClassChainOfDefinition`): the parent
+   itself, or the nearest ancestor above it where the parent is no
+   discovered struct.
+3. That struct is the parent: `TRsmReader.ParentOf` returns it as an
+   index into `Classes`, and `TRsmClassInfo.ParentName` is its name.
+   `FindClassMember` and `FindClassProperty` go from struct to struct
+   through `ParentOf`, without looking a parent up by its name;
+   `FindClassMember` also takes the struct to start from as an index.
 
-A class of captured variables (§4.22) takes no part in passes 2 and 3,
-neither as a child nor as a parent: its `ParentName` stays empty, and it
-is never the parent of a declared class
-([`RsmIsClosureClassName`](DPT.Rsm.Model.pas)).
+The parent does not depend on the fields of the class: a class without
+a field of its own has one (`TEmptyChild = class(TComponent)` of the
+fixture program, which the layout could not place).
+
+**In the evaluator.** A segment behind a record is looked up through the
+same `FindClassMember`, so the field an old-style object inherits is
+read behind the object and behind `Self` in its methods
+(`LIsOld.IsOldBase`, `Self.IsOldBase`): the offset an inherited field
+has in the parent holds for the descendant. The checks that ask whether
+the declared record has the segment at all use the index as well
+([DPT.Debugger.Evaluate.pas `EvaluateVariable`](DPT.Debugger.Evaluate.pas)).
+A segment behind an object is still looked up by the name of the class
+of the running object and, when the parents of that struct do not have
+it, by the names of the ancestors the live VMT gives
+(`FindFieldViaVmtWalk`, `FindPropertyViaVmtWalk`). That walk is what
+reads a field of an object whose class has no struct, and of one whose
+struct has no parent; a name says nothing about the unit, which is the
+open point §6.91.
+
+An instance of a generic class has a definition in every unit that uses
+it. All of them lead to the one struct that was discovered for the
+instance, and they name the same parent: on TFW's Win32 file 16,854 of
+the 56,033 class and object definitions lead to a struct an earlier one
+had led to, and 2,863 to none.
+
+A struct gets no parent
+
+* when no class or object definition leads to it. Those are `TObject`'s
+  counterpart cases: the helpers, which are listed as classes without
+  members and whose definition is a `$57`; a few structs that are no
+  types (`LF`, `aB`, `10` on TFW); a record. On TFW's Win32 file that
+  is 180 of the 33,444 declared classes, on the fixture 26 of 653;
+* when the definitions that lead to it name different parents — the
+  struct stands for more than one type then (§6.91). Three structs on
+  TFW, one on the fixture (`TPaPair<System.Integer>`);
+* when its definition names none: `TObject`, and an old-style object
+  without a parent.
+
+Nothing in the pass looks at a layout or at a name. A class of captured
+variables has `TInterfacedObject`, as its definition says (§4.22
+"Parents"), and an old-style object, which is listed as a record, has
+the object it descends from.
+
+**What this replaced.** Until 2026-12-18 three steps derived the
+parent, on the assumption that the file does not say it:
+`TRsmStructDiscoverer` read the two bytes in front of the class name as
+the id of a parent of another unit (`ParentRawId`);
+`TRsmClassParentDeriver` took, for a class whose own fields begin at an
+offset, the last class in front of it whose fields end there, with a
+tolerance of 16 bytes; `TRsmCrossUnitParentResolver` looked the raw id
+up in the type ids of the whole file where the layout had found
+nothing. Measured against the definitions before they were removed
+(Win32 / Win64):
+
+| | fixture | TFW |
+|---|---|---|
+| declared classes (without the classes of captured variables) | 653 / 666 | 33,444 / 33,464 |
+| the three steps had the parent of the definition | 28 / 26 | 3,905 / 3,870 |
+| they had another class | 58 / 57 | 18,231 / 16,757 |
+| they had none where the definition has one | 540 / 557 | 11,127 / 12,657 |
+| no definition | 26 / 25 | 180 / 179 |
+
+Where they had another class, the samples show classes that only end at
+the same offset: `TEncoding` had `INT16`, `Exception` had
+`TParserAbstract`, `TRttiField` had `TRttiObject` in place of
+`TRttiDataMember`, and in the fixture `TIsComp = class(TComponent)` had
+`TGiHolder` (Win32) and `TStringList` (Win64). For the classes without
+a definition they had a parent in six cases on TFW's Win32 file and one
+on the Win64 file, a wrong one each time (`TFontWeightHelper` → a
+generic enumerator). The consequence was visible in `evaluate`: behind
+`Self` in a method of `TIsComp`, `Self.FGiList` answered `nil` and
+`Self.FCount` answered `0` — fields the object does not have, read from
+its memory at the offsets they have in the other class. The three steps
+and `ParentRawId` are removed; `DPT.Rsm.ClassParentDeriver` and
+`DPT.Rsm.CrossUnitParentResolver` no longer exist.
+
+The pass takes about 0.4 s on TFW (Win32, 56,033 definitions), where
+the two it replaced took 0.2 s; the phase keeps its name and its budget
+in `Test.DPT.Rsm.Taifun`.
+
+Pinned by [Test.DPT.Rsm.Parents.pas](../Test/Test.DPT.Rsm.Parents.pas)
+on the fixture, for Win32 and Win64:
+
+* `TestParentsMatchTheSource…` reads the fixture sources —
+  `DebugTarget.dpr` and the `DebugTarget.*` units it uses — and compares
+  every `Name = class(Parent)` and `Name = object(Parent)` with the
+  file; a class without parentheses has `TObject`.
+* `TestParentsByName…` — classes of the run-time library whose parent is
+  declared in another unit (`TComponent` → `TPersistent`, `TStringList`
+  → `TStrings`, `Exception` → `TObject`), a class whose parent is an
+  instance of a generic class and that instance, a class inside a
+  class, old-style objects, and every class of captured variables.
+* `TestEveryParentIsAnAncestor…` — for every struct: the parent is of
+  the same kind and no class of captured variables, `ParentOf` and
+  `ParentName` agree, following the parents ends, and at least nine of
+  ten classes have one.
+* `TestMembersThroughTheParents…` — `FindClassMember` finds a field of
+  `TComponent` from a descendant at the offset it has there, the field
+  of the parent of an old-style object, and the field of a generic
+  parent; it does not find `FGiList` or `FCount` from `TIsComp`.
+* `TestPropertiesThroughTheParents…` — for every class whose parent has
+  properties, each of them the class does not declare again is found
+  from the class, with the parent as its owner.
+* `TestClassesOfOneName…` and `TestClassesOfOneNameLive…` — the fixture
+  units `DebugTarget.Parents` and `DebugTarget.Parents.Other`, which
+  declare a class `TPaTwin` and a generic class `TPaPair<T>` each, with
+  different parents and fields. No field of the classes of the one unit
+  is found from the descendant in the other; the struct the two
+  `TPaPair<Integer>` share has no parent; live, each object shows the
+  fields of its own ancestors behind `Self` and without it. They also
+  hold today's state of §6.91.
+
+`Test.DPT.ImplicitSelf.TestInheritedMembers…` expects `Self.FGiList`
+and `Self.FCount` declined in the method of `TIsComp`, live, and
+`TestSelfThatIsNoObject…` / `TestRoutinesWithoutAnObject…` read the
+field an old-style object inherits, behind `Self` and behind a local.
+[Test.DPT.Rsm.Taifun.pas `TestTfwParentsOfClasses`](../Test/Test.DPT.Rsm.Taifun.pas)
+asserts the same invariants for every struct of TFW, pins classes of
+the run-time library and the VCL by name where the file has one struct
+of the name (`TForm` → `TCustomForm` → `TScrollingWinControl`,
+`TMBCSEncoding` → `TEncoding`, `TRttiField` → `TRttiDataMember` …), and
+that at least 95 of 100 declared classes have a parent and as many
+classes of captured variables have `TInterfacedObject`.
+`TestTfwDeclaredClassChainOfSelf` asserts that for a class with a chain
+`ParentName` is the struct the chain has behind the class, never
+another one, and empty for a handful at most (three, §6.91).
 
 ### 5.3 Scope-local enum bridge (removed)
 
@@ -6261,8 +6387,8 @@ leakage/non-vacuity: a cross-unit homonym still survives).
 > closed entries §6.36, §6.37, §6.39 and §6.41 – §6.47 stood in this
 > section until 2026-12-18; they are §4.24 now, as are §6.88 and §6.89,
 > and §6.85 is the subsection on `Self` in §4.22.) The
-> highest §6 number ever used is **§6.90**; the next
-> gap discovered MUST be numbered **§6.91**. Numbers are never reused or recycled — commit
+> highest §6 number ever used is **§6.92**; the next
+> gap discovered MUST be numbered **§6.93**. Numbers are never reused or recycled — commit
 > messages, code comments, and pin docstrings reference closed §6.N entries
 > by their original number long after the §6 entry itself is gone, and
 > renumbering would silently invalidate those references.
@@ -7106,42 +7232,19 @@ number. What remains a guess:
 ### 6.78 What does not use the type definitions yet (`unused`)
 
 [DPT.Rsm.Reader.pas `PointerTargetOfTypeDef`, `TryGetEnumTypeDef`](DPT.Rsm.Reader.pas)
-— two consumers read the definitions: the target of a pointer type and
-the subrange of an enumeration. Everything else the run says is there
-and unused:
+— four consumers read the definitions: the target of a pointer type,
+the subrange of an enumeration, the ancestors of the class of a method
+(§4.24, "§6.89") and the parent of every class (§5.2). Everything else
+the run says is there and unused:
 
 * **Enumerations.** `HandleEnumTypeDefRecord` still collects `$43`
   candidates from the byte stream and `TRsmUnitTypes.Seal` confirms
   them by the unit's constants (§4.20). The run gives the same records
   without a guess, with their numbers.
-* **Parents.** The definition of a class, object and interface names
-  its parent as a type number (`RefNumber`). One consumer follows it:
-  `TRsmReader.DeclaredClassChain`, for the members a name without
-  `Self` can stand for (§4.24, "§6.89"). `ParentName` is still derived
-  from layouts and from two-byte ids (§5.2), and `FindClassMember`,
-  `FindClassProperty` and with them the field chain of `evaluate`
-  still follow it.
-  `Test.DPT.Rsm.Taifun.TestTfwDeclaredClassChainOfSelf` prints how far
-  the two are apart on TFW. Of the classes that have a method with a
-  chain (Win32 / Win64: 30,457 / 30,499), `ParentName` is the next
-  struct of the chain for 3,847 / 3,816, another struct for 16,082 /
-  14,887 and empty for 10,527 / 11,795. The next struct of the chain is
-  the grandparent where the parent is no discovered struct, so
-  "another" also counts classes whose `ParentName` is right, and how
-  many of those there are was not counted. The samples are not of that
-  kind: `TEncoding` has `INT16` where its definition leads to
-  `TObject`, and `TMBCSEncoding` has `TStringBuilder` where the
-  definition leads to `TEncoding`. In the fixture
-  `TIsComp = class(TComponent)` has `TGiHolder` (Win32) and
-  `TStringList` (Win64). Whether a field chain written out takes a
-  field of such a parent from an object that does not descend from it
-  was not looked at. The next step is to set `ParentName` from the
-  definitions and to keep the layout pass for the classes whose
-  definition was not found. An earlier sign of the size: 1,044 declared
-  classes of TFW's Win32 file had a class of captured variables as
-  parent until those were taken out of the layout pass (§4.22
-  "Parents"), and each of them got another class of the same end offset
-  instead.
+* **Parents of interfaces.** The parent of a class and of an old-style
+  object is taken from its definition (§5.2). The definition of an
+  interface names its parent as well; an interface struct has no
+  `ParentName`, and nothing asks for one.
 * **Fields.** The definition of a record or class lists its fields
   with type, offset and name. `TRsmStructDiscoverer` and the field
   linker still find them by shape, by window and by the `$2C` records
@@ -7378,10 +7481,9 @@ PROPERTIES([])}`.
 * **Without `Self`.** `TryRewriteMemberOfSelf` (§4.24, "§6.89") takes a
   name as a member by the fields of the declared chain and by the
   runtime type information, and does not ask the `$31` records: they
-  are attached by position, and `FindClassProperty` follows
-  `ParentName` (§6.78 "Parents"), so a hit does not say that the class
-  of the method has the property — and a wrong hit would take the name
-  from a unit variable. Where `Self.X` is read through a `$31` record
+  are attached by position, so a hit does not say that the class of the
+  method has the property — and a wrong hit would take the name from a
+  unit variable. Where `Self.X` is read through a `$31` record
   only, `X` is "Unknown variable". The fixture has no property of that
   kind that is read at all, so only the declined pair is pinned:
   `Test.DPT.ImplicitSelf.TestMembersOfTheObject…` expects `Self.IsHidden`
@@ -7393,6 +7495,83 @@ a property belongs to its class without a guess, and the chain of the
 definitions gives the ancestors. What the nine varints are — the type,
 the field or the getter that reads — was not worked out; §4.21 walks
 over them.
+
+### 6.91 Two classes of one name, one struct (`GAP`)
+
+[DPT.Rsm.StructDiscoverer.pas `Run`](DPT.Rsm.StructDiscoverer.pas),
+[DPT.Rsm.Reader.pas `FindStructByTypeNumber`, `FindInstanceStruct`](DPT.Rsm.Reader.pas),
+[DPT.Debugger.Evaluate.pas `FindFieldViaVmtWalk`](DPT.Debugger.Evaluate.pas)
+— a struct is named without its unit, and of two declared classes of
+one name the file-wide list has one struct. The fixture units
+`DebugTarget.Parents` and `DebugTarget.Parents.Other` declare such
+pairs; found while the parents were taken from the definitions (§5.2).
+
+**A class.** Both units declare `TPaTwin`, with different parents and
+fields. `Classes` has one `TPaTwin`, the one of `DebugTarget.Parents`
+(`FPaFirst`). What follows from that:
+
+* The definition of the other `TPaTwin` leads to no struct — it is not
+  taken for the first one — so its descendant `TPaSecondChild` gets the
+  nearest ancestor that has a struct as its parent, `TPaOtherBase`, and
+  the field of its real parent is unknown: `Self.FPaSecond` in its
+  method is "could not navigate".
+* The walk along the live VMT asks for the ancestors by name. For an
+  object of `TPaSecondChild` the name `TPaTwin` finds the struct of the
+  other unit, and `Self.FPaFirst` and `Self.FPaBase` — fields the
+  object does not have — are read from its memory at the offsets they
+  have in the other class (`FPaOtherPad` and `FPaOtherBase` in the
+  Win32 build). Without `Self` both names are declined: that lookup
+  follows the definitions (§4.24, "§6.89").
+
+**A generic class.** Both units declare `TPaPair<T>`, and
+`DebugTarget.Parents.Other` uses `TPaPair<Integer>` of both
+(`TPaUser.FPaOurs`, `TPaUser.FPaTheirs`). `Classes` has one
+`TPaPair<System.Integer>`, with the field of the class of
+`DebugTarget.Parents.Other`. Both fields of `TPaUser` lead to it: the
+lookup by the name of the type in the unit finds it for either
+definition. So:
+
+* The two definitions name different parents (`TPaOtherBase`,
+  `TPaBase`; `DeclaredClassChain` of the two fields shows them), and
+  the struct gets none (§5.2). The inherited fields are still read,
+  through the walk along the live VMT.
+* A field typed with the class of `DebugTarget.Parents` is described by
+  the fields of the other: `Self.FPaTheirs.FPaPairFirst` is "could not
+  navigate", and `Self.FPaTheirs.FPaPairSecond` is read from the object
+  at the offset it has in the other class.
+
+On TFW the generic case occurs three times, in the Win32 and in the
+Win64 file — `TList<Base.Db.Interfaces.ITableAccess>`
+(`System.Generics.Collections` and `Spring.Collections.Lists`, parents
+`TEnumerable<…>` and `TAbstractArrayList<…>`), a second `TList<…>` and
+a `TDictionary<…>` — with eight definitions that contradict an earlier
+one. How often two plain classes of TFW share a name was not counted.
+
+Pinned as it is today, to be turned when this closes, by
+`Test.DPT.Rsm.Parents.TestClassesOfOneName…` (one struct per name, the
+parent of `TPaSecondChild`, no parent for the shared struct) and
+`TestClassesOfOneNameLive…` (the five live readings above).
+
+Open: a struct per class. The discovery keeps one struct per name
+(`FindClassIdxByName`); the classes of captured variables already have
+several of one name, told apart by their order in the unit
+(`ResolveStructInUnit`, §4.22). The definition lists the fields of its
+class with their offsets (§4.21 "Members"), so a struct could be
+checked against it before it is taken for a definition. For the live
+walk, the VMT of a class leads to its type information, which names
+the unit.
+
+### 6.92 The two bytes in front of a class name (`UNCERTAIN`)
+
+[DPT.Rsm.StructDiscoverer.pas `Run`](DPT.Rsm.StructDiscoverer.pas) —
+the two bytes in front of the length byte of a class name were read as
+a 16-bit type id of the parent, non-zero for a parent of another unit,
+and looked up in the type ids of the whole file (§5.2 "What this
+replaced"). No test pinned that reading, and the numbers there do not
+support it: of the classes the three steps gave a parent, most got a
+wrong one. The capture is removed. What the two bytes are — part of
+the record the name stands in, or of the one in front of it — was not
+looked at.
 
 ---
 
@@ -7416,9 +7595,9 @@ over them.
    are already populated by step 4) →
    `TRsmFormatALinker.Run` (type registry, field records incl. members
    from field records, prune, name-set and pointer-alias passes — §4.9) →
-   `TRsmClassParentDeriver.Run` →
-   `TRsmCrossUnitParentResolver.Run` →
-   `TRsmPropertyLinker.Run`.
+   `TRsmPropertyLinker.Run` →
+   `ResolveDeclaredParents` (the parent of every class, from its
+   definition — §5.2).
 6. Reports each phase via `OnPhase: TProc<String>` when assigned.
 
 Failure modes are **silent** by design:
@@ -7438,7 +7617,7 @@ uniformly without nil checks.
 | Field on `TRsmReader` / `TRsmScanner` | Source pass                       | Key                                     | Value                          |
 |--------------------------------------|-----------------------------------|-----------------------------------------|--------------------------------|
 | `Procs: IList<TRsmProc>`             | `HandleProcRecord`; `Locals` by `HandleParamRecord` / `HandleLocalRecord` | (index)       | `TRsmProc { Name, SegmentOffset, Size, Locals }`; a local is `TRsmLocal { Name, Kind, Form, BlockScoped, TypeIdx, BpOffset, RegParamIdx, CpuRegIndex, StreamOffset }` |
-| `Classes: IList<TRsmClassInfo>`      | `TRsmStructDiscoverer.Run`        | (index)                                 | `TRsmClassInfo { Name, TypeIdx, Kind, Members, ParentName, ParentRawId, Size }`; a member is `TRsmClassMember { Name, Offset, Size, TypeIdx, PointerTargetTypeIdx, PrimitiveTypeId, UnitTypeIdx, SourceFileIdx }` |
+| `Classes: IList<TRsmClassInfo>`      | `TRsmStructDiscoverer.Run`        | (index)                                 | `TRsmClassInfo { Name, TypeIdx, Kind, Members, ParentName, Size }`; a member is `TRsmClassMember { Name, Offset, Size, TypeIdx, PointerTargetTypeIdx, PrimitiveTypeId, UnitTypeIdx, SourceFileIdx }` |
 | `ProcByName`                         | `HandleProcRecord`                | lower(name) + lower(stripped `@`) + lower(stripped `{Unit}`) | `Procs` index                  |
 | `ClassByName`                        | `TRsmStructDiscoverer.Run`        | lower(name)                             | `Classes` index                |
 | `UnitVariables: IList<TRsmUnitVariable>` | `$20` + `$27` records with a static address (`PublishUnitVariable`, §4.4); routine of a local constant by `ClaimRoutineConstants` (§4.5) | (index); by name through `LastUnitVariableNamed` + `PrevSameName` | `TRsmUnitVariable { Name, SourceFileIdx, TypeIdx, RecordPos, Address, PrevSameName, OwnerNumber, ScopeProcOffset }` |
@@ -7474,9 +7653,7 @@ uniformly without nil checks.
 | Type definitions of a unit (grammar, finding the run) | [DPT.Rsm.TypeDefs.pas](DPT.Rsm.TypeDefs.pas) |
 | Class / record discovery (Format-B)| [DPT.Rsm.StructDiscoverer.pas](DPT.Rsm.StructDiscoverer.pas) |
 | `$2A` + `$2C` linker (Format-A)    | [DPT.Rsm.FormatALinker.pas](DPT.Rsm.FormatALinker.pas) |
-| Same-unit inheritance (layout)     | [DPT.Rsm.ClassParentDeriver.pas](DPT.Rsm.ClassParentDeriver.pas) |
-| Cross-unit inheritance (type-id)   | [DPT.Rsm.CrossUnitParentResolver.pas](DPT.Rsm.CrossUnitParentResolver.pas) |
-| Public facade                      | [DPT.Rsm.Reader.pas](DPT.Rsm.Reader.pas) |
+| Public facade, parents of the classes | [DPT.Rsm.Reader.pas](DPT.Rsm.Reader.pas) |
 | Scanner-only contract tests        | [Test.DPT.Rsm.Scanner.pas](../Test/Test.DPT.Rsm.Scanner.pas) |
 | Reader facade contract tests       | [Test.DPT.Rsm.Reader.pas](../Test/Test.DPT.Rsm.Reader.pas) |
 | Wider behavioural tests + perf     | [Test.DPT.Rsm.LocalsReader.pas](../Test/Test.DPT.Rsm.LocalsReader.pas) |

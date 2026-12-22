@@ -9,7 +9,7 @@ unit Test.DPT.Rsm.Reader;
 // Contract tests for TRsmReader's public lookups. The scanner-side
 // tests (Test.DPT.Rsm.Scanner) cover the raw byte-stream output;
 // these tests verify the value the reader's post-process passes
-// (Format-A linking, class-parent derivation, cross-unit type-id
+// (Format-A linking, the parents of the classes, cross-unit type-id
 // resolution) add on top of that data via the Find/Is/TryGet API.
 // Test.DPT.Rsm.LocalsReader (TRsmReaderLegacyTests) exercises the
 // wider behavioural surface against the same TRsmReader class and
@@ -42,9 +42,9 @@ type
     [Test]
     procedure TestFormatALinkingPopulatesMemberTypeIds;
 
-    /// Class-parent derivation joins TInner -> TDeepDerived chain via
-    /// the layout-matching pass. FindClassMember resolves inherited
-    /// fields by walking the chain.
+    /// The parents of the classes join the TInner -> TDeepDerived
+    /// chain. FindClassMember resolves inherited fields by walking the
+    /// chain.
     [Test]
     procedure TestInheritedFieldVisibleViaFindClassMember;
 
@@ -301,11 +301,11 @@ begin
     R.LoadFromFile(ResolveExePath(False));
     // TDeepDerived inherits TDerived inherits TInner; TInner's
     // FInnerInt should be reachable from TDeepDerived through the
-    // parent chain that DeriveClassParents builds.
+    // parents the type definitions name.
     Found := R.FindClassMember('TDeepDerived', 'FInnerInt', Member);
     Assert.IsTrue(Found,
       'TDeepDerived.FInnerInt not visible -- ' +
-      'class-parent derivation did not link the inheritance chain');
+      'the parents did not link the inheritance chain');
     Assert.AreEqual('FInnerInt', Member.Name);
   finally
     R.Free;
@@ -995,9 +995,8 @@ begin
     Assert.AreNotEqual<Integer>(Ord(skClass), Ord(Info.Kind),
       'an interface must not be classified skClass');
 
-    // (2) Non-nil empty Members list (ClassParentDeriver /
-    // a former post-process pass read Members.Count unconditionally -- a nil list
-    // would crash those passes).
+    // (2) Non-nil empty Members list (consumers read Members.Count
+    // unconditionally -- a nil list would crash them).
     Assert.IsTrue(Info.Members <> nil, 'interface Members list must be non-nil');
     Assert.AreEqual<Integer>(0, Info.Members.Count,
       'synthesized interface carries no members');

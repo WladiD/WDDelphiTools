@@ -711,10 +711,9 @@ begin
                          'Kind: %s' + NL +
                          'TypeIdx: $%x' + NL +
                          'Parent: %s' + NL +
-                         'ParentRawId: $%x' + NL +
                          'Members: %d   Properties: %d',
                          [C.Name, StructKindStr(C.Kind), C.TypeIdx,
-                          C.ParentName, C.ParentRawId, C.Members.Count,
+                          C.ParentName, C.Members.Count,
                           PropCount]);
         if C.Members.Count > 0 then
           Result := Result + NL + NL + 'Members:';

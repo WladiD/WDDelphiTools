@@ -106,7 +106,6 @@ begin
   Assert.IsTrue(C.Kind = skClass, 'default kind is skClass');
   Assert.IsNull(C.Members, 'Members interface defaults to nil');
   Assert.AreEqual('', C.ParentName);
-  Assert.AreEqual<UInt32>(0, C.ParentRawId);
 end;
 
 procedure TTestRsmModel.TestClassInfoMembersList;
