@@ -3,7 +3,7 @@ program DebugTarget;
 {$O-}
 {$D+}
 {$STACKFRAMES ON}
-uses System.SysUtils, System.Classes, Winapi.Windows, DebugTarget.EnumAlpha, DebugTarget.EnumBeta, DebugTarget.EnumGamma, DebugTarget.RecTypes, DebugTarget.IfaceProbe, DebugTarget.ComplexRec, DebugTarget.SharedHdr, DebugTarget.Issue21, DebugTarget.SubRecords, DebugTarget.UnitEnums, DebugTarget.TypeIndex, DebugTarget.TypeDefs, DebugTarget.TypeDefs.Members, DebugTarget.TypeDefs.LongUnitNameBeyondSixtyFourCharactersInTheFileName, DebugTarget.GenericInstances, DebugTarget.GenericInstances.Other, DebugTarget.Closures, DebugTarget.Closures.Other, DebugTarget.InlineBlocks, DebugTarget.CharTypes, DebugTarget.ClosureSelf, DebugTarget.ImplicitSelf;
+uses System.SysUtils, System.Classes, Winapi.Windows, DebugTarget.EnumAlpha, DebugTarget.EnumBeta, DebugTarget.EnumGamma, DebugTarget.RecTypes, DebugTarget.IfaceProbe, DebugTarget.ComplexRec, DebugTarget.SharedHdr, DebugTarget.Issue21, DebugTarget.SubRecords, DebugTarget.UnitEnums, DebugTarget.TypeIndex, DebugTarget.TypeDefs, DebugTarget.TypeDefs.Members, DebugTarget.TypeDefs.LongUnitNameBeyondSixtyFourCharactersInTheFileName, DebugTarget.GenericInstances, DebugTarget.GenericInstances.Other, DebugTarget.Closures, DebugTarget.Closures.Other, DebugTarget.InlineBlocks, DebugTarget.CharTypes, DebugTarget.ClosureSelf, DebugTarget.ImplicitSelf, DebugTarget.Parents, DebugTarget.Parents.Other;
 var
   GGlobalInt: Integer = Integer($87654321);
   GGlobalString: string = 'Hello Global';
@@ -189,11 +189,11 @@ type
   public
     FCustomFlag : Integer;
   end;
-  // Same hierarchy as TMyComp but with NO own fields. The RSM-parent
-  // heuristic (offset matching, tolerant or not) cannot bridge this
-  // class to TComponent because FirstOffs is 0 -- there is no own
-  // field whose offset could anchor the match. Only a live-VMT
-  // ancestor walk surfaces FName / FTag on this class. Mirrors the
+  // Same hierarchy as TMyComp but with NO own fields. While the parent
+  // of a class was derived from the layout of its fields, nothing
+  // bridged this class to TComponent, and only a live-VMT ancestor
+  // walk surfaced FName / FTag on it. The parent comes from the type
+  // definition of the class now, which names TComponent. Mirrors the
   // TFW intermediate-class case where CMainForm / CBaseForm may
   // declare no own fields the RSM scanner can lock onto.
   TEmptyChild = class(System.Classes.TComponent)
@@ -208,10 +208,10 @@ procedure TouchRtlInheritedComp(AComp: TMyComp);
 begin
   Writeln('TouchRIC ', AComp.FCustomFlag, ' ', AComp.Name); Flush(Output); // Line 209 - inherited-field bp here
 end;
-// Repro point for the VMT-walk inheritance fallback: AEmpty has no
-// own fields, so the RSM-driven ParentName chain cannot reach
-// TComponent for it. Resolving AEmpty.FName / AEmpty.FTag requires
-// reading the live VMT's parent pointer at run time.
+// Repro point for the inherited fields of a class without own fields:
+// AEmpty.FName / AEmpty.FTag are fields of TComponent. They needed the
+// live VMT's parent pointer while the parent of TEmptyChild could not
+// be derived; its type definition names TComponent.
 procedure TouchEmptyChild(AEmpty: TEmptyChild);
 begin
   Writeln('TouchEC ', AEmpty.Name); Flush(Output); // Line 217 - empty-child inherited-field bp here
@@ -1377,6 +1377,10 @@ begin
     // A member of the object written without Self (separate unit -- see
     // DebugTarget.ImplicitSelf.pas).
     ImplicitSelfProbe(260);
+    // Classes of one name in two units, with different parents (separate
+    // units -- see DebugTarget.Parents.pas).
+    ParentsProbe(300);
+    ParentsOtherProbe(330);
   finally
     GGlobalOuter.FOuterInner.Free;
     GGlobalOuter.Free;

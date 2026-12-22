@@ -28,6 +28,7 @@ uses
   Test.DPT.ClosureSelf,
   Test.DPT.ImplicitSelf,
   Test.DPT.Rsm.GenericInstances,
+  Test.DPT.Rsm.Parents,
   Test.DPT.Rsm.TypeIndex,
   Test.DPT.Rsm.UnitEnums,
   Test.DPT.Rsm.Reader,

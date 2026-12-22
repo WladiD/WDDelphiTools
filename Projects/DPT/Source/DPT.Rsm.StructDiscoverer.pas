@@ -338,10 +338,8 @@ procedure TRsmStructDiscoverer.ScanFieldsBackwardFromClassName(
 // reaching across the previous class's class-def region (which on
 // closely-packed classes like TDerived -> TDeepDerived would
 // otherwise leak the previous class's own fields into the next
-// class's member list, corrupting the FirstOffs used by
-// DeriveClassParents and producing an entirely wrong inheritance
-// chain). Callers pass the previous class's TypeIdx; pass 0 (the
-// default) for the very first class in the file.
+// class's member list). Callers pass the previous class's TypeIdx;
+// pass 0 (the default) for the very first class in the file.
 const
   // Upper bound on captured fields per class. Was 128, which silently
   // truncated very large legacy VCL forms: TFW's TFormAd has ~496 real
@@ -1046,22 +1044,6 @@ begin
           if FClasses.Count > 0 then
             PrevAnchor := NativeInt(FClasses[FClasses.Count - 1].TypeIdx);
           ScanFieldsBackwardFromClassName(P, skClass, Name, PrevAnchor);
-          // Capture the two bytes immediately before the length
-          // byte as a candidate parent-type-id. Cross-unit
-          // inheritance (e.g. user class -> System.Classes
-          // TComponent) puts a non-zero RSM 16-bit type-id here;
-          // same-unit inheritance leaves it zero. We don't
-          // resolve to a name yet -- the type registry isn't built
-          // until LinkMemberTypeIdsFromFormatA runs later --
-          // we just record the raw id for the post-pass.
-          if (P >= 2) and (FClasses.Count > 0) then
-          begin
-            var ClsIdx: Integer := FClasses.Count - 1;
-            var CInfo : TRsmClassInfo := FClasses[ClsIdx];
-            CInfo.ParentRawId := UInt32(ByteAt(P - 2)) or
-                                 (UInt32(ByteAt(P - 1)) shl 8);
-            FClasses[ClsIdx] := CInfo;
-          end;
         end;
       end
       else if (P > 0) and IsRecordSentinel(ByteAt(P - 1)) then

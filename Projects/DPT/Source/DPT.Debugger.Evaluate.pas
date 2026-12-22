@@ -401,10 +401,10 @@ begin
 end;
 
 // Property analog of FindFieldViaVmtWalk. FindClassProperty alone walks
-// only the RSM ParentName chain, which for RTL/VCL ancestors (e.g.
-// TControl, where Caption is declared) is often not linked all the way
-// up -- so an inherited property misses even though the inherited FIELD
-// path already resolves via the live VMT. Mirror that: try
+// only the parents of the struct of the start class, and the running
+// object can be of a class the file has no struct of -- so an inherited
+// property misses even though the inherited FIELD path already resolves
+// via the live VMT. Mirror that: try
 // FindClassProperty on the start class first, then on each live-VMT
 // ancestor's class name. This is what lets TControl.Caption resolve on
 // a TFormAd instance, the same way FindFieldViaVmtWalk resolves the
@@ -1177,8 +1177,7 @@ begin
       if (FirstDeclaredRecordIdx >= 0) and (High(Segments) >= 1) then
       begin
         var DeclM: TRsmClassMember;
-        if not LocalsReader.FindClassMember(
-             LocalsReader.Classes[FirstDeclaredRecordIdx].Name, Segments[1], DeclM) then
+        if not LocalsReader.FindClassMember(FirstDeclaredRecordIdx, Segments[1], DeclM) then
           FirstDeclaredRecordIdx := -1;
       end;
       var SkipRecordPriming: Boolean := False;
@@ -1214,8 +1213,7 @@ begin
           begin
             var UnitM: TRsmClassMember;
             if (High(Segments) < 1) or
-               LocalsReader.FindClassMember(
-                 LocalsReader.Classes[UnitStructIdx].Name, Segments[1], UnitM) then
+               LocalsReader.FindClassMember(UnitStructIdx, Segments[1], UnitM) then
             begin
               GStructIdx := UnitStructIdx;
               GStructConfirmedInlineRecord := True;
@@ -1231,8 +1229,7 @@ begin
           // context of the next segment.
           var PtrM: TRsmClassMember;
           if (High(Segments) < 1) or
-             LocalsReader.FindClassMember(
-               LocalsReader.Classes[FirstDesc.PointerTargetIdx].Name, Segments[1], PtrM) then
+             LocalsReader.FindClassMember(FirstDesc.PointerTargetIdx, Segments[1], PtrM) then
           begin
             GStructIdx := FirstDesc.PointerTargetIdx;
             GStructConfirmedPointer := True;
@@ -1266,8 +1263,7 @@ begin
              (LocalsReader.Classes[GStructIdx].Kind = skRecord) then
           begin
             var AliasM: TRsmClassMember;
-            if not LocalsReader.FindClassMember(
-                 LocalsReader.Classes[GStructIdx].Name, Segments[1], AliasM) then
+            if not LocalsReader.FindClassMember(GStructIdx, Segments[1], AliasM) then
               GStructIdx := -1;
           end;
           if GStructIdx < 0 then
@@ -1304,8 +1300,7 @@ begin
                (LocalsReader.Classes[GStructIdx].Kind = skRecord) then
             begin
               var GAliasM: TRsmClassMember;
-              if not LocalsReader.FindClassMember(
-                   LocalsReader.Classes[GStructIdx].Name, Segments[1], GAliasM) then
+              if not LocalsReader.FindClassMember(GStructIdx, Segments[1], GAliasM) then
                 GStructIdx := -1;
             end;
             if GStructIdx < 0 then
@@ -1428,16 +1423,11 @@ begin
         DottedTerminalIsRecordField := ContextIsRecord and (PrevContextIdx >= 0);
         if ContextIsRecord and (PrevContextIdx >= 0) then
         begin
-          var Resolved: Boolean := False;
-          for var Mi: Integer := 0 to LocalsReader.Classes[PrevContextIdx].Members.Count - 1 do
-            if SameText(LocalsReader.Classes[PrevContextIdx].Members[Mi].Name, Segments[I]) then
-            begin
-              Member := LocalsReader.Classes[PrevContextIdx].Members[Mi];
-              FieldAddr := Pointer(NativeUInt(FieldAddr) + Member.Offset);
-              Resolved := True;
-              Break;
-            end;
-          if not Resolved then Exit;
+          // Own or inherited: an old-style object is listed as a record
+          // and has the fields of the object it descends from, at the
+          // offsets they have there.
+          if not LocalsReader.FindClassMember(PrevContextIdx, Segments[I], Member) then Exit;
+          FieldAddr := Pointer(NativeUInt(FieldAddr) + Member.Offset);
         end
         else
         begin
@@ -1475,14 +1465,16 @@ begin
             if (not FoundOnKnown) and (not LocalsReader.FindClassMember(ClsName, Segments[I], Member)) then
             begin
               // The runtime class doesn't declare this field and the
-              // RSM-derived ParentName chain didn't find it either --
-              // either an intermediate ancestor has no own fields the
-              // RSM scanner could lock onto, or the heuristic mis-paired
-              // the chain. Walk the LIVE VMT instead: each parent VMT's
-              // class name comes straight from the runtime, and a hit
-              // on any ancestor in FClasses yields the correct field
-              // offset (single-inheritance Delphi keeps field offsets
-              // stable across the entire descent of the declaring class).
+              // parents of its struct (TRsmReader.ParentOf) didn't have
+              // it either -- the class has no struct, or its struct has
+              // no parent (two classes of one name share it). Walk the
+              // LIVE VMT instead: each parent VMT's class name comes
+              // straight from the runtime, and a hit on any ancestor in
+              // FClasses yields the field offset (single-inheritance
+              // Delphi keeps field offsets stable across the entire
+              // descent of the declaring class). The ancestors are
+              // looked up by name: of two classes of one name the first
+              // struct answers (DPT.Rsm.Format.md §6.91).
               if not FindFieldViaVmtWalk(ObjPtr, Segments[I], Member) then
               begin
                 // §6.37 round 4 / §6.38 -- LIVE RTTI first. The
@@ -2772,7 +2764,7 @@ begin
     if ObjectField.UnitTypeIdx = 0 then Exit;
     Desc := LocalsReader.DescribeUnitType(ObjectField.SourceFileIdx, ObjectField.UnitTypeIdx);
     if (Desc.StructIdx < 0) or
-       not LocalsReader.FindClassMember(LocalsReader.Classes[Desc.StructIdx].Name, Seg, Ignored) then
+       not LocalsReader.FindClassMember(Desc.StructIdx, Seg, Ignored) then
       Exit;
   end;
   ARewritten := Prefix + '.' + ObjectField.Name + Rest;

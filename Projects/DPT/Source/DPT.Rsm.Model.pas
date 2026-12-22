@@ -326,28 +326,15 @@ type
     /// </summary>
     Properties: IList<TRsmClassProperty>;
     /// <summary>
-    ///   Name of the immediate parent class for class-kind entries.
-    ///   Empty when the class is at the top of the user-visible
-    ///   hierarchy (the implicit TObject parent or, for records,
-    ///   any inheritance at all). Populated by two complementary
-    ///   passes: (1) a post-parse offset-matching pass that joins
-    ///   classes whose instance layouts line up at the byte
-    ///   boundary, and (2) a type-id resolution pass driven by
-    ///   <see cref="ParentRawId"/> which handles cross-unit
-    ///   inheritance the offset heuristic cannot bridge.
+    ///   Name of the parent of a class or of an old-style object: the
+    ///   struct the definition of the type names as its parent, or the
+    ///   nearest ancestor above it that is a discovered struct
+    ///   (TRsmReader.ResolveDeclaredParents; TRsmReader.ParentOf gives
+    ///   the same struct as an index). Empty for TObject, for a record,
+    ///   for a struct no definition was found for, and for a struct that
+    ///   definitions with different parents lead to.
     /// </summary>
     ParentName: String;
-    /// <summary>
-    ///   The 16-bit RSM type-id sitting in the two bytes immediately
-    ///   before the class-name length byte. Non-zero only when the
-    ///   class declares a cross-unit parent (e.g. user code
-    ///   inheriting <c>System.Classes.TComponent</c>); same-unit
-    ///   inheritance encodes zero here and is resolved through the
-    ///   offset heuristic instead. Looked up against the RSM type
-    ///   registry to populate <see cref="ParentName"/> after the
-    ///   type registry has been scanned.
-    /// </summary>
-    ParentRawId: UInt32;
     /// <summary>
     ///   Size of a record in bytes, as its type information states it; 0
     ///   for a class. A record whose <see cref="Members"/> list is empty

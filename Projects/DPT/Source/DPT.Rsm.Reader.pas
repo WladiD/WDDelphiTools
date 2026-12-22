@@ -25,8 +25,6 @@ uses
   DPT.Rsm.Model,
   DPT.Rsm.Scanner,
   DPT.Rsm.FormatALinker,
-  DPT.Rsm.ClassParentDeriver,
-  DPT.Rsm.CrossUnitParentResolver,
   DPT.Rsm.PropertyLinker,
   DPT.Rsm.TypeDefs,
   DPT.Rsm.UnitTypes;
@@ -62,11 +60,10 @@ type
     /// sit in the same byte stream and together give full member-
     /// name + member-type information.
     FFormatALinker            : TRsmFormatALinker;
-    /// Derives class -> parent links from instance-layout heuristic.
-    FClassParentDeriver       : TRsmClassParentDeriver;
-    /// Cross-unit inheritance fallback (resolves ParentRawId via the
-    /// FormatA type-id map).
-    FCrossUnitParentResolver  : TRsmCrossUnitParentResolver;
+    /// Per index into <c>Classes</c>: the struct of the parent, -1 for
+    /// none (ResolveDeclaredParents). Shorter than <c>Classes</c> when
+    /// structs were added after the pass.
+    FDeclaredParent           : TArray<Integer>;
     /// §4.16 property-record linker: walks <c>$31</c> records, parses
     /// each property declaration, attributes it to the owning class
     /// via byte-offset proximity, and bridges field-backed properties
@@ -99,6 +96,8 @@ type
     FFieldUnitEnd             : NativeUInt;
     FFieldUnitStart           : NativeUInt;
     procedure BuildSameNameClassChain;
+    function  ClassChainOfDefinition(ADefSourceFileIdx: Integer; ADefNumber: UInt32;
+      AMaxStructs: Integer): TArray<Integer>;
     function  DecodeTypeIndex(ATypeIdx: UInt32; out ANumber: UInt32): Boolean;
     function  FieldRecordOwner(ARecordPos: NativeUInt; AOwnerNumber: UInt32;
       out ASourceFileIdx, AClassIdx: Integer): TRsmFieldOwnerKind;
@@ -131,6 +130,7 @@ type
     function  GetSourceFiles: IList<TRsmSourceFile>;
     procedure RunPostProcess;
     procedure FilterPhantomEnumDefs;
+    procedure ResolveDeclaredParents;
   public
     constructor Create;
     destructor Destroy; override;
@@ -155,10 +155,12 @@ type
     function  FindStructByTypeIdx(ATypeIdx: UInt32): Integer;
     function  FindStructByUnitTypeIndex(ASourceFileIdx: Integer; ATypeIdx: UInt32): Integer;
     function  FindClassMember(const AClassName, AFieldName: String;
-      out AMember: TRsmClassMember): Boolean;
+      out AMember: TRsmClassMember): Boolean; overload;
+    function  FindClassMember(AClassIdx: Integer; const AFieldName: String;
+      out AMember: TRsmClassMember): Boolean; overload;
     /// <summary>
     ///   Looks up a property by name on a class. The walk follows
-    ///   the inheritance chain via <c>ParentName</c>, so callers can
+    ///   the parents of the class (<c>ParentOf</c>), so callers can
     ///   resolve properties declared on an ancestor exactly like
     ///   they resolve inherited fields. Returns False when no
     ///   property of that name exists anywhere in the chain.
@@ -168,8 +170,8 @@ type
     function  FindClassProperty(const AClassName, APropertyName: String;
       out AProperty: TRsmClassProperty): Boolean; overload;
     /// As above, but also reports the class the property was actually
-    /// declared on (AOwnerClass) -- the start class or an ancestor up
-    /// the ParentName chain. The caller needs it to qualify a
+    /// declared on (AOwnerClass) -- the start class or an ancestor.
+    /// The caller needs it to qualify a
     /// getter-backed property's accessor (e.g. TControl.GetText, not
     /// TFormAd.GetText) when resolving the getter's proc address.
     function  FindClassProperty(const AClassName, APropertyName: String;
@@ -285,6 +287,7 @@ type
       out AVariablePart, ARest: String): Boolean;
     function  DescribeUnitType(ASourceFileIdx: Integer; ATypeIdx: UInt32): TRsmTypeDescription;
     function  DeclaredClassChain(ASourceFileIdx: Integer; ATypeIdx: UInt32): TArray<Integer>;
+    function  ParentOf(AClassIdx: Integer): Integer;
     function  ResolveTypeDefinition(ASourceFileIdx: Integer; ATypeIdx: UInt32;
       out ADefSourceFileIdx: Integer; out ADefTypeNumber: UInt32;
       out ATypeName: String): Boolean;
@@ -336,9 +339,6 @@ begin
     FRsmTypeIdToClassIdx, FTypeIdByName);
   FFormatALinker.OnFieldOwner := FieldRecordOwner;
   FFormatALinker.OnFieldType := FieldRecordType;
-  FClassParentDeriver        := TRsmClassParentDeriver.Create(FScanner.Classes);
-  FCrossUnitParentResolver   := TRsmCrossUnitParentResolver.Create(
-    FScanner.Classes, FRsmTypeIdToClassIdx);
   FPropertyLinker            := TRsmPropertyLinker.Create(
     FScanner.Classes, FScanner.ClassByName, FRsmTypeIdToClassIdx);
 end;
@@ -346,8 +346,6 @@ end;
 destructor TRsmReader.Destroy;
 begin
   FPropertyLinker.Free;
-  FCrossUnitParentResolver.Free;
-  FClassParentDeriver.Free;
   FFormatALinker.Free;
   FScanner.Free;
   inherited;
@@ -999,9 +997,9 @@ end;
 ///   that and so on. The parent is the one the definition of a class names
 ///   (DPT.Rsm.Format.md, type definitions of a unit) -- a type number of
 ///   the declaring unit, followed to the unit that declares the parent --
-///   and not the <c>ParentName</c> the layout pass derived, which can be
-///   another class that ends at the same offset. A type on the way that
-///   is no discovered struct is left out, and the chain goes on behind it.
+///   the same source <c>ParentOf</c> has, read for this type alone. A type
+///   on the way that is no discovered struct is left out, and the chain
+///   goes on behind it.
 ///   Only a type whose definition is that of a class, a record or an
 ///   old-style object counts:
 ///   the struct of a type is looked up by the names of the type, and a
@@ -1013,6 +1011,25 @@ end;
 ///   followed to a declaration, and for a type that is none of the three.
 /// </summary>
 function TRsmReader.DeclaredClassChain(ASourceFileIdx: Integer; ATypeIdx: UInt32): TArray<Integer>;
+var
+  DefNumber: UInt32;
+  DefUnit  : Integer;
+  Number   : UInt32;
+begin
+  Result := nil;
+  if not (DecodeTypeIndex(ATypeIdx, Number) and
+          FollowTypeNumber(ASourceFileIdx, Number, DefUnit, DefNumber)) then Exit;
+  Result := ClassChainOfDefinition(DefUnit, DefNumber, MaxInt);
+end;
+
+/// <summary>
+///   The chain of DeclaredClassChain for the definition
+///   <paramref name="ADefNumber"/> of the unit that declares the type,
+///   <paramref name="ADefSourceFileIdx"/>, cut off behind
+///   <paramref name="AMaxStructs"/> structs.
+/// </summary>
+function TRsmReader.ClassChainOfDefinition(ADefSourceFileIdx: Integer; ADefNumber: UInt32;
+  AMaxStructs: Integer): TArray<Integer>;
 const
   MaxDepth = 64;
 var
@@ -1021,12 +1038,11 @@ var
   DefUnit   : Integer;
   NextNumber: UInt32;
   NextUnit  : Integer;
-  Number    : UInt32;
   StructIdx : Integer;
 begin
   Result := nil;
-  if not (DecodeTypeIndex(ATypeIdx, Number) and
-          FollowTypeNumber(ASourceFileIdx, Number, DefUnit, DefNumber)) then Exit;
+  DefUnit := ADefSourceFileIdx;
+  DefNumber := ADefNumber;
   for var Depth: Integer := 1 to MaxDepth do
   begin
     if not FScanner.ReadTypeDef(DefUnit, DefNumber, Def) then Break;
@@ -1034,12 +1050,109 @@ begin
        (Def.Tag <> TRsmTypeDefTag.OBJECT_TYPE) then Break;
     StructIdx := FindStructByTypeNumber(DefUnit, DefNumber);
     if StructIdx >= 0 then
+    begin
       Result := Result + [StructIdx];
+      if Length(Result) >= AMaxStructs then Break;
+    end;
     if Def.RefNumber = 0 then Break;
     if not FollowTypeNumber(DefUnit, Def.RefNumber, NextUnit, NextNumber) then Break;
     DefUnit := NextUnit;
     DefNumber := NextNumber;
   end;
+end;
+
+/// <summary>
+///   Sets the parent of every class and old-style object from the type
+///   definitions (DPT.Rsm.Format.md, type definitions of a unit): the
+///   definition of a class names its parent as a type number of the
+///   declaring unit. For every class and object definition of every unit
+///   the struct it defines gets, as its parent, the first discovered
+///   struct among its ancestors (ClassChainOfDefinition) -- the parent
+///   itself, or the nearest ancestor above it when the parent is no
+///   discovered struct. The result is <c>FDeclaredParent</c>, which
+///   <c>ParentOf</c> answers from, and <c>ParentName</c>, the name of that
+///   struct.
+///   An instance of a generic class has a definition in every unit that
+///   uses it; all of them lead to the one struct and name the same
+///   parent. Where definitions that lead to one struct name different
+///   parents, the struct stands for more than one type -- two generic
+///   classes of one name, of which one struct was discovered -- and it
+///   gets no parent, as a struct no definition leads to gets none.
+///   Nothing here looks at a layout or at a name: a class of captured
+///   variables has TInterfacedObject, as its definition says.
+/// </summary>
+procedure TRsmReader.ResolveDeclaredParents;
+const
+  Unseen    = -2;
+  Ambiguous = -3;
+var
+  Chain    : TArray<Integer>;
+  Classes  : IList<TRsmClassInfo>;
+  Def      : TRsmTypeDef;
+  DefCount : Integer;
+  First    : UInt32;
+  Info     : TRsmClassInfo;
+  Number   : UInt32;
+  Own      : Integer;
+  Parent   : Integer;
+  ParentNo : UInt32;
+  ParentU  : Integer;
+  Tag      : Byte;
+begin
+  Classes := FScanner.Classes;
+  SetLength(FDeclaredParent, Classes.Count);
+  for var I: Integer := 0 to High(FDeclaredParent) do
+    FDeclaredParent[I] := Unseen;
+  for var U: Integer := 0 to FScanner.SourceFiles.Count - 1 do
+  begin
+    DefCount := FScanner.UnitTypes.TypeDefCount(U);
+    First := FScanner.UnitTypes.TypeDefFirstNumber(U);
+    for var D: Integer := 0 to DefCount - 1 do
+    begin
+      Number := First + UInt32(D);
+      Tag := FScanner.TypeDefTagOf(U, Number);
+      if (Tag <> TRsmTypeDefTag.CLASS_TYPE) and (Tag <> TRsmTypeDefTag.OBJECT_TYPE) then Continue;
+      Own := FindStructByTypeNumber(U, Number);
+      if Own < 0 then Continue;
+      Parent := -1;
+      if FScanner.ReadTypeDef(U, Number, Def) and
+         FollowTypeNumber(U, Def.RefNumber, ParentU, ParentNo) then
+      begin
+        Chain := ClassChainOfDefinition(ParentU, ParentNo, 1);
+        if Length(Chain) > 0 then
+          Parent := Chain[0];
+      end;
+      if FDeclaredParent[Own] = Unseen then
+        FDeclaredParent[Own] := Parent
+      else if FDeclaredParent[Own] <> Parent then
+        FDeclaredParent[Own] := Ambiguous;
+    end;
+  end;
+  for var I: Integer := 0 to High(FDeclaredParent) do
+  begin
+    if FDeclaredParent[I] < 0 then
+      FDeclaredParent[I] := -1;
+    Info := Classes[I];
+    if FDeclaredParent[I] >= 0 then
+      Info.ParentName := Classes[FDeclaredParent[I]].Name
+    else
+      Info.ParentName := '';
+    Classes[I] := Info;
+  end;
+end;
+
+/// <summary>
+///   The parent of the struct <paramref name="AClassIdx"/> as an index
+///   into <c>Classes</c>, -1 when it has none: the struct
+///   <c>ParentName</c> names. Following it from struct to struct gives
+///   the ancestors without a lookup by name, which matters where two
+///   structs have one name.
+/// </summary>
+function TRsmReader.ParentOf(AClassIdx: Integer): Integer;
+begin
+  Result := -1;
+  if (AClassIdx >= 0) and (AClassIdx <= High(FDeclaredParent)) then
+    Result := FDeclaredParent[AClassIdx];
 end;
 
 /// <summary>
@@ -1667,6 +1780,7 @@ begin
   FInstanceStructByName.Clear;
   FFirstSameNameClass.Clear;
   FNextSameNameClass := nil;
+  FDeclaredParent := nil;
   if (FScanner.Buf = nil) or (FScanner.Sz < 8) then Exit;
   BuildSameNameClassChain;
   ReportPhase := FScanner.OnPhase;
@@ -1679,10 +1793,6 @@ begin
   FFieldOwnerUnit := -2;   // FieldRecordOwner: nothing remembered yet
   FFormatALinker.Run(FScanner.Buf, FScanner.Sz);
   Report('LinkMemberTypeIdsFromFormatA');
-  FClassParentDeriver.Run;
-  Report('DeriveClassParents');
-  FCrossUnitParentResolver.Run;
-  Report('ResolveParentNamesFromTypeIds');
   // §4.16: $31 property records. Depends only on the FClasses list having been populated by the
   // scanner. Bridges field-backed properties to their underlying
   // $2C field via the body+7..+8 alias-id match.
@@ -1693,6 +1803,9 @@ begin
   FPropertyLinker.UnitStarts := UnitStarts;
   FPropertyLinker.Run(FScanner.Buf, FScanner.Sz);
   Report('LinkPropertiesFromFormatA');
+  // Last, when no pass adds a struct any more: the parents are indices.
+  ResolveDeclaredParents;
+  Report('DeriveClassParents');
   Report('done');
 end;
 
@@ -2228,31 +2341,41 @@ begin
   Result := (Idx >= 0) and (FScanner.Classes[Idx].Kind = skRecord);
 end;
 
+/// <summary>
+///   The field <paramref name="AFieldName"/> of the first struct named
+///   <paramref name="AClassName"/>, own or inherited.
+/// </summary>
 function TRsmReader.FindClassMember(const AClassName, AFieldName: String;
   out AMember: TRsmClassMember): Boolean;
-// Looks up a class field by name, walking the inheritance chain via
-// ParentName so callers can resolve inherited fields the same way they
-// resolve own ones. The walk terminates either at a class with no
-// ParentName or after a defensive depth cap that prevents an unsound
-// hierarchy (cycles, deep chains we never instantiated in test data)
-// from spinning the lookup forever.
+begin
+  Result := FindClassMember(FindClassByName(AClassName), AFieldName, AMember);
+end;
+
+/// <summary>
+///   Looks up a field by name in the struct <paramref name="AClassIdx"/>
+///   and then in its ancestors (ParentOf), so callers resolve an inherited
+///   field the same way as an own one: of a class, and of an old-style
+///   object, which is listed as a record. The offset of an inherited field
+///   holds for the descendant as well. The parents come from the
+///   definitions and end at a struct without one; the depth cap is a guard
+///   against a chain that does not.
+/// </summary>
+function TRsmReader.FindClassMember(AClassIdx: Integer; const AFieldName: String;
+  out AMember: TRsmClassMember): Boolean;
 const
-  MaxChainDepth = 32;
+  MaxChainDepth = 64;
 var
   ClsIdx, I, Steps: Integer;
   Info            : TRsmClassInfo;
-  CurrentClass    : String;
   FClasses        : IList<TRsmClassInfo>;
 begin
   Result := False;
   AMember := Default(TRsmClassMember);
   FClasses := FScanner.Classes;
-  CurrentClass := AClassName;
+  ClsIdx := AClassIdx;
   Steps := 0;
-  while (CurrentClass <> '') and (Steps < MaxChainDepth) do
+  while (ClsIdx >= 0) and (Steps < MaxChainDepth) do
   begin
-    ClsIdx := FindClassByName(CurrentClass);
-    if ClsIdx < 0 then Exit;
     Info := FClasses[ClsIdx];
     for I := 0 to Info.Members.Count - 1 do
       if SameText(Info.Members[I].Name, AFieldName) then
@@ -2260,7 +2383,7 @@ begin
         AMember := Info.Members[I];
         Exit(True);
       end;
-    CurrentClass := Info.ParentName;
+    ClsIdx := ParentOf(ClsIdx);
     Inc(Steps);
   end;
 end;
@@ -2281,23 +2404,20 @@ function TRsmReader.FindClassProperty(const AClassName, APropertyName: String;
 // reports the class the match was declared on (needed to qualify a
 // getter-backed property's accessor proc).
 const
-  MaxChainDepth = 32;
+  MaxChainDepth = 64;
 var
   ClsIdx, I, Steps: Integer;
   Info            : TRsmClassInfo;
-  CurrentClass    : String;
   FClasses        : IList<TRsmClassInfo>;
 begin
   Result := False;
   AProperty := Default(TRsmClassProperty);
   AOwnerClass := '';
   FClasses := FScanner.Classes;
-  CurrentClass := AClassName;
+  ClsIdx := FindClassByName(AClassName);
   Steps := 0;
-  while (CurrentClass <> '') and (Steps < MaxChainDepth) do
+  while (ClsIdx >= 0) and (Steps < MaxChainDepth) do
   begin
-    ClsIdx := FindClassByName(CurrentClass);
-    if ClsIdx < 0 then Exit;
     Info := FClasses[ClsIdx];
     if Info.Properties <> nil then
       for I := 0 to Info.Properties.Count - 1 do
@@ -2307,7 +2427,7 @@ begin
           AOwnerClass := Info.Name;
           Exit(True);
         end;
-    CurrentClass := Info.ParentName;
+    ClsIdx := ParentOf(ClsIdx);
     Inc(Steps);
   end;
 end;

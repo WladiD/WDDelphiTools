@@ -430,6 +430,9 @@ begin
     Expect(Debugger, 'GIsTwin', IntToStr(UnitTwin));
     Expect(Debugger, 'GIsPlain', IntToStr(UnitPlain));
     Expect(Debugger, 'LIsRec.IsOther', IntToStr(Seed + 61));
+    // A local old-style object: its own field and the one it inherits.
+    Expect(Debugger, 'LIsOld.IsOldValue', IntToStr(Seed + 65));
+    Expect(Debugger, 'LIsOld.IsOldBase', IntToStr(Seed + 64));
     ExpectDeclined(Debugger, 'FIsBase', UnknownName);
     ExpectNoMismatch('probe');
   finally
@@ -533,9 +536,12 @@ begin
     Expect(Debugger, 'Name', 'IsComp');
     Expect(Debugger, 'AAdd', IntToStr(Seed + 72));
     ExpectChain(Debugger, 'TIsComp TComponent TPersistent TObject');
-    // Fields of the classes the layouts make its parent
+    // Fields of classes that end where the fields of TIsComp begin and
+    // are no ancestors of it: no names, and not read behind Self either.
     ExpectDeclined(Debugger, 'FGiList', UnknownName);
     ExpectDeclined(Debugger, 'FCount', UnknownName);
+    ExpectDeclined(Debugger, 'Self.FGiList', 'Could not navigate');
+    ExpectDeclined(Debugger, 'Self.FCount', 'Could not navigate');
     ExpectDeclined(Debugger, 'FIsNope', UnknownName);
     ExpectNoMismatch('comp method');
     Debugger.ResumeExecution;

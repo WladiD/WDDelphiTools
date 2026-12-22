@@ -503,6 +503,8 @@ type
     procedure TestTfwEveryLocalMatchesItsRecord;
     [Test]
     procedure TestTfwDeclaredClassChainOfSelf;
+    [Test]
+    procedure TestTfwParentsOfClasses;
   end;
 
   /// Tests against the Taifun Test.Lib DUnitX runner (`Test.Lib.exe`,
@@ -2097,15 +2099,17 @@ end;
 ///   The Self of a helper for an ordinal type is declared with no class
 ///   or record, and so it has no chain -- also where a struct of the name
 ///   of the type was discovered (INT16 for SmallInt in the unit System).
-///   Printed besides: for how many classes the parent the layout pass
-///   derived (ParentName) is the struct the chain has behind the class,
-///   another one, or none (DPT.Rsm.Format.md §6.78).
+///   ParentName is taken from the same definitions: for a class with a
+///   chain it is the struct the chain has behind the class, never another
+///   one, and empty only for the few structs that definitions with
+///   different parents lead to (at most MaxUndecided).
 /// </summary>
 procedure TRsmTfwTests.TestTfwDeclaredClassChainOfSelf;
 const
   MinChainPercent = 90;
   MinNamedPercent = 95;
   MaxSamples      = 6;
+  MaxUndecided    = 16;
 
   function OwnerOf(const AProcName: String): String;
   // The part of a routine's name in front of its last dot outside of
@@ -2235,9 +2239,145 @@ const
         Format('%s: a chain for only %d of %d methods', [ATag, Methods - Empty, Methods]));
       Assert.IsTrue(Int64(Named) * 100 >= Int64(Methods - Empty) * MinNamedPercent,
         Format('%s: the owner is the first struct for only %d of %d chains', [ATag, Named, Methods - Empty]));
+      Assert.AreEqual(0, LayoutOther,
+        Format('%s: ParentName is not the struct the chain has behind the class for %d of %d classes',
+          [ATag, LayoutOther, Structs]));
+      Assert.IsTrue(LayoutNone <= MaxUndecided,
+        Format('%s: ParentName is empty for %d of %d classes whose chain has a parent', [ATag, LayoutNone, Structs]));
     finally
       Samples.Free;
       Seen.Free;
+    end;
+  end;
+
+begin
+  if ShouldSkip then Exit;
+  Check(FReader, 'TFW Win32');
+  {$IFDEF CPUX64}
+  if not ShouldSkipWin64 then
+    Check(FReaderWin64, 'TFW Win64');
+  {$ENDIF}
+end;
+
+/// <summary>
+///   The parents of the classes of the large corpus
+///   (TRsmClassInfo.ParentName, TRsmReader.ParentOf), which come from the
+///   definitions of the classes. For every struct: the parent is a struct
+///   of the same kind and no class of captured variables, ParentOf and
+///   ParentName say the same, and following the parents ends. At least
+///   MinPercentParents of the declared classes have a parent, and at
+///   least as many of the classes of captured variables have
+///   TInterfacedObject. Classes of the run-time library and the VCL are
+///   pinned by name where the file has one struct of the name.
+/// </summary>
+procedure TRsmTfwTests.TestTfwParentsOfClasses;
+const
+  MaxDepth          = 64;
+  MinPercentParents = 95;
+  MinPinned         = 8;
+  Expected: array[0..11, 0..1] of String = (
+    ('TPersistent', 'TObject'),
+    ('TComponent', 'TPersistent'),
+    ('TStringList', 'TStrings'),
+    ('TWinControl', 'TControl'),
+    ('TCustomForm', 'TScrollingWinControl'),
+    ('TForm', 'TCustomForm'),
+    ('Exception', 'TObject'),
+    ('EInOutArgumentException', 'EArgumentException'),
+    ('TEncoding', 'TObject'),
+    ('TMBCSEncoding', 'TEncoding'),
+    ('TRttiField', 'TRttiDataMember'),
+    ('TRttiMethod', 'TRttiMember'));
+
+  procedure Check(AReader: TRsmReader; const ATag: String);
+  var
+    Closures  : Integer;
+    ClosuresOk: Integer;
+    Cur       : Integer;
+    Declared  : Integer;
+    Depth     : Integer;
+    Mismatches: TStringList;
+    Named     : Integer;
+    ParentIdx : Integer;
+    Pinned    : Integer;
+    WithParent: Integer;
+  begin
+    Mismatches := TStringList.Create;
+    try
+      Declared := 0; WithParent := 0; Closures := 0; ClosuresOk := 0;
+      for var I: Integer := 0 to AReader.Classes.Count - 1 do
+      begin
+        ParentIdx := AReader.ParentOf(I);
+        if AReader.Classes[I].Kind = skClass then
+        begin
+          if RsmIsClosureClassName(AReader.Classes[I].Name) then
+          begin
+            Inc(Closures);
+            if SameText(AReader.Classes[I].ParentName, 'TInterfacedObject') then
+              Inc(ClosuresOk);
+          end
+          else
+          begin
+            Inc(Declared);
+            if ParentIdx >= 0 then
+              Inc(WithParent);
+          end;
+        end;
+        if ParentIdx < 0 then
+        begin
+          if (AReader.Classes[I].ParentName <> '') and (Mismatches.Count < 20) then
+            Mismatches.Add(Format('%s: ParentName "%s" without a parent struct',
+              [AReader.Classes[I].Name, AReader.Classes[I].ParentName]));
+          Continue;
+        end;
+        if Mismatches.Count >= 20 then Continue;
+        if AReader.Classes[ParentIdx].Name <> AReader.Classes[I].ParentName then
+          Mismatches.Add(Format('%s: ParentName "%s", parent struct "%s"',
+            [AReader.Classes[I].Name, AReader.Classes[I].ParentName, AReader.Classes[ParentIdx].Name]));
+        if AReader.Classes[ParentIdx].Kind <> AReader.Classes[I].Kind then
+          Mismatches.Add(Format('%s: the parent %s is of another kind',
+            [AReader.Classes[I].Name, AReader.Classes[ParentIdx].Name]));
+        if RsmIsClosureClassName(AReader.Classes[ParentIdx].Name) then
+          Mismatches.Add(Format('%s: the parent %s is a class of captured variables',
+            [AReader.Classes[I].Name, AReader.Classes[ParentIdx].Name]));
+        Cur := I;
+        Depth := 0;
+        while (Cur >= 0) and (Depth <= MaxDepth) do
+        begin
+          Cur := AReader.ParentOf(Cur);
+          Inc(Depth);
+        end;
+        if Cur >= 0 then
+          Mismatches.Add(AReader.Classes[I].Name + ': the parents do not end');
+      end;
+      Pinned := 0;
+      for var E: Integer := Low(Expected) to High(Expected) do
+      begin
+        Named := 0;
+        Cur := -1;
+        for var I: Integer := 0 to AReader.Classes.Count - 1 do
+          if SameText(AReader.Classes[I].Name, Expected[E, 0]) then
+          begin
+            Inc(Named);
+            Cur := I;
+          end;
+        if Named <> 1 then Continue;
+        Inc(Pinned);
+        if not SameText(AReader.Classes[Cur].ParentName, Expected[E, 1]) then
+          Mismatches.Add(Format('%s: expected "%s", got "%s"',
+            [Expected[E, 0], Expected[E, 1], AReader.Classes[Cur].ParentName]));
+      end;
+      Writeln(Format('  [%s] %d declared classes, %d with a parent; %d classes of captured variables, ' +
+        '%d with TInterfacedObject; %d of %d names pinned',
+        [ATag, Declared, WithParent, Closures, ClosuresOk, Pinned, Length(Expected)]));
+      Assert.AreEqual(0, Mismatches.Count, ATag + ': ' + Mismatches.CommaText);
+      Assert.IsTrue(Pinned >= MinPinned, Format('%s: only %d of the pinned names have one struct', [ATag, Pinned]));
+      Assert.IsTrue(Int64(WithParent) * 100 >= Int64(Declared) * MinPercentParents,
+        Format('%s: only %d of %d declared classes have a parent', [ATag, WithParent, Declared]));
+      Assert.IsTrue(Int64(ClosuresOk) * 100 >= Int64(Closures) * MinPercentParents,
+        Format('%s: only %d of %d classes of captured variables have TInterfacedObject', [ATag, ClosuresOk, Closures]));
+    finally
+      Mismatches.Free;
     end;
   end;
 
@@ -3053,10 +3193,12 @@ end;
 ///   Self: the type index of both leads to such a class. Its fields come
 ///   from its field records alone, so each has a type index, none is
 ///   listed twice, and none is a field of the class that stands next to
-///   it in the file. No parent is derived for such a class, and none is
-///   the parent of a declared class: before, the layout made 1,044 Win32
-///   classes (TRttiInstMethParameter, TOpenPictureDialog ...) descendants
-///   of one, and the type ids of the whole file four more on Win64
+///   it in the file. Its parent is TInterfacedObject, from its definition,
+///   or none where it has no definition (TestTfwParentsOfClasses counts
+///   them), and none is the parent of a declared class: while the parents
+///   were derived from the layout, 1,044 Win32 classes
+///   (TRttiInstMethParameter, TOpenPictureDialog ...) were descendants of
+///   one, and four more on Win64 through the type ids of the whole file
 ///   (TLabeledEdit ...). The numbers are printed; the floors are a
 ///   tripwire.
 /// </summary>
@@ -3106,7 +3248,7 @@ procedure TRsmTfwTests.TestTfwClosureClasses;
         Continue;
       end;
       Inc(Closures);
-      if Cls.ParentName <> '' then
+      if (Cls.ParentName <> '') and (Cls.ParentName <> 'TInterfacedObject') then
         Problem(Format('%s: parent %s', [Cls.Name, Cls.ParentName]));
       if Cls.Members.Count > 0 then
         Inc(WithFields);

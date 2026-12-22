@@ -224,6 +224,8 @@ const
   // The inline variable two blocks of ClMixed declare; only the first is
   // captured.
   MixField     = 'LClMix';
+  // The class every class of captured variables descends from.
+  ClosureParent   = 'TInterfacedObject';
   // The fields that lead from a class of captured variables to that of
   // the enclosing routine; no variables of the program.
   ParentField     = '___Parent';
@@ -1265,14 +1267,12 @@ end;
 
 /// <summary>
 ///   What holds for every class of captured variables of the fixture, the
-///   run-time library's included. It has no parent: the parent of a class
-///   is derived from the layout, and such a class derives from
-///   TInterfacedObject, which the layout cannot tell from any class that
-///   ends at the same offset. Every field has the type index of its field
-///   record, and no two fields share name and offset -- the fields are
-///   read from the field records alone, so nothing of a neighbouring class
-///   is among them. Guard: no declared class or record has a class of
-///   captured variables as its parent.
+///   run-time library's included. Its parent is TInterfacedObject, as its
+///   definition says (Format.md §5.2). Every field has the type index of
+///   its field record, and no two fields share name and offset -- the
+///   fields are read from the field records alone, so nothing of a
+///   neighbouring class is among them. Guard: no declared class or record
+///   has a class of captured variables as its parent.
 /// </summary>
 procedure TRsmClosureTests.DoTestClosureClassInvariants(AUse64Bit: Boolean);
 var
@@ -1293,8 +1293,8 @@ begin
       Continue;
     end;
     Inc(Closures);
-    if Cls.ParentName <> '' then
-      FMismatches.Add(Format('%s: parent %s', [Cls.Name, Cls.ParentName]));
+    if Cls.ParentName <> ClosureParent then
+      FMismatches.Add(Format('%s: parent "%s"', [Cls.Name, Cls.ParentName]));
     for var M: Integer := 0 to Cls.Members.Count - 1 do
     begin
       Inc(Fields);

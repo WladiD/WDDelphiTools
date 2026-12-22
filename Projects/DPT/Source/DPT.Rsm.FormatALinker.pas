@@ -118,7 +118,7 @@ type
       /// Format-B scan over-collects field candidates from neighbouring
       /// class declarations because its window is fixed, so we keep an
       /// authoritative ownership map here and use it to prune Members
-      /// before downstream code (parent derivation, evaluator) sees them.
+      /// before downstream code (the evaluator) sees them.
       /// Stored as a key/value set keyed on "<classIdx>:<lower-field-name>"
       /// so lookups are O(1) instead of O(N): on large binaries the
       /// earlier linear scan turned PruneSpuriousMembers into the single
@@ -697,9 +697,8 @@ begin
   end;
 
   // Materialize the collected interfaces as skInterface structs. Each
-  // gets a non-nil empty Members list (ClassParentDeriver reads
-  // Members.Count unconditionally) and zero
-  // parent id, so the Kind-gated passes downstream skip them. The
+  // gets a non-nil empty Members list (consumers read Members.Count
+  // unconditionally). The
   // FClasses entry is APPENDED, so every pre-existing index stays
   // valid and the skRecord-only offset/owner indices built afterwards
   // skip it. The registry id map is filled only when the id is free,
@@ -716,7 +715,6 @@ begin
     IInfo.Members    := Collections.NewPlainList<TRsmClassMember>;
     IInfo.Properties := nil;
     IInfo.ParentName := '';
-    IInfo.ParentRawId := 0;
     FClasses.Add(IInfo);
     NewIdx := FClasses.Count - 1;
     FClassByName[LowerCase(IfaceNames[K])] := NewIdx;

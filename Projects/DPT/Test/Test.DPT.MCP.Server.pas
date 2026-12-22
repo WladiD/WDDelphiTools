@@ -3976,21 +3976,19 @@ end;
 
 /// <summary>
 ///   Inherited-field navigation when the receiver class declares
-///   NO own fields. <c>TEmptyChild = class(TComponent)</c> with an
-///   empty body means <c>FirstOffs[TEmptyChild] = 0</c>, so the
-///   offset-matching parent heuristic in <c>DeriveClassParents</c>
-///   (including the tolerant variant) skips the class outright and
-///   leaves <c>ParentName</c> empty. The only way to surface
-///   <c>FName</c> / <c>FTag</c> from TComponent is to walk the live
-///   VMT chain at runtime: read the receiver's VMT, follow the
-///   <c>vmtParent</c> slot up to TComponent, and look the field up
-///   there.
+///   NO own fields: <c>TEmptyChild = class(TComponent)</c> with an
+///   empty body. <c>FName</c> / <c>FTag</c> are fields of TComponent.
 /// </summary>
 /// <remarks>
-///   Mirrors a TFW pattern where intermediate VCL ancestors
-///   (CMainForm, CBaseForm, TCustomForm, ...) may declare no own
-///   instance fields the RSM scanner can latch onto, so the
-///   chain must be reconstructed from the runtime VMT.
+///   While the parent of a class was derived from the layout of its
+///   fields, a class without own fields had none, and only the walk
+///   along the live VMT chain surfaced the two fields -- hence the name
+///   of the test. The parent comes from the type definition of the class
+///   now (Format.md §5.2), which names TComponent, and the fields are
+///   found through it. The walk along the live VMT remains for an
+///   object whose class has no struct or whose struct has no parent;
+///   <c>Test.DPT.Rsm.Parents.TestClassesOfOneNameLive</c> reads fields
+///   through it.
 /// </remarks>
 procedure TMcpServerTests.TestMcpEvaluateInheritedFieldViaVmtWalk;
 var
@@ -4008,11 +4006,10 @@ begin
       'AEmpty must report TEmptyChild runtime class, got: ' + Line);
 
     // AEmpty.FName = 'EmptyName' (inherited from TComponent; the
-    // receiver class declares no own fields, so this resolution
-    // MUST go through the live-VMT ancestor walk).
+    // receiver class declares no own fields).
     Line := Fixture.Eval('AEmpty.FName', 'string');
     Assert.IsTrue(Line.Contains('EmptyName'),
-      'AEmpty.FName must equal "EmptyName" via VMT-walk to TComponent, got: ' + Line);
+      'AEmpty.FName must equal "EmptyName", the field of TComponent, got: ' + Line);
 
     // AEmpty.FTag = $7C7C7C7C = 2088533116 (inherited from TComponent).
     Line := Fixture.Eval('AEmpty.FTag', 'int');
