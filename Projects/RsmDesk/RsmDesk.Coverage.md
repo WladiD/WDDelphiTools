@@ -64,7 +64,7 @@ shared memo · **rich** = dedicated viewer (grid / hex / navigable).
 |---|---|---|---|
 | `Procs` : `IList<TRsmProc>` | Name, SegmentOffset (RVA), Size, SourceFileIdx (→ declaring unit), Locals[] | text | "Procedures (N)" → per proc (detail shows declaring unit via `DeclaringUnitOfProc`) |
 | └ `TRsmProc.Locals` : `TRsmLocal` | Name, BpOffset, TypeIdx, Kind, RegParamIdx | text | inline in proc detail |
-| `Classes` : `IList<TRsmClassInfo>` | Name, TypeIdx, Kind, ParentName | text | "Classes & Records (N)" → per type |
+| `Classes` : `IList<TRsmClassInfo>` | Name, UnitName (the declaring unit of a class), TypeIdx, Kind, ParentName | text | "Classes & Records (N)" → per type |
 | └ `TRsmClassInfo.Members` : `TRsmClassMember` | Name, Offset, TypeIdx, Size, PrimitiveTypeId, PointerTargetTypeIdx | text | inline in class detail |
 | └ `TRsmClassInfo.Properties` : `TRsmClassProperty` | Name, TargetId, PrimitiveTypeId, UnderlyingField | text | inline in class detail |
 | `EnumDefs` : `IList<TRsmEnumDef>` | TypeName, UnitName, Elements[] | text | "Enum types (N)" → per enum |

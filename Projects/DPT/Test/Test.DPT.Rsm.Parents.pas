@@ -19,9 +19,11 @@ unit Test.DPT.Rsm.Parents;
 // old-style objects are pinned by name.
 //
 // The fixture units DebugTarget.Parents and DebugTarget.Parents.Other
-// declare classes of one name with different parents. Their breakpoint
-// lines carry a "// PA-BP: <name>" marker comment; the values follow from
-// the seeds DebugTarget.dpr passes to the two probes.
+// declare classes of one name with different parents. Each is a struct
+// of its own, told apart by the unit that declares it
+// (TRsmClassInfo.UnitName). Their breakpoint lines carry a
+// "// PA-BP: <name>" marker comment; the values follow from the seeds
+// DebugTarget.dpr passes to the two probes.
 
 interface
 
@@ -53,7 +55,6 @@ type
     procedure Expect(ADebugger: TDebugger; const AName, AExpected: String);
     procedure ExpectDeclined(ADebugger: TDebugger; const AName: String);
     procedure ExpectNoMismatch(const AWhere: String);
-    procedure ExpectRead(ADebugger: TDebugger; const AName: String);
     function  MarkerLine(const AFile, AMarker: String): Integer;
     function  Reader(AUse64Bit: Boolean): TRsmReader;
     function  StructsNamed(AReader: TRsmReader; const AName: String): Integer;
@@ -64,6 +65,7 @@ type
     procedure DoTestMembersThroughTheParents(AUse64Bit: Boolean);
     procedure DoTestPropertiesThroughTheParents(AUse64Bit: Boolean);
     procedure DoTestClassesOfOneName(AUse64Bit: Boolean);
+    procedure DoTestEveryClassHasItsUnit(AUse64Bit: Boolean);
     procedure DoTestClassesOfOneNameLive(AUse64Bit, AUseTd32: Boolean);
   public
     [SetupFixture]
@@ -83,6 +85,8 @@ type
     [Test]
     procedure TestClassesOfOneName32;
     [Test]
+    procedure TestEveryClassHasItsUnit32;
+    [Test]
     procedure TestClassesOfOneNameLive32;
     [Test]
     procedure TestClassesOfOneNameLiveRsmOnly32;
@@ -99,6 +103,8 @@ type
     procedure TestPropertiesThroughTheParents64;
     [Test]
     procedure TestClassesOfOneName64;
+    [Test]
+    procedure TestEveryClassHasItsUnit64;
     [Test]
     procedure TestClassesOfOneNameLive64;
     [Test]
@@ -118,6 +124,8 @@ const
   // TPaUser is created with OtherSeed + 10.
   FirstFile      = 'DebugTarget.Parents.pas';
   OtherFile      = 'DebugTarget.Parents.Other.pas';
+  FirstUnit      = 'DebugTarget.Parents';
+  OtherUnit      = 'DebugTarget.Parents.Other';
   FirstSeed      = 300;
   OtherSeed      = 330;
   UserSeed       = OtherSeed + 10;
@@ -230,19 +238,6 @@ begin
     FMismatches.Add(Format('%s: expected to be declined, got "%s"', [AName, Actual]));
 end;
 
-/// <summary>
-///   Expects that <paramref name="AName"/> is read, whatever the value:
-///   for a name that should be declined and is not yet.
-/// </summary>
-procedure TRsmParentTests.ExpectRead(ADebugger: TDebugger; const AName: String);
-var
-  Hint: String;
-begin
-  Evaluated(ADebugger, AName, Hint);
-  if Hint <> '' then
-    FMismatches.Add(Format('%s: expected to be read, declined with "%s"', [AName, Hint.Substring(0, 60)]));
-end;
-
 procedure TRsmParentTests.ExpectNoMismatch(const AWhere: String);
 var
   Text: String;
@@ -300,18 +295,19 @@ begin
 end;
 
 /// <summary>
-///   Every class and old-style object the fixture sources declare with a
-///   parent has that parent in the symbol file. The sources are
-///   DebugTarget.dpr and the DebugTarget.* units of its uses clause; a
-///   declaration is a line "Name = class(Parent, ...)" or
-///   "Name = object(Parent)", and a class without parentheses has TObject.
+///   Every class and old-style object the fixture sources declare has a
+///   struct of its own, with the unit that declares it, and that struct
+///   has the declared parent. The sources are DebugTarget.dpr and the
+///   DebugTarget.* units of its uses clause; a declaration is a line
+///   "Name = class(Parent, ...)" or "Name = object(Parent)", and a class
+///   without parentheses has TObject. A name two of the sources declare
+///   is two structs.
 ///   Left out: forward declarations, class references and helpers,
-///   generic classes and generic parents (TestParentsByName), a name the
-///   sources declare more than once or the file has more than one struct
-///   of, a class the file has no struct of (a class declared inside
-///   another is named with the outer one there), and a parent the file
-///   has no struct of or the sources declare more than once
-///   (TestClassesOfOneName).
+///   generic classes and generic parents (TestParentsByName), a name one
+///   source declares more than once, a class the file has no struct of
+///   (a class declared inside another is named with the outer one there)
+///   -- unless a second source declares the name, which is what this
+///   test is about -- and a parent the file has no struct of.
 /// </summary>
 procedure TRsmParentTests.DoTestParentsMatchTheSource(AUse64Bit: Boolean);
 var
@@ -319,20 +315,26 @@ var
   Compared  : Integer;
   Declared  : TDictionary<String, String>;
   Dir       : String;
+  Key       : String;
   Line      : String;
   Lines     : TStringList;
   M         : TMatch;
   Mismatches: TStringList;
   Name      : String;
   Parent    : String;
+  Parts     : TArray<String>;
+  PerName   : TDictionary<String, Integer>;
   R         : TRsmReader;
   Rest      : String;
   Sources   : TStringList;
   Twice     : TDictionary<String, Boolean>;
+  Twins     : Integer;
+  UnitName  : String;
 begin
   R := Reader(AUse64Bit);
   Dir := ExtractFilePath(ExePath(AUse64Bit)) + '..\';
   Declared := TDictionary<String, String>.Create;
+  PerName := TDictionary<String, Integer>.Create;
   Twice := TDictionary<String, Boolean>.Create;
   Sources := TStringList.Create;
   Lines := TStringList.Create;
@@ -347,6 +349,7 @@ begin
 
     for var S: String in Sources do
     begin
+      UnitName := ChangeFileExt(S, '');
       Lines.LoadFromFile(Dir + S);
       for var L: Integer := 0 to Lines.Count - 1 do
       begin
@@ -374,39 +377,63 @@ begin
           if Parent.LastIndexOf('.') >= 0 then
             Parent := Parent.Substring(Parent.LastIndexOf('.') + 1);
         end;
-        if Declared.ContainsKey(LowerCase(Name)) then
-          Twice.AddOrSetValue(LowerCase(Name), True)
+        Key := LowerCase(UnitName + '|' + Name);
+        if Declared.ContainsKey(Key) then
+          Twice.AddOrSetValue(Key, True)
         else
-          Declared.Add(LowerCase(Name), Name + '=' + Parent);
+        begin
+          Declared.Add(Key, UnitName + '|' + Name + '|' + Parent);
+          if PerName.ContainsKey(LowerCase(Name)) then
+            PerName[LowerCase(Name)] := PerName[LowerCase(Name)] + 1
+          else
+            PerName.Add(LowerCase(Name), 1);
+        end;
       end;
     end;
 
     Compared := 0;
+    Twins := 0;
     for var Pair: TPair<String, String> in Declared do
     begin
       if Twice.ContainsKey(Pair.Key) then Continue;
-      Name := Pair.Value.Substring(0, Pair.Value.IndexOf('='));
-      Parent := Pair.Value.Substring(Pair.Value.IndexOf('=') + 1);
-      if StructsNamed(R, Name) <> 1 then Continue;
-      ClsIdx := R.FindClassByName(Name);
+      Parts := Pair.Value.Split(['|']);
+      UnitName := Parts[0];
+      Name := Parts[1];
+      Parent := Parts[2];
+      ClsIdx := R.FindClassByName(Name, UnitName);
+      if PerName[LowerCase(Name)] > 1 then
+      begin
+        Inc(Twins);
+        if ClsIdx < 0 then
+        begin
+          Mismatches.Add(Format('%s of %s: no struct', [Name, UnitName]));
+          Continue;
+        end;
+        if StructsNamed(R, Name) <> PerName[LowerCase(Name)] then
+          Mismatches.Add(Format('%s: declared in %d sources, %d structs',
+            [Name, PerName[LowerCase(Name)], StructsNamed(R, Name)]));
+      end;
       if ClsIdx < 0 then Continue;
-      if (Parent <> '') and (StructsNamed(R, Parent) <> 1) then Continue;
-      if Twice.ContainsKey(LowerCase(Parent)) then Continue;
+      if not SameText(R.Classes[ClsIdx].UnitName, UnitName) then
+        Mismatches.Add(Format('%s of %s: the struct has the unit "%s"', [Name, UnitName, R.Classes[ClsIdx].UnitName]));
+      if (Parent <> '') and (StructsNamed(R, Parent) = 0) then Continue;
       Inc(Compared);
       if not SameText(R.Classes[ClsIdx].ParentName, Parent) then
-        Mismatches.Add(Format('%s: declared with "%s", the file says "%s"',
-          [Name, Parent, R.Classes[ClsIdx].ParentName]));
+        Mismatches.Add(Format('%s of %s: declared with "%s", the file says "%s"',
+          [Name, UnitName, Parent, R.Classes[ClsIdx].ParentName]));
     end;
     Mismatches.Sort;
     Assert.IsTrue(Compared >= MinCompared,
       Format('only %d declarations of the fixture sources could be compared', [Compared]));
+    Assert.IsTrue(Twins >= 2, 'the fixture sources declare no name in two units');
     Assert.AreEqual(0, Mismatches.Count,
-      Format('%d of %d parents differ from the source: %s', [Mismatches.Count, Compared, Mismatches.CommaText]));
+      Format('%d of %d differ from the source: %s', [Mismatches.Count, Compared, Mismatches.CommaText]));
   finally
     Mismatches.Free;
     Lines.Free;
     Sources.Free;
     Twice.Free;
+    PerName.Free;
     Declared.Free;
   end;
 end;
@@ -638,82 +665,192 @@ begin
 end;
 
 /// <summary>
-///   Classes of one name in two units, with different parents. A parent
-///   looked up by its name would give the descendants of the one the
-///   fields of the other.
-///   TPaTwin: the file has one struct of the name, the class of
-///   DebugTarget.Parents (Format.md §6.91). TPaFirstChild has it as its
-///   parent. The TPaTwin of DebugTarget.Parents.Other has no struct, and
-///   the definition of TPaSecondChild does not lead to the other one:
-///   its parent is the nearest ancestor that has a struct, TPaOtherBase,
-///   and no field of the other TPaTwin or of TPaBase is found from it.
-///   TPaPair&lt;Integer&gt;: one struct for the two generic classes as well.
-///   TPaUser has a field of each, and both lead to it. Their definitions
-///   name different parents -- DeclaredClassChain of the two fields shows
-///   them -- so the struct has none.
+///   Classes of one name in two units, with different parents and fields
+///   (Format.md, class trailer). Each is a struct of its own, with the
+///   unit that declares it.
+///   TPaTwin: two structs, each with the field and the parent of its
+///   class. TPaFirstChild has the one of DebugTarget.Parents as its
+///   parent, TPaSecondChild the one of DebugTarget.Parents.Other, and
+///   each finds the fields of its own ancestors and none of the other's.
+///   TPaPair&lt;Integer&gt;: two structs as well. The two fields of TPaUser,
+///   one of each class, lead to them -- both instances are types of
+///   DebugTarget.Parents.Other, and the unit of the generic class in the
+///   name of the type says which is which.
+///   The name alone gives the class that is listed first, the TPaTwin of
+///   DebugTarget.Parents. TPaHolder.TPaNested, declared inside a class of
+///   DebugTarget.Parents.Other, descends from the TPaTwin of that unit.
 /// </summary>
 procedure TRsmParentTests.DoTestClassesOfOneName(AUse64Bit: Boolean);
+var
+  R: TRsmReader;
 
-  function ChainOf(AReader: TRsmReader; const AField: String): String;
+  function Fields(AClsIdx: Integer): String;
+  begin
+    Result := '';
+    for var M: Integer := 0 to R.Classes[AClsIdx].Members.Count - 1 do
+      Result := Result + ' ' + R.Classes[AClsIdx].Members[M].Name;
+    Result := Result.Trim;
+  end;
+
+  function ChainOf(const AField: String; out AStructIdx: Integer): String;
   var
     Member: TRsmClassMember;
   begin
     Result := '';
-    Assert.IsTrue(AReader.FindClassMember('TPaUser', AField, Member), AField + ' not found');
-    for var Idx: Integer in AReader.DeclaredClassChain(Member.SourceFileIdx, Member.UnitTypeIdx) do
-      Result := Result + ' ' + AReader.Classes[Idx].Name;
+    Assert.IsTrue(R.FindClassMember('TPaUser', AField, Member), AField + ' not found');
+    AStructIdx := R.DescribeUnitType(Member.SourceFileIdx, Member.UnitTypeIdx).StructIdx;
+    for var Idx: Integer in R.DeclaredClassChain(Member.SourceFileIdx, Member.UnitTypeIdx) do
+      Result := Result + ' ' + R.Classes[Idx].Name;
     Result := Result.Trim;
   end;
 
 var
-  Member: TRsmClassMember;
-  Pair  : Integer;
-  R     : TRsmReader;
-  Second: Integer;
+  First   : Integer;
+  Member  : TRsmClassMember;
+  Nested  : Integer;
+  Other   : Integer;
+  Ours    : Integer;
+  OwnPad  : TRsmClassMember;
+  Theirs  : Integer;
 begin
   R := Reader(AUse64Bit);
+  Assert.AreEqual(2, StructsNamed(R, 'TPaTwin'), 'structs named TPaTwin');
+  First := R.FindClassByName('TPaTwin', FirstUnit);
+  Other := R.FindClassByName('TPaTwin', OtherUnit);
+  Assert.IsTrue((First >= 0) and (Other >= 0) and (First <> Other), 'a struct for the TPaTwin of each unit');
+  Assert.AreEqual(-1, R.FindClassByName('TPaTwin', 'DebugTarget.NoSuchUnit'), 'TPaTwin of a unit that declares none');
+  Assert.AreEqual(FirstUnit, R.Classes[First].UnitName, 'unit of the first TPaTwin');
+  Assert.AreEqual(OtherUnit, R.Classes[Other].UnitName, 'unit of the second TPaTwin');
+  Assert.AreEqual('FPaFirst', Fields(First), 'fields of the first TPaTwin');
+  Assert.AreEqual('FPaSecond', Fields(Other), 'fields of the second TPaTwin');
+  Assert.AreEqual('TPaBase', R.Classes[First].ParentName, 'parent of the first TPaTwin');
+  Assert.AreEqual('TPaOtherBase', R.Classes[Other].ParentName, 'parent of the second TPaTwin');
+  Assert.AreEqual(First, R.ParentOf(R.FindClassByName('TPaFirstChild')), 'parent of TPaFirstChild');
+  Assert.AreEqual(Other, R.ParentOf(R.FindClassByName('TPaSecondChild')), 'parent of TPaSecondChild');
+  Assert.IsTrue(First < Other, 'the TPaTwin of ' + FirstUnit + ' is listed first');
+  Assert.AreEqual(First, R.FindClassByName('TPaTwin'), 'the name alone gives the class listed first');
+  Nested := R.FindClassByName('TPaHolder.TPaNested', OtherUnit);
+  Assert.IsTrue(Nested >= 0, 'TPaHolder.TPaNested of ' + OtherUnit);
+  Assert.AreEqual(Other, R.ParentOf(Nested), 'parent of TPaHolder.TPaNested');
+  Assert.IsTrue(R.FindClassMember(Nested, 'FPaSecond', Member), 'FPaSecond not found from TPaHolder.TPaNested');
+  Assert.IsFalse(R.FindClassMember(Nested, 'FPaFirst', Member), 'FPaFirst found from TPaHolder.TPaNested');
+
   Assert.IsTrue(R.FindClassMember('TPaFirstChild', 'FPaFirst', Member), 'FPaFirst not found from TPaFirstChild');
   Assert.IsTrue(R.FindClassMember('TPaFirstChild', 'FPaBase', Member), 'FPaBase not found from TPaFirstChild');
   Assert.IsFalse(R.FindClassMember('TPaFirstChild', 'FPaSecond', Member), 'FPaSecond found from TPaFirstChild');
   Assert.IsFalse(R.FindClassMember('TPaFirstChild', 'FPaOtherBase', Member), 'FPaOtherBase found from TPaFirstChild');
-
-  Assert.AreEqual(1, StructsNamed(R, 'TPaTwin'), 'structs named TPaTwin');
-  Second := R.FindClassByName('TPaSecondChild');
-  Assert.IsTrue(Second >= 0, 'TPaSecondChild has no struct');
-  Assert.AreEqual('TPaOtherBase', R.Classes[Second].ParentName, 'parent of TPaSecondChild');
   Assert.IsTrue(R.FindClassMember('TPaSecondChild', 'FPaOtherBase', Member), 'FPaOtherBase not found from TPaSecondChild');
-  Assert.IsTrue(R.FindClassMember('TPaSecondChild', 'FPaOtherPad', Member), 'FPaOtherPad not found from TPaSecondChild');
+  Assert.IsTrue(R.FindClassMember('TPaSecondChild', 'FPaOtherPad', OwnPad), 'FPaOtherPad not found from TPaSecondChild');
+  Assert.IsTrue(R.FindClassMember('TPaSecondChild', 'FPaSecond', Member), 'FPaSecond not found from TPaSecondChild');
+  Assert.IsTrue(Member.Offset > OwnPad.Offset, 'FPaSecond stands behind the fields of TPaOtherBase');
   Assert.IsFalse(R.FindClassMember('TPaSecondChild', 'FPaFirst', Member), 'FPaFirst found from TPaSecondChild');
   Assert.IsFalse(R.FindClassMember('TPaSecondChild', 'FPaBase', Member), 'FPaBase found from TPaSecondChild');
-  // The field of its real parent, which has no struct.
-  Assert.IsFalse(R.FindClassMember('TPaSecondChild', 'FPaSecond', Member), 'FPaSecond found from TPaSecondChild');
 
-  Assert.AreEqual(1, StructsNamed(R, PairName), 'structs named ' + PairName);
-  Pair := R.FindClassByName(PairName);
-  Assert.AreEqual(PairName + ' TPaOtherBase TObject', ChainOf(R, 'FPaOurs'), 'classes of FPaOurs');
-  Assert.AreEqual(PairName + ' TPaBase TObject', ChainOf(R, 'FPaTheirs'), 'classes of FPaTheirs');
-  Assert.AreEqual(-1, R.ParentOf(Pair), 'parent of the struct two classes share');
-  Assert.AreEqual('', R.Classes[Pair].ParentName, 'ParentName of the struct two classes share');
+  Assert.AreEqual(2, StructsNamed(R, PairName), 'structs named ' + PairName);
+  Assert.AreEqual(PairName + ' TPaOtherBase TObject', ChainOf('FPaOurs', Ours), 'classes of FPaOurs');
+  Assert.AreEqual(PairName + ' TPaBase TObject', ChainOf('FPaTheirs', Theirs), 'classes of FPaTheirs');
+  Assert.IsTrue((Ours >= 0) and (Theirs >= 0) and (Ours <> Theirs), 'a struct for the TPaPair of each unit');
+  Assert.AreEqual(R.FindClassByName(PairName, OtherUnit), Ours, 'the struct of FPaOurs');
+  Assert.AreEqual(R.FindClassByName(PairName, FirstUnit), Theirs, 'the struct of FPaTheirs');
+  Assert.AreEqual('FPaPairSecond', Fields(Ours), 'fields of the TPaPair of ' + OtherUnit);
+  Assert.AreEqual('FPaPairFirst', Fields(Theirs), 'fields of the TPaPair of ' + FirstUnit);
+  Assert.AreEqual('TPaOtherBase', R.Classes[Ours].ParentName, 'parent of the TPaPair of ' + OtherUnit);
+  Assert.AreEqual('TPaBase', R.Classes[Theirs].ParentName, 'parent of the TPaPair of ' + FirstUnit);
+end;
+
+/// <summary>
+///   What holds for every struct of the file. A class has the unit that
+///   declares it, and that unit is one of the file. Name and unit make
+///   one struct -- the exception is the class of captured variables of a
+///   routine: overloads give two of one name in one unit. FindClassByName
+///   with the unit finds the struct, and no struct for a unit that has no
+///   class of the name. A record and an interface have no unit.
+///   By name: the run-time library declares TMultiWaitEventImpl in
+///   System.SyncObjs and in System.Classes.
+/// </summary>
+procedure TRsmParentTests.DoTestEveryClassHasItsUnit(AUse64Bit: Boolean);
+var
+  Classes   : Integer;
+  Cls       : TRsmClassInfo;
+  Found     : Integer;
+  Key       : String;
+  Mismatches: TStringList;
+  R         : TRsmReader;
+  Seen      : TDictionary<String, Integer>;
+  SeveralUnits: Integer;
+  Units     : TDictionary<String, Boolean>;
+begin
+  R := Reader(AUse64Bit);
+  Classes := 0;
+  SeveralUnits := 0;
+  Mismatches := TStringList.Create;
+  Seen := TDictionary<String, Integer>.Create;
+  Units := TDictionary<String, Boolean>.Create;
+  try
+    for var U: Integer := 0 to R.SourceFiles.Count - 1 do
+      Units.AddOrSetValue(LowerCase(R.SourceFiles[U].UnitName), True);
+    for var I: Integer := 0 to R.Classes.Count - 1 do
+    begin
+      Cls := R.Classes[I];
+      if Cls.Kind <> skClass then
+      begin
+        if Cls.UnitName <> '' then
+          Mismatches.Add(Format('%s: no class, unit "%s"', [Cls.Name, Cls.UnitName]));
+        if R.FindClassByName(Cls.Name, 'DebugTarget.NoSuchUnit') >= 0 then
+          Mismatches.Add(Cls.Name + ': found as a class of a unit that does not exist');
+        Continue;
+      end;
+      Inc(Classes);
+      if Cls.UnitName = '' then
+      begin
+        Mismatches.Add(Cls.Name + ': no unit');
+        Continue;
+      end;
+      if not Units.ContainsKey(LowerCase(Cls.UnitName)) then
+        Mismatches.Add(Format('%s: "%s" is no unit of the file', [Cls.Name, Cls.UnitName]));
+      Key := LowerCase(Cls.Name + '|' + Cls.UnitName);
+      if Seen.ContainsKey(Key) then
+      begin
+        if not (RsmIsClosureClassName(Cls.Name) and not Cls.Name.Contains('<')) then
+          Mismatches.Add(Format('%s of %s: listed twice', [Cls.Name, Cls.UnitName]));
+        Continue;
+      end;
+      Seen.Add(Key, I);
+      Found := R.FindClassByName(Cls.Name, Cls.UnitName);
+      if Found <> I then
+        Mismatches.Add(Format('%s of %s: struct %d, found %d', [Cls.Name, Cls.UnitName, I, Found]));
+      if R.FindClassByName(Cls.Name) <> I then
+        Inc(SeveralUnits);
+    end;
+    Assert.IsTrue(Classes > 500, Format('only %d classes', [Classes]));
+    Assert.IsTrue(SeveralUnits >= 3, Format('only %d classes share their name with a class listed before', [SeveralUnits]));
+    Assert.AreEqual(0, Mismatches.Count, Format('%d of %d: %s', [Mismatches.Count, Classes, Mismatches.CommaText]));
+    Assert.AreEqual(2, StructsNamed(R, 'TMultiWaitEventImpl'), 'structs named TMultiWaitEventImpl');
+    Assert.IsTrue(R.FindClassByName('TMultiWaitEventImpl', 'System.SyncObjs') >= 0, 'TMultiWaitEventImpl of System.SyncObjs');
+    Assert.IsTrue(R.FindClassByName('TMultiWaitEventImpl', 'System.Classes') >= 0, 'TMultiWaitEventImpl of System.Classes');
+    Assert.AreNotEqual(R.FindClassByName('TMultiWaitEventImpl', 'System.SyncObjs'),
+      R.FindClassByName('TMultiWaitEventImpl', 'System.Classes'), 'the two TMultiWaitEventImpl');
+  finally
+    Units.Free;
+    Seen.Free;
+    Mismatches.Free;
+  end;
 end;
 
 /// <summary>
 ///   The same, live: in a method of each child the fields of its own
 ///   ancestors are read behind Self and without it, with the values the
 ///   probe stored, and a field of the classes of the other unit is
-///   declined. Through the fields of TPaUser the inherited fields of each
-///   generic class are read: the struct the two share has no parent, and
-///   the ancestors of the running object give them.
-///   Five checks hold today's state of Format.md §6.91 and are to be
-///   turned when it is closed. In the method of TPaSecondChild its field
-///   FPaSecond is declined, because its TPaTwin has no struct; and behind
-///   Self the fields FPaFirst and FPaBase of the other TPaTwin are read
-///   from the object, at the offsets they have there: the ancestors of
-///   the running object are asked by name, and the name TPaTwin finds the
-///   struct of the other unit. Without Self both are declined -- that
-///   lookup follows the definitions. Of the TPaPair of
-///   DebugTarget.Parents the own field is declined and the field of the
-///   other TPaPair is read, because the one struct has the fields of the
-///   class of DebugTarget.Parents.Other.
+///   declined -- the class of the running object is looked up with the
+///   unit its type information names, and so are its ancestors. Through
+///   the fields of TPaUser each generic class shows its own fields and
+///   those of its own parent.
+///   In ParentsOtherProbe two locals are declared with TPaOtherBase.
+///   LPaoBase holds a TPaTwin of DebugTarget.Parents.Other, the second
+///   class of the name in the file: its field FPaSecond is read, and the
+///   fields of the first TPaTwin are declined. LPaoNested holds a
+///   TPaHolder.TPaNested, a class declared inside another: it shows its
+///   own field and those of the TPaTwin of its unit.
 /// </summary>
 procedure TRsmParentTests.DoTestClassesOfOneNameLive(AUse64Bit, AUseTd32: Boolean);
 var
@@ -732,6 +869,7 @@ begin
     Assert.IsTrue(Debugger.SetBreakpoint(FirstFile, MarkerLine(FirstFile, 'first child')), 'breakpoint first child');
     Assert.IsTrue(Debugger.SetBreakpoint(OtherFile, MarkerLine(OtherFile, 'second child')), 'breakpoint second child');
     Assert.IsTrue(Debugger.SetBreakpoint(OtherFile, MarkerLine(OtherFile, 'user')), 'breakpoint user');
+    Assert.IsTrue(Debugger.SetBreakpoint(OtherFile, MarkerLine(OtherFile, 'locals')), 'breakpoint locals');
     TDebuggerThread.Create(Debugger, Path);
     Debugger.WaitForReady(5000);
     Debugger.ResumeExecution;
@@ -756,14 +894,12 @@ begin
     Expect(Debugger, 'Self.FPaSecondChild', IntToStr(OtherSeed + 4));
     Expect(Debugger, 'FPaOtherBase', IntToStr(OtherSeed + 1));
     Expect(Debugger, 'FPaOtherPad', IntToStr(OtherSeed + 2));
+    Expect(Debugger, 'Self.FPaSecond', IntToStr(OtherSeed + 3));
+    Expect(Debugger, 'FPaSecond', IntToStr(OtherSeed + 3));
     ExpectDeclined(Debugger, 'FPaFirst');
     ExpectDeclined(Debugger, 'FPaBase');
-    // Today's state (Format.md §6.91): the object's own field is not
-    // known, and the fields of the other TPaTwin are read from the
-    // object.
-    ExpectDeclined(Debugger, 'Self.FPaSecond');
-    ExpectRead(Debugger, 'Self.FPaFirst');
-    ExpectRead(Debugger, 'Self.FPaBase');
+    ExpectDeclined(Debugger, 'Self.FPaFirst');
+    ExpectDeclined(Debugger, 'Self.FPaBase');
     ExpectNoMismatch('second child');
     Debugger.ResumeExecution;
 
@@ -776,11 +912,22 @@ begin
     ExpectDeclined(Debugger, 'Self.FPaOurs.FPaBase');
     ExpectDeclined(Debugger, 'Self.FPaOurs.FPaPairFirst');
     ExpectDeclined(Debugger, 'Self.FPaTheirs.FPaOtherBase');
-    // Today's state (Format.md §6.91): the one struct has the fields of
-    // the TPaPair of this unit.
-    ExpectDeclined(Debugger, 'Self.FPaTheirs.FPaPairFirst');
-    ExpectRead(Debugger, 'Self.FPaTheirs.FPaPairSecond');
+    Expect(Debugger, 'Self.FPaTheirs.FPaPairFirst', IntToStr(UserSeed + 5));
+    ExpectDeclined(Debugger, 'Self.FPaTheirs.FPaPairSecond');
     ExpectNoMismatch('user');
+    Debugger.ResumeExecution;
+
+    WaitForMarker(Debugger, OtherFile, 'locals');
+    Expect(Debugger, 'LPaoBase.FPaOtherBase', IntToStr(OtherSeed + 21));
+    Expect(Debugger, 'LPaoBase.FPaSecond', IntToStr(OtherSeed + 22));
+    ExpectDeclined(Debugger, 'LPaoBase.FPaFirst');
+    ExpectDeclined(Debugger, 'LPaoBase.FPaBase');
+    Expect(Debugger, 'LPaoNested.FPaOtherBase', IntToStr(OtherSeed + 23));
+    Expect(Debugger, 'LPaoNested.FPaSecond', IntToStr(OtherSeed + 24));
+    Expect(Debugger, 'LPaoNested.FPaNested', IntToStr(OtherSeed + 25));
+    ExpectDeclined(Debugger, 'LPaoNested.FPaFirst');
+    ExpectDeclined(Debugger, 'LPaoNested.FPaBase');
+    ExpectNoMismatch('locals');
   finally
     Debugger.Free;
   end;
@@ -814,6 +961,11 @@ end;
 procedure TRsmParentTests.TestClassesOfOneName32;
 begin
   DoTestClassesOfOneName(False);
+end;
+
+procedure TRsmParentTests.TestEveryClassHasItsUnit32;
+begin
+  DoTestEveryClassHasItsUnit(False);
 end;
 
 procedure TRsmParentTests.TestClassesOfOneNameLive32;
@@ -855,6 +1007,11 @@ end;
 procedure TRsmParentTests.TestClassesOfOneName64;
 begin
   DoTestClassesOfOneName(True);
+end;
+
+procedure TRsmParentTests.TestEveryClassHasItsUnit64;
+begin
+  DoTestEveryClassHasItsUnit(True);
 end;
 
 procedure TRsmParentTests.TestClassesOfOneNameLive64;

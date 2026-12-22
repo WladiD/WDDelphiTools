@@ -142,7 +142,8 @@ type
     function  FindProcByName(const AName: String): Integer;
     function  FindProcByNameAt(const AName: String;
       ASegmentOffset: NativeUInt): Integer;
-    function  FindClassByName(const AName: String): Integer;
+    function  FindClassByName(const AName: String): Integer; overload;
+    function  FindClassByName(const AName, AUnitName: String): Integer; overload;
     function  FindGlobalTypeIdx(const AName: String): UInt32;
     function  TryGetGlobalVa(const AName: String; out AVa: UInt32): Boolean;
     function  FindClassIdxByRsmTypeId(ARsmId: UInt32): Integer;
@@ -175,6 +176,8 @@ type
     /// getter-backed property's accessor (e.g. TControl.GetText, not
     /// TFormAd.GetText) when resolving the getter's proc address.
     function  FindClassProperty(const AClassName, APropertyName: String;
+      out AProperty: TRsmClassProperty; out AOwnerClass: String): Boolean; overload;
+    function  FindClassProperty(AClassIdx: Integer; const APropertyName: String;
       out AProperty: TRsmClassProperty; out AOwnerClass: String): Boolean; overload;
     function  FindStructMemberByTypeIdx(ATypeIdx: UInt32; const AFieldName: String;
       out AMember: TRsmClassMember): Boolean;
@@ -621,7 +624,10 @@ end;
 ///   type information keeps the source name.
 ///   Requiring the struct to lie in the unit's own stream range
 ///   prevents same-named types in other units (<c>TItem</c>,
-///   <c>TEnumerator</c>) from colliding.
+///   <c>TEnumerator</c>) from colliding. For a name with a unit in
+///   braces the class must also be of that unit
+///   (<c>TRsmClassInfo.UnitName</c>): the instances of two generic
+///   classes of one name stand in the range of the unit that uses both.
 /// </summary>
 function TRsmReader.FindStructInRangeByUnitTypeName(const AName: String;
   AMinOff, AMaxOff: NativeUInt; AOrdinalInUnit: Integer): Integer;
@@ -634,6 +640,8 @@ end;
 function TRsmReader.FindStructInRangeByUnitTypeName(const AName: String;
   AMinOff, AMaxOff: NativeUInt; AOrdinalInUnit: Integer;
   out AHasMoreInRange: Boolean): Integer;
+var
+  OfUnit: String;
 
   function NextSameName(AIdx: Integer): Integer;
   begin
@@ -643,10 +651,22 @@ function TRsmReader.FindStructInRangeByUnitTypeName(const AName: String;
       Result := -1;
   end;
 
+  // The struct stands in the byte range, and it is of the unit the name
+  // gives in braces: the unit of the generic type an instance is of. A
+  // unit can use the instances of two generic classes of one name, and
+  // both are listed inside it. A record has no unit to compare.
+  function InRange(AIdx: Integer): Boolean;
+  var
+    Info: TRsmClassInfo;
+  begin
+    Info := FScanner.Classes[AIdx];
+    Result := (Info.TypeIdx >= AMinOff) and (Info.TypeIdx < AMaxOff) and
+      ((OfUnit = '') or (Info.UnitName = '') or SameText(Info.UnitName, OfUnit));
+  end;
+
   function MatchInRange(const ACandidate: String): Integer;
   var
     Idx      : Integer;
-    Off      : NativeUInt;
     Remaining: Integer;
   begin
     Result := -1;
@@ -657,8 +677,7 @@ function TRsmReader.FindStructInRangeByUnitTypeName(const AName: String;
     Remaining := AOrdinalInUnit;
     while Idx >= 0 do
     begin
-      Off := FScanner.Classes[Idx].TypeIdx;
-      if (Off >= AMinOff) and (Off < AMaxOff) then
+      if InRange(Idx) then
       begin
         if Remaining = 0 then
         begin
@@ -666,8 +685,7 @@ function TRsmReader.FindStructInRangeByUnitTypeName(const AName: String;
           Idx := NextSameName(Idx);
           while Idx >= 0 do
           begin
-            if (FScanner.Classes[Idx].TypeIdx >= AMinOff) and
-               (FScanner.Classes[Idx].TypeIdx < AMaxOff) then
+            if InRange(Idx) then
             begin
               AHasMoreInRange := True;
               Break;
@@ -690,6 +708,7 @@ var
   TopDot    : Integer;
 begin
   AHasMoreInRange := False;
+  OfUnit := '';
   Result := MatchInRange(AName);
   if Result >= 0 then Exit;
 
@@ -700,7 +719,10 @@ begin
   begin
     CloseBrace := Clean.IndexOf('}');
     if CloseBrace >= 0 then
+    begin
+      OfUnit := Clean.Substring(1, CloseBrace - 1);
       Clean := Clean.Substring(CloseBrace + 1);
+    end;
   end;
   // Try the name right after stripping {Unit} before touching a leading '@':
   // generic closure instances such as
@@ -917,12 +939,13 @@ end;
 ///   <paramref name="AInstanceName"/> ({Unit}Name&lt;Arguments&gt;), wherever
 ///   in the file it is listed. Every unit that uses an instance registers
 ///   it as a type of its own, with the same name and the same layout, but
-///   a class or record is listed once per name. The struct of that name
-///   is taken when the unit it stands in registers an instance under
-///   exactly this name -- the unit in braces and the qualified arguments
-///   make the name one type, where the bare struct name could be the
-///   instance of another unit's generic type of the same name. -1 when
-///   there is none.
+///   a class is listed once per name and unit, a record once per name.
+///   A class is the one of the bare name whose unit is the unit in
+///   braces. A record has no unit: the struct of the bare name is taken
+///   when the unit it stands in registers an instance under exactly this
+///   name -- the unit in braces and the qualified arguments make the name
+///   one type, where the bare struct name could be the instance of
+///   another unit's generic type of the same name. -1 when there is none.
 /// </summary>
 function TRsmReader.FindInstanceStruct(const AInstanceName: String): Integer;
 var
@@ -935,13 +958,20 @@ begin
   CloseBrace := AInstanceName.IndexOf('}');
   if AInstanceName.StartsWith('{') and (CloseBrace > 0) then
   begin
-    Result := FindClassByName(AInstanceName.Substring(CloseBrace + 1));
-    if Result >= 0 then
+    Result := FindClassByName(AInstanceName.Substring(CloseBrace + 1),
+      AInstanceName.Substring(1, CloseBrace - 1));
+    if Result < 0 then
     begin
-      UnitIdx := FScanner.FindSourceFileAt(FScanner.Classes[Result].TypeIdx);
-      if (UnitIdx < 0) or not FScanner.UnitTypes.FindTypeByName(UnitIdx, AInstanceName, Entry) or
-         not Entry.IsInstance then
-        Result := -1;
+      Result := FindClassByName(AInstanceName.Substring(CloseBrace + 1));
+      if (Result >= 0) and (FScanner.Classes[Result].UnitName <> '') then
+        Result := -1
+      else if Result >= 0 then
+      begin
+        UnitIdx := FScanner.FindSourceFileAt(FScanner.Classes[Result].TypeIdx);
+        if (UnitIdx < 0) or not FScanner.UnitTypes.FindTypeByName(UnitIdx, AInstanceName, Entry) or
+           not Entry.IsInstance then
+          Result := -1;
+      end;
     end;
   end;
   FInstanceStructByName[AInstanceName] := Result;
@@ -2087,6 +2117,28 @@ begin
 end;
 
 /// <summary>
+///   The class <paramref name="AName"/> that the unit
+///   <paramref name="AUnitName"/> declares, as an index into
+///   <c>Classes</c>; -1 when the file lists none. Two units can declare a
+///   class of one name, and an instance of a generic class has the unit
+///   of the generic class (TRsmClassInfo.UnitName). A record and an
+///   interface have no unit and are not found here.
+/// </summary>
+function TRsmReader.FindClassByName(const AName, AUnitName: String): Integer;
+begin
+  if not FFirstSameNameClass.TryGetValue(LowerCase(AName), Result) then
+    Result := FindClassByName(AName);
+  while Result >= 0 do
+  begin
+    if SameText(FScanner.Classes[Result].UnitName, AUnitName) then Exit;
+    if Result < Length(FNextSameNameClass) then
+      Result := FNextSameNameClass[Result]
+    else
+      Result := -1;
+  end;
+end;
+
+/// <summary>
 ///   Returns the type index of the unit-level variable <c>AName</c> (the
 ///   raw bytes of its varint), or 0 when the name is not known. The
 ///   locals of routines are entered under their names as well (see
@@ -2398,6 +2450,12 @@ end;
 
 function TRsmReader.FindClassProperty(const AClassName, APropertyName: String;
   out AProperty: TRsmClassProperty; out AOwnerClass: String): Boolean;
+begin
+  Result := FindClassProperty(FindClassByName(AClassName), APropertyName, AProperty, AOwnerClass);
+end;
+
+function TRsmReader.FindClassProperty(AClassIdx: Integer; const APropertyName: String;
+  out AProperty: TRsmClassProperty; out AOwnerClass: String): Boolean;
 // Walks the class chain (own then ancestors) looking for a property
 // of the requested name. Properties live in TRsmClassInfo.Properties,
 // populated by TRsmPropertyLinker during RunPostProcess. AOwnerClass
@@ -2414,7 +2472,7 @@ begin
   AProperty := Default(TRsmClassProperty);
   AOwnerClass := '';
   FClasses := FScanner.Classes;
-  ClsIdx := FindClassByName(AClassName);
+  ClsIdx := AClassIdx;
   Steps := 0;
   while (ClsIdx >= 0) and (Steps < MaxChainDepth) do
   begin

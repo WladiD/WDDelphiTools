@@ -326,6 +326,14 @@ type
     /// </summary>
     Properties: IList<TRsmClassProperty>;
     /// <summary>
+    ///   The unit that declares the class, as the type information of the
+    ///   class names it (DPT.Rsm.Format.md, class trailer). A class is one
+    ///   type by its name and this unit: two units can each declare a
+    ///   class of one name, and an instance of a generic class has the
+    ///   unit of the generic class. Empty for a record and an interface.
+    /// </summary>
+    UnitName: String;
+    /// <summary>
     ///   Name of the parent of a class or of an old-style object: the
     ///   struct the definition of the type names as its parent, or the
     ///   nearest ancestor above it that is a discovered struct

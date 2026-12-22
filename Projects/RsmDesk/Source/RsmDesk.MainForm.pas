@@ -708,11 +708,12 @@ begin
         if C.Properties <> nil then PropCount := C.Properties.Count
         else PropCount := 0;
         Result := Format('Name: %s' + NL +
+                         'Unit: %s' + NL +
                          'Kind: %s' + NL +
                          'TypeIdx: $%x' + NL +
                          'Parent: %s' + NL +
                          'Members: %d   Properties: %d',
-                         [C.Name, StructKindStr(C.Kind), C.TypeIdx,
+                         [C.Name, C.UnitName, StructKindStr(C.Kind), C.TypeIdx,
                           C.ParentName, C.Members.Count,
                           PropCount]);
         if C.Members.Count > 0 then
