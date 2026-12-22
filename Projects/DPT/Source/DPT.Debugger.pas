@@ -415,6 +415,7 @@ type
     /// Read the class name pointed at by <c>AVMTPtr - vmtClassName</c>.
     /// Used by the dotted-walk's VMT walk and by FormatObject.
     function  ReadClassNameFromVMT(AVMTPtr: UIntPtr; out AClassName: String): Boolean;
+    function  ReadClassUnitFromVMT(AVMTPtr: UIntPtr; out AUnitName: String): Boolean;
     /// Per-type evaluate output formatters. Their uniform contract is
     /// captured by <see cref="TEvaluateFormatter"/>; they are
     /// dispatched through <see cref="FFormatters"/>.
@@ -4878,6 +4879,32 @@ begin
   if (Len = 0) or (1 + Integer(Len) > Length(Buf)) then Exit;
   AClassName := TEncoding.ANSI.GetString(Buf, 1, Len);
   Result := True;
+end;
+
+/// <summary>
+///   Reads the name of the unit that declares the class with the VMT
+///   <paramref name="AVMTPtr"/>. The slot vmtTypeInfo of the VMT -- four
+///   pointers in front of vmtClassName -- points to the type information
+///   of the class (System.TypInfo): the kind tkClass, the name, and in
+///   the type data behind it ClassType and ParentInfo (a pointer each),
+///   PropCount (two bytes) and the unit name. The symbol file has a copy
+///   of the same bytes for every class (DPT.Rsm.Format.md, class
+///   trailer), which is what makes name and unit the key of a class
+///   there. False when no unit name could be read.
+/// </summary>
+function TDebugger.ReadClassUnitFromVMT(AVMTPtr: UIntPtr; out AUnitName: String): Boolean;
+var
+  NameLen    : TBytes;
+  TypeInfoOfs: Integer;
+  TypeInfoPtr: UIntPtr;
+begin
+  AUnitName := '';
+  if FTargetIs32Bit then TypeInfoOfs := 72 else TypeInfoOfs := 168;
+  TypeInfoPtr := ReadTargetPointer(Pointer(AVMTPtr - UIntPtr(TypeInfoOfs)));
+  NameLen := ReadProcessMemory(Pointer(TypeInfoPtr + 1), 1);
+  Result := (Length(NameLen) = 1) and
+    ReadTargetShortString(
+      TypeInfoPtr + 2 + UIntPtr(NameLen[0]) + UIntPtr(2 * FTargetPointerSize) + 2, AUnitName);
 end;
 
 /// <summary>

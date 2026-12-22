@@ -160,6 +160,9 @@ type
     function ReadTargetPointer(AAddress: Pointer): UIntPtr;
     /// Read the class name pointed at by <c>AVMTPtr - vmtClassName</c>.
     function ReadClassNameFromVMT(AVMTPtr: UIntPtr; out AClassName: String): Boolean;
+    /// Read the name of the unit that declares the class of the VMT, from
+    /// the type information <c>AVMTPtr - vmtTypeInfo</c> points to.
+    function ReadClassUnitFromVMT(AVMTPtr: UIntPtr; out AUnitName: String): Boolean;
     /// Enumerate the named locals of the frame on AThreadHandle.
     function GetLocals(AThreadHandle: THandle): TArray<TLocalVar>;
     /// Resolve a named local's live address on AThreadHandle.

@@ -505,6 +505,8 @@ type
     procedure TestTfwDeclaredClassChainOfSelf;
     [Test]
     procedure TestTfwParentsOfClasses;
+    [Test]
+    procedure TestTfwClassesByNameAndUnit;
   end;
 
   /// Tests against the Taifun Test.Lib DUnitX runner (`Test.Lib.exe`,
@@ -2101,15 +2103,14 @@ end;
 ///   of the type was discovered (INT16 for SmallInt in the unit System).
 ///   ParentName is taken from the same definitions: for a class with a
 ///   chain it is the struct the chain has behind the class, never another
-///   one, and empty only for the few structs that definitions with
-///   different parents lead to (at most MaxUndecided).
+///   one and never empty: a class of each unit has its own struct, so no
+///   struct is led to by definitions with different parents.
 /// </summary>
 procedure TRsmTfwTests.TestTfwDeclaredClassChainOfSelf;
 const
   MinChainPercent = 90;
   MinNamedPercent = 95;
   MaxSamples      = 6;
-  MaxUndecided    = 16;
 
   function OwnerOf(const AProcName: String): String;
   // The part of a routine's name in front of its last dot outside of
@@ -2242,7 +2243,7 @@ const
       Assert.AreEqual(0, LayoutOther,
         Format('%s: ParentName is not the struct the chain has behind the class for %d of %d classes',
           [ATag, LayoutOther, Structs]));
-      Assert.IsTrue(LayoutNone <= MaxUndecided,
+      Assert.AreEqual(0, LayoutNone,
         Format('%s: ParentName is empty for %d of %d classes whose chain has a parent', [ATag, LayoutNone, Structs]));
     finally
       Samples.Free;
@@ -2268,26 +2269,25 @@ end;
 ///   MinPercentParents of the declared classes have a parent, and at
 ///   least as many of the classes of captured variables have
 ///   TInterfacedObject. Classes of the run-time library and the VCL are
-///   pinned by name where the file has one struct of the name.
+///   pinned by name and unit.
 /// </summary>
 procedure TRsmTfwTests.TestTfwParentsOfClasses;
 const
   MaxDepth          = 64;
   MinPercentParents = 95;
-  MinPinned         = 8;
-  Expected: array[0..11, 0..1] of String = (
-    ('TPersistent', 'TObject'),
-    ('TComponent', 'TPersistent'),
-    ('TStringList', 'TStrings'),
-    ('TWinControl', 'TControl'),
-    ('TCustomForm', 'TScrollingWinControl'),
-    ('TForm', 'TCustomForm'),
-    ('Exception', 'TObject'),
-    ('EInOutArgumentException', 'EArgumentException'),
-    ('TEncoding', 'TObject'),
-    ('TMBCSEncoding', 'TEncoding'),
-    ('TRttiField', 'TRttiDataMember'),
-    ('TRttiMethod', 'TRttiMember'));
+  Expected: array[0..11, 0..2] of String = (
+    ('TPersistent', 'System.Classes', 'TObject'),
+    ('TComponent', 'System.Classes', 'TPersistent'),
+    ('TStringList', 'System.Classes', 'TStrings'),
+    ('TWinControl', 'Vcl.Controls', 'TControl'),
+    ('TCustomForm', 'Vcl.Forms', 'TScrollingWinControl'),
+    ('TForm', 'Vcl.Forms', 'TCustomForm'),
+    ('Exception', 'System.SysUtils', 'TObject'),
+    ('EInOutArgumentException', 'System.SysUtils', 'EArgumentException'),
+    ('TEncoding', 'System.SysUtils', 'TObject'),
+    ('TMBCSEncoding', 'System.SysUtils', 'TEncoding'),
+    ('TRttiField', 'System.Rtti', 'TRttiDataMember'),
+    ('TRttiMethod', 'System.Rtti', 'TRttiMember'));
 
   procedure Check(AReader: TRsmReader; const ATag: String);
   var
@@ -2297,9 +2297,7 @@ const
     Declared  : Integer;
     Depth     : Integer;
     Mismatches: TStringList;
-    Named     : Integer;
     ParentIdx : Integer;
-    Pinned    : Integer;
     WithParent: Integer;
   begin
     Mismatches := TStringList.Create;
@@ -2350,33 +2348,144 @@ const
         if Cur >= 0 then
           Mismatches.Add(AReader.Classes[I].Name + ': the parents do not end');
       end;
-      Pinned := 0;
       for var E: Integer := Low(Expected) to High(Expected) do
       begin
-        Named := 0;
-        Cur := -1;
-        for var I: Integer := 0 to AReader.Classes.Count - 1 do
-          if SameText(AReader.Classes[I].Name, Expected[E, 0]) then
-          begin
-            Inc(Named);
-            Cur := I;
-          end;
-        if Named <> 1 then Continue;
-        Inc(Pinned);
-        if not SameText(AReader.Classes[Cur].ParentName, Expected[E, 1]) then
+        Cur := AReader.FindClassByName(Expected[E, 0], Expected[E, 1]);
+        if Cur < 0 then
+          Mismatches.Add(Format('%s of %s: no struct', [Expected[E, 0], Expected[E, 1]]))
+        else if not SameText(AReader.Classes[Cur].ParentName, Expected[E, 2]) then
           Mismatches.Add(Format('%s: expected "%s", got "%s"',
-            [Expected[E, 0], Expected[E, 1], AReader.Classes[Cur].ParentName]));
+            [Expected[E, 0], Expected[E, 2], AReader.Classes[Cur].ParentName]));
       end;
       Writeln(Format('  [%s] %d declared classes, %d with a parent; %d classes of captured variables, ' +
-        '%d with TInterfacedObject; %d of %d names pinned',
-        [ATag, Declared, WithParent, Closures, ClosuresOk, Pinned, Length(Expected)]));
+        '%d with TInterfacedObject',
+        [ATag, Declared, WithParent, Closures, ClosuresOk]));
       Assert.AreEqual(0, Mismatches.Count, ATag + ': ' + Mismatches.CommaText);
-      Assert.IsTrue(Pinned >= MinPinned, Format('%s: only %d of the pinned names have one struct', [ATag, Pinned]));
       Assert.IsTrue(Int64(WithParent) * 100 >= Int64(Declared) * MinPercentParents,
         Format('%s: only %d of %d declared classes have a parent', [ATag, WithParent, Declared]));
       Assert.IsTrue(Int64(ClosuresOk) * 100 >= Int64(Closures) * MinPercentParents,
         Format('%s: only %d of %d classes of captured variables have TInterfacedObject', [ATag, ClosuresOk, Closures]));
     finally
+      Mismatches.Free;
+    end;
+  end;
+
+begin
+  if ShouldSkip then Exit;
+  Check(FReader, 'TFW Win32');
+  {$IFDEF CPUX64}
+  if not ShouldSkipWin64 then
+    Check(FReaderWin64, 'TFW Win64');
+  {$ENDIF}
+end;
+
+/// <summary>
+///   A class of the large corpus is one type by its name and the unit
+///   that declares it (TRsmClassInfo.UnitName; Format.md, class trailer).
+///   For every class: it has a unit, the unit is one of the file, name
+///   and unit make one struct -- the classes of captured variables of
+///   overloads are the exception -- and FindClassByName with the unit
+///   finds it. A record and an interface have no unit.
+///   At least MinSeveralUnits names belong to classes of several units:
+///   helper classes that many units declare for themselves, classes that
+///   replace a class of the same name, and the instances of two generic
+///   classes of one name. Pinned: System.Generics.Collections and
+///   Spring.Collections.Lists each declare a TList&lt;T&gt;; the two
+///   TList&lt;System.Integer&gt; are two structs with different parents.
+/// </summary>
+procedure TRsmTfwTests.TestTfwClassesByNameAndUnit;
+const
+  MinSeveralUnits = 300;
+  MaxSamples      = 8;
+  IntList         = 'TList<System.Integer>';
+
+  procedure Check(AReader: TRsmReader; const ATag: String);
+  var
+    Classes     : Integer;
+    Cls         : TRsmClassInfo;
+    Key         : String;
+    Mismatches  : TStringList;
+    NoUnit      : Integer;
+    PerName     : TDictionary<String, Integer>;
+    Rtl         : Integer;
+    Samples     : TStringList;
+    Seen        : TDictionary<String, Boolean>;
+    SeveralUnits: Integer;
+    Spring      : Integer;
+    Units       : TDictionary<String, Boolean>;
+    Units2      : Integer;
+  begin
+    Classes := 0; NoUnit := 0; SeveralUnits := 0;
+    Mismatches := TStringList.Create;
+    Samples := TStringList.Create;
+    PerName := TDictionary<String, Integer>.Create;
+    Seen := TDictionary<String, Boolean>.Create;
+    Units := TDictionary<String, Boolean>.Create;
+    try
+      for var U: Integer := 0 to AReader.SourceFiles.Count - 1 do
+        Units.AddOrSetValue(LowerCase(AReader.SourceFiles[U].UnitName), True);
+      for var I: Integer := 0 to AReader.Classes.Count - 1 do
+      begin
+        Cls := AReader.Classes[I];
+        if Cls.Kind <> skClass then
+        begin
+          if (Cls.UnitName <> '') and (Mismatches.Count < 20) then
+            Mismatches.Add(Format('%s: no class, unit "%s"', [Cls.Name, Cls.UnitName]));
+          Continue;
+        end;
+        Inc(Classes);
+        if Cls.UnitName = '' then
+        begin
+          Inc(NoUnit);
+          if Samples.Count < MaxSamples then
+            Samples.Add(Cls.Name);
+          Continue;
+        end;
+        if Mismatches.Count >= 20 then Continue;
+        if not Units.ContainsKey(LowerCase(Cls.UnitName)) then
+          Mismatches.Add(Format('%s: "%s" is no unit of the file', [Cls.Name, Cls.UnitName]));
+        Key := LowerCase(Cls.Name + '|' + Cls.UnitName);
+        if Seen.ContainsKey(Key) then
+        begin
+          if not (RsmIsClosureClassName(Cls.Name) and not Cls.Name.Contains('<')) then
+            Mismatches.Add(Format('%s of %s: listed twice', [Cls.Name, Cls.UnitName]));
+          Continue;
+        end;
+        Seen.Add(Key, True);
+        if AReader.FindClassByName(Cls.Name, Cls.UnitName) <> I then
+          Mismatches.Add(Format('%s of %s: struct %d, found %d',
+            [Cls.Name, Cls.UnitName, I, AReader.FindClassByName(Cls.Name, Cls.UnitName)]));
+        if PerName.TryGetValue(LowerCase(Cls.Name), Units2) then
+        begin
+          PerName[LowerCase(Cls.Name)] := Units2 + 1;
+          if Units2 = 1 then
+            Inc(SeveralUnits);
+        end
+        else
+          PerName.Add(LowerCase(Cls.Name), 1);
+      end;
+      Writeln(Format('  [%s] %d classes, %d without a unit (%s); %d names with classes of several units',
+        [ATag, Classes, NoUnit, Samples.CommaText, SeveralUnits]));
+      Assert.AreEqual(0, Mismatches.Count, ATag + ': ' + Mismatches.CommaText);
+      Assert.AreEqual(0, NoUnit, Format('%s: classes without a unit: %s', [ATag, Samples.CommaText]));
+      Assert.IsTrue(SeveralUnits >= MinSeveralUnits,
+        Format('%s: only %d names with classes of several units', [ATag, SeveralUnits]));
+      Rtl := AReader.FindClassByName(IntList, 'System.Generics.Collections');
+      Spring := AReader.FindClassByName(IntList, 'Spring.Collections.Lists');
+      Assert.IsTrue((Rtl >= 0) and (Spring >= 0) and (Rtl <> Spring),
+        Format('%s: %s of the run-time library is struct %d, of Spring %d', [ATag, IntList, Rtl, Spring]));
+      Writeln(Format('  [%s] %s: parent "%s" in System.Generics.Collections, "%s" in Spring.Collections.Lists',
+        [ATag, IntList, AReader.Classes[Rtl].ParentName, AReader.Classes[Spring].ParentName]));
+      Assert.AreEqual('TEnumerable<System.Integer>', AReader.Classes[Rtl].ParentName,
+        ATag + ': parent of ' + IntList + ' of the run-time library');
+      Assert.AreNotEqual(AReader.Classes[Rtl].ParentName, AReader.Classes[Spring].ParentName,
+        ATag + ': the two ' + IntList + ' have one parent');
+      Assert.AreNotEqual('', AReader.Classes[Spring].ParentName, ATag + ': parent of ' + IntList + ' of Spring');
+    finally
+      Units.Free;
+      Seen.Free;
+      PerName.Free;
+      Samples.Free;
       Mismatches.Free;
     end;
   end;

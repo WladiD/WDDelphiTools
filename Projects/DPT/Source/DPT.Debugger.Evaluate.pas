@@ -42,6 +42,7 @@ type
     function ReadProcessMemory(AAddress: Pointer; ASize: NativeUInt): TBytes; inline;
     function ReadTargetPointer(AAddress: Pointer): UIntPtr; inline;
     function ReadClassNameFromVMT(AVMTPtr: UIntPtr; out AClassName: String): Boolean; inline;
+    function ReadClassUnitFromVMT(AVMTPtr: UIntPtr; out AUnitName: String): Boolean; inline;
     function GetLocals(AThreadHandle: THandle): TArray<TLocalVar>; inline;
     function GetLocalAddress(AThreadHandle: THandle; const AName: String;
       out AAddress: Pointer): Boolean; inline;
@@ -56,12 +57,12 @@ type
       out ARecTypeName: String; out AClsIdx: Integer; out AConfirmed: Boolean): Boolean; inline;
     // --- moved cluster: live-VMT helpers ------------------------------
     function ReadRuntimeClassName(APtrVal: UIntPtr; out AClassName: String): Boolean;
+    function ClassIdxOfVMT(AVMT: UIntPtr; const AClassName: String): Integer;
     function TryReadParentVMT(AVMT: UIntPtr; out AParentVMT: UIntPtr;
       out AParentName: String): Boolean;
     function FindFieldViaVmtWalk(AObjPtr: UIntPtr; const AFieldName: String;
       out AMember: TRsmClassMember): Boolean;
-    function FindPropertyViaVmtWalk(AObjPtr: UIntPtr;
-      const AStartClassName, APropName: String;
+    function FindPropertyViaVmtWalk(AObjPtr: UIntPtr; const APropName: String;
       out AProp: TRsmClassProperty; out AOwnerClass: String): Boolean;
     function TerminalMemberResolvesToClass(ATypeIdx: UInt32): Boolean;
     // --- moved cluster: auto-detect + hint helpers --------------------
@@ -229,6 +230,11 @@ begin
   Result := FHost.ReadTargetPointer(AAddress); 
 end;
 
+function TVariableEvaluator.ReadClassUnitFromVMT(AVMTPtr: UIntPtr; out AUnitName: String): Boolean;
+begin
+  Result := FHost.ReadClassUnitFromVMT(AVMTPtr, AUnitName);
+end;
+
 function TVariableEvaluator.ReadClassNameFromVMT(AVMTPtr: UIntPtr; out AClassName: String): Boolean;
 begin 
   Result := FHost.ReadClassNameFromVMT(AVMTPtr, AClassName); 
@@ -289,6 +295,25 @@ begin
   VMTPtr := ReadTargetPointer(Pointer(APtrVal));
   if VMTPtr = 0 then Exit;
   Result := ReadClassNameFromVMT(VMTPtr, AClassName);
+end;
+
+/// <summary>
+///   The struct of the running class with the VMT <paramref name="AVMT"/>
+///   and the name <paramref name="AClassName"/>, as an index into the
+///   classes of the symbol file; -1 when the file lists no such class.
+///   Two units can declare a class of one name. The type information of
+///   the running class names its unit, and the file lists a class by its
+///   name and that unit. Where the unit cannot be read the first class of
+///   the name is taken.
+/// </summary>
+function TVariableEvaluator.ClassIdxOfVMT(AVMT: UIntPtr; const AClassName: String): Integer;
+var
+  UnitName: String;
+begin
+  if ReadClassUnitFromVMT(AVMT, UnitName) then
+    Result := LocalsReader.FindClassByName(AClassName, UnitName)
+  else
+    Result := LocalsReader.FindClassByName(AClassName);
 end;
 
 // Resolve one VMT's parent VMT + class name. Drives the same live-VMT
@@ -367,7 +392,7 @@ end;
 // Live ancestor walk: when FindClassMember can't find AFieldName in
 // AStartClassName's RSM-derived chain, follow the runtime VMT's
 // vmtParent slot up through each ancestor and try the lookup again
-// on each parent's class name. Authoritative because the chain is
+// on each parent's class (ClassIdxOfVMT). Authoritative because the chain is
 // exactly what the Delphi runtime uses for class-name reporting --
 // no offset heuristics, no forward stubs. Stops when the field is
 // located, when the parent VMT is nil (TObject reached), or after a
@@ -393,7 +418,7 @@ begin
   begin
     if not TryReadParentVMT(VMTPtr, ParentVMT, ParentName) then
       Exit; // TObject reached or unresolvable
-    if LocalsReader.FindClassMember(ParentName, AFieldName, AMember) then
+    if LocalsReader.FindClassMember(ClassIdxOfVMT(ParentVMT, ParentName), AFieldName, AMember) then
       Exit(True);
     VMTPtr := ParentVMT;
     Inc(Depth);
@@ -405,36 +430,33 @@ end;
 // object can be of a class the file has no struct of -- so an inherited
 // property misses even though the inherited FIELD path already resolves
 // via the live VMT. Mirror that: try
-// FindClassProperty on the start class first, then on each live-VMT
-// ancestor's class name. This is what lets TControl.Caption resolve on
-// a TFormAd instance, the same way FindFieldViaVmtWalk resolves the
-// inherited field TControl.FText.
-function TVariableEvaluator.FindPropertyViaVmtWalk(AObjPtr: UIntPtr;
-  const AStartClassName, APropName: String;
+// FindClassProperty on the class of the object first, then on each
+// live-VMT ancestor (ClassIdxOfVMT). This is what lets TControl.Caption
+// resolve on a TFormAd instance, the same way FindFieldViaVmtWalk
+// resolves the inherited field TControl.FText.
+function TVariableEvaluator.FindPropertyViaVmtWalk(AObjPtr: UIntPtr; const APropName: String;
   out AProp: TRsmClassProperty; out AOwnerClass: String): Boolean;
 const
   MaxDepth = 32;
 var
+  ClassName        : String;
   VMTPtr, ParentVMT: UIntPtr;
-  ParentName       : String;
   Depth            : Integer;
 begin
   Result := False;
   AProp := Default(TRsmClassProperty);
   AOwnerClass := '';
   if not Assigned(LocalsReader) then Exit;
-  if LocalsReader.FindClassProperty(AStartClassName, APropName, AProp, AOwnerClass) then
-    Exit(True);
   if AObjPtr = 0 then Exit;
   VMTPtr := ReadTargetPointer(Pointer(AObjPtr));
-  if VMTPtr = 0 then Exit;
+  if (VMTPtr = 0) or not ReadClassNameFromVMT(VMTPtr, ClassName) then Exit;
   Depth := 0;
   while (VMTPtr <> 0) and (Depth < MaxDepth) do
   begin
-    if not TryReadParentVMT(VMTPtr, ParentVMT, ParentName) then
-      Exit; // TObject reached or unresolvable
-    if LocalsReader.FindClassProperty(ParentName, APropName, AProp, AOwnerClass) then
+    if LocalsReader.FindClassProperty(ClassIdxOfVMT(VMTPtr, ClassName), APropName, AProp, AOwnerClass) then
       Exit(True);
+    if not TryReadParentVMT(VMTPtr, ParentVMT, ClassName) then
+      Exit; // TObject reached or unresolvable
     VMTPtr := ParentVMT;
     Inc(Depth);
   end;
@@ -1451,6 +1473,9 @@ begin
           end;
           if ReadRuntimeClassName(ObjPtr, ClsName) then
           begin
+            // The struct of the class the object is of, by its name and
+            // the unit its type information names.
+            var RtClsIdx: Integer := ClassIdxOfVMT(ReadTargetPointer(Pointer(ObjPtr)), ClsName);
             var FoundOnKnown: Boolean := False;
             if (PrevContextIdx >= 0) and
                (LocalsReader.Classes[PrevContextIdx].Kind = skClass) and
@@ -1462,19 +1487,16 @@ begin
                   FoundOnKnown := True;
                   Break;
                 end;
-            if (not FoundOnKnown) and (not LocalsReader.FindClassMember(ClsName, Segments[I], Member)) then
+            if (not FoundOnKnown) and (not LocalsReader.FindClassMember(RtClsIdx, Segments[I], Member)) then
             begin
               // The runtime class doesn't declare this field and the
               // parents of its struct (TRsmReader.ParentOf) didn't have
-              // it either -- the class has no struct, or its struct has
-              // no parent (two classes of one name share it). Walk the
-              // LIVE VMT instead: each parent VMT's class name comes
-              // straight from the runtime, and a hit on any ancestor in
-              // FClasses yields the field offset (single-inheritance
+              // it either -- or the class has no struct. Walk the
+              // LIVE VMT instead: each parent VMT's class name and unit
+              // come straight from the runtime, and a hit on any ancestor
+              // in FClasses yields the field offset (single-inheritance
               // Delphi keeps field offsets stable across the entire
-              // descent of the declaring class). The ancestors are
-              // looked up by name: of two classes of one name the first
-              // struct answers (DPT.Rsm.Format.md §6.91).
+              // descent of the declaring class).
               if not FindFieldViaVmtWalk(ObjPtr, Segments[I], Member) then
               begin
                 // §6.37 round 4 / §6.38 -- LIVE RTTI first. The
@@ -1539,7 +1561,7 @@ begin
                 //     injection -- not yet supported -- can recover it.)
                 var Prop: TRsmClassProperty;
                 var OwnerClass: String;
-                if not FindPropertyViaVmtWalk(ObjPtr, ClsName, Segments[I],
+                if not FindPropertyViaVmtWalk(ObjPtr, Segments[I],
                          Prop, OwnerClass) then
                   Exit;
                 if Prop.UnderlyingField = '' then
@@ -1597,7 +1619,7 @@ begin
                 // the same runtime/RSM class chain, then fall through to
                 // the FieldAddr advance below as if it had been named.
                 if not LocalsReader.FindClassMember(
-                         ClsName, Prop.UnderlyingField, Member) then
+                         RtClsIdx, Prop.UnderlyingField, Member) then
                   if not FindFieldViaVmtWalk(
                            ObjPtr, Prop.UnderlyingField, Member) then
                     Exit;

@@ -2268,7 +2268,8 @@ ids collide between units (`$0391` is 18 different types in Test.Lib,
 
 `fokNamedNoStruct` has two causes: the struct was not discovered, or it
 was discovered under its name **in another unit** — the discoverer
-keeps one struct per name for the whole file (§6.67).
+keeps one record per name for the whole file (§6.67); a class is listed
+once per name and declaring unit (§4.11).
 
 The unit System writes the registry name of an interface type that
 begins with an underscore with an at-sign instead: type 326 of System is
@@ -2485,30 +2486,154 @@ The varints are symbol indices, so the trailer's last byte is arbitrary
 
 Classes are not introduced by a `$0E` sentinel; instead the
 `TRsmStructDiscoverer.Run` byte walker recognises them by a duplicated
-length-prefixed name with a `$07` type tag between, after a 4-byte
-(Win32) or 8-byte (Win64) zero pad:
+length-prefixed name with a `$07` type tag between:
 
 **Win32 trailer**:
 ```
-<NL>  <name>  04 00 00 00  07  <NL>  <name>  58 00 00 00
+<NL>  <name>  04 00 00 00  07  <NL>  <name>  58 00 00 00  00 00 00 00  <PropCount: u16>  <UL>  <unit>
 ```
 
 **Win64 trailer**:
 ```
-<NL>  <name>  08 00 00 00 00 00 00 00  07  <NL>  <name>  C8 00 00 00 00 00 00 00
+<NL>  <name>  08 00 00 00 00 00 00 00  07  <NL>  <name>  C8 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00  <PropCount: u16>  <UL>  <unit>
 ```
 
 The duplicated length-prefixed name with the `$07` tag between is the
-stable cross-platform marker. The constant DWORDs (`$58` / `$C8`) at
-the end are the class-record size pointers but are not used by the
-discoverer.
+stable cross-platform marker. From the `$07` on, the bytes are the
+**run-time type information of the class**, laid out as `System.TypInfo`
+declares it and as the program carries it:
+
+| bytes | field | in the file |
+|---|---|---|
+| `07` | `TTypeInfo.Kind` | `tkClass` |
+| `<NL> <name>` | `TTypeInfo.Name` | the name the class gives itself: with the outer class for a class declared inside another (`TPaHolder.TPaNested`), with the qualified type arguments for an instance of a generic class (`TPaPair<System.Integer>`) |
+| one pointer | `TTypeData.ClassType` | `$58` (Win32) / `$C8` (Win64) in every class |
+| one pointer | `TTypeData.ParentInfo` | zero |
+| 2 bytes | `TTypeData.PropCount` | 0, 2 and 3 were seen |
+| `<UL> <unit>` | `TTypeData.UnitName` | the unit that declares the class |
+
+The two pointers are filled in by the linker; what the file has in
+their place was not looked at beyond these observations: the constant
+of `ClassType` is the distance of the self pointer of a VMT from the
+VMT (88 / 200, the number §4.24 uses), and the 4 or 8 bytes in front of
+the `$07` hold the pointer size, as if they were the pointer to the
+type information that stands in front of it. The discoverer takes the
+pointer size from there and reads the unit name at its fixed distance
+behind the second name
+([`TRsmStructDiscoverer.ClassUnitName`](DPT.Rsm.StructDiscoverer.pas)).
+
+#### A class is its name and its unit
+
+`TRsmClassInfo.UnitName` is the unit of the type information, and name
+and unit together are what makes a class one struct (former §6.91):
+
+* **Two units can declare a class of one name** — a class that replaces
+  one of another unit under its name, a helper class every unit
+  declares for itself in its implementation section. Each is listed.
+  Until 2026-12-22 the first of a name was the only one: the
+  descendants of the second had no parent with fields, and the fields
+  of the first were read from objects of the second.
+* **Two generic classes of one name have instances of one name**
+  (`TList<System.Integer>` of `System.Generics.Collections` and of
+  `Spring.Collections.Lists`). The unit of the type information is the
+  unit of the generic class, so the two are told apart, while the
+  copies of one instance — every unit that uses an instance lists it
+  again, with the same name and unit — stay one struct.
+* **Bytes that only look like a trailer are no class.** A short name
+  twice with a `$07` between occurs in tables of the program's data
+  (`Ul` in the Win32 fixture; `LF`, `YB`, `aB`, `10` on TFW's Win32
+  file). No unit name stands behind them; a class without one is not
+  listed.
+* The classes of captured variables are listed once per class, also
+  where name and unit are the same (the overloads of a routine, §4.22).
+
+`ClassByName` (the index by name alone) gives the class that is listed
+first, and for a class of captured variables the last.
+[`TRsmReader.FindClassByName(AName, AUnitName)`](DPT.Rsm.Reader.pas)
+gives the class of a unit, walking the structs of one name
+(`FFirstSameNameClass`, `FNextSameNameClass`). A record and an
+interface have no unit (§6.67).
+
+Who asks by unit:
+
+* **A type of a unit.** A plain class stands in the byte range of the
+  unit that declares it, which is how
+  [`ResolveStructInUnit`](DPT.Rsm.Reader.pas) finds it; nothing changed
+  there but that the second class of a name now exists. The instances
+  of two generic classes of one name can both stand in the range of the
+  unit that uses them, registered as `{UnitA}Name<…>` and
+  `{UnitB}Name<…>`:
+  [`FindStructInRangeByUnitTypeName`](DPT.Rsm.Reader.pas) takes the
+  class whose unit is the one in braces, and
+  [`FindInstanceStruct`](DPT.Rsm.Reader.pas) (an instance listed in
+  another unit, §4.21) looks the class up by bare name and that unit;
+  a class of the bare name that another unit declares is not taken in
+  its place (no fixture has an instance whose own class is missing, so
+  no test reaches that refusal).
+  The parents follow (§5.2): each of the two classes has the parent its
+  own definition names.
+* **The class of a running object.** The VMT of a class leads to the
+  same type information in the program (slot `vmtTypeInfo`, four
+  pointers in front of `vmtClassName`):
+  [`TDebugger.ReadClassUnitFromVMT`](DPT.Debugger.pas) reads the unit
+  name from it, and
+  [`TVariableEvaluator.ClassIdxOfVMT`](DPT.Debugger.Evaluate.pas) takes
+  the struct by the name of the class and that unit. The step from an
+  object to a member uses it for the class of the object and for every
+  ancestor the live VMT gives (`FindFieldViaVmtWalk`,
+  `FindPropertyViaVmtWalk`). Where no unit name can be read the first
+  class of the name is taken, as before; no test reaches that.
+
+Counted on the files (Win32 / Win64): the fixture lists 4 names with
+classes of several units (`TPaTwin`, `TPaPair<System.Integer>`,
+`TMultiWaitEventImpl` of `System.SyncObjs` and `System.Classes`,
+`ClSameName$ActRec`); TFW lists 36,974 / 36,992
+classes, every one with a unit of the file, and 384 / 382 names with
+classes of several units — about 320 plain classes
+(`TWinControlAccess`, `TOpenControl` …), 60 instances of generic
+classes and a few classes of captured variables, by the names of the
+type informations in the Win32 file. The struct discovery got no
+slower by it (`DiscoverAndParseAllStructs` about 8 s on TFW).
+
+Pinned by [Test.DPT.Rsm.Parents.pas](../Test/Test.DPT.Rsm.Parents.pas)
+on the fixture units `DebugTarget.Parents` and
+`DebugTarget.Parents.Other`, for Win32 and Win64:
+
+* `TestParentsMatchTheSource…` — every class the fixture sources
+  declare has a struct with the unit of its source and the declared
+  parent; a name two sources declare is two structs.
+* `TestClassesOfOneName…` — the two `TPaTwin` and the two
+  `TPaPair<System.Integer>`: unit, fields and parent of each, the
+  descendants of each, no struct for a unit that declares none, the
+  name alone gives the first; `TPaHolder.TPaNested`, a class declared
+  inside another.
+* `TestEveryClassHasItsUnit…` — for every struct: a class has a unit of
+  the file, name and unit are listed once (classes of captured
+  variables aside) and are found by `FindClassByName` with the unit; a
+  record or an interface has no unit and is no class of any unit;
+  `TMultiWaitEventImpl` is two structs.
+* `TestClassesOfOneNameLive…` (with and without TD32) — in the methods
+  of the descendants and behind the fields of `TPaUser` each object
+  shows its own fields and those of its own ancestors, and the fields
+  of the class of the other unit are declined; a local declared with
+  the base class that holds the second `TPaTwin` shows `FPaSecond`.
+
+[Test.DPT.Rsm.Taifun.pas `TestTfwClassesByNameAndUnit`](../Test/Test.DPT.Rsm.Taifun.pas)
+asserts the same for every class of TFW, at least 300 names with
+classes of several units, and the two `TList<System.Integer>` with
+their parents (`TEnumerable<System.Integer>`,
+`TAbstractArrayList<System.Integer>`).
+
+Not covered: the classes of one name are not told apart where a
+property is taken from a `$31` record (§6.90), and records of one name
+are still one struct (§6.67).
 
 **For classes that declare methods**: the method records sit between
 the first class-name and the trailer, pushing the trailer past the
 tight `NameEnd + 4` / `NameEnd + 8` offsets. The discoverer falls back
 to `FindClassTrailerWithin` which scans up to **16 KB** forward for the
-trailer pattern ([StructDiscoverer.pas:597-648](DPT.Rsm.StructDiscoverer.pas#L597-L648),
-call site [#L723](DPT.Rsm.StructDiscoverer.pas#L723)). The method-block
+trailer pattern ([DPT.Rsm.StructDiscoverer.pas `FindClassTrailerWithin`](DPT.Rsm.StructDiscoverer.pas),
+a nested function of `Run`, which calls it). The method-block
 header is a **small DWORD at NameEnd+1..+4 whose high three bytes are
 zero** (`+2..+4 = 0`; the low byte at `+1` is the actual record count /
 size and varies per build — observed `0x1D` on the deployment build's
@@ -2758,7 +2883,7 @@ the `Off > 0` floor proved sufficient on the DebugTarget + TFW corpus
 to filter every phantom match (the known case being the
 `<00 00 00 00> 04 Self <typeinfo>` byte sequence that every method-
 bearing class emits via its implicit `Self` register-var record). See
-[StructDiscoverer.pas:224-261](DPT.Rsm.StructDiscoverer.pas#L224-L261)
+[DPT.Rsm.StructDiscoverer.pas `ScanFieldsBackwardFromClassName`](DPT.Rsm.StructDiscoverer.pas)
 for the implementation and
 [Test.DPT.Rsm.Scanner.TestNonFPrefixClassFieldsDiscovered32/64](../Test/Test.DPT.Rsm.Scanner.pas)
 for the cross-platform pinning test (TNoFPrefixHost surfaces non-F
@@ -4516,14 +4641,17 @@ it:
   included) and `$2C` field records carry the number of the **instance**
   (never that of `$5A`). Because every unit that uses an instance
   registers it under its own number while `TRsmStructDiscoverer` lists
-  at most one struct per bare name, [`TRsmReader.FindStructByTypeNumber`](DPT.Rsm.Reader.pas)
+  a class once per name and declaring unit and a record once per name
+  (§4.11), [`TRsmReader.FindStructByTypeNumber`](DPT.Rsm.Reader.pas)
   falls back to [`FindInstanceStruct`](DPT.Rsm.Reader.pas) (cached in
   `FInstanceStructByName`) when the struct is not in the unit's own byte
-  range: it strips the leading `{Unit}`, looks up the struct by name,
-  and accepts it only when the unit in which that struct stands also
-  registers an `IsInstance` entry with the **exact** `{Unit}Name<Arguments>`
-  string — preventing a same-named generic type of another unit from
-  being bound.
+  range. A class is the one of the bare name whose unit is the unit in
+  braces. For a record, whose type information names no unit, it strips
+  the leading `{Unit}`, looks up the struct by name, and accepts it only
+  when the unit in which that struct stands also registers an
+  `IsInstance` entry with the **exact** `{Unit}Name<Arguments>` string —
+  preventing a same-named generic type of another unit from being
+  bound.
 * Every instance has its own routines: a method of the generic type is
   compiled once per instance, into the unit that instantiates it. The
   `.map` lists the lines of such a routine in a section of the
@@ -4784,8 +4912,8 @@ struct. Two things had to change for names that are not unique:
   ([`TRsmStructDiscoverer.Run`](DPT.Rsm.StructDiscoverer.pas)). Left out
   are the instances of generic methods (`…$ActRec<…>`): each unit that
   uses the instance carries the same class, and one struct stands for
-  all of them (§4.21). The scanner's index by name keeps pointing at the
-  last struct of a name, as for every other struct.
+  all of them (§4.21). The scanner's index by name points at the last
+  of them; for every other class it keeps the first of a name (§4.11).
 * **The n-th type of a name is the n-th struct of that name in the
   unit.** [`TRsmReader.ResolveStructInUnit`](DPT.Rsm.Reader.pas) takes
   the first struct of the name inside the unit's byte range; when the
@@ -5854,32 +5982,38 @@ read behind the object and behind `Self` in its methods
 has in the parent holds for the descendant. The checks that ask whether
 the declared record has the segment at all use the index as well
 ([DPT.Debugger.Evaluate.pas `EvaluateVariable`](DPT.Debugger.Evaluate.pas)).
-A segment behind an object is still looked up by the name of the class
-of the running object and, when the parents of that struct do not have
-it, by the names of the ancestors the live VMT gives
-(`FindFieldViaVmtWalk`, `FindPropertyViaVmtWalk`). That walk is what
-reads a field of an object whose class has no struct, and of one whose
-struct has no parent; a name says nothing about the unit, which is the
-open point §6.91.
+A segment behind an object is looked up in the class of the running
+object and, when the parents of that struct do not have it, in the
+ancestors the live VMT gives (`FindFieldViaVmtWalk`,
+`FindPropertyViaVmtWalk`). Each of those classes is taken by its name
+and the unit its type information names (`ClassIdxOfVMT`, §4.11), so of
+two classes of one name the right one answers. That walk is what reads
+a field of an object whose class has no struct, and of one whose struct
+has no parent.
 
 An instance of a generic class has a definition in every unit that uses
 it. All of them lead to the one struct that was discovered for the
 instance, and they name the same parent: on TFW's Win32 file 16,854 of
 the 56,033 class and object definitions lead to a struct an earlier one
-had led to, and 2,863 to none.
+had led to, and 2,863 to none (counted on 2026-12-18, when a class of a
+name was still one struct for the whole file).
 
 A struct gets no parent
 
 * when no class or object definition leads to it. Those are `TObject`'s
   counterpart cases: the helpers, which are listed as classes without
-  members and whose definition is a `$57`; a few structs that are no
-  types (`LF`, `aB`, `10` on TFW); a record. On TFW's Win32 file that
-  is 180 of the 33,444 declared classes, on the fixture 26 of 653;
+  members and whose definition is a `$57`; a record;
 * when the definitions that lead to it name different parents — the
-  struct stands for more than one type then (§6.91). Three structs on
-  TFW, one on the fixture (`TPaPair<System.Integer>`);
+  struct stands for more than one type then. That was the case for the
+  classes of one name while they shared a struct (three on TFW,
+  `TPaPair<System.Integer>` on the fixture); each has its own now
+  (§4.11), and neither file has such a struct left. Old-style objects
+  of one name still share a struct (§6.67);
 * when its definition names none: `TObject`, and an old-style object
   without a parent.
+
+On TFW's Win32 file 180 of the 33,925 declared classes have no parent,
+on the Win64 file 179 of 33,943.
 
 Nothing in the pass looks at a layout or at a name. A class of captured
 variables has `TInterfacedObject`, as its definition says (§4.22
@@ -5949,11 +6083,10 @@ on the fixture, for Win32 and Win64:
 * `TestClassesOfOneName…` and `TestClassesOfOneNameLive…` — the fixture
   units `DebugTarget.Parents` and `DebugTarget.Parents.Other`, which
   declare a class `TPaTwin` and a generic class `TPaPair<T>` each, with
-  different parents and fields. No field of the classes of the one unit
-  is found from the descendant in the other; the struct the two
-  `TPaPair<Integer>` share has no parent; live, each object shows the
-  fields of its own ancestors behind `Self` and without it. They also
-  hold today's state of §6.91.
+  different parents and fields. Each class has its own struct and its
+  own parent (§4.11); no field of the classes of the one unit is found
+  from the descendant in the other; live, each object shows the fields
+  of its own ancestors behind `Self` and without it.
 
 `Test.DPT.ImplicitSelf.TestInheritedMembers…` expects `Self.FGiList`
 and `Self.FCount` declined in the method of `TIsComp`, live, and
@@ -5961,14 +6094,13 @@ and `Self.FCount` declined in the method of `TIsComp`, live, and
 field an old-style object inherits, behind `Self` and behind a local.
 [Test.DPT.Rsm.Taifun.pas `TestTfwParentsOfClasses`](../Test/Test.DPT.Rsm.Taifun.pas)
 asserts the same invariants for every struct of TFW, pins classes of
-the run-time library and the VCL by name where the file has one struct
-of the name (`TForm` → `TCustomForm` → `TScrollingWinControl`,
-`TMBCSEncoding` → `TEncoding`, `TRttiField` → `TRttiDataMember` …), and
-that at least 95 of 100 declared classes have a parent and as many
-classes of captured variables have `TInterfacedObject`.
-`TestTfwDeclaredClassChainOfSelf` asserts that for a class with a chain
-`ParentName` is the struct the chain has behind the class, never
-another one, and empty for a handful at most (three, §6.91).
+the run-time library and the VCL by name and unit (`TForm` →
+`TCustomForm` → `TScrollingWinControl`, `TMBCSEncoding` → `TEncoding`,
+`TRttiField` → `TRttiDataMember` …), and that at least 95 of 100
+declared classes have a parent and as many classes of captured
+variables have `TInterfacedObject`. `TestTfwDeclaredClassChainOfSelf`
+asserts that for a class with a chain `ParentName` is the struct the
+chain has behind the class, never another one and never empty.
 
 ### 5.3 Scope-local enum bridge (removed)
 
@@ -6386,7 +6518,8 @@ leakage/non-vacuity: a cross-unit homonym still survives).
 > closed and removed; their content is in §4.2, §4.4 and §4.5. The
 > closed entries §6.36, §6.37, §6.39 and §6.41 – §6.47 stood in this
 > section until 2026-12-18; they are §4.24 now, as are §6.88 and §6.89,
-> and §6.85 is the subsection on `Self` in §4.22.) The
+> and §6.85 is the subsection on `Self` in §4.22. §6.91 — two classes
+> of one name, one struct — is closed and stands in §4.11.) The
 > highest §6 number ever used is **§6.92**; the next
 > gap discovered MUST be numbered **§6.93**. Numbers are never reused or recycled — commit
 > messages, code comments, and pin docstrings reference closed §6.N entries
@@ -7029,9 +7162,14 @@ Open, in the order of what they cost:
    `FNotify`, `FCompare` itself, in the layout of `TListHelper`; the
    field records of the instance confirm them, pinned by
    `Test.DPT.Rsm.GenericInstances.TestInstanceFieldTypes32/64`.)
-2. **One struct per name for the whole file.** `FindClassIdxByName` in
-   the discoverer keeps the first struct of a name; only classes of
-   captured variables are listed once per class (§4.22). A second one in
+2. **One record per name for the whole file.** `FindClassIdxByName` in
+   the discoverer keeps the first record of a name. A class is listed
+   once per name and declaring unit (§4.11), a class of captured
+   variables once per class (§4.22); the type information of a record
+   does not name its unit, so the byte range the record stands in or
+   the owner number of its field records would have to tell two of a
+   name apart. Old-style objects are listed as records and share this.
+   A second one in
    another unit (`_CACHE_DESCRIPTOR` of System and of Winapi.Windows;
    `TGiSameName<Byte>` of the two fixture units, two different generic
    records of one name) is not listed; its field records answer
@@ -7477,7 +7615,12 @@ PROPERTIES([])}`.
   `Self.IsBase` is read through the runtime type information. Why the
   block of `TIsHost` is passed over was not looked at; the linker skips
   a block whose parent id has the narrow form. On TFW the two-byte ids
-  collide as well (§4.16).
+  collide as well (§4.16). Of two classes of one name the linker's
+  lookup by name (`ResolveOwningClass`) reaches the one listed first.
+  `FindPropertyViaVmtWalk` asks the class of the running object and
+  its ancestors by name and unit (§4.11); for want of a property that
+  is read through a `$31` record on a class of such a name, no test
+  tells that from the lookup by name.
 * **Without `Self`.** `TryRewriteMemberOfSelf` (§4.24, "§6.89") takes a
   name as a member by the fields of the declared chain and by the
   runtime type information, and does not ask the `$31` records: they
@@ -7495,71 +7638,6 @@ a property belongs to its class without a guess, and the chain of the
 definitions gives the ancestors. What the nine varints are — the type,
 the field or the getter that reads — was not worked out; §4.21 walks
 over them.
-
-### 6.91 Two classes of one name, one struct (`GAP`)
-
-[DPT.Rsm.StructDiscoverer.pas `Run`](DPT.Rsm.StructDiscoverer.pas),
-[DPT.Rsm.Reader.pas `FindStructByTypeNumber`, `FindInstanceStruct`](DPT.Rsm.Reader.pas),
-[DPT.Debugger.Evaluate.pas `FindFieldViaVmtWalk`](DPT.Debugger.Evaluate.pas)
-— a struct is named without its unit, and of two declared classes of
-one name the file-wide list has one struct. The fixture units
-`DebugTarget.Parents` and `DebugTarget.Parents.Other` declare such
-pairs; found while the parents were taken from the definitions (§5.2).
-
-**A class.** Both units declare `TPaTwin`, with different parents and
-fields. `Classes` has one `TPaTwin`, the one of `DebugTarget.Parents`
-(`FPaFirst`). What follows from that:
-
-* The definition of the other `TPaTwin` leads to no struct — it is not
-  taken for the first one — so its descendant `TPaSecondChild` gets the
-  nearest ancestor that has a struct as its parent, `TPaOtherBase`, and
-  the field of its real parent is unknown: `Self.FPaSecond` in its
-  method is "could not navigate".
-* The walk along the live VMT asks for the ancestors by name. For an
-  object of `TPaSecondChild` the name `TPaTwin` finds the struct of the
-  other unit, and `Self.FPaFirst` and `Self.FPaBase` — fields the
-  object does not have — are read from its memory at the offsets they
-  have in the other class (`FPaOtherPad` and `FPaOtherBase` in the
-  Win32 build). Without `Self` both names are declined: that lookup
-  follows the definitions (§4.24, "§6.89").
-
-**A generic class.** Both units declare `TPaPair<T>`, and
-`DebugTarget.Parents.Other` uses `TPaPair<Integer>` of both
-(`TPaUser.FPaOurs`, `TPaUser.FPaTheirs`). `Classes` has one
-`TPaPair<System.Integer>`, with the field of the class of
-`DebugTarget.Parents.Other`. Both fields of `TPaUser` lead to it: the
-lookup by the name of the type in the unit finds it for either
-definition. So:
-
-* The two definitions name different parents (`TPaOtherBase`,
-  `TPaBase`; `DeclaredClassChain` of the two fields shows them), and
-  the struct gets none (§5.2). The inherited fields are still read,
-  through the walk along the live VMT.
-* A field typed with the class of `DebugTarget.Parents` is described by
-  the fields of the other: `Self.FPaTheirs.FPaPairFirst` is "could not
-  navigate", and `Self.FPaTheirs.FPaPairSecond` is read from the object
-  at the offset it has in the other class.
-
-On TFW the generic case occurs three times, in the Win32 and in the
-Win64 file — `TList<Base.Db.Interfaces.ITableAccess>`
-(`System.Generics.Collections` and `Spring.Collections.Lists`, parents
-`TEnumerable<…>` and `TAbstractArrayList<…>`), a second `TList<…>` and
-a `TDictionary<…>` — with eight definitions that contradict an earlier
-one. How often two plain classes of TFW share a name was not counted.
-
-Pinned as it is today, to be turned when this closes, by
-`Test.DPT.Rsm.Parents.TestClassesOfOneName…` (one struct per name, the
-parent of `TPaSecondChild`, no parent for the shared struct) and
-`TestClassesOfOneNameLive…` (the five live readings above).
-
-Open: a struct per class. The discovery keeps one struct per name
-(`FindClassIdxByName`); the classes of captured variables already have
-several of one name, told apart by their order in the unit
-(`ResolveStructInUnit`, §4.22). The definition lists the fields of its
-class with their offsets (§4.21 "Members"), so a struct could be
-checked against it before it is taken for a definition. For the live
-walk, the VMT of a class leads to its type information, which names
-the unit.
 
 ### 6.92 The two bytes in front of a class name (`UNCERTAIN`)
 
@@ -7617,9 +7695,9 @@ uniformly without nil checks.
 | Field on `TRsmReader` / `TRsmScanner` | Source pass                       | Key                                     | Value                          |
 |--------------------------------------|-----------------------------------|-----------------------------------------|--------------------------------|
 | `Procs: IList<TRsmProc>`             | `HandleProcRecord`; `Locals` by `HandleParamRecord` / `HandleLocalRecord` | (index)       | `TRsmProc { Name, SegmentOffset, Size, Locals }`; a local is `TRsmLocal { Name, Kind, Form, BlockScoped, TypeIdx, BpOffset, RegParamIdx, CpuRegIndex, StreamOffset }` |
-| `Classes: IList<TRsmClassInfo>`      | `TRsmStructDiscoverer.Run`        | (index)                                 | `TRsmClassInfo { Name, TypeIdx, Kind, Members, ParentName, Size }`; a member is `TRsmClassMember { Name, Offset, Size, TypeIdx, PointerTargetTypeIdx, PrimitiveTypeId, UnitTypeIdx, SourceFileIdx }` |
+| `Classes: IList<TRsmClassInfo>`      | `TRsmStructDiscoverer.Run`        | (index)                                 | `TRsmClassInfo { Name, UnitName, TypeIdx, Kind, Members, ParentName, Size }`; a member is `TRsmClassMember { Name, Offset, Size, TypeIdx, PointerTargetTypeIdx, PrimitiveTypeId, UnitTypeIdx, SourceFileIdx }` |
 | `ProcByName`                         | `HandleProcRecord`                | lower(name) + lower(stripped `@`) + lower(stripped `{Unit}`) | `Procs` index                  |
-| `ClassByName`                        | `TRsmStructDiscoverer.Run`        | lower(name)                             | `Classes` index                |
+| `ClassByName`                        | `TRsmStructDiscoverer.Run`        | lower(name)                             | `Classes` index — of the classes of one name the first, of classes of captured variables the last; by name and unit: `TRsmReader.FindClassByName(AName, AUnitName)` (§4.11) |
 | `UnitVariables: IList<TRsmUnitVariable>` | `$20` + `$27` records with a static address (`PublishUnitVariable`, §4.4); routine of a local constant by `ClaimRoutineConstants` (§4.5) | (index); by name through `LastUnitVariableNamed` + `PrevSameName` | `TRsmUnitVariable { Name, SourceFileIdx, TypeIdx, RecordPos, Address, PrevSameName, OwnerNumber, ScopeProcOffset }` |
 | `GlobalByName`                       | `$20` + `$27` (`PublishUnitVariable`; frame locals of proc scopes included, §4.4) | lower(name)   | raw bytes of the type-index varint (per unit) |
 | `GlobalFileOffset`                   | same as above                     | lower(name)                             | byte offset of the `$20`/`$27` record |

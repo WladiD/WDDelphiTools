@@ -54,8 +54,9 @@ type
     function  TryReadRecordFieldTable(AOffset: NativeInt; out AFields: TArray<TRsmClassMember>;
       out ARecordSize: UInt32): Boolean;
     function  FindClassIdxByName(const AName: String): Integer;
+    function  ClassUnitName(ATypeInfoNameOff: NativeInt; APointerSize: Integer): String;
     procedure ScanFieldsBackwardFromClassName(AClassNameOff: NativeInt;
-      AKind: TRsmStructKind; const AClassName: String;
+      AKind: TRsmStructKind; const AClassName, AUnitName: String; ATakesName: Boolean;
       AMinStartOff: NativeInt = 0);
     procedure ScanFieldsForwardFromRecordName(ARecordNameOff: NativeInt;
       const ARecordName: String);
@@ -320,9 +321,26 @@ begin
     Result := -1;
 end;
 
+/// <summary>
+///   The unit that declares a class, read from the type information the
+///   class trailer is a copy of (DPT.Rsm.Format.md, class trailer):
+///   <c>07 &lt;NL&gt;&lt;name&gt; &lt;ClassType: pointer&gt; &lt;ParentInfo: pointer&gt;
+///   &lt;PropCount: 2 bytes&gt; &lt;UL&gt;&lt;unit&gt;</c>.
+///   <paramref name="ATypeInfoNameOff"/> is the length byte of the name
+///   behind the <c>07</c>, <paramref name="APointerSize"/> the pointer
+///   size of the program (the first byte of the trailer marker). Empty
+///   when no unit name stands there.
+/// </summary>
+function TRsmStructDiscoverer.ClassUnitName(ATypeInfoNameOff: NativeInt; APointerSize: Integer): String;
+begin
+  if not RsmReadIdentifier(FBuf, FSz,
+       ATypeInfoNameOff + 1 + ByteAt(ATypeInfoNameOff) + 2 * APointerSize + 2, 255, Result) then
+    Result := '';
+end;
+
 procedure TRsmStructDiscoverer.ScanFieldsBackwardFromClassName(
-  AClassNameOff: NativeInt; AKind: TRsmStructKind; const AClassName: String;
-  AMinStartOff: NativeInt = 0);
+  AClassNameOff: NativeInt; AKind: TRsmStructKind; const AClassName, AUnitName: String;
+  ATakesName: Boolean; AMinStartOff: NativeInt = 0);
 // Scan a fixed window of bytes BEFORE the class-trailer position
 // looking for <DWORD-offset-LE> <namelen> <name> patterns. The
 // class trailer (the bytes between the last field's name and the
@@ -340,6 +358,11 @@ procedure TRsmStructDiscoverer.ScanFieldsBackwardFromClassName(
 // otherwise leak the previous class's own fields into the next
 // class's member list). Callers pass the previous class's TypeIdx;
 // pass 0 (the default) for the very first class in the file.
+//
+// AUnitName is the unit that declares the class. With ATakesName the
+// class becomes the one FClassByName gives for its name; without, the
+// name stays with the class that has it -- the class of the same name
+// that another unit declares.
 const
   // Upper bound on captured fields per class. Was 128, which silently
   // truncated very large legacy VCL forms: TFW's TFormAd has ~496 real
@@ -527,11 +550,13 @@ begin
   end;
 
   Info := Default(TRsmClassInfo);
-  Info.Name    := AClassName;
-  Info.TypeIdx := UInt32(AClassNameOff);
-  Info.Kind    := AKind;
-  Info.Members := List;
-  FClassByName[LowerCase(AClassName)] := FClasses.Count;
+  Info.Name     := AClassName;
+  Info.UnitName := AUnitName;
+  Info.TypeIdx  := UInt32(AClassNameOff);
+  Info.Kind     := AKind;
+  Info.Members  := List;
+  if ATakesName then
+    FClassByName[LowerCase(AClassName)] := FClasses.Count;
   FClasses.Add(Info);
 end;
 
@@ -642,6 +667,8 @@ var
   LongCands    : array of NativeInt;
   LongCount    : Integer;
   LongIdx      : Integer;
+  // The classes listed so far, by name and declaring unit.
+  ClassOfUnitSeen: IKeyValue<String, Boolean>;
 const
   // Names up to this length are probed at every byte position, as before
   // the length limit was lifted to 254. Longer names (generic
@@ -782,13 +809,18 @@ const
     end;
   end;
 
+  // ATypeInfoNameOff is the length byte of the duplicate name of the
+  // matched trailer, APointerSize the first byte of its marker.
   function FindClassTrailerWithin(ANameEnd: NativeInt; AWindow: NativeInt;
-    ANameStart: NativeInt; ANL: Byte): Boolean;
+    ANameStart: NativeInt; ANL: Byte; out ATypeInfoNameOff: NativeInt;
+    out APointerSize: Integer): Boolean;
   var
     Stop, M: NativeInt;
     Idx    : Integer;
   begin
     Result := False;
+    ATypeInfoNameOff := 0;
+    APointerSize := 0;
     Stop := ANameEnd + AWindow;
     if Stop > FSz - 5 - Integer(ANL) then
       Stop := FSz - 5 - Integer(ANL);
@@ -808,6 +840,8 @@ const
       if (ByteAt(M) = $04) and SecondNameMatchesBytes(M + 5, ANameStart, ANL) then
       begin
         Result := not CloserSameNameDef(ANameEnd, M, ANameStart, ANL);
+        ATypeInfoNameOff := M + 5;
+        APointerSize := 4;
         Exit;
       end;
       // Win64 marker ($08...$07): duplicate name at M+9.
@@ -815,6 +849,8 @@ const
          SecondNameMatchesBytes(M + 9, ANameStart, ANL) then
       begin
         Result := not CloserSameNameDef(ANameEnd, M, ANameStart, ANL);
+        ATypeInfoNameOff := M + 9;
+        APointerSize := 8;
         Exit;
       end;
       Inc(Idx);
@@ -951,6 +987,7 @@ begin
   end;
   CollectLongClassCandidates;
 
+  ClassOfUnitSeen := Collections.NewPlainKeyValue<String, Boolean>;
   LongIdx := 0;
   P := 1;
   while P + 24 < FSz do
@@ -975,14 +1012,27 @@ begin
       var NameStart: NativeInt := P + 1;
       var NameEnd  : NativeInt := P + 1 + L;
       var IsClass  : Boolean := False;
+      // Where the name of the class's type information stands, and the
+      // pointer size of the program: the unit of the class follows from
+      // them (ClassUnitName).
+      var TypeInfoNameOff: NativeInt := 0;
+      var PointerSize    : Integer := 0;
       // Win32: $07 at NameEnd + 4, duplicate name at +5.
       if (NameEnd + 5 + L < FSz) and (ByteAt(NameEnd + 4) = $07) and
          SecondNameMatchesBytes(NameEnd + 5, NameStart, L) then
-        IsClass := True
+      begin
+        IsClass := True;
+        TypeInfoNameOff := NameEnd + 5;
+        PointerSize := 4;
+      end
       // Win64: $07 at NameEnd + 8, duplicate name at +9.
       else if (NameEnd + 9 + L < FSz) and (ByteAt(NameEnd + 8) = $07) and
               SecondNameMatchesBytes(NameEnd + 9, NameStart, L) then
-        IsClass := True
+      begin
+        IsClass := True;
+        TypeInfoNameOff := NameEnd + 9;
+        PointerSize := 8;
+      end
       // Classes that declare methods: the RSM emits a method record
       // (procedure name + signature, etc.) for each method between
       // the first class-name and the trailer marker, so the trailer
@@ -1018,21 +1068,35 @@ begin
               // perf/coverage balance: it discovers the large classes
               // while keeping DiscoverAndParseAllStructs well inside its
               // budget (~16 s vs 45 s; 64 KB blew it at ~54 s).
-              FindClassTrailerWithin(NameEnd, 16384, NameStart, L) then
+              FindClassTrailerWithin(NameEnd, 16384, NameStart, L, TypeInfoNameOff, PointerSize) then
         IsClass := True;
 
-      if IsClass then
+      if IsClass and ReadStructName(P, Name) then
       begin
+        // A class is one type by its name and the unit that declares it:
+        // two units can each declare a class of one name (an interposer
+        // class, a helper class in an implementation section), and two
+        // generic classes of one name have instances of one name. Every
+        // unit that uses an instance of a generic class lists it again,
+        // with the unit of the generic class -- those stay one struct.
+        // The first class of a name is the one FClassByName gives for it.
+        // Bytes that only look like a class trailer -- a short name twice
+        // with a $07 in between, in a table of the program's data -- have
+        // no unit name behind them and are no class.
+        //
         // Non-generic closure frame classes (...$ActRec without type arguments)
         // are distinct per declaring routine even when two routines share a
         // closure name (e.g. implementation-only overloads both producing
         // UefOverload[0]$ActRec, or same-named routines in different units).
         // Generic closure instances (@TList`1.Pack[1]$ActRec<Args>) carry the
         // same concrete layout across instantiating units and stay singletons.
-        if ReadStructName(P, Name) and
-           ((FindClassIdxByName(Name) < 0) or
-            (RsmIsClosureClassName(Name) and (Pos('<', Name) = 0))) then
+        var UnitName : String := ClassUnitName(TypeInfoNameOff, PointerSize);
+        var UnitKey  : String := LowerCase(Name) + #0 + LowerCase(UnitName);
+        var TakesName: Boolean := (FindClassIdxByName(Name) < 0) or
+          (RsmIsClosureClassName(Name) and (Pos('<', Name) = 0));
+        if (UnitName <> '') and (TakesName or not ClassOfUnitSeen.ContainsKey(UnitKey)) then
         begin
+          ClassOfUnitSeen[UnitKey] := True;
           // Cap the backward field-scan at the previous class's
           // anchor position so a tightly-packed sibling (e.g.
           // TDerived immediately followed by TDeepDerived) cannot
@@ -1043,7 +1107,7 @@ begin
           var PrevAnchor: NativeInt := 0;
           if FClasses.Count > 0 then
             PrevAnchor := NativeInt(FClasses[FClasses.Count - 1].TypeIdx);
-          ScanFieldsBackwardFromClassName(P, skClass, Name, PrevAnchor);
+          ScanFieldsBackwardFromClassName(P, skClass, Name, UnitName, TakesName, PrevAnchor);
         end;
       end
       else if (P > 0) and IsRecordSentinel(ByteAt(P - 1)) then
