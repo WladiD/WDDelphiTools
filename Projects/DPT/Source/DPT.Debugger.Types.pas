@@ -210,8 +210,33 @@ type
   end;
 
 function FormatCharCode(ACode: Word; AAnsi: Boolean): String;
+function Real48ToDouble(const ABytes: TBytes): Double;
 
 implementation
+
+/// <summary>
+///   The value of a Real48, the six-byte floating-point type of Turbo
+///   Pascal, from its bytes: byte 0 is the exponent, biased by 129 -- 0
+///   means the number is zero, whatever the other bytes hold --, the top
+///   bit of byte 5 the sign, and the 39 bits between them the mantissa
+///   behind an implied leading 1. Every Real48 is a Double exactly: the
+///   exponent fits and the mantissa is shorter. 0 for fewer than six
+///   bytes.
+/// </summary>
+function Real48ToDouble(const ABytes: TBytes): Double;
+var
+  Bits    : UInt64;
+  Mantissa: UInt64;
+begin
+  Result := 0;
+  if (Length(ABytes) < 6) or (ABytes[0] = 0) then Exit;
+  Mantissa := UInt64(ABytes[1]) or (UInt64(ABytes[2]) shl 8) or (UInt64(ABytes[3]) shl 16) or
+    (UInt64(ABytes[4]) shl 24) or (UInt64(ABytes[5] and $7F) shl 32);
+  // 2^(e - 129) in a Double is the exponent field e - 129 + 1023; the 39
+  // mantissa bits become the top of its 52.
+  Bits := (UInt64(ABytes[5] shr 7) shl 63) or (UInt64(Integer(ABytes[0]) + 894) shl 52) or (Mantissa shl 13);
+  Move(Bits, Result, 8);
+end;
 
 /// <summary>
 ///   How evaluate shows a character: quoted and followed by its code in

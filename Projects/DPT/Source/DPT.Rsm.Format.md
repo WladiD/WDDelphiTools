@@ -3601,6 +3601,10 @@ way, §6.25). Those structs are gone with the pass.
 > VMT) → call injection; otherwise a **static getter address** → call
 > injection. The property type's RTTI kind (`tkUString`/`tkLString`/
 > `tkWString` → managed string) drives the call's hidden-`@Result` ABI.
+> The **type** of the value is not taken from there: when the
+> definitions declare the property (source 2), the member has the
+> declared type and is read by it, and a getter whose result the call
+> does not read back is declined as there (§4.24 "§6.99 — numbers").
 > Pinned by
 > `Test.DPT.MCP.Server.TestMcpEvaluatePublishedPropertyViaLiveRtti`
 > (`DebugTarget` `{$M+} TRttiPropHost`: published `RttiPlain` field-offset,
@@ -6489,16 +6493,16 @@ reads the answer from it:
 | `$41` Boolean range | `bool` | the width: `Boolean` 1, `WordBool` 2, `LongBool` 4. All bytes are read — `LongBool($00010000)` is `True`, and its low byte is 0 |
 | `$42` AnsiChar range | `ansichar` | — |
 | `$51` WideChar range | `char` | — |
-| `$44`, `$56` integer range | `int`; `int64` for 8 bytes | the width, and the sign: a lower bound below 0. A signed type of 1 or 2 bytes is sign-extended (`-100..100` is one byte) |
-| `$49` floating point | `single`, `double`, `extended`, `currency`; `int64` for `Comp` | the format byte (§4.21). `Extended` of a 64-bit program has format 2 and is read as the `Double` it is |
+| `$44`, `$56` integer range | `int`; `uint` for 4 bytes without a negative value; `int64` / `uint64` for 8 bytes | the width, and the sign: a lower bound below 0. A signed type of 1 or 2 bytes is sign-extended (`-100..100` is one byte); an unsigned one of 1 or 2 bytes reads the same either way and stays `int` ("§6.99 — numbers" below) |
+| `$49` floating point | `single`, `double`, `extended`, `real48`, `currency`; `int64` for `Comp` | the format byte (§4.21). `Extended` of a 64-bit program has format 2 and is read as the `Double` it is |
 | `$4B` ShortString | `shortstring` | — |
 | `$52` / `$55` / `$5B` | `ansistring` / `widestring` / `string` | — |
 | `$4D` record of 16 bytes named `TGUID` | `guid` | the one type still told by its name: a record definition has nothing but its size and its fields |
 
 Everything else is typed as before: an enumeration by the enum tables
 of the unit (§4.20), which are asked first; a class by the declaration
-the index leads to; a record or pointer by the walk. `Real48` and the
-kinds without a formatter stay untyped (§6.99).
+the index leads to; a record or pointer by the walk. The kinds without
+a formatter stay untyped (§6.99).
 
 [`FormatterForUnitType`](DPT.Debugger.Evaluate.pas) wraps the two steps
 and is the one place the four paths of `AutoDetectFormatterName` ask —
@@ -6518,9 +6522,10 @@ which has a type name, because they are no variables of their routine
 (§6.100). It was removed.
 
 **The fixed table** `FPrimitiveTypeFormatters` is left for two kinds of
-value (§6.58): the member the evaluator makes up for a published
-property resolved through the run-time type information, and a
-whole-name variable whose type index is not resolved in its unit.
+value (§6.58): the member the evaluator makes up for a property that
+was resolved through the run-time type information and that the type
+definitions do not declare ("§6.99 — numbers" below), and a whole-name
+variable whose type index is not resolved in its unit.
 
 Pinned by
 [Test.DPT.Rsm.FieldTypes.pas](../Test/Test.DPT.Rsm.FieldTypes.pas) on
@@ -6537,8 +6542,7 @@ TD32:
   Leakage guards: `DebugTarget.FieldTypes.Other.AnsiString`, a
   `type string`, is read as the UTF-16 string it is; that unit's
   `TDate`, a record, is shown as a record and its field read;
-  `TFtVariant`, a record of 16 bytes like a `TGUID`, stays a record;
-  `Real48` is declined.
+  `TFtVariant`, a record of 16 bytes like a `TGUID`, stays a record.
 * `TestUnitVariablesByTheirDefinition…`, `TestLocalsByTheirDefinition…`
   — the same types as unit variables and as locals, a `TGUID` among
   them. (Until these tests no test read a `TGUID` without a type
@@ -6553,6 +6557,136 @@ argument of the probe call in the fixture's source.
 `Test.DPT.Rsm.Taifun.TestTfwTypeIndexConsumers` assert that the type
 index of every unit-level variable leads to a definition and that no
 parameter or local without one has a type name.
+
+#### §6.99 — numbers: unsigned integers, `Real48`, `Extended` by name
+
+Three things the definition of a type says and the evaluator did not
+use (the first part of the former §6.99; what is left of it stays
+there).
+
+**Unsigned integers of four and eight bytes.** The formatters `int`
+and `int64` print a signed number, so a `Cardinal` above 2,147,483,647
+and a `UInt64` above `High(Int64)` were shown negative. The lower bound
+of the definition tells the two apart — it is not below 0 for
+`Cardinal`, a `type Cardinal`, a subrange `0..3000000000`, `NativeUInt`
+and `UInt64` — and
+[`FormatterForTypeDef`](DPT.Debugger.Evaluate.pas) now picks by it:
+
+| Size | Lower bound below 0 | Formatter |
+|---|---|---|
+| 1, 2 | yes | `int`, sign-extended |
+| 1, 2 | no | `int`, in its width (unchanged: the value reads the same) |
+| 4 | yes / no | `int` / `uint` |
+| 8 | yes / no | `int64` / `uint64` |
+
+`NativeUInt` follows its size: `uint` in a 32-bit program, `uint64` in a
+64-bit one. `uint` and `uint64`
+([`FormatUInt`, `FormatUInt64`](DPT.Debugger.pas)) print the unsigned
+number and the same hexadecimal form as their signed twins, and clamp
+to a narrower known width the same way (`type=uint64` on a `Cardinal`
+field reads its four bytes).
+
+With TD32 the CodeView type of the value decides, for a whole-name
+local and for the walk through a record local
+([`Td32TerminalFormatterName`](DPT.Debugger.Evaluate.pas)): `$22` /
+`$75` → `uint`, `$23` / `$77` → `uint64`; the unsigned types of one and
+two bytes stay `int`. Measured on the fixture: `type Cardinal` is
+`$75` and `Word` `$73` on both platforms, `NativeUInt` is `$75` in the
+Win32 and `$77` in the Win64 build; the subrange `0..3000000000` is a
+type of its own above `$1000`, none of the primitives. Both sources
+have to arrive at the same name: the width the definition gives is
+applied only when the definition names the formatter that was picked.
+
+A getter that returns such a value is called like one that returns an
+`Integer` (`GetterResultOf`: `uint` comes back in the result register,
+`uint64` in that of a 64-bit program only).
+
+**`Real48`.** Six bytes: byte 0 is the exponent, biased by 129 — 0
+means the number is zero whatever the other bytes hold —, the top bit
+of byte 5 is the sign, and the 39 bits between them are the mantissa
+behind an implied leading 1. [`Real48ToDouble`](DPT.Debugger.Types.pas)
+builds the `Double` from them without arithmetic (every `Real48` is a
+`Double` exactly); the formatter `real48` prints 11 significant digits.
+The definition is a `$49` of 6 bytes with the format byte 0; in TD32
+the type is `$44`, on both platforms. Before, a `Real48` field of a
+class was declined, and one of a record was shown as the `int` its
+first four bytes make (`138` for 815.75: the exponent byte `$8A`).
+
+**`type=extended` asked for by name** read ten bytes in a 64-bit
+program as well, where `Extended` is a `Double` — `-INF` for 815.125.
+`extended` now reads what `Extended` is in the program: the 80-bit
+format in a 32-bit one, a `Double` in a 64-bit one
+([`FormatExtended`](DPT.Debugger.pas)). `extended80` reads the ten
+bytes of the 80-bit format in either (a `TExtended80Rec`). Without a
+type argument nothing changed: the definition says `double` for the
+`Extended` of a 64-bit program, and TD32 says `$41` there (`$42` in the
+Win32 build).
+
+**A type argument that names no formatter** is answered with the list
+of the formatters. For a dotted name the answer used to be the hint of
+a name that cannot be navigated, which the walk seeds before it starts.
+
+**A property resolved through the run-time type information** (§4.16,
+consumer note) was the one place a `Cardinal` stayed signed. That
+information says where the value is and whether it is a string; the
+member the evaluator made up for the property had the primitive id of
+an `Integer` whatever the type, and was read as four signed bytes: a
+`Cardinal` negative, a `UInt64` as its low half, a `Byte` together with
+the three bytes behind it (`29655` for 215 in the fixture). The type
+definitions declare the property with its type (§4.16), and
+[`RttiPropertyMember`](DPT.Debugger.Evaluate.pas) now gives the member
+that type (`PropertyAsMember`), so the value is read like a field of
+it. Only a property the definitions do not declare keeps the primitive
+id and the fixed table. No fixture has one: with the table switched off
+for such members no test of the suite fails (before the change 22
+did), and a class of a unit compiled without debug information
+(`{$D-}`, no line of it in the `.map`) has its definition with its
+properties and their types all the same (`TNuPlain`).
+
+A getter found that way was also called whatever it returns. A value
+that does not come back in the result register — a `Double`, a record,
+a 64-bit integer of a 32-bit program — left the register holding
+something else, and that was shown (with the check switched off, the
+fixture's `NuRatio`, -203.75, reads a denormal such as `2.5E-316`).
+Such a getter is now declined with the hint of the declared path
+(`UnsupportedGetterHint`), when the definitions declare the property.
+
+Pinned by [Test.DPT.Numbers.pas](../Test/Test.DPT.Numbers.pas) on
+`DebugTarget.Numbers`, each for Win32 and Win64; every expected value
+follows from the argument of `NumbersProbe`, and every unsigned value
+has its highest bit set:
+
+* `TestReal48ToDouble` — the decoder against what the compiler of the
+  test makes of twelve numbers, and against the bytes of 1 and -1
+  written out.
+* `TestDefinitions…` — size and lower bound of the definitions of
+  `Integer`, `Cardinal`, `type Cardinal`, `0..3000000000`,
+  `NativeUInt`, `NativeInt`, `UInt64`, `Int64`, `Word`, `Byte`, the
+  format byte of `Real48`, and the declared properties of `TNuPlain`
+  with the definitions of their types.
+* `TestFields…`, `TestUnitVariables…`, `TestLocals…` (with and without
+  TD32) — value and formatter of each, with and without `Self`, the
+  fields of a record field and of a record local among them. Leakage
+  guards: the signed integers beside the unsigned ones stay negative,
+  a `Word` and a `Byte` with their highest bit set stay `int`,
+  `Extended` is read by its definition, an array of bytes is declined.
+  Properties: `NuCalc` (a getter that returns a `Cardinal`),
+  `NuCalcHuge` (`UInt64`: read in the 64-bit program, declined in the
+  32-bit one), `NuRatio` (`Double`: declined), three that read a
+  field — the `Byte` one with another `Byte` directly behind the
+  field —, and those of `TNuPlain`, the class without debug
+  information.
+* `TestTypeArguments…` — `int` on an unsigned value and `uint` on a
+  signed one, in four and eight bytes; the width clamp of `uint` and
+  `uint64`; `extended` on a field and on a unit variable, `extended80`
+  on ten bytes the fixture fills by hand; `real48`; an unknown type
+  name on a whole name and on a dotted one.
+* `TestTd32Types…` — the CodeView types above, and the walk through
+  TD32 for an unsigned and a `Real48` field of a record local.
+
+`Test.DPT.Issue21.TestInlineVarsTypedByImportNameLive…` expects `uint`
+for its `Cardinal` local, and `Test.DPT.Rsm.FieldTypes` reads its
+`Real48` field instead of expecting it declined.
 
 ---
 
@@ -7579,12 +7713,17 @@ name means. Still on the old footing:
   compared with it.
 * **The fixed table** `FPrimitiveTypeFormatters`, keyed by type numbers
   of the fixture's main program, is still asked in two cases: for the
-  member the evaluator makes up for a published property it resolved
-  through the run-time type information, and for a whole-name local or
-  unit variable whose type index is not resolved in its unit
-  (`tioUnknown`). In TFW the second does not occur (above); whether the
-  first could take the property's type from its definition (§4.16) was
-  not looked at.
+  member the evaluator makes up for a property it resolved through the
+  run-time type information when the type definitions do not declare
+  that property, and for a whole-name local or unit variable whose
+  type index is not resolved in its unit (`tioUnknown`). In TFW the
+  second does not occur (above). The first is left since a declared
+  property takes its type from its definition (§4.24 "§6.99 —
+  numbers"), and no test needs it any more: a class of a unit compiled
+  without debug information has its definition too. Whether a property
+  with run-time type information can be without a declaration at all —
+  a class of a run-time package, whose symbols are in another file,
+  would be one — is not known; the fallback could go with that answer.
 * A **pointer type** leads to the record its definition names
   (§4.21). The first-hop recoveries that guessed a record from the name
   of the variable or of its type are still in the evaluator behind it
@@ -8380,29 +8519,25 @@ such a type gets no formatter.
 
 ### 6.99 Values the evaluator does not read by their type yet (`UNCERTAIN`)
 
-[DPT.Debugger.Evaluate.pas `FormatterForTypeDef`, `FormatterForUnitType`](DPT.Debugger.Evaluate.pas),
-[DPT.Debugger.pas `FormatInt`, `FormatInt64`, `FormatExtended`](DPT.Debugger.pas)
+[DPT.Debugger.Evaluate.pas `FormatterForTypeDef`, `FormatterForUnitType`](DPT.Debugger.Evaluate.pas)
 — the definition of a type says more than the evaluator uses (§4.24,
-"§6.95"):
+"§6.95"). Unsigned integers, `Real48` and `Extended` asked for by name
+are read by their type since (§4.24 "§6.99 — numbers"); left are:
 
-* **Unsigned integers of 4 and 8 bytes are shown signed.** The
-  formatters `int` and `int64` print a signed number; the lower bound
-  of the type, which tells `Cardinal` from `Integer`, is used only to
-  sign-extend a type of one or two bytes. A `Cardinal` above
-  2,147,483,647 is shown negative, with the right hexadecimal value
-  beside it.
-* **`type=extended` asked for by name reads 10 bytes** in a 64-bit
-  program as well, where `Extended` is a `Double`. Without a type
-  argument the definition picks `double` there.
-* **`Real48`** has a definition and no formatter.
-* **Enumerations, sets, arrays, dynamic arrays, procedural types,
-  metaclasses** — an enumeration is typed by the unit's enum tables
-  (§4.20), the others not at all, although the definition names the
-  element type and the index range (§6.78).
+* **Sets, arrays, dynamic arrays, procedural types, metaclasses** have
+  no formatter, although the definition names the element type and the
+  index range (§6.78). An array field that starts with as many zero
+  bytes as a pointer is wide is declined with the hint for a nil
+  pointer ("holds 0 (nil pointer or zero-valued primitive)"), which it
+  is not.
 * **`TGUID` is known by its name.** A record definition carries
   nothing but its size and fields; the formatter `guid` is picked for a
   record of 16 bytes whose type is called `TGUID`.
 * **The fixed table** of §6.58 is still asked for two kinds of value.
+* **A getter the run-time type information found** is called without
+  the checks of the declared path when the type definitions do not
+  declare the property: whatever the result register holds is shown as
+  an `int`.
 
 ### 6.100 A variable without an address becomes a local of the routine in front of it (`UNCERTAIN`)
 
@@ -8529,4 +8664,5 @@ uniformly without nil checks.
 | Properties from the definitions (fixture units `DebugTarget.Properties*`) | [Test.DPT.Rsm.Properties.pas](../Test/Test.DPT.Rsm.Properties.pas) |
 | The debug loop's pause and continue signals (same fixture units) | [Test.DPT.PauseSignals.pas](../Test/Test.DPT.PauseSignals.pas) |
 | Fields from the definitions (fixture units `DebugTarget.Fields*`) | [Test.DPT.Rsm.Fields.pas](../Test/Test.DPT.Rsm.Fields.pas) |
+| Unsigned integers, `Real48`, `Extended` by name, the type of a property with run-time type information (fixture units `DebugTarget.Numbers*`) | [Test.DPT.Numbers.pas](../Test/Test.DPT.Numbers.pas) |
 | Size and reading of a value from the definition of its type, the first definition of a unit (fixture units `DebugTarget.FieldTypes*`, `DebugTarget.UnitConsts`) | [Test.DPT.Rsm.FieldTypes.pas](../Test/Test.DPT.Rsm.FieldTypes.pas) |

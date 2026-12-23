@@ -902,8 +902,10 @@ auto-resolve in `evaluate`" work, e.g. §6.24):
   **definition** of the type, and `FormatterForUnitType` →
   `FormatterForTypeDef` reads kind, width and sign from it (§4.24
   "§6.95"): tag `$41` → `bool` in its width, `$44`/`$56` → `int` /
-  `int64` with the sign of the lower bound, `$49` → the floating-point
-  format of its format byte, `$4B`/`$52`/`$55`/`$5B` → the string kinds,
+  `int64`, or `uint` / `uint64` for four / eight bytes whose lower
+  bound is not negative, `$49` → the floating-point format of its
+  format byte (`real48` among them), `$4B`/`$52`/`$55`/`$5B` → the
+  string kinds,
   `$42`/`$51` → the character types. **The name of a type decides
   nothing** — a type of the program's own (`type Cardinal`, a subrange,
   `string[7]`) has no built-in name, and another unit can declare a
@@ -927,11 +929,17 @@ auto-resolve in `evaluate`" work, e.g. §6.24):
   the fallback for a type whose unit has no run of definitions. A
   subrange of an enumeration is a `$43` definition of its own that names
   the enumeration as its base (`TryGetEnumTypeDef`).
-- `Member.PrimitiveTypeId` is 0 for every field the reader lists; only
-  the member the evaluator makes up for a published property resolved
-  through the run-time type information has one, and only for that and
-  for a whole-name variable whose type index is `tioUnknown` is the
-  fixed formatter table still asked (§6.58).
+- `Member.PrimitiveTypeId` is 0 for every field the reader lists. A
+  property resolved through the run-time type information gets the
+  type the definitions declare it with (`RttiPropertyMember`, §4.24
+  "§6.99 — numbers"); only one they do not declare has a primitive id,
+  and only for that and for a whole-name variable whose type index is
+  `tioUnknown` is the fixed formatter table still asked (§6.58).
+- TD32 and the definition have to name **the same formatter** for a
+  value: the width from the definition is applied only then. A new
+  formatter for a kind of type goes into `FormatterForTypeDef` and
+  `Td32TerminalFormatterName` together, and into `GetterResultOf` when
+  a getter can hand such a value back.
 - `Member.Size` is the size of the field's type, not the distance to
   the next field (§4.14 "The size of a field"); 0 is a real size (an
   empty record, `array[0..-1]`).

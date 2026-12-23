@@ -1909,7 +1909,8 @@ begin
     Assert.AreEqual('True', Eval('LI21Flag', 'bool'), 'LI21Flag');
     Assert.AreEqual('-5', EvalNumber(Eval('LI21Small', 'int')), 'LI21Small');
     Assert.AreEqual('505', EvalNumber(Eval('LI21Word', 'int')), 'LI21Word');
-    Assert.AreEqual('5000', EvalNumber(Eval('LI21Count', 'int')), 'LI21Count');
+    // A Cardinal: four bytes without a negative value.
+    Assert.AreEqual('5000', EvalNumber(Eval('LI21Count', 'uint')), 'LI21Count');
     Assert.AreEqual('50000000000', EvalNumber(Eval('LI21Big', 'int64')), 'LI21Big');
     Assert.AreEqual('2.5', Eval('LI21Ratio', 'double'), 'LI21Ratio');
     Assert.AreEqual('xxxxx', Eval('LI21Text', 'string'), 'LI21Text');

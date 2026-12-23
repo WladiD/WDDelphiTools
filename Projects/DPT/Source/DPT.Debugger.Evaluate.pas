@@ -76,6 +76,8 @@ type
     function GetterResultOf(const AProp: TRsmClassProperty; out ATypeName: String): TGetterResult;
     function TryReadDeclaredProperty(ASelf: UIntPtr; AIsObject: Boolean; const AProp: TRsmClassProperty;
       AOwnerIdx: Integer; out AMember: TRsmClassMember; out AAddress: Pointer; var AHint: String): Boolean;
+    function UnsupportedGetterHint(const AProp: TRsmClassProperty; AOwnerIdx: Integer; const ATypeName: String): String;
+    function RttiPropertyMember(ADeclared: Boolean; const AProp: TRsmClassProperty; APrimId: UInt16): TRsmClassMember;
     function TerminalMemberResolvesToClass(ATypeIdx: UInt32): Boolean;
     // --- moved cluster: auto-detect + hint helpers --------------------
     function BuildAutoDetectHint(const AName: String;
@@ -121,7 +123,8 @@ type
       out ATermTypeIdx: UInt32; out ATermSize: Integer; out ATermSigned: Boolean): Boolean;
     /// Auto-detect formatter name for a TD32 terminal type-index: a struct
     /// resolves to 'object' (class) / 'record', a scalar CodeView primitive
-    /// to its formatter ('int'/'int64'/'single'/'double'/'extended'/'bool'),
+    /// to its formatter ('int'/'uint'/'int64'/'uint64'/'single'/'double'/
+    /// 'extended'/'bool'),
     /// else '' (caller falls through to the explicit-type / hint paths).
     function Td32TerminalFormatterName(ATypeIdx: UInt32): String;
     /// True when a TD32 terminal type-index resolves to a class (so a nil
@@ -515,9 +518,10 @@ begin
   Result := grUnsupported;
   LocalsReader.ResolveUnitTypeIndex(AProp.SourceFileIdx, AProp.UnitTypeIdx, ATypeName);
   Formatter := FormatterForUnitType(AProp.SourceFileIdx, AProp.UnitTypeIdx, Width, Signed);
-  if (Formatter = 'int') or (Formatter = 'bool') or (Formatter = 'char') or (Formatter = 'ansichar') then
+  if (Formatter = 'int') or (Formatter = 'uint') or (Formatter = 'bool') or (Formatter = 'char') or
+     (Formatter = 'ansichar') then
     Exit(grRegister);
-  if Formatter = 'int64' then
+  if (Formatter = 'int64') or (Formatter = 'uint64') then
   begin
     if not TargetIs32Bit then
       Result := grRegister;
@@ -622,11 +626,7 @@ begin
   ResultKind := GetterResultOf(AProp, TypeName);
   if ResultKind = grUnsupported then
   begin
-    if TypeName = '' then
-      TypeName := 'a type that could not be determined';
-    AHint := Format('Property "%s" of %s is read through the getter %s, which returns %s. DPT calls a getter ' +
-      'only when it returns an ordinal value, a pointer, an object or a string.',
-      [AProp.Name, OwnerName, Getter, TypeName]);
+    AHint := UnsupportedGetterHint(AProp, AOwnerIdx, TypeName);
     Exit;
   end;
   GetterAddr := 0;
@@ -658,6 +658,49 @@ begin
   end;
   AAddress := Pointer(CallResultSlot);
   Result := True;
+end;
+
+/// <summary>
+///   Why the property <paramref name="AProp"/> of the struct
+///   <paramref name="AOwnerIdx"/> is not read: its getter returns a value
+///   of the type <paramref name="ATypeName"/>, which the call does not
+///   read back (GetterResultOf).
+/// </summary>
+function TVariableEvaluator.UnsupportedGetterHint(const AProp: TRsmClassProperty; AOwnerIdx: Integer;
+  const ATypeName: String): String;
+var
+  Getter  : String;
+  TypeName: String;
+begin
+  Getter := AProp.GetterName;
+  if Getter = '' then
+    Getter := '<unknown>';
+  TypeName := ATypeName;
+  if TypeName = '' then
+    TypeName := 'a type that could not be determined';
+  Result := Format('Property "%s" of %s is read through the getter %s, which returns %s. DPT calls a getter ' +
+    'only when it returns an ordinal value, a pointer, an object or a string.',
+    [AProp.Name, LocalsReader.Classes[AOwnerIdx].Name, Getter, TypeName]);
+end;
+
+/// <summary>
+///   The member a property stands for that the run-time type information
+///   of an object resolved. That information says where the value is and
+///   whether it is a string, no more. When the type definitions declare
+///   the property (<paramref name="ADeclared"/>, with
+///   <paramref name="AProp"/>), the member has its declared type
+///   (TRsmReader.PropertyAsMember) and the value is read by that: a
+///   Cardinal unsigned, a Boolean as one, a Byte in its one byte.
+///   Otherwise it has nothing but <paramref name="APrimId"/>, the
+///   primitive type id the run-time type information stands for.
+/// </summary>
+function TVariableEvaluator.RttiPropertyMember(ADeclared: Boolean; const AProp: TRsmClassProperty;
+  APrimId: UInt16): TRsmClassMember;
+begin
+  if ADeclared then
+    Exit(LocalsReader.PropertyAsMember(AProp));
+  Result := Default(TRsmClassMember);
+  Result.PrimitiveTypeId := APrimId;
 end;
 
 // True when ATypeIdx (a Member's file-offset-based TypeIdx) resolves
@@ -902,13 +945,20 @@ begin
   // CodeView primitive type-indices (< $1000).
   case ATypeIdx of
     $0010, $0011, $0012, $0068, $0072, $0074,   // signed 8/16/32-bit ints
-    $0020, $0021, $0022, $0069, $0073, $0075:   // unsigned 8/16/32-bit ints
+    $0020, $0021, $0069, $0073:                 // unsigned 8/16-bit ints
       Result := 'int';
-    $0013, $0023, $0076, $0077:                 // 64-bit ints (signed/unsigned)
+    // An unsigned integer of four or eight bytes has values a signed one
+    // of that width cannot show; a narrower one reads the same either way.
+    $0022, $0075:
+      Result := 'uint';
+    $0013, $0076:
       Result := 'int64';
+    $0023, $0077:
+      Result := 'uint64';
     $0040: Result := 'single';
     $0041: Result := 'double';
     $0042: Result := 'extended';
+    $0044: Result := 'real48';
     $0030: Result := 'bool';
     $0061: Result := 'ansichar';
     $0071: Result := 'char';
@@ -1722,10 +1772,16 @@ begin
                 if TryResolveRttiProperty(ObjPtr, Segments[I], RIsField,
                      RFieldOfs, RGetterAddr, RIsStr, RPrimId) then
                 begin
+                  // The run-time type information says where the value is;
+                  // its type is what the type definitions declare the
+                  // property with (RttiPropertyMember).
+                  var RProp    : TRsmClassProperty;
+                  var ROwnerIdx: Integer;
+                  var RDeclared: Boolean := FindPropertyViaVmtWalk(ObjPtr, Segments[I], RProp, ROwnerIdx) and
+                    (RProp.UnitTypeIdx <> 0);
                   if RIsField then
                   begin
-                    Member := Default(TRsmClassMember);
-                    Member.PrimitiveTypeId := RPrimId;
+                    Member := RttiPropertyMember(RDeclared, RProp, RPrimId);
                     FieldAddr := Pointer(ObjPtr + RFieldOfs);
                     PrevContextIdx  := -1;
                     ContextIsRecord := False;
@@ -1733,12 +1789,21 @@ begin
                   end
                   else if RGetterAddr <> 0 then
                   begin
+                    // A getter is called only for a value the call reads
+                    // back: a floating-point number, a record or a 64-bit
+                    // integer of a 32-bit program comes back another way,
+                    // and the result register then holds something else.
+                    var RTypeName: String;
+                    if RDeclared and (GetterResultOf(RProp, RTypeName) = grUnsupported) then
+                    begin
+                      AHint := UnsupportedGetterHint(RProp, ROwnerIdx, RTypeName);
+                      Exit;
+                    end;
                     var ROrd: UInt64;
                     if CallTargetFunction(RGetterAddr, ObjPtr, RIsStr, ROrd) then
                     begin
                       FieldAddr := Pointer(CallResultSlot);
-                      Member := Default(TRsmClassMember);
-                      Member.PrimitiveTypeId := RPrimId;
+                      Member := RttiPropertyMember(RDeclared, RProp, RPrimId);
                       PrevContextIdx  := -1;
                       ContextIsRecord := False;
                       Continue;
@@ -2273,14 +2338,17 @@ begin
     AHint := BuildAutoDetectHint(AName, RawBytes, Addr)
   // Explicit but unsupported type literal (e.g. type=foo): no formatter
   // matched and the auto-detect paths were all gated off by the non-empty
-  // AType. Name the allowed set rather than failing opaquely.
-  else if AHint = '' then
+  // AType. Name the allowed set rather than failing opaquely -- also for a
+  // dotted name, whose walk seeded the hint for a name that cannot be
+  // navigated: the name may be fine, it is the type that is not.
+  else
   begin
     var UnusedFmt: TEvaluateFormatter;
     if not Formatters.TryGetValue(LowerCase(AType), UnusedFmt) then
       AHint := Format(
-        'Unsupported type "%s". Allowed: int, int64, string, ansistring, ' +
-        'widestring, shortstring, char, ansichar, single, double, extended, object.', [AType]);
+        'Unsupported type "%s". Allowed: int, uint, int64, uint64, string, ansistring, ' +
+        'widestring, shortstring, char, ansichar, bool, single, double, extended, extended80, ' +
+        'real48, currency, object, guid.', [AType]);
   end;
 end;
 
@@ -2327,7 +2395,7 @@ begin
     Result := Format(
       '%s could not be auto-typed (no RSM type metadata for this field). ' +
       'Resolved bytes (LE): %s%s. Retry with an explicit type= ' +
-      '(shortstring, int, int64, double, object, string, guid).',
+      '(shortstring, int, uint, int64, uint64, double, object, string, guid).',
       [AName, HexBytes, AddrStr]);
 end;
 
@@ -3185,10 +3253,12 @@ end;
 ///   of an ordinal type whether it is signed and the format byte of a
 ///   floating-point type which one it is. <paramref name="AWidth"/> is
 ///   the width of an integer, Boolean or character type (0 when the
-///   formatter needs none), <paramref name="ASigned"/> tells whether a
-///   narrow integer is signed. Empty for a type no formatter reads by its
-///   definition alone: an enumeration, a pointer, a class, a record, a
-///   set, an array, and Real48.
+///   formatter needs none), <paramref name="ASigned"/> tells whether an
+///   integer type has negative values: one of one or two bytes is then
+///   sign-extended, one of four or eight has the unsigned formatter
+///   otherwise. Empty for a type no formatter reads by its definition
+///   alone: an enumeration, a pointer, a class, a record, a set and an
+///   array.
 /// </summary>
 function TVariableEvaluator.FormatterForTypeDef(const ADef: TRsmTypeDef; out AWidth: Integer;
   out ASigned: Boolean): String;
@@ -3213,17 +3283,31 @@ begin
       AWidth := 2;
     end;
     TRsmTypeDefTag.INTEGER_RANGE, TRsmTypeDefTag.INT64_RANGE:
+    begin
       // The tag names the type the bounds are of, the size what is stored.
+      // A type without a negative value is unsigned; in four and in eight
+      // bytes that decides how the value reads (a Cardinal above
+      // High(Integer)), in fewer the integer formatter reads the width.
+      ASigned := ADef.MinValue < 0;
       if ADef.Size = 8 then
-        Result := 'int64'
+      begin
+        if ASigned then
+          Result := 'int64'
+        else
+          Result := 'uint64';
+      end
       else
       begin
-        Result := 'int';
+        if ASigned or (ADef.Size < 4) then
+          Result := 'int'
+        else
+          Result := 'uint';
         AWidth := Integer(ADef.Size);
-        ASigned := ADef.MinValue < 0;
       end;
+    end;
     TRsmTypeDefTag.FLOAT:
       case ADef.FloatKind of
+        TRsmFloatKind.REAL48:   Result := 'real48';
         TRsmFloatKind.SINGLE:   Result := 'single';
         TRsmFloatKind.DOUBLE:   Result := 'double';
         TRsmFloatKind.EXTENDED: Result := 'extended';
@@ -3282,9 +3366,10 @@ end;
 ///     <item>Dotted-terminal field: by the type index of the field in the
 ///       numbering of the unit that declares it -- an enum of that unit's
 ///       tables, else the definition of the type
-///       (FormatterForUnitType). A member without a type index is the
-///       published property the run-time type information resolved, and
-///       has the primitive type id of that.</item>
+///       (FormatterForUnitType). A member without a type index is a
+///       property the run-time type information resolved and the type
+///       definitions do not declare, and has the primitive type id of
+///       that.</item>
 ///     <item>Dotted-terminal field whose TypeIdx resolves to a class
 ///       -> <c>"object"</c>.</item>
 ///     <item>Whole-name local: by the definition of its type when the
@@ -3388,9 +3473,10 @@ begin
     if Result <> '' then Exit;
   end
   // A member without a type index is not a field of a type definition
-  // but the published property the run-time type information resolved
-  // (TryResolveRttiProperty); its primitive type id is keyed like the
-  // fixed table of Path 3.
+  // but a property the run-time type information resolved
+  // (TryResolveRttiProperty) and the type definitions do not declare
+  // (RttiPropertyMember); its primitive type id is keyed like the fixed
+  // table of Path 3.
   else if AMember.PrimitiveTypeId <> 0 then
   begin
     if PrimitiveTypeFormatters.TryGetValue(AMember.PrimitiveTypeId, Result) then
