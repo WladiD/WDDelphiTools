@@ -3,7 +3,7 @@ program DebugTarget;
 {$O-}
 {$D+}
 {$STACKFRAMES ON}
-uses System.SysUtils, System.Classes, Winapi.Windows, DebugTarget.EnumAlpha, DebugTarget.EnumBeta, DebugTarget.EnumGamma, DebugTarget.RecTypes, DebugTarget.IfaceProbe, DebugTarget.ComplexRec, DebugTarget.SharedHdr, DebugTarget.Issue21, DebugTarget.SubRecords, DebugTarget.UnitEnums, DebugTarget.TypeIndex, DebugTarget.TypeDefs, DebugTarget.TypeDefs.Members, DebugTarget.TypeDefs.LongUnitNameBeyondSixtyFourCharactersInTheFileName, DebugTarget.GenericInstances, DebugTarget.GenericInstances.Other, DebugTarget.Closures, DebugTarget.Closures.Other, DebugTarget.InlineBlocks, DebugTarget.CharTypes, DebugTarget.ClosureSelf, DebugTarget.ImplicitSelf, DebugTarget.Parents, DebugTarget.Parents.Other;
+uses System.SysUtils, System.Classes, Winapi.Windows, DebugTarget.EnumAlpha, DebugTarget.EnumBeta, DebugTarget.EnumGamma, DebugTarget.RecTypes, DebugTarget.IfaceProbe, DebugTarget.ComplexRec, DebugTarget.SharedHdr, DebugTarget.Issue21, DebugTarget.SubRecords, DebugTarget.UnitEnums, DebugTarget.TypeIndex, DebugTarget.TypeDefs, DebugTarget.TypeDefs.Members, DebugTarget.TypeDefs.LongUnitNameBeyondSixtyFourCharactersInTheFileName, DebugTarget.GenericInstances, DebugTarget.GenericInstances.Other, DebugTarget.Closures, DebugTarget.Closures.Other, DebugTarget.InlineBlocks, DebugTarget.CharTypes, DebugTarget.ClosureSelf, DebugTarget.ImplicitSelf, DebugTarget.Parents, DebugTarget.Parents.Other, DebugTarget.Properties, DebugTarget.Properties.Other;
 var
   GGlobalInt: Integer = Integer($87654321);
   GGlobalString: string = 'Hello Global';
@@ -582,9 +582,9 @@ begin
 end;
 // Record property fixture: Delphi records can declare properties
 // since the language got operator overloading & method support.
-// The compiler may emit $31 records for these too, but they belong
-// to a record (skRecord), not a class (skClass). The PropertyLinker
-// must surface these analogously to class properties.
+// The definition of a record declares them like that of a class;
+// they belong to a record (skRecord), not a class (skClass), and are
+// listed for it like the properties of a class.
 type
   TPropRec = record
   private
@@ -1381,6 +1381,10 @@ begin
     // units -- see DebugTarget.Parents.pas).
     ParentsProbe(300);
     ParentsOtherProbe(330);
+    // Properties read from the type definitions (separate units -- see
+    // DebugTarget.Properties.pas).
+    PropertiesProbe(360);
+    PropertiesOtherProbe(390);
   finally
     GGlobalOuter.FOuterInner.Free;
     GGlobalOuter.Free;

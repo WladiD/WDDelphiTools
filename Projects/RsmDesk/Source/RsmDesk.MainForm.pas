@@ -113,6 +113,7 @@ type
     function  PrimitiveName(AId: UInt16): String;
     function  ResolveStructType(ATypeIdx: UInt32): String;
     function  ResolveMemberType(const AMember: TRsmClassMember): String;
+    function  PropertyLine(const AProperty: TRsmClassProperty): String;
     // Self's type comes from the method's qualified name, NOT its
     // TypeIdx (which is a per-proc local-ref index, not a type id --
     // §6.27). Validated via FindClassByName so a non-method proc or a
@@ -619,6 +620,47 @@ begin
   Result := ResolveStructType(AMember.TypeIdx);
 end;
 
+/// <summary>
+///   One line for a property of a class or record: its name, its declared
+///   type, what it reads and what is special about it.
+/// </summary>
+function TFormMain.PropertyLine(const AProperty: TRsmClassProperty): String;
+var
+  Reads   : String;
+  TypeName: String;
+begin
+  FReader.ResolveUnitTypeIndex(AProperty.SourceFileIdx, AProperty.UnitTypeIdx, TypeName);
+  if TypeName = '' then
+    TypeName := ResolveMemberType(FReader.PropertyAsMember(AProperty));
+  case AProperty.Read of
+    prNone:
+      Reads := 'no read part';
+    prField:
+      if AProperty.UnderlyingField <> '' then
+        Reads := Format('field %s at +%d', [AProperty.UnderlyingField, AProperty.FieldOffset])
+      else
+        Reads := Format('field at +%d', [AProperty.FieldOffset]);
+    prStaticMethod:
+      Reads := Format('method %s.%s (%s)', [AProperty.GetterClass, AProperty.GetterName, AProperty.GetterUnit]);
+    prVirtualMethod:
+      Reads := Format('virtual method %s.%s, slot %d',
+        [AProperty.GetterClass, AProperty.GetterName, AProperty.GetterSlot]);
+    prClassVar:
+      Reads := 'class variable';
+  else
+    Reads := 'not found';
+  end;
+  Result := Format('    %-24s %-20s reads: %s', [AProperty.Name, TypeName, Reads]);
+  if AProperty.HasIndex then
+    Result := Result + Format('  index %d', [AProperty.Index]);
+  if AProperty.IsArray then
+    Result := Result + '  [array]';
+  if AProperty.IsDefault then
+    Result := Result + '  [default]';
+  if AProperty.IsClassProperty then
+    Result := Result + '  [class]';
+end;
+
 function TFormMain.ResolveSelfType(const AProcName: String): String;
 var
   Cls: String;
@@ -732,9 +774,7 @@ begin
           for J := 0 to C.Properties.Count - 1 do
           begin
             Pr := C.Properties[J];
-            Result := Result + NL +
-              Format('    %-24s -> %-20s  Prim=$%x  TargetId=$%x',
-                [Pr.Name, Pr.UnderlyingField, Pr.PrimitiveTypeId, Pr.TargetId]);
+            Result := Result + NL + PropertyLine(Pr);
           end;
         end;
       end;

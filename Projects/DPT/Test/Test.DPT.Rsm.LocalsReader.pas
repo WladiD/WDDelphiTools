@@ -143,51 +143,29 @@ type
     /// field's NAME plays no part (the former F-prefix bridge is gone).
     [Test]
     procedure TestThreadPriorityFieldResolvesByUnit32;
-    /// §4.16 PIN. The <c>$31</c> property-record linker
-    /// (<c>TRsmPropertyLinker</c>) must surface read-accessible
-    /// properties on TPropHost, distinguishing field-backed from
-    /// getter-backed declarations:
+    /// The properties of the class TPropHost of the main program, as its
+    /// type definition declares them (DPT.Rsm.Format.md §4.16):
     /// <list type="bullet">
-    ///   <item><c>PlainProp</c> is declared <c>read FPlainInt</c> so
-    ///     the bridge resolves <see cref="TRsmClassProperty.UnderlyingField"/>
-    ///     to <c>FPlainInt</c>. Live evaluate can read the property
-    ///     via the underlying field's instance offset.</item>
-    ///   <item><c>CalcProp</c> is declared <c>read GetCalcInt</c> —
-    ///     no <c>$2C</c> field record matches the target alias, so
-    ///     <c>UnderlyingField</c> stays empty (getter-backed).</item>
-    ///   <item><c>Greeting</c> is declared <c>read GetGreeting</c>,
-    ///     same treatment as CalcProp but with a string return type
-    ///     for primitive-type-id coverage.</item>
+    ///   <item><c>PlainProp</c> reads the field <c>FPlainInt</c> and
+    ///     stands at its offset;</item>
+    ///   <item><c>CalcProp</c> reads the method <c>GetCalcInt</c> and
+    ///     names no field;</item>
+    ///   <item><c>Greeting</c> reads the method <c>GetGreeting</c> and
+    ///     has the type string.</item>
     /// </list>
     [Test]
-    procedure TestPropertyLinkerSurfacesFieldAndGetterBackedReads32;
-    /// §4.16 PIN. Properties on RECORDS (not classes) are emitted
-    /// using the same <c>$31</c> record encoding. The linker
-    /// attributes them to the record's $2A registry entry exactly
-    /// like class properties. Pins both styles on
-    /// <c>TPropRec</c> (DebugTarget.dpr line 624 region):
-    /// <list type="bullet">
-    ///   <item><c>RecPlainProp</c> field-backed via <c>FRecPlain</c>
-    ///     resolves <see cref="TRsmClassProperty.UnderlyingField"/>.</item>
-    ///   <item><c>RecCalcProp</c> getter-backed (<c>GetRecCalc</c>)
-    ///     keeps <c>UnderlyingField</c> empty.</item>
-    ///   <item><c>RecLabel</c> getter-backed string property.</item>
-    /// </list>
-    /// Also asserts the host's <c>Kind</c> is <c>skRecord</c> so a
-    /// future regression that re-introduces the <c>Kind=skClass</c>
-    /// filter in the PropertyLinker would surface here.
+    procedure TestClassPropertiesFieldAndGetterBacked32;
+    /// A record declares properties like a class: <c>TPropRec</c> has
+    /// <c>RecPlainProp</c>, read from the field <c>FRecPlain</c>,
+    /// <c>RecCalcProp</c>, read from a method, and <c>RecLabel</c>, a
+    /// string read from a method. The getters are found as routines of
+    /// the record (FindMethodProc), which has no unit of its own.
     [Test]
-    procedure TestPropertyLinkerHandlesRecordProperties32;
-    /// §6.37 PIN (getter-name recovery). A getter-backed property's
-    /// <c>$31</c> TargetId points at the getter's <c>$2E</c> method
-    /// record (which carries the same 2-byte id at <c>name_end+4..+5</c>),
-    /// NOT at a <c>$2C</c> field. The PropertyLinker resolves that to
-    /// <see cref="TRsmClassProperty.GetterName"/> so the evaluator can
-    /// build the qualified getter name (<c>TPropHost.GetCalcInt</c>) and
-    /// call-inject it. Pins <c>CalcProp → GetCalcInt</c> and
-    /// <c>Greeting → GetGreeting</c>, and that the field-backed
-    /// <c>PlainProp</c> has an EMPTY GetterName (leakage guard: a field
-    /// target must NOT be mis-resolved to a method).
+    procedure TestRecordProperties32;
+    /// A property that reads a method names the method and the type that
+    /// declares it: <c>CalcProp</c> has <c>GetCalcInt</c> of
+    /// <c>TPropHost</c>, <c>Greeting</c> has <c>GetGreeting</c>. A
+    /// property that reads a field names no method.
     [Test]
     procedure TestPropertyGetterNameRecovered32;
     /// §6.47 PIN. A <c>TGUID</c> stack local (an RTL packed record) must
@@ -1395,151 +1373,86 @@ begin
   end;
 end;
 
-procedure TRsmReaderLegacyTests.TestPropertyLinkerSurfacesFieldAndGetterBackedReads32;
+procedure TRsmReaderLegacyTests.TestClassPropertiesFieldAndGetterBacked32;
 var
-  Reader   : TRsmReader;
-  Prop     : TRsmClassProperty;
-  ClsIdx   : Integer;
-  PropCount: Integer;
+  ClsIdx  : Integer;
+  Field   : TRsmClassMember;
+  Prop    : TRsmClassProperty;
+  Reader  : TRsmReader;
+  TypeName: String;
 begin
   Reader := TRsmReader.Create;
   try
     Reader.LoadFromFile(ResolveExePath(False));
-
-    // Diagnostic: confirm TPropHost is discovered and report its
-    // property count before the per-property assertions. Surfaces
-    // whether the failure is at the class-discovery stage, the
-    // PropertyLinker's $31-walk stage, or the field-bridge stage.
     ClsIdx := Reader.FindClassByName('TPropHost');
-    Assert.IsTrue(ClsIdx >= 0,
-      'TPropHost class not discovered -- StructDiscoverer regressed?');
-    if Reader.Classes[ClsIdx].Properties = nil then
-      PropCount := -1
-    else
-      PropCount := Reader.Classes[ClsIdx].Properties.Count;
-    // Count total property attributions across ALL classes -- if 0,
-    // the parser never matched any $31 record; if > 0 but TPropHost
-    // got 0, attribution lost the records to a different class.
-    var GlobalPropCount: Integer := 0;
-    var FirstAttributedCls: String := '';
-    for var I: Integer := 0 to Reader.Classes.Count - 1 do
-      if Reader.Classes[I].Properties <> nil then
-      begin
-        Inc(GlobalPropCount, Reader.Classes[I].Properties.Count);
-        if FirstAttributedCls = '' then
-          FirstAttributedCls := Reader.Classes[I].Name;
-      end;
-    Assert.IsTrue(PropCount >= 3,
-      Format('TPropHost.Properties.Count expected >= 3, got %d ' +
-             '(-1 means nil). TPropHost class kind=%d typeIdx=0x%x. ' +
-             'Global property count across ALL classes=%d (first ' +
-             'attributed class: ''%s''). Diagnoses: 0/0 = parser ' +
-             'broken; N/0 = attribution sends to wrong class; N/<3 = ' +
-             'parser misses some records.',
-             [PropCount, Ord(Reader.Classes[ClsIdx].Kind),
-              Reader.Classes[ClsIdx].TypeIdx, GlobalPropCount,
-              FirstAttributedCls]));
+    Assert.IsTrue(ClsIdx >= 0, 'TPropHost is a listed class');
+    Assert.IsTrue((Reader.Classes[ClsIdx].Properties <> nil) and
+      (Reader.Classes[ClsIdx].Properties.Count >= 3), 'TPropHost has at least three properties');
 
-    // PlainProp -- field-backed (`property PlainProp: Integer
-    // read FPlainInt`). UnderlyingField must resolve to the
-    // backing field's name so live evaluate can read the property
-    // via the field's instance offset.
-    Assert.IsTrue(Reader.FindClassProperty('TPropHost', 'PlainProp', Prop),
-      'TPropHost.PlainProp must be in the property list -- $31 ' +
-      'record parser or block-owner attribution regressed?');
-    Assert.AreEqual('PlainProp', Prop.Name,
-      'PlainProp.Name round-trip mismatch');
-    Assert.AreEqual<UInt16>($02, Prop.PrimitiveTypeId,
-      Format('PlainProp.PrimitiveTypeId must be $02 (Integer). Got $%x',
-             [Integer(Prop.PrimitiveTypeId)]));
-    Assert.AreEqual('FPlainInt', Prop.UnderlyingField,
-      'PlainProp must bridge to its backing field FPlainInt via the ' +
-      'target-id -> $2C-alias map. UnderlyingField=''' +
-      Prop.UnderlyingField + '''');
+    Assert.IsTrue(Reader.FindClassProperty('TPropHost', 'PlainProp', Prop), 'PlainProp');
+    Assert.AreEqual('PlainProp', Prop.Name);
+    Assert.AreEqual(Ord(prField), Ord(Prop.Read), 'PlainProp reads a field');
+    Assert.AreEqual('FPlainInt', Prop.UnderlyingField, 'PlainProp reads FPlainInt');
+    Assert.IsTrue(Reader.FindClassMember('TPropHost', 'FPlainInt', Field), 'FPlainInt');
+    Assert.AreEqual(Integer(Field.Offset), Integer(Prop.FieldOffset), 'PlainProp stands where FPlainInt stands');
+    Reader.ResolveUnitTypeIndex(Prop.SourceFileIdx, Prop.UnitTypeIdx, TypeName);
+    Assert.AreEqual('Integer', TypeName, 'type of PlainProp');
 
-    // CalcProp -- getter-backed (`property CalcProp: Integer
-    // read GetCalcInt`). No $2C field record carries CalcProp's
-    // target alias, so UnderlyingField stays empty.
-    Assert.IsTrue(Reader.FindClassProperty('TPropHost', 'CalcProp', Prop),
-      'TPropHost.CalcProp must be in the property list');
-    Assert.AreEqual<UInt16>($02, Prop.PrimitiveTypeId,
-      Format('CalcProp.PrimitiveTypeId must be $02 (Integer). Got $%x',
-             [Integer(Prop.PrimitiveTypeId)]));
-    Assert.AreEqual('', Prop.UnderlyingField,
-      'CalcProp is getter-backed -- UnderlyingField must stay empty. ' +
-      'Got: ''' + Prop.UnderlyingField + ''' (this means a $2C field ' +
-      'happens to share CalcProp''s target alias, which would point ' +
-      'live evaluate at the wrong byte).');
+    Assert.IsTrue(Reader.FindClassProperty('TPropHost', 'CalcProp', Prop), 'CalcProp');
+    Assert.AreEqual(Ord(prStaticMethod), Ord(Prop.Read), 'CalcProp reads a method');
+    Assert.AreEqual('', Prop.UnderlyingField, 'CalcProp names no field');
+    Reader.ResolveUnitTypeIndex(Prop.SourceFileIdx, Prop.UnitTypeIdx, TypeName);
+    Assert.AreEqual('Integer', TypeName, 'type of CalcProp');
 
-    // Greeting -- getter-backed string property. Exercises a
-    // different primitive-type-id ($04 = string) so the test
-    // notices a regression where prim-type read shifts position.
-    Assert.IsTrue(Reader.FindClassProperty('TPropHost', 'Greeting', Prop),
-      'TPropHost.Greeting must be in the property list');
-    Assert.AreEqual<UInt16>($04, Prop.PrimitiveTypeId,
-      Format('Greeting.PrimitiveTypeId must be $04 (string). Got $%x ' +
-             '-- did the prim-type byte position drift?',
-             [Integer(Prop.PrimitiveTypeId)]));
-    Assert.AreEqual('', Prop.UnderlyingField,
-      'Greeting is getter-backed -- UnderlyingField must stay empty.');
+    Assert.IsTrue(Reader.FindClassProperty('TPropHost', 'Greeting', Prop), 'Greeting');
+    Assert.AreEqual(Ord(prStaticMethod), Ord(Prop.Read), 'Greeting reads a method');
+    Assert.AreEqual('', Prop.UnderlyingField, 'Greeting names no field');
+    Reader.ResolveUnitTypeIndex(Prop.SourceFileIdx, Prop.UnitTypeIdx, TypeName);
+    Assert.AreEqual('UnicodeString', TypeName, 'type of Greeting');
 
-    // A property of a class that doesn't exist must return False
-    // cleanly rather than throwing.
-    Assert.IsFalse(Reader.FindClassProperty('TPropHost', 'NoSuchProp', Prop),
-      'Non-existent property must return False');
-    Assert.IsFalse(Reader.FindClassProperty('TNoSuchClass', 'PlainProp', Prop),
-      'Non-existent class must return False');
+    Assert.IsFalse(Reader.FindClassProperty('TPropHost', 'NoSuchProp', Prop), 'no property of that name');
+    Assert.IsFalse(Reader.FindClassProperty('TNoSuchClass', 'PlainProp', Prop), 'no class of that name');
   finally
     Reader.Free;
   end;
 end;
 
-procedure TRsmReaderLegacyTests.TestPropertyLinkerHandlesRecordProperties32;
+procedure TRsmReaderLegacyTests.TestRecordProperties32;
 var
-  Reader : TRsmReader;
-  RecIdx : Integer;
-  Prop   : TRsmClassProperty;
+  Field   : TRsmClassMember;
+  Prop    : TRsmClassProperty;
+  Reader  : TRsmReader;
+  RecIdx  : Integer;
+  TypeName: String;
 begin
   Reader := TRsmReader.Create;
   try
     Reader.LoadFromFile(ResolveExePath(False));
-
     RecIdx := Reader.FindClassByName('TPropRec');
-    Assert.IsTrue(RecIdx >= 0,
-      'TPropRec must be discovered as a record');
-    Assert.AreEqual(Ord(skRecord), Ord(Reader.Classes[RecIdx].Kind),
-      'TPropRec.Kind must be skRecord -- a regression that changes ' +
-      'it to skClass would change discovery / inheritance semantics');
+    Assert.IsTrue(RecIdx >= 0, 'TPropRec is a listed record');
+    Assert.AreEqual(Ord(skRecord), Ord(Reader.Classes[RecIdx].Kind), 'TPropRec is a record');
 
-    // RecPlainProp -- field-backed (`property RecPlainProp: Integer
-    // read FRecPlain`). UnderlyingField must resolve to FRecPlain.
-    Assert.IsTrue(Reader.FindClassProperty('TPropRec', 'RecPlainProp', Prop),
-      'TPropRec.RecPlainProp must be in the property list -- the ' +
-      'PropertyLinker''s skClass-only filter must NOT re-appear.');
-    Assert.AreEqual<UInt16>($02, Prop.PrimitiveTypeId,
-      Format('RecPlainProp.PrimitiveTypeId must be $02 (Integer). Got $%x',
-             [Integer(Prop.PrimitiveTypeId)]));
-    Assert.AreEqual('FRecPlain', Prop.UnderlyingField,
-      'RecPlainProp must bridge to FRecPlain via the $2C-alias map. ' +
-      'UnderlyingField=''' + Prop.UnderlyingField + '''');
+    Assert.IsTrue(Reader.FindClassProperty('TPropRec', 'RecPlainProp', Prop), 'RecPlainProp');
+    Assert.AreEqual(Ord(prField), Ord(Prop.Read), 'RecPlainProp reads a field');
+    Assert.AreEqual('FRecPlain', Prop.UnderlyingField, 'RecPlainProp reads FRecPlain');
+    Assert.IsTrue(Reader.FindClassMember('TPropRec', 'FRecPlain', Field), 'FRecPlain');
+    Assert.AreEqual(Integer(Field.Offset), Integer(Prop.FieldOffset), 'RecPlainProp stands where FRecPlain stands');
+    Reader.ResolveUnitTypeIndex(Prop.SourceFileIdx, Prop.UnitTypeIdx, TypeName);
+    Assert.AreEqual('Integer', TypeName, 'type of RecPlainProp');
 
-    // RecCalcProp -- getter-backed integer on a record.
-    Assert.IsTrue(Reader.FindClassProperty('TPropRec', 'RecCalcProp', Prop),
-      'TPropRec.RecCalcProp must be in the property list');
-    Assert.AreEqual<UInt16>($02, Prop.PrimitiveTypeId,
-      Format('RecCalcProp.PrimitiveTypeId must be $02 (Integer). Got $%x',
-             [Integer(Prop.PrimitiveTypeId)]));
-    Assert.AreEqual('', Prop.UnderlyingField,
-      'RecCalcProp is getter-backed -- UnderlyingField must stay empty.');
+    Assert.IsTrue(Reader.FindClassProperty('TPropRec', 'RecCalcProp', Prop), 'RecCalcProp');
+    Assert.AreEqual(Ord(prStaticMethod), Ord(Prop.Read), 'RecCalcProp reads a method');
+    Assert.AreEqual('GetRecCalc', Prop.GetterName, 'getter of RecCalcProp');
+    Assert.AreEqual('TPropRec', Prop.GetterClass, 'the record declares the getter');
+    Assert.AreEqual('', Prop.UnderlyingField, 'RecCalcProp names no field');
+    Assert.IsTrue(Reader.FindMethodProc(Prop.GetterClass, Prop.GetterUnit, Prop.GetterName) >= 0,
+      'the routine of the getter of RecCalcProp');
 
-    // RecLabel -- getter-backed string on a record.
-    Assert.IsTrue(Reader.FindClassProperty('TPropRec', 'RecLabel', Prop),
-      'TPropRec.RecLabel must be in the property list');
-    Assert.AreEqual<UInt16>($04, Prop.PrimitiveTypeId,
-      Format('RecLabel.PrimitiveTypeId must be $04 (string). Got $%x',
-             [Integer(Prop.PrimitiveTypeId)]));
-    Assert.AreEqual('', Prop.UnderlyingField,
-      'RecLabel is getter-backed -- UnderlyingField must stay empty.');
+    Assert.IsTrue(Reader.FindClassProperty('TPropRec', 'RecLabel', Prop), 'RecLabel');
+    Assert.AreEqual(Ord(prStaticMethod), Ord(Prop.Read), 'RecLabel reads a method');
+    Assert.AreEqual('', Prop.UnderlyingField, 'RecLabel names no field');
+    Reader.ResolveUnitTypeIndex(Prop.SourceFileIdx, Prop.UnitTypeIdx, TypeName);
+    Assert.AreEqual('UnicodeString', TypeName, 'type of RecLabel');
   finally
     Reader.Free;
   end;
@@ -1547,42 +1460,29 @@ end;
 
 procedure TRsmReaderLegacyTests.TestPropertyGetterNameRecovered32;
 var
-  Reader : TRsmReader;
   Prop   : TRsmClassProperty;
+  ProcIdx: Integer;
+  Reader : TRsmReader;
 begin
   Reader := TRsmReader.Create;
   try
     Reader.LoadFromFile(ResolveExePath(False));
 
-    // CalcProp (read GetCalcInt): the $31 TargetId points at the $2E
-    // method record "GetCalcInt", so GetterName must recover it.
-    Assert.IsTrue(Reader.FindClassProperty('TPropHost', 'CalcProp', Prop),
-      'TPropHost.CalcProp must be in the property list');
-    Assert.AreEqual('GetCalcInt', Prop.GetterName,
-      'CalcProp is getter-backed: GetterName must resolve to the $2E ' +
-      'method record name (TargetId -> method id at name_end+4..+5). ' +
-      'Got: ''' + Prop.GetterName + '''');
-    Assert.AreEqual('', Prop.UnderlyingField,
-      'CalcProp getter-backed -- UnderlyingField must stay empty.');
+    Assert.IsTrue(Reader.FindClassProperty('TPropHost', 'CalcProp', Prop), 'CalcProp');
+    Assert.AreEqual('GetCalcInt', Prop.GetterName, 'getter of CalcProp');
+    Assert.AreEqual('TPropHost', Prop.GetterClass, 'the class that declares the getter');
+    Assert.AreEqual('', Prop.UnderlyingField, 'CalcProp names no field');
+    ProcIdx := Reader.FindMethodProc(Prop.GetterClass, Prop.GetterUnit, Prop.GetterName);
+    Assert.IsTrue(ProcIdx >= 0, 'the routine of the getter of CalcProp');
+    Assert.AreEqual('TPropHost.GetCalcInt', Reader.Procs[ProcIdx].Name);
 
-    // Greeting (read GetGreeting): string getter, same mechanism.
-    Assert.IsTrue(Reader.FindClassProperty('TPropHost', 'Greeting', Prop),
-      'TPropHost.Greeting must be in the property list');
-    Assert.AreEqual('GetGreeting', Prop.GetterName,
-      'Greeting getter name must resolve to GetGreeting. Got: ''' +
-      Prop.GetterName + '''');
+    Assert.IsTrue(Reader.FindClassProperty('TPropHost', 'Greeting', Prop), 'Greeting');
+    Assert.AreEqual('GetGreeting', Prop.GetterName, 'getter of Greeting');
 
-    // Leakage guard: PlainProp is FIELD-backed (read FPlainInt). Its
-    // TargetId matches a $2C field, NOT a $2E method, so GetterName
-    // must stay EMPTY -- a field target must never be mis-resolved to
-    // a method name.
-    Assert.IsTrue(Reader.FindClassProperty('TPropHost', 'PlainProp', Prop),
-      'TPropHost.PlainProp must be in the property list');
-    Assert.AreEqual('FPlainInt', Prop.UnderlyingField,
-      'PlainProp must stay field-backed (FPlainInt).');
-    Assert.AreEqual('', Prop.GetterName,
-      'PlainProp is field-backed -- GetterName must stay empty (leakage ' +
-      'guard). Got: ''' + Prop.GetterName + '''');
+    // A property that reads a field names no method.
+    Assert.IsTrue(Reader.FindClassProperty('TPropHost', 'PlainProp', Prop), 'PlainProp');
+    Assert.AreEqual('FPlainInt', Prop.UnderlyingField, 'PlainProp reads FPlainInt');
+    Assert.AreEqual('', Prop.GetterName, 'PlainProp names no getter');
   finally
     Reader.Free;
   end;

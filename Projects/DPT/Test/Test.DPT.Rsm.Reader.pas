@@ -523,12 +523,11 @@ begin
     // DCE-safe. (We deliberately do NOT assert incidental RTL enums like
     // TThreadPriority/TUnicodeBreak: those are only in the .rsm because a
     // System unit happens to be linked, so a future build could omit them
-    // and the assertion would fail with no real regression.) TStatus is
-    // also the enum the StructDiscoverer/property linker register as
-    // skRecord under the same name, so its survival here is exactly what
-    // proves the filter keys on skClass only, not skRecord; the live
-    // cross-unit MCP tests (GStatusAlpha/GStatusBeta) are the primary
-    // guard for that.
+    // and the assertion would fail with no real regression.) TStatus
+    // used to be listed as an empty record as well, by the property pass
+    // that is gone (DPT.Rsm.Format.md §4.16); no struct has its name now.
+    // The live cross-unit MCP tests (GStatusAlpha/GStatusBeta) are the
+    // primary guard for the enum.
     Assert.IsTrue(HasLight, 'legit TLightStatus dropped by the class filter');
     Assert.IsTrue(HasStatus, 'legit same-comp TStatus dropped by the class filter');
   finally

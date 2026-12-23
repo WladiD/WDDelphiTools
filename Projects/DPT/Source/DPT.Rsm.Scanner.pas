@@ -252,7 +252,8 @@ type
     procedure CollectTypeImports(ABlockPos: NativeInt;
       out AOffsets, ASegments: TArray<NativeUInt>; out AComplete: Boolean);
     function  WalkImportBlock(ABlockPos: NativeInt; const AFindSymbol: RawByteString;
-      out AOffsets, ASegments: TArray<NativeUInt>; out AComplete: Boolean): NativeInt;
+      out AOffsets, ASegments: TArray<NativeUInt>; out AComplete: Boolean;
+      AFindNumber: UInt32; out AFoundPos: NativeInt): NativeInt;
     function  SkipMemberTrailer(APos: NativeInt): NativeInt;
     procedure ScanSymbolStream;
     procedure ScanTypeDefinitions;
@@ -274,6 +275,9 @@ type
     procedure LoadFromBuffer(ABuf: PByte; ASize: NativeInt);
 
     function ReadTypeDef(ASourceFileIdx: Integer; ANumber: UInt32; out ADef: TRsmTypeDef): Boolean;
+    function ReadTypeDefMembers(ASourceFileIdx: Integer; ANumber: UInt32; out ADef: TRsmTypeDef;
+      out AMembers: TArray<TRsmTypeDefMember>): Boolean;
+    function TypeDefMemberName(const AMember: TRsmTypeDefMember): String;
     function TypeDefTagOf(ASourceFileIdx: Integer; ANumber: UInt32): Byte;
     /// Units whose type definitions were looked for, and found.
     property TypeDefScanner: TRsmTypeDefScanner read FTypeDefScanner;
@@ -356,6 +360,8 @@ type
     property UnitVariables      : IList<TRsmUnitVariable> read FUnitVariables;
     function LastUnitVariableNamed(const AName: String): Integer;
     function SymbolImportUnit(ASourceFileIdx: Integer; const ASymbolName: String): String;
+    function ImportedDeclaration(ASourceFileIdx: Integer; ANumber: UInt32; out ATag: Byte;
+      out AName, AUnitName: String): Boolean;
     /// §6.21 cross-unit symbol-import segments. See
     /// <c>FUnitUseSegments</c> for the per-segment shape.
     property UnitUseSegments    : IList<TRsmUnitUseSegment> read FUnitUseSegments;
@@ -2407,8 +2413,10 @@ end;
 /// </summary>
 procedure TRsmScanner.CollectTypeImports(ABlockPos: NativeInt;
   out AOffsets, ASegments: TArray<NativeUInt>; out AComplete: Boolean);
+var
+  FoundPos: NativeInt;
 begin
-  WalkImportBlock(ABlockPos, '', AOffsets, ASegments, AComplete);
+  WalkImportBlock(ABlockPos, '', AOffsets, ASegments, AComplete, 0, FoundPos);
 end;
 
 /// <summary>
@@ -2421,6 +2429,7 @@ end;
 function TRsmScanner.SymbolImportUnit(ASourceFileIdx: Integer; const ASymbolName: String): String;
 var
   Complete: Boolean;
+  FoundPos: NativeInt;
   Offsets : TArray<NativeUInt>;
   SegPos  : NativeInt;
   Segments: TArray<NativeUInt>;
@@ -2429,9 +2438,71 @@ begin
   if (FBuf = nil) or (ASourceFileIdx < 0) or (ASourceFileIdx >= FSourceFiles.Count) or
      (ASymbolName = '') then Exit;
   SegPos := WalkImportBlock(NativeInt(FSourceFiles[ASourceFileIdx].ImportBlockOffset),
-    UTF8Encode(ASymbolName), Offsets, Segments, Complete);
+    UTF8Encode(ASymbolName), Offsets, Segments, Complete, 0, FoundPos);
   if SegPos >= 0 then
     Result := TypeImportName(NativeUInt(SegPos));
+end;
+
+/// <summary>
+///   The declaration of another unit that the unit ASourceFileIdx refers
+///   to under the number ANumber. The declarations of a unit are numbered
+///   in the order of its records, and the records of the import block come
+///   first: every segment header and every entry with a name ($66, $6E,
+///   $67) takes the next number, the first of them the number 2; the
+///   unnamed reference ($9F) and the directive text ($9C) take none.
+///   ATag is the tag of the record -- $66 or $6E for a type, $67 for a
+///   variable, constant or routine, $64 or $65 for a unit as a whole --,
+///   AName its name as the importing unit writes it (a method with the
+///   name of its type in front) and AUnitName the unit that declares it.
+///   False for a number that is none of the import block: 0, 1, or a
+///   declaration of the unit itself.
+/// </summary>
+function TRsmScanner.ImportedDeclaration(ASourceFileIdx: Integer; ANumber: UInt32; out ATag: Byte;
+  out AName, AUnitName: String): Boolean;
+var
+  Complete: Boolean;
+  FoundPos: NativeInt;
+  Offsets : TArray<NativeUInt>;
+  SegPos  : NativeInt;
+  Segments: TArray<NativeUInt>;
+begin
+  Result := False;
+  ATag := 0;
+  AName := '';
+  AUnitName := '';
+  if (FBuf = nil) or (ASourceFileIdx < 0) or (ASourceFileIdx >= FSourceFiles.Count) or
+     (ANumber < 2) then Exit;
+  SegPos := WalkImportBlock(NativeInt(FSourceFiles[ASourceFileIdx].ImportBlockOffset), '',
+    Offsets, Segments, Complete, ANumber, FoundPos);
+  if (SegPos < 0) or (FoundPos < 0) then Exit;
+  ATag := ByteAt(FoundPos);
+  AName := TypeImportName(NativeUInt(FoundPos));
+  AUnitName := TypeImportName(NativeUInt(SegPos));
+  Result := AName <> '';
+end;
+
+/// <summary>
+///   Reads the definition of the type <paramref name="ANumber"/> of the
+///   unit <paramref name="ASourceFileIdx"/> as ReadTypeDef does and
+///   returns the members of a class, record, object, helper or interface.
+/// </summary>
+function TRsmScanner.ReadTypeDefMembers(ASourceFileIdx: Integer; ANumber: UInt32; out ADef: TRsmTypeDef;
+  out AMembers: TArray<TRsmTypeDefMember>): Boolean;
+var
+  Pos: NativeUInt;
+begin
+  ADef := Default(TRsmTypeDef);
+  AMembers := nil;
+  Result := FUnitTypes.FindTypeDef(ASourceFileIdx, ANumber, Pos) and
+    FTypeDefScanner.Walker.ReadMembers(NativeInt(Pos), ADef, AMembers);
+end;
+
+/// <summary>
+///   The name of a member ReadTypeDefMembers returned.
+/// </summary>
+function TRsmScanner.TypeDefMemberName(const AMember: TRsmTypeDefMember): String;
+begin
+  Result := FTypeDefScanner.Walker.MemberName(AMember);
 end;
 
 /// <summary>
@@ -2442,7 +2513,8 @@ end;
 ///   entry of exactly that name, -1 when the block has none.
 /// </summary>
 function TRsmScanner.WalkImportBlock(ABlockPos: NativeInt; const AFindSymbol: RawByteString;
-  out AOffsets, ASegments: TArray<NativeUInt>; out AComplete: Boolean): NativeInt;
+  out AOffsets, ASegments: TArray<NativeUInt>; out AComplete: Boolean;
+  AFindNumber: UInt32; out AFoundPos: NativeInt): NativeInt;
 const
   SEG_UNIT      = TRsmTag.UNIT_USE_INTRO;   // $64
   SEG_USED_UNIT = TRsmTag.USED_UNIT_LIST;   // $65
@@ -2457,6 +2529,7 @@ const
   MaxNameLen    = 4096;
 var
   Count    : Integer;
+  Number   : UInt32;
   Q        : NativeInt;
   Searching: Boolean;
   SegPos   : NativeInt;
@@ -2550,10 +2623,14 @@ begin
   AOffsets := nil;
   ASegments := nil;
   AComplete := False;
+  AFoundPos := -1;
   Count := 0;
+  // The declarations of a unit are numbered from 2 on; the first record
+  // of the import block is the first of them.
+  Number := 1;
   Q := ABlockPos;
   SegPos := ABlockPos;
-  Searching := AFindSymbol <> '';
+  Searching := (AFindSymbol <> '') or (AFindNumber <> 0);
   try
     while Q + 1 < FSz do
     begin
@@ -2571,6 +2648,12 @@ begin
       if not SkipVarInt(Q) then Exit;
       if (Q + 2 > FSz) or (ByteAt(Q) <> 0) or (ByteAt(Q + 1) <> 0) then Exit;
       Inc(Q, 2);
+      Inc(Number);
+      if Number = AFindNumber then
+      begin
+        AFoundPos := SegPos;
+        Exit(SegPos);
+      end;
       // Entries up to the segment's $63.
       while True do
       begin
@@ -2590,9 +2673,15 @@ begin
             if (Tag = ENT_ALIAS) and not SkipVarInt(Q) then Exit;
             if Q + 4 > FSz then Exit;
             Inc(Q, 4);
+            Inc(Number);
+            if Number = AFindNumber then
+            begin
+              AFoundPos := EntryPos;
+              Exit(SegPos);
+            end;
             if Searching then
             begin
-              if (Tag = ENT_SYMBOL) and IsWantedSymbol(EntryPos) then
+              if (AFindSymbol <> '') and (Tag = ENT_SYMBOL) and IsWantedSymbol(EntryPos) then
                 Exit(SegPos);
             end
             else if Tag <> ENT_SYMBOL then

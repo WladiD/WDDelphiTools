@@ -347,10 +347,10 @@ begin
     Expect(Debugger, 'IsPub', IntToStr(HostBase));
     Expect(Debugger, 'FIsNext.FIsBase', IntToStr(NextBase));
     ExpectChain(Debugger, 'TIsHost TIsRoot TObject');
-    // A protected property is not in the runtime type information, and
-    // evaluate has no other source for it: neither form is read.
-    ExpectDeclined(Debugger, 'Self.IsHidden', 'Could not navigate');
-    ExpectDeclined(Debugger, 'IsHidden', UnknownName);
+    // A protected property is not in the runtime type information; the
+    // definition of the class has it.
+    Expect(Debugger, 'Self.IsHidden', IntToStr(HostHidden));
+    Expect(Debugger, 'IsHidden', IntToStr(HostHidden));
     // A local of the name of the ancestor's field
     Expect(Debugger, 'FIsRoot', IntToStr(Seed + 31));
     Expect(Debugger, 'Self.FIsRoot', IntToStr(HostRoot));

@@ -66,7 +66,7 @@ shared memo · **rich** = dedicated viewer (grid / hex / navigable).
 | └ `TRsmProc.Locals` : `TRsmLocal` | Name, BpOffset, TypeIdx, Kind, RegParamIdx | text | inline in proc detail |
 | `Classes` : `IList<TRsmClassInfo>` | Name, UnitName (the declaring unit of a class), TypeIdx, Kind, ParentName | text | "Classes & Records (N)" → per type |
 | └ `TRsmClassInfo.Members` : `TRsmClassMember` | Name, Offset, TypeIdx, Size, PrimitiveTypeId, PointerTargetTypeIdx | text | inline in class detail |
-| └ `TRsmClassInfo.Properties` : `TRsmClassProperty` | Name, TargetId, PrimitiveTypeId, UnderlyingField | text | inline in class detail |
+| └ `TRsmClassInfo.Properties` : `TRsmClassProperty` | Name, declared type (UnitTypeIdx), Read with FieldOffset / UnderlyingField or GetterClass / GetterName / GetterUnit / GetterSlot, Index, IsArray, IsDefault, IsClassProperty | text | inline in class detail |
 | `EnumDefs` : `IList<TRsmEnumDef>` | TypeName, UnitName, Elements[] | text | "Enum types (N)" → per enum |
 | └ `TRsmEnumDef.Elements` : `TRsmEnumElement` | Name, Ordinal | text | inline in enum detail |
 | `SourceFiles` : `IList<TRsmSourceFile>` | SourceFile, UnitName, StartOffset, LinkToken | text | drives the "Imports by unit" grouping (the importing-unit nodes) |
