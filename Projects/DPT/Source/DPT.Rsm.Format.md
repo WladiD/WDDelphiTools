@@ -3505,6 +3505,32 @@ way, §6.25). Those structs are gone with the pass.
 > leaves the target frozen in the original paused state. The result is
 > deposited into the scratch slot so the **normal formatter pipeline**
 > reads it through `FieldAddr` exactly like a field.
+>
+> **The order of the two signals.** The loop waits on one signal
+> (`FContinueEvent`) for a continue, a step and a call request alike, and
+> announces a pause (`FBreakpointHitEvent`, the `OnBreakpoint` /
+> `OnStepped` / `OnException` callbacks) and the return of a call
+> (`FCallReturnEvent`) by others. It clears the continue signal
+> **before** it announces (`ClearContinueSignal`), at all six places:
+> the pause on a breakpoint, the two pauses after a step, the pause on
+> an exception — there in front of the handler, which may itself
+> continue — and the return of a call. It used to clear the signal
+> after the announcement, and whoever was told and asked for the next
+> thing at once had that request wiped out: the target stayed frozen
+> and the caller waited for a pause that could not come. Evaluating a
+> property through a getter and continuing right after made that
+> visible, as about one live test in a hundred that "did not pause";
+> the MCP server sends `notifications/stopped` from the callback, so a
+> client that answered it with a continue at once could lose it the
+> same way. Pinned by `Test.DPT.PauseSignals`, which makes "at once"
+> certain instead of lucky (one processor for the process, the highest
+> priority for the test thread, so the debug loop only runs while the
+> test waits): a continue after a breakpoint, a call after a call and a
+> continue after a call, a step after a step, a continue after an
+> exception; and by `Test.DPT.Debugger.TestIgnoredException…`, whose
+> handler continues from inside the callback and now sees the second
+> exception of the fixture — it had been green with a target frozen at
+> the first.
 
 #### Pins
 
@@ -7984,3 +8010,4 @@ uniformly without nil checks.
 | Type definitions (fixture units `DebugTarget.TypeDefs*`) | [Test.DPT.Rsm.TypeDefs.pas](../Test/Test.DPT.Rsm.TypeDefs.pas) |
 | Generic instances, instance routines and operators (fixture units `DebugTarget.GenericInstances*`) | [Test.DPT.Rsm.GenericInstances.pas](../Test/Test.DPT.Rsm.GenericInstances.pas) |
 | Properties from the definitions (fixture units `DebugTarget.Properties*`) | [Test.DPT.Rsm.Properties.pas](../Test/Test.DPT.Rsm.Properties.pas) |
+| The debug loop's pause and continue signals (same fixture units) | [Test.DPT.PauseSignals.pas](../Test/Test.DPT.PauseSignals.pas) |

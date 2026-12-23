@@ -27,6 +27,7 @@ uses
   Test.DPT.CharTypes,
   Test.DPT.ClosureSelf,
   Test.DPT.ImplicitSelf,
+  Test.DPT.PauseSignals,
   Test.DPT.Rsm.GenericInstances,
   Test.DPT.Rsm.Parents,
   Test.DPT.Rsm.Properties,
