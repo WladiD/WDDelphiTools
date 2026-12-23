@@ -33,7 +33,8 @@ uses
   DPT.Debugger,
   DPT.MapFileParser,
   DPT.Rsm.Model,
-  DPT.Rsm.Reader;
+  DPT.Rsm.Reader,
+  DPT.Rsm.TypeDefs;
 
 type
 
@@ -55,6 +56,13 @@ type
     Enum       : Integer;
     /// Located, none of the above (built-in types, sets, arrays, ...).
     Other      : Integer;
+    /// Resolved, and the index leads to no type definition
+    /// (TRsmReader.TryGetTypeDef): nothing says how to read such a value.
+    NoDefinition: Integer;
+    /// Those of them whose type has a name at least.
+    NoDefinitionNamed: Integer;
+    /// The first of them: routine or unit, variable, type name.
+    NoDefinitionExamples: String;
     function Summary: String;
   end;
 
@@ -196,8 +204,10 @@ end;
 function TTypeIndexKinds.Summary: String;
 begin
   Result := Format('%d: struct %d, pointer to record %d, enum %d, other %d; ' +
-    'declaration not located %d, index not resolved %d',
-    [Total, Struct, PointerToRecord, Enum, Other, NotLocated, Unresolved]);
+    'declaration not located %d, index not resolved %d, without a type definition %d',
+    [Total, Struct, PointerToRecord, Enum, Other, NotLocated, Unresolved, NoDefinition]);
+  if NoDefinitionExamples <> '' then
+    Result := Result + ' (' + NoDefinitionExamples.Trim + ')';
 end;
 
 { TTypeIndexAudit }
@@ -232,14 +242,21 @@ const
   KindPointer    = 4;
   KindEnum       = 5;
   KindOther      = 6;
+  KindMask       = $0F;
+  /// Set beside the kind: the index leads to no type definition.
+  NoDefinitionBit = $80;
 var
   Cache: IKeyValue<UInt64, Byte>;
 
-  procedure Count(var AKinds: TTypeIndexKinds; ASourceFileIdx: Integer; ATypeIdx: UInt32);
+  procedure Count(var AKinds: TTypeIndexKinds; ASourceFileIdx: Integer; ATypeIdx: UInt32;
+    const AOwner, AName: String);
   var
-    Desc: TRsmTypeDescription;
-    Key : UInt64;
-    Kind: Byte;
+    Def     : TRsmTypeDef;
+    DefUnit : Integer;
+    Desc    : TRsmTypeDescription;
+    Key     : UInt64;
+    Kind    : Byte;
+    TypeName: String;
   begin
     if ATypeIdx = 0 then Exit;
     Inc(AKinds.Total);
@@ -259,9 +276,21 @@ var
         Kind := KindEnum
       else
         Kind := KindOther;
+      if (Kind <> KindUnresolved) and (not AReader.TryGetTypeDef(ASourceFileIdx, ATypeIdx, DefUnit, Def)) then
+        Kind := Kind or NoDefinitionBit;
       Cache.Add(Key, Kind);
     end;
-    case Kind of
+    if (Kind and NoDefinitionBit) <> 0 then
+    begin
+      Inc(AKinds.NoDefinition);
+      TypeName := AReader.DescribeUnitType(ASourceFileIdx, ATypeIdx).TypeName;
+      if TypeName <> '' then
+        Inc(AKinds.NoDefinitionNamed);
+      if AKinds.NoDefinition <= 8 then
+        AKinds.NoDefinitionExamples := AKinds.NoDefinitionExamples + Format(' %s / %s: type index $%x, "%s";',
+          [AOwner, AName, ATypeIdx, TypeName]);
+    end;
+    case Kind and KindMask of
       KindUnresolved: Inc(AKinds.Unresolved);
       KindNotLocated: Inc(AKinds.NotLocated);
       KindStruct    : Inc(AKinds.Struct);
@@ -314,7 +343,7 @@ begin
     end;
     if SameUnit then
       Inc(Result.SameUnitRepeats);
-    Count(Result.UnitVarTypes, V.SourceFileIdx, V.TypeIdx);
+    Count(Result.UnitVarTypes, V.SourceFileIdx, V.TypeIdx, 'unit variable', V.Name);
     if (AMap <> nil) and (V.SourceFileIdx >= 0) and (V.SourceFileIdx < SrcFiles.Count) then
     begin
       // The .map can list a qualified name more than once (a routine or
@@ -381,7 +410,7 @@ begin
     Proc := AReader.Procs[I];
     if Proc.Locals = nil then Continue;
     for var L: Integer := 0 to Proc.Locals.Count - 1 do
-      Count(Result.LocalTypes, Proc.SourceFileIdx, Proc.Locals[L].TypeIdx);
+      Count(Result.LocalTypes, Proc.SourceFileIdx, Proc.Locals[L].TypeIdx, Proc.Name, Proc.Locals[L].Name);
   end;
 end;
 
@@ -1187,6 +1216,21 @@ begin
     Writeln(Format('  [%s] %s', [Tag, Audit.Summary]));
     Assert.IsTrue(Audit.UnitVars > 100, Format('%s: only %d unit-level variables', [Tag, Audit.UnitVars]));
     Assert.IsTrue(Audit.MapKnown > 100, Format('%s: only %d variables found in the .map', [Tag, Audit.MapKnown]));
+    // The evaluator reads a value by the definition of its type and by
+    // nothing else, so every type index must lead to one. The ones that
+    // do not are no variables of their routine: a unit-level variable
+    // the linker removed, standing behind a routine without locals, is
+    // listed as a local of that routine (DPT.Rsm.Format.md §6.100), and
+    // its type number means nothing in the unit of the routine. None of
+    // them has a type name a list of built-in names could have read.
+    Assert.AreEqual(0, Audit.UnitVarTypes.NoDefinition,
+      Tag + ': unit-level variables whose type index leads to no type definition:' +
+      Audit.UnitVarTypes.NoDefinitionExamples);
+    Assert.IsTrue(Audit.LocalTypes.NoDefinition <= 3,
+      Format('%s: %d parameters and locals whose type index leads to no type definition:%s',
+        [Tag, Audit.LocalTypes.NoDefinition, Audit.LocalTypes.NoDefinitionExamples]));
+    Assert.AreEqual(0, Audit.LocalTypes.NoDefinitionNamed,
+      Tag + ': a local whose type has a name and no definition:' + Audit.LocalTypes.NoDefinitionExamples);
     Assert.AreEqual(Audit.MapKnown, Audit.MapAgree,
       Tag + ': a variable''s own address differs from the .map: ' + Audit.FirstDisagreement);
     // GTiShared, GTiHidden and GTiPicked at least.

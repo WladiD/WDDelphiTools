@@ -41,14 +41,16 @@ known to be missing.
     read (§4.14).
   * **Format A** (named, typed) — `$2A` type-registry entries plus
     `$2C` field records that join each field to its declaring type and
-    parent record. Decoded by `TRsmFormatALinker.LinkFieldsFromFormatA`
-    (§4.9).
+    parent record (§4.9).
   * **The type definition** of the class, record or object (§4.21),
-    which lists every field with name, offset and type number.
+    which lists every field with name, offset and type number. The
+    `$2C` records are its members: Format A is the definition, met
+    without knowing where it starts.
   The member list of a struct is that of its definition
-  (`TRsmReader.ResolveDeclaredMembers`, §4.14). The two older readers
-  run first; of what they list, the record's size and the primitive
-  type id of a member are kept (§6.95).
+  (`TRsmReader.ResolveDeclaredMembers`, §4.14), and so are the type and
+  the size of every member. Of the older readers the discoverer still
+  runs first, for the structs themselves and the size of a record; the
+  pass that searched the file for `$2C` records is removed (§4.9).
 * **Endianness**: little-endian throughout for multi-byte integers.
 * **String encoding**: ANSI (`TEncoding.ANSI.GetString`), see
   [DPT.Rsm.BufferIO.pas `RsmReadIdentifier`](DPT.Rsm.BufferIO.pas).
@@ -202,9 +204,12 @@ as the varint it is now (§4.2 "Sub-record grammar"), and so does the
 > (§4.20).
 
 The well-known compiler-built-in primitive ids — `Integer = $03FD`,
-`Word = $0415`, `Double = $041D`, etc. — are documented as a comment on
-`TRsmClassMember.PrimitiveTypeId` in
-[DPT.Rsm.Model.pas](DPT.Rsm.Model.pas).
+`Word = $0415`, `Double = $041D`, etc. — are the keys of the debugger's
+fixed formatter table
+([DPT.Debugger.pas `FPrimitiveTypeFormatters`](DPT.Debugger.pas)). They
+are type numbers of the fixture's main program and mean another type in
+every unit; the table is the last resort of the evaluator (§4.24,
+"§6.95").
 
 ### LSB-as-continuation encoding
 
@@ -2134,9 +2139,9 @@ re-walks; harmless under tight shape checks).
    The $2A side routinely carries a HI byte the $25 side didn't (e.g.
    $25 registers `$002A`, the matching $2A surfaces `$072A`), so the
    exact-2-byte filter in job 1 rejects most same-comp cross-unit enums;
-   this looser bridge captures them and the `$2C` field linker uses it
-   via `FindNearestPrimaryByLowByte` to resolve enum-typed field bodies
-   to their owning-unit primary (see §4.9).
+   this looser bridge captures them. Nothing reads it any more: the
+   field linker that did is removed (§4.9), and an enum-typed field is
+   resolved by its type number in its unit (§4.20).
 3. Flush every pending same-comp $25 constant under the primary id, so
    `FEnumConstNames[primary:ordinal] := name`.
 4. Synthesise an `EnumDef` from the pending buffer when an owning unit
@@ -2156,12 +2161,19 @@ re-walks; harmless under tight shape checks).
 
 ### 4.9 `$2C` field record (no separate `TRsmTag` constant)
 
-One record per field of a class or record, in the block of the unit that
-declares the struct. It is the **typed** source of member information:
-name, type number, offset and the struct the field belongs to. (The
-other source, the field tables of §4.13 / §4.14, gives names and offsets
-only.) [`TRsmFormatALinker.LinkFieldsFromFormatA`](DPT.Rsm.FormatALinker.pas)
-reads the records after the scanner and the struct discoverer are done.
+One record per field of a class or record. It is the **typed** source
+of member information: name, type number, offset and the struct the
+field belongs to. (The other source, the field tables of §4.13 / §4.14,
+gives names and offsets only.)
+
+The record is a **member of the type definition** of the struct (§4.21
+"Members"), and that is where it is read:
+[`TRsmTypeDefWalker.ReadMembers`](DPT.Rsm.TypeDefs.pas) gives name, type
+number and offset of every field of a definition, and
+`TRsmReader.ListDeclaredFields` makes the member list of §4.14 from
+them. The struct the field belongs to is the one the definition leads
+to. Nothing searches the file for the tag `$2C` any more ("Removed"
+below).
 
 #### The record
 
@@ -2242,16 +2254,14 @@ after the name (Win32 fixture) `00 02 00 28 12 9C 01 55 03 17 00 00 08
 4C 20 'use FUefAfterOld' FF`: type 20, offset 9, symbol `55 03`, decl
 flags `17 00 00 08` = `$00800001`, owner 38, message length 16.
 
-[`TRsmFormatALinker.TryReadFieldRecord`](DPT.Rsm.FormatALinker.pas) reads
-a candidate by this grammar. It demands one of the three leads, a non-zero
-type number of at most four bytes, the `$9C`, the same symbol number in
-every item and exactly one declaration with bit 23. It stops at the
-first item it cannot read; the record counts when the declaration was
-read before that point, and the hunt for the next `$2C` continues behind
-the last item read. Requiring `$FF` directly behind the owner, as an
-intermediate version did, rejects every record with a message, an
-attribute or an item behind the declaration — about 12 % of TFW's
-records.
+The walker of the type definitions reads the record as one member
+among the others of a definition (`TRsmTypeDefWalker.Trailer` for the
+items, §4.21 "The trailer of a member"). The counts above are those of
+the reader that searched the whole file for the tag
+(`TRsmFormatALinker.TryReadFieldRecord`, removed): it demanded one of
+the three leads, a non-zero type number of at most four bytes, the
+`$9C`, the same symbol number in every item and exactly one declaration
+with bit 23.
 
 > **Earlier readings.** The record was first described with fixed
 > widths: a "field id" of two bytes (the first two bytes of the type
@@ -2264,97 +2274,21 @@ records.
 > byte). Section references to §6.33 and §6.9 elsewhere in this document
 > use those terms.
 
-#### Whose field: the owner
+#### Whose field, and of what type
 
-[`TRsmReader.FieldRecordOwner`](DPT.Rsm.Reader.pas) is asked for every
-record (`TRsmFormatALinker.OnFieldOwner`). It finds the unit the record
-stands in (`TRsmScanner.FindSourceFileAt`), takes the `$2A` entry with
-the owner number in that unit's type table (§4.20) and looks for a
-discovered struct of that name **inside the unit's byte range**
-([`FindStructInRangeByUnitTypeName`](DPT.Rsm.Reader.pas): the name as it
-stands; without a leading `.`, `{Unit}` or `@`; the part behind the last
-dot outside `<…>` / `(…)` for a nested type). The answer is one of
-(`TRsmFieldOwnerKind`):
+**The owner** is the definition the record stands in. The `$01` item
+names it once more, as a type number of the unit; that is the number
+`TRsmTypeDefScanner.Validate` ties the definitions of a unit to their
+type numbers with (§4.21 "Finding the run", `MemberOwner`).
 
-| Kind | Meaning | What the linker does |
-|------|---------|----------------------|
-| `fokResolved` | the owner is this discovered struct | the record belongs to it |
-| `fokNamedNoStruct` | the unit names a type with that number, but no discovered struct of the unit has the name | the record is **skipped** — no other rule may hand it to a neighbour |
-| `fokUnnamed` | the unit is known but has no `$2A` entry with that number (a compiler-made type without a registry head) | fallback below |
-| `fokUnknown` | the unit is not known, or its import list is not read completely | fallback below |
+**The type** — `TRsmReader.ListDeclaredFields` stores the unit of the
+definition and the type number of the field (`SourceFileIdx`,
+`UnitTypeIdx`, the latter in the encoding of a type index, §4.20). Every
+per-unit lookup starts from these two:
 
-Fallback for the last two: the first two bytes at the owner are looked
-up as a file-wide registry id (`FindClassIdxForRawId`), then the
-block-owner index ([`BuildBlockOwnerIndex`](DPT.Rsm.FormatALinker.pas),
-which pairs a unit's field blocks with its `$0E` record sentinels in
-declaration order) is asked. Both answers are dropped when the unit is
-known and the struct they name lies in another unit. These are the
-rules the linker had before it read the owner number; file-wide 2-byte
-ids collide between units (`$0391` is 18 different types in Test.Lib,
-§6.33), which is why they come last and are confined to the unit.
-
-`fokNamedNoStruct` has two causes: the struct was not discovered, or it
-was discovered under its name **in another unit** — the discoverer
-keeps one record per name for the whole file (§6.67); a class is listed
-once per name and declaring unit (§4.11).
-
-The unit System writes the registry name of an interface type that
-begins with an underscore with an at-sign instead: type 326 of System is
-`@CACHE_DESCRIPTOR` (and its aliases `CACHE_DESCRIPTOR`,
-`TCacheDescriptor` with the same number), `_ShortStr` is `@ShortStr`.
-The type information keeps the source name `_CACHE_DESCRIPTOR`, so
-`FindStructInRangeByUnitTypeName` reads a leading `@` as `_` first.
-Types of the implementation section (`_CopyRecordProcType`) and of other
-units (`Winapi.Windows._LIST_ENTRY`) keep the underscore in the registry.
-
-#### Members from the field records
-
-A struct the discoverer registered **without a single field** takes its
-members from its field records
-([`TRsmFormatALinker.AddMemberFromFieldRecord`](DPT.Rsm.FormatALinker.pas),
-decided once at the start of `LinkFieldsFromFormatA`): every class —
-the discoverer reads no fields of a class (§4.14) — and a record
-declared with the type information of fields switched off
-(`{$RTTI EXPLICIT FIELDS([])}`, §4.13), which has no field table. Name
-and `offset` of the record become the member; the sizes are the
-distances between the offsets afterwards (`DeriveMemberSizes`). The
-`offset` of a field record is the offset the type information gives —
-compared for the records of the fixture with at least three fields
-whose field list occurs once: 112 of 113 (Win32) and 111 of 112 (Win64)
-agree on every field, the remaining one is the definition of a generic
-type (`TValueMDataImpl<T>`) matched against an instantiation. For a
-class it counts from the start of the instance (`TUefPlain.FUefKind`
-4 / 8).
-
-Members are added only for the owner kind `fokResolved`, only to a
-struct that had no member at all (a record additionally needs a size
-above 0, and the offset must lie inside it), and only when no member of
-that name exists. A record without fields has the size 0; a class
-without fields of its own has no field records.
-
-**These members are provisional.** `TRsmReader.ResolveDeclaredMembers`
-runs afterwards and lists the fields of every class, record and object
-from its type definition (§4.14); of the member listed here it keeps
-the `PrimitiveTypeId` (step 4 below) and nothing else. The list of this
-pass is final only for a struct no definition leads to — on the fixture
-none with a field, on TFW two records that are listed a second time
-(§6.67).
-
-In a **class of captured variables** a field is told from another by
-name **and** offset: it can have two fields of one name (§4.22
-"Fields").
-
-#### Typing the member
-
-In the owner, the first member of that name without a type is filled:
-
-1. `SourceFileIdx` and `UnitTypeIdx` (the raw bytes of the type varint)
-   are stored whenever the unit is known. Every per-unit lookup starts
-   from these two (§4.20).
-2. [`TRsmReader.FieldRecordType`](DPT.Rsm.Reader.pas)
-   (`TRsmFormatALinker.OnFieldType`) follows the type number to the
-   declaration (`ResolveTypeDefinition`, §4.20: own type, or through the
-   unit's import list to the declaring unit) and asks
+1. [`TRsmReader.FieldRecordType`](DPT.Rsm.Reader.pas) follows the type
+   number to the declaration (`ResolveTypeDefinition`, §4.20: own type,
+   or through the unit's import list to the declaring unit) and asks
    [`FindStructByTypeNumber`](DPT.Rsm.Reader.pas) for the struct of that
    `(DefUnit, DefNumber)`: it tries every `$2A` name of the number in the
    declaring unit's byte range first, and for an entry marked
@@ -2369,32 +2303,35 @@ In the owner, the first member of that name without a type is filled:
      `Member.PointerTargetTypeIdx` is that record, whatever the pointer
      type is called. `Member.TypeIdx` stays 0, which is how the walker
      tells a pointer to a record from an inline record.
-   * The definitions of the declaring unit were not found, and the name
-     is a pointer alias bound to its record by the `P<X> = ^T<X>` rule
-     of §6.19 (`FAliasToTargetTypeIdx`, a file-wide map by name):
-     `Member.PointerTargetTypeIdx` from there. The branch is left for
-     a unit without a run of definitions (§6.78).
    * Anything else declared: no struct type. The file-wide registry is
      **not** asked — the same bytes mean another type in every unit.
-3. Only when the type could not be followed (unit unknown, declaration
-   not located): the first two bytes of the type number against the
-   file-wide registry and the alias map, as before.
-4. `Member.PrimitiveTypeId`, the key of the evaluator's fixed formatter
-   table, is taken from three byte shapes that fit the main program's
-   records: the low byte of a one-byte type number when the declaration
-   follows directly (`$04` string, `$0C` ShortString, `$1C` AnsiString,
-   `$1E` WideString — §6.33), and the two bytes of the `$17 $02` item's
-   type number when the record is 14 or 15 bytes long up to the decl
-   flags (`$03FD` Integer, `$0401` UnicodeString, `$0425` Boolean,
-   `$0429` Currency, …). The evaluator uses it only for a field whose
-   type number resolves to no name (§4.20 consumer note).
+2. `Member.Size` is the size of the type, from its definition (§4.14
+   "The size of a field").
+3. What kind of value the field holds — an integer of which width and
+   sign, a Boolean, a character, a floating-point number of which
+   format, a string of which kind — the evaluator reads from the
+   definition of the type when it shows the value (§4.24, "§6.95").
+   `Member.PrimitiveTypeId` is 0 for every field.
 
-Steps 1 to 3 are done again, from the definition, when the members are
-listed for good (§4.14 "Typing"): the type number of a field in the
-definition is the one of its field record, and the same
-`FieldRecordType` answers. Compared over TFW, either platform: every
-one of the 219,763 / 219,680 members gets the same struct and the same
-pointer target both ways.
+The struct of a type number is looked for by name inside the unit's
+byte range ([`FindStructInRangeByUnitTypeName`](DPT.Rsm.Reader.pas): the
+name as it stands; without a leading `.`, `{Unit}` or `@`; the part
+behind the last dot outside `<…>` / `(…)` for a nested type). The
+discoverer keeps one record per name for the whole file (§6.67); a class
+is listed once per name and declaring unit (§4.11).
+
+The unit System writes the registry name of an interface type that
+begins with an underscore with an at-sign instead: type 326 of System is
+`@CACHE_DESCRIPTOR` (and its aliases `CACHE_DESCRIPTOR`,
+`TCacheDescriptor` with the same number), `_ShortStr` is `@ShortStr`.
+The type information keeps the source name `_CACHE_DESCRIPTOR`, so
+`FindStructInRangeByUnitTypeName` reads a leading `@` as `_` first.
+Types of the implementation section (`_CopyRecordProcType`) and of other
+units (`Winapi.Windows._LIST_ENTRY`) keep the underscore in the registry.
+
+In a **class of captured variables** a field is told from another by
+name **and** offset: it can have two fields of one name (§4.22
+"Fields").
 
 > **The field → type edge is in the `.rsm`.** Earlier versions of this
 > document (§6.34, §6.45) concluded that the type of a field declared in
@@ -2413,33 +2350,88 @@ pointer target both ways.
 > `TestComputerLocalRecordBridgePreconditions`). The comparison with
 > TD32 over whole files is in §6.45, the coverage counts in §6.67.
 
-#### Removed: the prune, the name-set attribution, `F<X>` → `P<X>`
+#### Removed: the pass over the field records, and three passes behind it
 
-Three passes ran behind the field records until 2026-12-23. Each made
+**The pass itself** (`TRsmFormatALinker.LinkFieldsFromFormatA`, removed
+2026-12-23, former §6.95). Before the type definitions were read, the
+field records were the only typed description of a field, and nothing
+said which struct a record belongs to or where the records of a struct
+begin. The pass searched the whole file for the tag `$2C`, read each
+candidate (`TryReadFieldRecord`), and named its owner by asking the
+reader for the unit the record stands in and the `$2A` entry with the
+owner number (`TRsmReader.FieldRecordOwner`, with the answers resolved /
+named but no struct / unnamed / unit unknown); for the last two it fell
+back to the first two bytes of the owner as a file-wide registry id and
+to an index that paired a unit's blocks of field records with its `$0E`
+record sentinels in declaration order (`BuildBlockOwnerIndex`). It gave
+a struct without members the members of its field records
+(`AddMemberFromFieldRecord`), their sizes from the distances between
+the offsets (`DeriveMemberSizes`), typed every member, and read a
+"primitive type id" from three byte shapes that fit the records of the
+fixture's main program: the low byte of a one-byte type number when the
+declaration follows directly (`$04` string, `$0C` ShortString, `$1C`
+AnsiString, `$1E` WideString — §6.33), and the two bytes of the `$17
+$02` item's type number when the record is 14 or 15 bytes long up to
+the decl flags (`$03FD` Integer, `$0401` UnicodeString, `$0425` Boolean,
+`$0429` Currency, …).
+
+Since the fields are listed from the definitions (§4.14) the member
+list of the pass was provisional, and of all it wrote the final list
+kept one value, that primitive type id. The evaluator read it for a
+field whose type number led to no name; it now reads the definition of
+the type instead (§4.24, "§6.95"). Removing the pass, compared member
+for member — struct, member list and order, name, offset, size, type
+index, struct, pointer target, registry id map:
+
+| File | Members that differ | What differs |
+|------|--------------------:|--------------|
+| DebugTarget Win32 | 1,862 | the primitive type id, now 0 |
+| DebugTarget Win64 | 1,660 | the same |
+| TFW Win32 | 51,860 | the same |
+| TFW Win64 | 43,315 | the same |
+
+Nothing else changed in any of the four files. The pass took 2.7 s of a
+load of TFW Win32 (1.5 s for the index of the owners, 1.2 s for the
+records; P-core-pinned, whole load 20.1 s before and 17.3 to 18.5 s
+after in three runs — the phase went from 3.0 s to 0.12 s, the other
+phases vary by a few tenths from run to run).
+What is left of `TRsmFormatALinker` is `ScanTypeRegistry` (§4.8), 0.13
+to 0.17 s. Gone with the pass: the two callbacks into the reader
+(`OnFieldOwner`, `OnFieldType`), the caches of `FieldRecordOwner`, and
+the file-wide map from a pointer type's name to the record of the
+`P<X> = ^T<X>` naming rule (`FAliasToTargetTypeIdx`), which the pass
+read for a field whose declaring unit had no definitions — no unit of
+the fixture, of TFW or of Test.Lib that registers a type is without
+them.
+
+**Three passes behind it** ran until 2026-12-23 as well. Each made
 up for something the field records or the scan of a class's field table
-(§4.14) did not give, and none changes a member now that the fields
-come from the definitions. Measured by switching each off and comparing
+(§4.14) did not give, and none changed a member once the fields
+came from the definitions. Measured by switching each off and comparing
 every member of every struct — name, offset, type index, struct, pointer
 target, primitive id — on the fixture and on TFW, both platforms:
 
 | Pass | What it did | Members that differ without it |
 |------|-------------|--------------------------------|
 | `PruneSpuriousMembers` | dropped from a class the members no field record confirmed; the scan of §4.14 collected entries of neighbours | none |
-| `BindUnresolvedWideBlocksByMemberNameSet` (§6.33-C) | gave a block of field records whose owner no rule could name to the struct with exactly that set of member names | none. For `CJwksValidator` of Test.Lib, the class it was written for, the pass had stopped working earlier: since the owner number of a field record is read (above), the block has an owner and the pass did not see it. The primitive id `$04` it gave the three string fields was gone, and the test that pinned it was red at the commit before the pass was removed — unnoticed, because the Test.Lib tests are skipped on a machine without `Test.Lib.exe` next to the `.rsm`. The fields are typed by their type number, which is what the evaluator formats by (`TestCJwksValidatorFieldsAreTyped`) |
+| `BindUnresolvedWideBlocksByMemberNameSet` (§6.33-C) | gave a block of field records whose owner no rule could name to the struct with exactly that set of member names | none. For `CJwksValidator` of Test.Lib, the class it was written for, the pass had stopped working earlier: since the owner number of a field record is read, the block has an owner and the pass did not see it. The primitive id `$04` it gave the three string fields was gone, and the test that pinned it was red at the commit before the pass was removed — unnoticed, because the Test.Lib tests are skipped on a machine without `Test.Lib.exe` next to the `.rsm`. The fields are typed by their type number, which is what the evaluator formats by (`TestCJwksValidatorFieldsAreTyped`) |
 | `BindPointerAliasMembersByNameConvention` (§6.19) | a member without any type and named `F<X>` got the record `T<X>` as pointer target when a pointer type `P<X>` existed | one: `TValueHack.FTypeInfo` of TFW, a record no definition leads to (§6.67), loses a target that was a guess from its name |
 
 The last one could also be wrong: `COdxColumnSettings.FTypeInfo` of TFW
 is a `PTypeInfo` of `System.TypInfo`, whose `TTypeInfo` is not listed
 (§6.67, one record per name), and got the `TTypeInfo` of `System` as
-target from its name. The file-wide alias map the pass read
-(`FAliasToTargetTypeIdx`) is still built; `LinkFieldsFromFormatA` reads
-it for a field whose declaring unit has no definitions (§6.78).
+target from its name.
 
 #### Pins
 
-* `Test.DPT.Rsm.Reader.TestManagedStringFieldIdsOffsetIndependent32`
-  and `Test.DPT.Rsm.Taifun.TRsmTestLibTests.TestExpectedTenantIdFieldRecordShapePinned`
-  — the byte shapes step 4 reads the primitive type id from.
+* `Test.DPT.Rsm.Reader.TestStringFieldsByTheirDefinition32` — the string
+  fields of the fixture's main program (`FAnsi`, `FWide`, `FShort`,
+  `FBackingStr`, `FInnerStr`) and an `Integer` field: each has the
+  definition of its kind and the size of its type, and no primitive
+  type id. (It replaces the pin of the byte shapes the id was read
+  from.)
+* `Test.DPT.Rsm.Taifun.TRsmTestLibTests.TestExpectedTenantIdFieldRecordShapePinned`
+  — the bytes of one field record of Test.Lib.
 * `Test.DPT.Rsm.UnitEnums.TestRecordFieldTables32/64` — `TUefBare` and
   `TUefBareClass` (declared with `$RTTI EXPLICIT FIELDS([])`) have their
   members at the offsets of `TUefBareTwin`, typed like any member;
@@ -2864,25 +2856,80 @@ definition. The same walk lists the properties (§4.16).
 * **Inherited fields** are not in the definition of a descendant.
   `FindClassMember` walks the parents (`ParentOf`, §5.2), each listed
   from its own definition.
-* **Size** of a member: the distance to the next higher offset. The
-  last member of a record reaches to the record's size
-  (`TRsmClassInfo.Size`, from the field table of §4.13); the last field
-  of a class keeps 0 (§6.96).
+* **Size** of a member: the size of its type ("The size of a field"
+  below).
 
 #### Typing
 
 `SourceFileIdx` is the unit of the definition and `UnitTypeIdx` the type
 number of the field, in the encoding of a type index (§4.20).
 [`FieldRecordType`](DPT.Rsm.Reader.pas) follows it to the declaration
-(§4.9 "Typing the member", steps 1 and 2): a class or record gives
+(§4.9 "Whose field, and of what type"): a class or record gives
 `TypeIdx`, a pointer type whose definition names a record gives
-`PointerTargetTypeIdx`. `PrimitiveTypeId` is copied from the member the
-field linker listed for the same name and offset (§4.9 step 4; §6.95).
+`PointerTargetTypeIdx`. `PrimitiveTypeId` stays 0: what kind of value a
+field holds is read from the definition of its type (§4.24, "§6.95").
+
+#### The size of a field (former §6.96)
+
+`Member.Size` is the size of the field's type:
+[`TRsmReader.TypeSizeOf`](DPT.Rsm.Reader.pas) follows the type number to
+the definition (`FollowTypeNumber`, across units) and reads the size
+from its head ([`TRsmScanner.TypeDefSizeOf`](DPT.Rsm.Scanner.pas),
+`TRsmTypeDefWalker.ReadSize`). Every definition carries one — a built-in
+type and a type that is only imported as well: in the fixture and in
+TFW every field with a type number has a definition
+(`RsmCompareFieldSizesWithDefinitions`).
+
+Until 2026-12-23 the size was the distance to the next higher offset.
+That is the size of the type only where nothing stands between two
+fields:
+
+| File | Fields | the last of a class | in front of padding | of a type without bytes |
+|------|-------:|--------------------:|--------------------:|------------------------:|
+| DebugTarget Win32 | 6,947 | 436 | 272 | 174 |
+| DebugTarget Win64 | 7,153 | 436 | 409 | 3 |
+| TFW Win32 | 219,763 | 22,136 | 2,576 | 237 |
+| TFW Win64 | 219,680 | 22,139 | 3,509 | 21 |
+| Test.Lib | 84,178 | 9,004 | 2,342 | 231 |
+
+* **The last field of a class** had the size 0: a class has no size to
+  measure the last distance against. Earlier versions of this document
+  called that a design limit ("classes carry no instance-size slot
+  anywhere in the RSM byte stream"). The size of the instance is not
+  needed.
+* **A field in front of padding** was as wide as field and padding
+  together: `TFtHolder.FtFlagByte`, a `Byte` in front of a `Cardinal`,
+  had 4 bytes. A record field the evaluator could not type was shown as
+  an integer of that width (§4.24, "§6.88").
+* **A type without bytes** is real: `TDWordFiller` of `Winapi.Messages`
+  is an empty record in a 32-bit program (`TMessage.WParamFiller`), an
+  open array (`array[0..-1]`) and `record end` have none.
+* **Fields of a variant part** overlap; the distance to the next offset
+  said nothing about them.
+
+Compared member for member with the sizes of before, nothing but the
+size differs, in 991 / 1,332 members of the fixture (Win32 / Win64) and
+about 26,500 / 28,000 of TFW; in TFW Win32 23,633 members got a size
+where they had 0 and 2,883 a smaller one.
+
+A struct no definition leads to ("What no definition leads to") keeps
+the sizes of its field table, which are distances.
+
+What reads `Member.Size`:
+[`TRsmReader.FindRecordBySizeAndMemberName`](DPT.Rsm.Reader.pas), which
+looks for the record of a member whose type leads to no listed struct
+(§4.24, "§6.41 – §6.44") — the size of a record type can exceed the
+extent of its fields by the padding at its end, so the comparison still
+tolerates up to 7 bytes; the evaluator, for the width of a narrow field
+and the extent of a record; RsmDesk, which shows it.
+
+The size is also what told the false starts of a unit's definitions
+from the definitions themselves (§4.21 "The first definition"): a field
+whose type was read from a false start was 404,224 bytes wide.
 
 #### What no definition leads to
 
-A struct keeps the members the discoverer and the field linker gave it
-when no class, record or object definition leads to it
+A struct keeps the members the discoverer gave it
 (`Test.DPT.Rsm.Fields.RsmCompareFieldsWithDefinitions`, which also
 checks that every other struct lists exactly the named fields of its
 definition, with offset, type number and unit):
@@ -2905,7 +2952,9 @@ definition, with offset, type number and unit):
   `TValue` under its own name while its type entry is an import that
   leads to `TValue`; `TOFNotifyEx` stands in `Vcl.Dialogs` again, where
   the name leads to the record of `Winapi.CommDlg`. Their members are
-  those of the field table, typed by nothing (§6.67).
+  those of the field table, typed by nothing (§6.67). (Until 2026-12-23
+  the pass over the field records, §4.9, listed members for a struct
+  that had none; no struct of the three files was left with those.)
 
 Every class of the three files has a definition. On Test.Lib that
 holds since the attributes of a member are read whatever their number
@@ -2940,8 +2989,8 @@ here as design limits ("the terminal field of a class", "inheritance
 visibility for loosely-packed RTL hierarchies"): the first assumed the
 size of a field can only come from the next entry of the table, the
 second that a class's fields can only come from that table. Neither
-holds — see §6.96 for the first, which is still not used; the second
-is closed, `TStringList.FUpdateCount` resolves
+holds: the size of a field is that of its type ("The size of a field"
+above), and `TStringList.FUpdateCount` resolves
 (`Test.DPT.Rsm.LocalsReader.DoTestNonComponentRtlInheritance`).
 
 Removing the scan, with the fields already those of the definitions,
@@ -2966,7 +3015,9 @@ The load did not get slower. P-core-pinned, TFW Win32: 20.3 to 21.6 s
 in all (before: 21 to 22.4), `DiscoverAndParseAllStructs` 6.7 to 7.4 s
 (7.3 to 8.1), `LinkMemberTypeIdsFromFormatA` 3.0 s (3.3 to 3.6),
 `ResolveDeclaredMembers` 1.0 s (0.5 to 0.6 when it listed the
-properties alone).
+properties alone). The phase `LinkMemberTypeIdsFromFormatA` is gone
+since (§4.9 "Removed"); what is left of it, the scan of the type
+registry, reports as `ScanTypeRegistry`.
 
 #### The field table of a class (not read)
 
@@ -3075,7 +3126,10 @@ class lists a `Self`.
 > protects against silent wrong-record picks for those.
 >
 > **§6.19 closure — pointer-alias TypeIdx binding via the
-> `P<X> = ^T<X>` convention.** Two pins:
+> `P<X> = ^T<X>` convention.** (History. The alias map and the passes
+> of this note are removed — §4.9 "Removed"; a pointer field leads to
+> its record by the definition of its pointer type, §4.21, whatever the
+> type is called.) Two pins:
 > `Test.DPT.MCP.Server.TestMcpEvaluateAmbiguousMemberNameDisambiguation`
 > (DebugTarget, `$2C`-driven path) and
 > `Test.DPT.Rsm.Taifun.TestTfwPointerAliasBindingDiagnoses` (TFW,
@@ -3303,8 +3357,8 @@ were written for are pinned on that path:
 (`TAd.Land` → `TLandTyp`).
 
 The pointer-alias rule `F<X>` → `P<X>`
-(`BindPointerAliasMembersByNameConvention`) still exists for members
-without a field record; see §4.9.
+(`BindPointerAliasMembersByNameConvention`) is removed as well; see
+§4.9 "Removed".
 
 ### 4.16 `$31` — properties, from the type definitions
 
@@ -4032,10 +4086,9 @@ are 200 entries `'Integer'`, and a variable of the alias type
 > **Consumer note.** [`TDebugger.GetLocals`](DPT.Debugger.pas) attaches
 > the result to every local (`TLocalVar.TypeOrigin` / `TypeName`).
 > `evaluate` without a type argument then picks the formatter of a
-> whole-name local by the **name**
-> ([DPT.Debugger.Evaluate.pas `FormatterForImportedType`](DPT.Debugger.Evaluate.pas):
-> integer, Boolean, floating-point, string and character types,
-> `TGUID`; for the character types see §4.24), clamps the
+> whole-name local by the **definition of its type**
+> ([DPT.Debugger.Evaluate.pas `FormatterForUnitType`](DPT.Debugger.Evaluate.pas),
+> §4.24 "§6.95"; until then by the name of the type), clamps the
 > read to the type's width (the 8 bytes read from the slot reach into
 > the neighbour for a `Byte` / `Word` / `Boolean`) and sign-extends a
 > `ShortInt` / `SmallInt`. The fixed table is consulted only while the
@@ -4552,11 +4605,11 @@ unit's numbering, as the records carry it:
 Where the units and numbers come from: a parameter or local through
 its routine (`TRsmProc.SourceFileIdx`, `TRsmLocal.TypeIdx`), a
 unit-level variable through `FindGlobalSourceFileIdx`, a **field**
-through `TRsmClassMember.SourceFileIdx` / `UnitTypeIdx`, which the
-Format-A linker stamps from the field record (§4.9).
+through `TRsmClassMember.SourceFileIdx` / `UnitTypeIdx`, which
+`TRsmReader.ListDeclaredFields` sets from the field's member in the
+definition of its struct (§4.9, §4.14).
 
 > **Consumer note.** [DPT.Debugger.Evaluate.pas `AutoDetectFormatterName`](DPT.Debugger.Evaluate.pas)
-> asks the unit's tables first for a field, a whole-name local and a
 > asks the unit's tables for a field, a whole-name local and a
 > unit-level variable (`UnitEnumLookup`). `eaEnum` selects the `enum`
 > formatter; nothing else does. [`TDebugger.FormatEnum`](DPT.Debugger.pas)
@@ -4711,6 +4764,36 @@ three types, `Integer` is import 1):
 definition says so. The same holds for `TTdoRef = ^TTdoPoint`, which is
 named after no record, and for a pointer type without any name.
 
+#### The size a type of each tag has
+
+The size of the head is the size of a value. For most tags only a few
+sizes occur ([`TRsmTypeDef.HasSizeOfItsTag`](DPT.Rsm.TypeDefs.pas)):
+
+| Tag | Size |
+|---|---|
+| `$45` pointer, `$46` class, `$47` metaclass, `$54` interface, `$57` helper, `$58` dynamic array, `$52` `$55` `$5B` AnsiString, WideString, UnicodeString | that of a pointer: 4 or 8 |
+| `$41` Boolean range, `$43` enumeration, `$44` integer range | 1, 2 or 4 |
+| `$56` integer range with 64-bit bounds | 8 or 4: the tag says how wide the bounds are written, the size what is stored |
+| `$42` AnsiChar range, `$59` type parameter | 1 |
+| `$51` WideChar range | 2 |
+| `$49` floating point | 4, 6, 8 or 10 |
+| `$4A` set | 1 to 32 |
+| `$53` Variant | 16 (Win32), 24 (Win64) |
+| `$4D` record, `$4E` object, `$4C` array, `$4B` ShortString, `$48` procedural type, `$40` untyped, the rest | whatever the type has: no size is ruled out |
+
+Counted over every definition of the fixture and of TFW, both
+platforms — 15,315 / 37,569 and 2,618,341 / 4,966,909 —, and of
+Test.Lib (541,429), no definition has another size. The table is what tells a definition from bytes that
+only follow its grammar ("The first definition" below), and nothing
+else reads it.
+
+The byte of a **floating-point type** (`TRsmTypeDef.FloatKind`) names
+the format: 0 `Real48` (6 bytes), 1 `Single`, 2 `Double`, 3 `Extended`
+(10 bytes), 4 `Comp`, 5 `Currency`. `Extended` of a 64-bit program is a
+`Double`: format 2, size 8. With bit 7 set a second byte follows;
+`83 02` stands on 493 definitions of 10 bytes without a name in TFW
+Win32 — not decoded (§6.98).
+
 #### What each tag adds
 
 `v` is an unsigned prefix varint (§2), `sv` a signed one, `b` a raw
@@ -4725,7 +4808,7 @@ a description is read and not used.
 | `$45` | pointer | `T` target, `v` |
 | `$47` | metaclass (`class of`) | `T` class, `v` |
 | `$58` | dynamic array | `T` the array type it stands for, `v` |
-| `$49` | floating point | `b`, and a second `b` when the first has bit 7 |
+| `$49` | floating point | `b` format ("The size a type of each tag has"), and a second `b` when the first has bit 7 |
 | `$4A` | set | `b`, `T` element type |
 | `$4C` | array | `b`, `T` index type, `T` element type |
 | `$4B` `$55` `$5B` | ShortString, WideString, UnicodeString | `b`, `T` index type, `T` element type, `v` |
@@ -4959,6 +5042,77 @@ Three ways a run was lost, each with a pin:
   unit `DebugTarget.Attributes` (a method with twenty attributes, an
   attribute with twenty arguments); both bounds are gone.
 
+#### The first definition
+
+The end of the first definition of a run is certain: the second one
+starts there. Its start is not. The walk that arrives at the run starts
+at some byte in front of it, and the bytes in front of the run can
+follow the grammar as well. Four cases, each found because the size of
+a field came out wrong once it was read from the definition of its type
+(§4.14 "The size of a field"):
+
+| Case | Sample (the bar is where the walk took the definition to start) | Read from there | What it is |
+|---|---|---|---|
+| too early: the last bytes of the record in front read as the head | Business.UI.Db.Migration.Base, TFW Win32: <code>&#124; 55 03 A9 59 03 58 31 01 08 D9 07 55 02 5D 03 00</code> | a WideString of 404,224 bytes | a dynamic array of 4 bytes, five bytes on |
+| too early, and both sizes are possible | Base.Db.Dict.FieldCheck, TFW Win64: <code>A9 01 &#124; 4D 4D A1 01 12 15 0E …</code> — the second byte of the number in front is `$4D`, the tag of a record | a record of 1,152 bytes | a record of 9 bytes, one byte on |
+| too late: a walk from further in front arrives inside the first definition | Spring.Collections.Base, TFW Win32: <code>A9 55 17 4C 50 20 &#124; 49 06 00 02 59 17 0E</code> | a floating-point type of no bytes | an array of 16 bytes, three bytes back |
+| one definition too many | a unit of constants in a 64-bit program: <code>… 'FinalizationEv' 28 00 10 &lt;number&gt; &lt;address&gt;</code>, the end of the `$27` record of the unit's unwind data — <code>&#124; 45 76</code> are the letters `Ev` | a pointer of 20 bytes, counted as the unit's first type: **every type number of the unit is off by one** | no definition |
+
+[`TRsmTypeDefWalker.SettleStart`](DPT.Rsm.TypeDefs.pas) settles the
+start. Every position from the start of the walk to the end of the
+first definition that reads a definition ending at that same byte is a
+candidate, and two things weigh for one:
+
+* its size is one its tag can have ("The size a type of each tag
+  has");
+* it stands directly behind a complete `$A9 <number>` record
+  (`EndsNumberRecord`) — the record a third of all units have in front
+  of their definitions, below.
+
+The candidate that outweighs all others is the start; without one the
+position stays. A reading that then still has a size its tag cannot
+have is no definition: `ScanRange` does not accept the walk with it as
+the first definition and goes on to the next one (step 3 above).
+
+**Why a numbering with one definition too many was accepted.** An
+ordinal type that names its own number as its base fixes the numbering
+(step 2). The first two definitions of such a unit are a subrange
+`0..127` whose base is the definition behind it, and the 32-bit integer
+type, which is its own base. Counted from the false definition the
+subrange has the number its base names and passes for its own base.
+That the numbering is wrong shows one definition later: the base of the
+4-byte integer type is then a type of one byte.
+`Test.DPT.Rsm.FieldTypes.RsmListOrdinalBaseMismatches` checks this over
+a whole file — the base of an ordinal type is an ordinal type or an
+enumeration, and at least as wide. Of 153,303 / 153,298 ordinal types
+of TFW that name another definition of their unit as their base none
+fails; before, one in each of 39 units of the Win64 file did. Rebuilt
+in the fixture unit `DebugTarget.UnitConsts`.
+
+What stands directly in front of the first definition, TFW:
+
+| | Win32 | Win64 |
+|---|---:|---:|
+| `$9E $FE`, the "no routine" marker | 2,637 | 2 |
+| `$A9 <number>` | 1,472 | 1,476 |
+| the end of the unwind record, `28 00 10 <number> <address>` | — | 2,772 |
+| a record that ends in `08` or `10`, a number, and `00` or `FF` | 267 | 99 |
+| something else (`FF 6B`, `63`, …) | 79 | 102 |
+
+**`$A9 <number: varint>`** — a list of these records follows the `$2A`
+entries of the unit's type parameters, and their numbers continue the
+numbers of those entries one by one (`2A 01 'T' 00 00 00 25 17  63  A9
+29 17  A9 2D 17 …` are the numbers 1,481, 1,482, 1,483). They are type
+numbers of the unit without a name. What the record says beyond the
+number is not decoded (§6.97); the reader uses it only as the end of
+what stands in front of the run.
+
+The start moved in 22 units of TFW Win32, 18 of TFW Win64 and 4 of
+Test.Lib; in 40 units of TFW Win64 a reading in front of the run was
+not taken for the first definition (`TRsmTypeDefScanner.StartsMoved`,
+`StartsRefused`). A false start whose size fits its tag and that has no
+`$A9` record to be told by is not noticed (§6.77).
+
 #### Instances of generic types
 
 An instance of a generic type is a type of the unit that instantiates
@@ -5034,6 +5188,10 @@ it:
   and for `$5A` the instance definition (`InstanceNumber`) and type
   arguments (`ArgCount`, `Args`). Definitions are read on demand from
   their stored position; only the positions are kept.
+* [`TRsmScanner.TypeDefSizeOf`](DPT.Rsm.Scanner.pas) — the size alone,
+  read from the head without the rest of the definition;
+  [`TRsmReader.TypeSizeOf`](DPT.Rsm.Reader.pas) the same for a type
+  index of any unit (§4.14 "The size of a field").
 * [`TRsmScanner.ReadTypeDefMembers`, `TypeDefMemberName`](DPT.Rsm.Scanner.pas)
   — the members of a class, record, object, helper or interface
   definition as `TRsmTypeDefMember`: tag, name, form, flags, the symbol
@@ -5070,9 +5228,13 @@ it:
   storage size the subrange's own — `TTdmLevel = (tdmLow = 3, tdmMid =
   40, tdmHigh = 300)` takes two bytes, `TTdmLevelSub = tdmLow..tdmMid`
   one.
-* [`TRsmFormatALinker.LinkFieldsFromFormatA`](DPT.Rsm.FormatALinker.pas)
-  sets `Member.PointerTargetTypeIdx` of a field from the definition of
-  the field's pointer type (§4.9 "Typing the member").
+* [`TRsmReader.ListDeclaredFields`](DPT.Rsm.Reader.pas) sets
+  `Member.PointerTargetTypeIdx` of a field from the definition of the
+  field's pointer type and `Member.Size` from the definition of its
+  type (§4.9 "Whose field, and of what type").
+* [`TVariableEvaluator.FormatterForTypeDef`](DPT.Debugger.Evaluate.pas)
+  picks the reading of a value — kind, width, sign — from the
+  definition of its type (§4.24, "§6.95").
 
 > **Consumer note.** The evaluator's first hop through a pointer
 > variable or a pointer field (`LTdRef.TdX`, `Self.FTdRef.TdX`) takes
@@ -5087,12 +5249,14 @@ it:
 | | Units with complete imports | With a run | Definitions | By the last routine |
 |---|---|---|---|---|
 | TFW Win32 | 4,456 | 4,455 | 2,618,341 | 1,750 |
-| TFW Win64 | 4,452 | 4,451 | 4,966,948 | 1,765 |
+| TFW Win64 | 4,452 | 4,451 | 4,966,909 | 1,765 |
 | Test.Lib | 1,639 | 1,638 | 541,429 | 830 |
 
 The unit without a run is the program file, which declares no type.
 Every run is confirmed by a definition that names its own number; none
-is taken by the registered names alone. No definition fails to read
+is taken by the registered names alone. (The Win64 file had 39
+definitions more until the end of an unwind record was no longer
+counted as the first definition of 39 units, "The first definition".) No definition fails to read
 again from its stored position. The phase `ScanTypeDefinitions` takes
 2.2 to 2.6 s of the load of the Win32 file and about 3.8 s for the
 Win64 file. The whole load of the Win32 file (P-core-pinned) took 19 s
@@ -5154,6 +5318,44 @@ for Win32 and Win64, on the fixture units `DebugTarget.TypeDefs`,
   run: the classes with twenty attributes on a method and with an
   attribute of twenty arguments have their definitions, with members
   that name their own type, and the walk arrives at the code block.
+
+[Test.DPT.Rsm.FieldTypes.pas](../Test/Test.DPT.Rsm.FieldTypes.pas),
+each for Win32 and Win64 unless it reads no file, on the fixture units
+`DebugTarget.FieldTypes`, `DebugTarget.FieldTypes.Other` and
+`DebugTarget.UnitConsts`:
+
+* `TestSizesATagCanHave` — the table of "The size a type of each tag
+  has"; `TestEveryDefinitionHasASizeOfItsTag` — no definition of the
+  fixture has another.
+* `TestStartOfTheFirstDefinition` — `SettleStart` on the bytes of the
+  four cases of "The first definition": the start five bytes on, the
+  start three bytes back (and nothing in front of the given position is
+  tried), the start behind the complete `$A9` number where both sizes
+  fit, and the end of the unwind record, which stays and is reported as
+  no definition (leakage guard).
+* `TestTypesOfAUnitOfConstants` — `DebugTarget.UnitConsts`: the first
+  definition is the subrange of one byte, its base the definition
+  behind it, the 4-byte integer type that is its own base; every
+  definition of the unit has a size of its tag. Red on Win64 before:
+  the first definition was a pointer of 20 bytes.
+* `TestBasesOfTheOrdinalTypes` — the base of every ordinal type of the
+  file is an ordinal type or an enumeration and at least as wide.
+* `TestDefinitionsOfTheFieldTypes` — tag, size, sign and floating-point
+  format of the types of `TFtHolder`'s fields.
+* `TestSizesOfTheFields`, `TestEveryFieldHasTheSizeOfItsType` — §4.14
+  "The size of a field".
+* `TestFieldsByTheirDefinition`, `TestUnitVariablesByTheirDefinition`,
+  `TestLocalsByTheirDefinition` and their `RsmOnly` twins — §4.24,
+  "§6.95".
+
+[Test.DPT.Rsm.Taifun.pas `TestTfwFieldSizes`](../Test/Test.DPT.Rsm.Taifun.pas)
+and `TRsmTestLibTests.TestFieldSizes` run the three whole-file checks
+on the large corpora — the size of every field, a size of its tag for
+every definition, the base of every ordinal type — and pin the TFW
+cases: `CMigrationBase.FTasks`, `TTextEditor.FIMELayout`, the field
+`pivot` of `TArray.TQuickSortPartitionHelper<…TDictFieldInfo>` (Win64)
+and the first two definitions of `Tfw.Ah.Typ` and
+`Base.Db.Field.Constants`.
 
 [Test.DPT.Rsm.GenericInstances.pas](../Test/Test.DPT.Rsm.GenericInstances.pas),
 each for Win32 and Win64, on the fixture units
@@ -5241,20 +5443,17 @@ file.
 
 #### Fields
 
-Every field has a `$2C` field record (§4.9) in the unit of the routine,
-with the type number of the variable and the class as owner. The bytes
-between name and type number are `04 00 00`, or `04 00 01 04` for an
-inline variable. `TryReadFieldRecord` reads both leads; before, such a
-record was no field record at all, the classes had the members the
-backward scan from the class trailer collected (§4.14), without a type,
-and for a class without captured variables those of the class in front
-of it.
+Every field has a `$2C` field record (§4.9) in the definition of the
+class, with the type number of the variable. The bytes between name and
+type number are `04 00 00`, or `04 00 01 04` for an inline variable
+(§4.21 "Members": *third* bit 0 with its `$04`). The members of such a
+class are the fields of its definition, like those of any class
+(§4.14). Before the field records were read with these leads the
+classes had the members a scan in front of the class trailer collected,
+without a type, and a class without captured variables those of the
+class in front of it.
 
-[`TRsmFormatALinker.LinkFieldsFromFormatA`](DPT.Rsm.FormatALinker.pas)
-therefore drops what the discoverer listed for such a class and adds the
-members from the field records alone
-(`AddMemberFromFieldRecord`, `StampMemberUnitTypeIndex` with
-`AMatchOffset`). A field is told from another by name **and** offset,
+A field is told from another by name **and** offset,
 because one class can have two fields of one name: two blocks of a
 routine that each declare `var LClTwin` give two field records
 `LClTwin`, with their own types and offsets and the same lead. Nothing
@@ -5284,8 +5483,8 @@ struct. Two things had to change for names that are not unique:
   class trailers stand in the order of declaration. The structs of one
   name are chained in file order (`BuildSameNameClassChain`:
   `FFirstSameNameClass`, `FNextSameNameClass`), so the lookup starts at
-  the first and walks to the one in range. `FieldRecordOwner` and
-  `FindStructByTypeNumber` both go through it; the same rule separates
+  the first and walks to the one in range. `FindStructByTypeNumber`
+  goes through it; the same rule separates
   `ClSameName$ActRec` of two units by the byte range alone.
 
 `FindStructInRangeByUnitTypeName` tries the name without its `{Unit}`
@@ -5848,7 +6047,7 @@ the lookup of the line entry an address belongs to;
 [Test.DPT.Rsm.Taifun.pas `TestTfwLocalsOfOneName`](../Test/Test.DPT.Rsm.Taifun.pas)
 the first table and the two statements under it, for both TFW files.
 
-### 4.24 Between the tables and the value: what the evaluator does (former §6.36 – §6.47, §6.88, §6.89)
+### 4.24 Between the tables and the value: what the evaluator does (former §6.36 – §6.47, §6.88, §6.89, §6.95)
 
 These points were tracked in §6 and are closed. None of them is an
 undecoded shape: each is a step between what the readers deliver and
@@ -5941,8 +6140,8 @@ stays: it is what makes a stale `.rsm` harmless. It needs the detailed
 
 The walk first asks the declared type: the type index of the local in
 the numbering of its unit (§4.17, consumer note "the first segment of a
-field chain") and the type number of a field record (§4.9, "Typing the
-member"). What follows is reached only where that gives nothing — a
+field chain") and the type number of a field (§4.9, "Whose field, and
+of what type"). What follows is reached only where that gives nothing — a
 local whose type declaration cannot be located, a member that stayed
 untyped. All of it is in
 [DPT.Debugger.Evaluate.pas `Evaluate`](DPT.Debugger.Evaluate.pas):
@@ -5960,8 +6159,8 @@ untyped. All of it is in
   names are tried in this order: `T<outer stem><member>`
   (`TComputer.OS` → `TComputerOS`) and `T<member>` (`TUser.RecHeader` →
   `TRecHeader`). A candidate counts only when it is a discovered record
-  that fits the slot of the member, with less than 8 bytes to spare,
-  and declares the next field.
+  that fits the size of the member, with less than 8 bytes to spare —
+  the padding at the end of the record —, and declares the next field.
 
 These are name conventions; §6.78 lists them among what does not use
 the type definitions yet, and whether a field of the test corpora still
@@ -6071,20 +6270,23 @@ with the lookup. What stays from the entry:
 * the formatter `guid` ([`TDebugger.FormatGuid`](DPT.Debugger.pas)): it
   reads the 16 bytes at the address — the 8 bytes of a slot are too
   few — and writes `{4F9A2C10-1111-2222-3333-444455556666}`;
-* a `TGUID` local is typed by itself: by the name of its declared type
-  (§4.17 consumer note) and, with TD32, by `Td32TerminalFormatterName`.
+* a `TGUID` local is typed by itself: a record of 16 bytes whose type
+  is called `TGUID` ("§6.95" below) and, with TD32, by
+  `Td32TerminalFormatterName`.
 
 Pinned by `Test.DPT.Rsm.LocalsReader.TestGuidLocalNotEnum32/64`,
-`TestMcpEvaluateGuidLocalWithGuidType` and
-`TestMcpEvaluateGuidLocalAutoDetectedViaTd32`.
+`TestMcpEvaluateGuidLocalWithGuidType`,
+`TestMcpEvaluateGuidLocalAutoDetectedViaTd32` and, without a type
+argument and without TD32, by
+`Test.DPT.Rsm.FieldTypes.TestLocalsByTheirDefinitionRsmOnly32/64` (a
+local, and a field and a unit variable in its siblings).
 
 #### §6.88 — character types
 
 `evaluate` of a `Char` variable answered "could not be auto-typed": the
-name of the declared type picks the formatter of a variable
-([`FormatterForImportedType`](DPT.Debugger.Evaluate.pas), §4.17
-consumer note), the character types were not among the names, and no
-formatter for a single character existed. Now:
+name of the declared type picked the formatter of a variable then, the
+character types were not among the names, and no formatter for a
+single character existed. Now:
 
 * **Formatters.** `char`, also registered as `widechar`, reads two
   bytes and `ansichar` one
@@ -6095,8 +6297,10 @@ formatter for a single character existed. Now:
   does not print — control characters, the surrogates, `$FFFE` and
   `$FFFF`, and every `AnsiChar` above 126, whose meaning depends on a
   code page the value does not carry.
-* **By the type name.** `Char` and `WideChar` → `char`, two bytes;
-  `AnsiChar` → `ansichar`, one byte. That types a local, a parameter, a
+* **By the type.** A WideChar range (`$51`: `Char`, `WideChar` and
+  every type declared from them) → `char`, two bytes; an AnsiChar range
+  (`$42`) → `ansichar`, one byte ("§6.95" below; first by the names
+  `Char`, `WideChar`, `AnsiChar`). That types a local, a parameter, a
   unit variable and a field of a class or of a record.
 * **By TD32.** `Td32TerminalFormatterName` maps the CodeView types
   `$71` (wide character: `Char`, `WideChar`) and `$61` (the "Pascal
@@ -6104,10 +6308,11 @@ formatter for a single character existed. Now:
   it can be formatted, so a character field of a record local is
   resolved there now.
 * **What a record field showed before.** A record field that cannot be
-  typed is shown as an integer as wide as the distance to the next
-  field. For the `AnsiChar` field of `TCtRecord` on Win64 that was two
-  bytes, the character and the padding behind it: `32712 (0x7FC8)` for
-  `#200`.
+  typed is shown as an integer as wide as the field. The width was the
+  distance to the next field then: for the `AnsiChar` field of
+  `TCtRecord` on Win64 two bytes, the character and the padding behind
+  it — `32712 (0x7FC8)` for `#200`. It is the size of the field's type
+  now (§4.14 "The size of a field").
 
 Pinned by [Test.DPT.CharTypes.pas](../Test/Test.DPT.CharTypes.pas) on
 the fixture unit `DebugTarget.CharTypes`: `TestFormatCharCode`;
@@ -6259,6 +6464,95 @@ on TFW, asserts the shares above with a margin, and that the `Self` of
 64-bit runs of `TestInheritedMembers…` (`FTag`, `FName`, the field of
 the generic parent) and by
 `TestMcpEvaluateInterfaceLocalNamesImplementor64`.
+
+#### §6.95 — how a value is read: the definition of its type
+
+Until this entry the formatter of a value came from three places, none
+of which knows the type: the **name** of the type, compared with a list
+of built-in names (`Integer`, `Cardinal`, `string`, `TDateTime`, …);
+for a field the **primitive type id** a pass over the whole file read
+from three byte forms of its record (§4.9 "Removed"); and the fixed
+table keyed by the type numbers of one program. A type of the program's
+own — `TFtHandle = type Cardinal`, a subrange, `string[7]`, `LongBool`
+— has none of the names, and a name says nothing certain: another unit
+can declare a record `TDate` or a string type `AnsiString`.
+
+Now the type index of the value — of a field (`Member.UnitTypeIdx`), a
+parameter or local, a unit variable — is followed to the definition of
+the type in the unit that declares it
+([`TRsmReader.TryGetTypeDef`](DPT.Rsm.Reader.pas), §4.21), and
+[`TVariableEvaluator.FormatterForTypeDef`](DPT.Debugger.Evaluate.pas)
+reads the answer from it:
+
+| Definition | Formatter | From the definition |
+|---|---|---|
+| `$41` Boolean range | `bool` | the width: `Boolean` 1, `WordBool` 2, `LongBool` 4. All bytes are read — `LongBool($00010000)` is `True`, and its low byte is 0 |
+| `$42` AnsiChar range | `ansichar` | — |
+| `$51` WideChar range | `char` | — |
+| `$44`, `$56` integer range | `int`; `int64` for 8 bytes | the width, and the sign: a lower bound below 0. A signed type of 1 or 2 bytes is sign-extended (`-100..100` is one byte) |
+| `$49` floating point | `single`, `double`, `extended`, `currency`; `int64` for `Comp` | the format byte (§4.21). `Extended` of a 64-bit program has format 2 and is read as the `Double` it is |
+| `$4B` ShortString | `shortstring` | — |
+| `$52` / `$55` / `$5B` | `ansistring` / `widestring` / `string` | — |
+| `$4D` record of 16 bytes named `TGUID` | `guid` | the one type still told by its name: a record definition has nothing but its size and its fields |
+
+Everything else is typed as before: an enumeration by the enum tables
+of the unit (§4.20), which are asked first; a class by the declaration
+the index leads to; a record or pointer by the walk. `Real48` and the
+kinds without a formatter stay untyped (§6.99).
+
+[`FormatterForUnitType`](DPT.Debugger.Evaluate.pas) wraps the two steps
+and is the one place the four paths of `AutoDetectFormatterName` ask —
+field, class-typed field, whole-name local, whole-name unit variable —
+and the getter of a property (`GetterResultOf`). The width and the sign
+it returns are applied where the bytes are read: a value read from a
+slot of 8 bytes is cut to the width of its type.
+
+**The name table is gone.** The list of built-in names
+(`FormatterForImportedType`) stayed at first for a type index that
+leads to no definition. With it switched off no test of the suite
+failed, and counted over TFW it had nothing to decide
+(`AuditTypeIndexConsumers`): the type index of each of the 17,283
+unit-level variables leads to a definition, and of the 1,986,023 /
+1,979,372 parameters and locals (Win32 / Win64) 7 / 14 do not — none of
+which has a type name, because they are no variables of their routine
+(§6.100). It was removed.
+
+**The fixed table** `FPrimitiveTypeFormatters` is left for two kinds of
+value (§6.58): the member the evaluator makes up for a published
+property resolved through the run-time type information, and a
+whole-name variable whose type index is not resolved in its unit.
+
+Pinned by
+[Test.DPT.Rsm.FieldTypes.pas](../Test/Test.DPT.Rsm.FieldTypes.pas) on
+`DebugTarget.FieldTypes`, each for Win32 and Win64, with and without
+TD32:
+
+* `TestFieldsByTheirDefinition…` — every field of `TFtHolder` through
+  `evaluate`, with and without `Self`: `TFtHandle`, `TFtCount`, the
+  subranges `-100..100` and `1..12`, an anonymous `0..5`, the subrange
+  of the other unit; `TFtFlag`, `LongBool($00010000)`,
+  `WordBool($0100)`; `TFtName`, `TFtRaw`, `string[7]`, `string[3]`;
+  `TFtRatio`, `Extended`, `Comp`, `Currency`, `Single`; `TFtLetter`; a
+  `TGUID`; the fields of a record field and of one with a variant part.
+  Leakage guards: `DebugTarget.FieldTypes.Other.AnsiString`, a
+  `type string`, is read as the UTF-16 string it is; that unit's
+  `TDate`, a record, is shown as a record and its field read;
+  `TFtVariant`, a record of 16 bytes like a `TGUID`, stays a record;
+  `Real48` is declined.
+* `TestUnitVariablesByTheirDefinition…`, `TestLocalsByTheirDefinition…`
+  — the same types as unit variables and as locals, a `TGUID` among
+  them. (Until these tests no test read a `TGUID` without a type
+  argument and without TD32.)
+* `TestDefinitionsOfTheFieldTypes32/64` — tag, size, sign and format
+  byte of the definitions the fields lead to.
+
+`Test.DPT.Rsm.Reader.TestStringFieldsByTheirDefinition32` replaces the
+pin of the three byte forms. Every expected value follows from the
+argument of the probe call in the fixture's source.
+`Test.DPT.Rsm.TypeIndex.TestTypeIndexAudit32/64` and
+`Test.DPT.Rsm.Taifun.TestTfwTypeIndexConsumers` assert that the type
+index of every unit-level variable leads to a definition and that no
+parameter or local without one has a type name.
 
 ---
 
@@ -6885,9 +7179,12 @@ leakage/non-vacuity: a cross-unit homonym still survives).
 > of one name, one struct — is closed and stands in §4.11; §6.90 — a
 > property outside the runtime type information — is closed and stands
 > in §4.16; §6.71 — the fields of a class, found by a scan in front of
-> its name — is closed and stands in §4.14.) The
-> highest §6 number ever used is **§6.96**; the next
-> gap discovered MUST be numbered **§6.97**. Numbers are never reused or recycled — commit
+> its name — is closed and stands in §4.14; §6.95 — the field linker
+> that ran for the primitive type id alone — is closed and stands in
+> §4.9 and §4.24; §6.96 — the size of a field — is closed and stands in
+> §4.14.) The
+> highest §6 number ever used is **§6.100**; the next
+> gap discovered MUST be numbered **§6.101**. Numbers are never reused or recycled — commit
 > messages, code comments, and pin docstrings reference closed §6.N entries
 > by their original number long after the §6 entry itself is gone, and
 > renumbering would silently invalidate those references.
@@ -7272,15 +7569,22 @@ name means. Still on the old footing:
   occurs, and whether any expression still needs one of these routes, is
   not counted. The frame locals are published into the by-name maps only
   for them.
-* **Fields** use the index for all three decisions: enumeration, class
-  or record (`Member.TypeIdx` / `PointerTargetTypeIdx`, set by the
-  linker from the declaration the index leads to, §4.9) and the
-  formatter of a built-in type by its name. `PrimitiveTypeId` and the
-  fixed table `FPrimitiveTypeFormatters` are consulted only for a field
-  whose index could not be resolved to a name. A member no `$2C` record
-  was matched to has no `UnitTypeIdx` and nothing to go by (§6.67). The
-  class hop of a field chain still goes by the live VMT alone; the
-  declared class of the field is not compared with it.
+* **Fields** use the index for every decision: enumeration, class or
+  record (`Member.TypeIdx` / `PointerTargetTypeIdx`, set from the
+  declaration the index leads to, §4.9), the size, and how a value of a
+  built-in type is read (the definition of the type, §4.24 "§6.95"). A
+  member of a struct no definition leads to has no `UnitTypeIdx` and
+  nothing to go by (§6.67). The class hop of a field chain still goes
+  by the live VMT alone; the declared class of the field is not
+  compared with it.
+* **The fixed table** `FPrimitiveTypeFormatters`, keyed by type numbers
+  of the fixture's main program, is still asked in two cases: for the
+  member the evaluator makes up for a published property it resolved
+  through the run-time type information, and for a whole-name local or
+  unit variable whose type index is not resolved in its unit
+  (`tioUnknown`). In TFW the second does not occur (above); whether the
+  first could take the property's type from its definition (§4.16) was
+  not looked at.
 * A **pointer type** leads to the record its definition names
   (§4.21). The first-hop recoveries that guessed a record from the name
   of the variable or of its type are still in the evaluator behind it
@@ -7528,13 +7832,14 @@ separating them from the `$2A` flush that synthesises `EnumDefs`
 
 ### 6.69 Undecoded parts of the `$2C` field record (`GAP`)
 
-[DPT.Rsm.FormatALinker.pas `TryReadFieldRecord`](DPT.Rsm.FormatALinker.pas)
-— see §4.9 for the grammar. Not decoded:
+[DPT.Rsm.TypeDefs.pas `TRsmTypeDefWalker.Trailer`](DPT.Rsm.TypeDefs.pas)
+— see §4.9 for the grammar. The record is read as a member of a type
+definition, to its end; not decoded:
 
 * the `$09` item: one varint, the same value for the fields of one
   struct or group of structs (`UefBareCount` of the fixture: 17);
-* an attribute **with constructor arguments** — the reader stops behind
-  the owner; 52 of 353,719 TFW records;
+* the constructor arguments of an attribute, which the walker reads
+  past (§6.75); 52 of 353,719 TFW records have them;
 * decl-flag bits other than 0 (`deprecated`), 1 (`platform`), 23 (always
   set) and 31 (attribute);
 * the second byte behind the name (`$02` in every sample, called
@@ -7671,13 +7976,35 @@ phase reads each one) and nothing else.
 
 ### 6.77 The start of a run of definitions is found by trying (`UNCERTAIN`)
 
-[DPT.Rsm.TypeDefs.pas `TRsmTypeDefScanner.ScanUnit`, `ScanRange`](DPT.Rsm.TypeDefs.pas)
+[DPT.Rsm.TypeDefs.pas `TRsmTypeDefScanner.ScanUnit`, `ScanRange`](DPT.Rsm.TypeDefs.pas),
+[`TRsmTypeDefWalker.SettleStart`](DPT.Rsm.TypeDefs.pas)
 — no record or count is known that says where the definitions of a
 unit begin, so every definition tag behind a starting point is tried
 (§4.21 "Finding the run"). It finds the run of every unit of TFW and
 of Test.Lib that declares a type, each confirmed by a definition that
 names its own number. What remains a guess:
 
+* **the first definition** (§4.21 "The first definition"). The bytes in
+  front of the run can read as its head, as a definition of their own,
+  or lead a walk into its middle. Four such cases were found — in 22
+  units of TFW Win32 and 58 of TFW Win64 the first definition started
+  at another byte than it was read from, or the unit had one definition
+  too many and every type number off by one — and all four only because
+  a size came out that the tag cannot have, or because a `$A9` record
+  stands in front. A false start with a size that fits, behind
+  something else than a `$A9` record, is taken as it is. The sizes of
+  the fields (`RsmCompareFieldSizesWithDefinitions`: no field reaches
+  into the next one or beyond its record) and the bases of the ordinal
+  types (`RsmListOrdinalBaseMismatches`) find none in the three
+  corpora; neither check covers a first definition that is, say, a
+  pointer type no field has;
+* **"its own base" fixes a numbering that is wrong.** `Validate` takes
+  an ordinal type whose base is its own number as proof. A subrange
+  directly in front of its base type passes for that when the numbering
+  is off by one. That the base of an ordinal type is an ordinal type at
+  least as wide holds for all 153,303 such types of TFW and would
+  refuse the wrong numbering; it is checked by the tests and not by
+  `Validate`;
 * what stands between the record of the unit's last routine and the
   first definition. For 1,750 of 4,455 TFW units the search from the
   last routine's record finds the run; for most of the others that
@@ -7705,11 +8032,12 @@ names its own number. What remains a guess:
 ### 6.78 What does not use the type definitions yet (`unused`)
 
 [DPT.Rsm.Reader.pas `PointerTargetOfTypeDef`, `TryGetEnumTypeDef`](DPT.Rsm.Reader.pas)
-— six consumers read the definitions: the target of a pointer type,
+— eight consumers read the definitions: the target of a pointer type,
 the subrange of an enumeration, the ancestors of the class of a method
-(§4.24, "§6.89"), the parent of every class (§5.2), and the fields
-(§4.14) and properties (§4.16) of every class, record and object.
-Everything else the run says is there and unused:
+(§4.24, "§6.89"), the parent of every class (§5.2), the fields
+(§4.14) and properties (§4.16) of every class, record and object, the
+size of a field (§4.14) and the reading of a value of a built-in type
+(§4.24, "§6.95"). Everything else the run says is there and unused:
 
 * **Enumerations.** `HandleEnumTypeDefRecord` still collects `$43`
   candidates from the byte stream and `TRsmUnitTypes.Seal` confirms
@@ -7719,15 +8047,14 @@ Everything else the run says is there and unused:
   object is taken from its definition (§5.2). The definition of an
   interface names its parent as well; an interface struct has no
   `ParentName`, and nothing asks for one.
-* **The size of a field.** §6.96.
 * **Kinds.** Set, array, dynamic array, metaclass, procedural type,
   interface: the evaluator has no formatter that asks for the element
-  type or the index range of a variable's type.
-* **Old routes behind the new ones.** The file-wide alias map
-  (`FAliasToTargetTypeIdx`) and the `PX` → `TX` rule in
-  `DescribeUnitType` remain for a type whose unit has no run (`DefTag`
+  type or the index range of a variable's type (§6.99).
+* **Old routes behind the new ones.** The `PX` → `TX` rule in
+  `DescribeUnitType` remains for a type whose unit has no run (`DefTag`
   0); every unit of the fixture, of TFW and of Test.Lib that registers
-  a type has one. The
+  a type has one. (The file-wide alias map of the same rule went with
+  the pass over the field records, §4.9.) The
   evaluator's first-hop recoveries by name (§6.41, §6.42) were not
   removed; whether an expression still reaches them was not counted.
   (`BindPointerAliasMembersByNameConvention` is removed, §4.9.)
@@ -8000,11 +8327,12 @@ The type of `TPrHost.PrNext: TPrHost` is then reported as
 `TPrHostAlias` (fixture `DebugTarget.Properties`; in TFW
 `COmd105Parser` and `Product` of Tfw.OpenMasterdata.Parser, number 20,
 the entries with *form* `$80` and `$A8`). The struct is found all the
-same — `FindStructByTypeNumber` asks every name of the number, and so
-does `FieldRecordOwner` for the owner of a field record (it asked the
-first name alone until the fixture had this shape: no field of
-`TPrHost` got its type, and `FPrPoint: TPrPoint` was then taken for a
-pointer because a type `PPrPoint` exists) — and the getters of the
+same — `FindStructByTypeNumber` asks every name of the number (the
+reader of the field records, while it existed, asked the first name
+alone for the owner of a record until the fixture had this shape: no
+field of `TPrHost` got its type, and `FPrPoint: TPrPoint` was then
+taken for a pointer because a type `PPrPoint` exists) — and the getters
+of the
 class are named after the struct (§4.16); only the reported name is
 the alias. A member only carries the number, so which
 of the names the source used is not in the file; which entry is the
@@ -8016,46 +8344,98 @@ every name of the number (`TypeIsNamed`); `TestOffsetsOfAccessors…`
 and `Test.DPT.Td32.Reader.RsmFieldStructTypesAgreeWithTd32OnTheFixture`
 pin the typed fields.
 
-### 6.95 The field linker runs for the primitive type id alone (`unused`)
+### 6.97 `$A9` and the other records in front of a unit's type definitions (`GAP`)
 
-[DPT.Rsm.FormatALinker.pas `LinkFieldsFromFormatA`, `BuildBlockOwnerIndex`, `ScanTypeRegistry`](DPT.Rsm.FormatALinker.pas),
-[DPT.Rsm.Reader.pas `ListDeclaredFields`](DPT.Rsm.Reader.pas),
-[DPT.Debugger.Evaluate.pas `AutoDetectFormatterName`](DPT.Debugger.Evaluate.pas)
-— the field linker still walks the whole file for `$2C` records,
-names the owner of each, lists provisional members and types them
-(§4.9); on TFW that is about 3 s of the 20 to 22 s a load takes. Of all
-it writes, the member list of §4.14 keeps one value:
-`Member.PrimitiveTypeId`, read from three byte shapes of the field
-record (§4.9 step 4). 51,860 members of TFW Win32 carry one.
-The evaluator consults it only for a field whose type number resolves
-to no name.
+[DPT.Rsm.TypeDefs.pas `TRsmTypeDefWalker.EndsNumberRecord`](DPT.Rsm.TypeDefs.pas)
+— `$A9 <number: varint>` stands in lists behind the `$2A` entries of a
+unit's type parameters and directly in front of the type definitions of
+a third of all units; the numbers continue the type numbers of the
+entries in front (§4.21 "The first definition"). The reader uses the
+record for one thing, to tell where the first definition starts. Not
+known: what the record declares (a type number without a name is the
+reading that fits), whether every type without a `$2A` entry has one,
+and whether the list could give the number of the first definition, or
+of all of them, instead of the count of the unit's imports.
 
-The definition of the field's type says what the type is (its tag and
-size, §4.21), for every field and not only for the three shapes. A
-formatter chosen from the definition would make the id unnecessary,
-and with it the pass, the owner indexes it builds and the file-wide
-`$2A` id maps it fills (`FRsmTypeIdToClassIdx`, `FTypeIdByName`,
-`FAliasToTargetTypeIdx`, as far as nothing else reads them). Not
-counted: for how many members the evaluator actually falls back to the
-id, and what else reads those maps.
+The other things that stand in front of a run are read by no handler
+either: a record that ends in `08` (Win32) or `10` (Win64), a number
+and `00` or `FF` (267 / 99 units of TFW), `FF 6B`, and in a 64-bit
+program the tail of the `$27` record of the unit's unwind data, `28 00
+10 <number> <address>`. That number is a type number of the unit: in
+TFW Win64 it is the unit's last one in 1,603 of the 2,820 units with
+a `28 00 10` tail in front of their definitions and a lower one of the
+unit in the others, never a higher one (fixture: 19 of 44). Which type it names is not known.
 
-### 6.96 The size of a field is the size of its type, and is not read (`unused`)
+### 6.98 The second byte of a floating-point definition (`GAP`)
 
-[DPT.Rsm.Reader.pas `ListDeclaredFields`](DPT.Rsm.Reader.pas) —
-`Member.Size` is the distance to the next higher offset. The last field
-of a class therefore has the size 0 (a record has its own size to
-measure against), and a field in front of padding is as wide as field
-and padding together. Earlier versions of this document called the
-first a design limit: "classes carry no instance-size slot anywhere in
-the RSM byte stream". The size of the instance is not needed — every
-field has a type number, and the definition of a type carries the size
-of a value of that type (`TRsmTypeDef.Size`, §4.21). Not read for the
-members yet; whether every kind of definition carries a size (a
-built-in type, a type of another unit that is only imported) has not
-been checked. The evaluator uses the width of the requested or
-detected type and does not ask for `Member.Size` at the last field, so
-nothing is wrong today; `FindRecordBySizeAndMemberName` (§4.14 notes)
-compares member sizes and tolerates padding because of this.
+[DPT.Rsm.TypeDefs.pas `TRsmTypeDefWalker`](DPT.Rsm.TypeDefs.pas),
+`TRsmTypeDef.FloatKind` — the byte behind the head of a `$49`
+definition names the format (§4.21 "The size a type of each tag has").
+With bit 7 set a second byte follows: `83 02` on 493 definitions of TFW
+Win32, all 10 bytes wide and without a name. `$83` would be `Extended`
+with a flag, the `02` is unknown; which declarations they belong to and
+whether the other files have any was not looked at. The evaluator
+compares the whole byte with the formats it knows, so a variable of
+such a type gets no formatter.
+
+### 6.99 Values the evaluator does not read by their type yet (`UNCERTAIN`)
+
+[DPT.Debugger.Evaluate.pas `FormatterForTypeDef`, `FormatterForUnitType`](DPT.Debugger.Evaluate.pas),
+[DPT.Debugger.pas `FormatInt`, `FormatInt64`, `FormatExtended`](DPT.Debugger.pas)
+— the definition of a type says more than the evaluator uses (§4.24,
+"§6.95"):
+
+* **Unsigned integers of 4 and 8 bytes are shown signed.** The
+  formatters `int` and `int64` print a signed number; the lower bound
+  of the type, which tells `Cardinal` from `Integer`, is used only to
+  sign-extend a type of one or two bytes. A `Cardinal` above
+  2,147,483,647 is shown negative, with the right hexadecimal value
+  beside it.
+* **`type=extended` asked for by name reads 10 bytes** in a 64-bit
+  program as well, where `Extended` is a `Double`. Without a type
+  argument the definition picks `double` there.
+* **`Real48`** has a definition and no formatter.
+* **Enumerations, sets, arrays, dynamic arrays, procedural types,
+  metaclasses** — an enumeration is typed by the unit's enum tables
+  (§4.20), the others not at all, although the definition names the
+  element type and the index range (§6.78).
+* **`TGUID` is known by its name.** A record definition carries
+  nothing but its size and fields; the formatter `guid` is picked for a
+  record of 16 bytes whose type is called `TGUID`.
+* **The fixed table** of §6.58 is still asked for two kinds of value.
+
+### 6.100 A variable without an address becomes a local of the routine in front of it (`UNCERTAIN`)
+
+[DPT.Rsm.Scanner.pas `HandleLocalRecord`](DPT.Rsm.Scanner.pas) — the
+scope of a routine without locals is not closed by its `$63`
+(`FScanSeenLocalSinceProc`, §4.4), so the `$20` records behind it
+arrive in `HandleLocalRecord`. One with a static address is published
+as a unit-level variable and attached to no routine. One **without** an
+address — a unit-level variable the linker removed, or the local of a
+routine it removed (§4.4 "The list of variables with static storage") —
+is added to the open routine as a local without a location
+(`lkNoLocation`). The scope stays open across the end of the unit: in
+the fixture `CoWaitForMultipleHandlesProc`, a variable of
+System.SyncObjs with the type number of that unit's
+`TCoWaitForMultipleHandlesProc`, is a local of the routine
+`System.Diagnostics`, the last routine of the unit in front.
+
+Found because the type number of such a local means nothing in the unit
+of its routine: of 1,986,023 / 1,979,372 parameters and locals of TFW
+(Win32 / Win64) the type index of 7 / 14 leads to no type definition
+(`AuditTypeIndexConsumers`, `TTypeIndexKinds.NoDefinition`), all of them
+under a routine named like a unit — `uecHttp / hSession`,
+`CustomizerBtnU / CustomizerForm`, and some whose name is a single
+character and whose type index is not a number of any unit (`iexDCIM /
+A`, type index `$71634107`), which are no records at all. How many more
+there are whose number happens to mean a type in the unit of the
+routine is not counted. `get_locals` lists them without a value.
+
+Not tried: closing the scope of a routine at the record of the next
+unit, and at the first record that cannot belong to it. That a routine
+without locals leaves its scope open is the rule this rests on (§4.4;
+§6.50 on the trailer behind a routine); what closes it is the next proc
+record alone.
 
 ---
 
@@ -8077,13 +8457,12 @@ compares member sizes and tolerates padding because of this.
    sharing a `$03` def's `(name, unit)`, or fully covered by a single
    authoritative `$03` enum — §6.25; `FClasses` and the `$03`-sourced defs
    are already populated by step 4) →
-   `TRsmFormatALinker.Run` (type registry, field records incl.
-   provisional members from field records — §4.9) →
+   `TRsmFormatALinker.Run` (the file-wide type registry — §4.8) →
    `ResolveDeclaredParents` (the parent of every class, from its
    definition — §5.2) →
    `ResolveDeclaredMembers` (the fields and the properties of every
-   class, record and old-style object, from its definition — §4.14,
-   §4.16).
+   class, record and old-style object, from its definition, each field
+   with the size of its type — §4.14, §4.16).
 6. Reports each phase via `OnPhase: TProc<String>` when assigned.
 
 Failure modes are **silent** by design:
@@ -8121,7 +8500,7 @@ uniformly without nil checks.
 | `UnitTypes` (scanner) — type entries | `HandleUnitTypeEntry` (§4.20)     | (source file, type number); also by link token and by name | `TRsmUnitTypeEntry { Number, Token, RecordPos, Form, Flags, HasToken, IsInstance }` |
 | `UnitTypes` — ordinal constants      | `HandleEnumConstantRecord` (§4.6.1) | (source file, type number, value)     | position of the `$25` record (the name is read from there) |
 | `UnitTypes` — enumeration definitions| `HandleEnumTypeDefRecord`, kept by `TRsmUnitTypes.Seal` (§4.20) | (source file, type number) | `TRsmUnitEnumDef { OwnerNumber, MinValue, MaxValue, Size, Scoped }` |
-| `UnitTypes` — type definitions       | `TRsmTypeDefScanner.ScanUnit` (phase `ScanTypeDefinitions`, §4.21) | (source file, own type number) | position of the definition; read on demand into `TRsmTypeDef { Tag, Size, Symbol, OwnerNumber, RefNumber, IndexNumber, FirstElement, MinValue, MaxValue, CodePage, MemberOwner, InstanceNumber, ArgCount, Args }` (`TRsmScanner.ReadTypeDef`) |
+| `UnitTypes` — type definitions       | `TRsmTypeDefScanner.ScanUnit` (phase `ScanTypeDefinitions`, §4.21) | (source file, own type number) | position of the definition; read on demand into `TRsmTypeDef { Tag, Size, Symbol, OwnerNumber, RefNumber, IndexNumber, FirstElement, MinValue, MaxValue, CodePage, FloatKind, MemberOwner, InstanceNumber, ArgCount, Args }` (`TRsmScanner.ReadTypeDef`) |
 | `UnitUseSegments`                    | `HandleUnitUseIntroRecord` (§4.17)| (index)                                 | `TRsmUnitUseSegment { UnitName, StartOffset, SourceFileIdx, Refs }` |
 | `SourceFiles`                        | `HandleSourceFileIntroRecord` (§4.17)| (index, deduped by unit name)        | `TRsmSourceFile { SourceFile, UnitName, StartOffset, LinkToken, ImportBlockOffset, TypeImportOffsets, TypeImportsComplete }` — the importing unit a segment's `SourceFileIdx` points at; the type-import offsets are the unit's type-index space (`CollectTypeImports`, §4.17 "Type index") |
 
@@ -8138,7 +8517,7 @@ uniformly without nil checks.
 | Types, constants and enums by unit | [DPT.Rsm.UnitTypes.pas](DPT.Rsm.UnitTypes.pas) |
 | Type definitions of a unit (grammar, finding the run) | [DPT.Rsm.TypeDefs.pas](DPT.Rsm.TypeDefs.pas) |
 | Class / record discovery (Format-B)| [DPT.Rsm.StructDiscoverer.pas](DPT.Rsm.StructDiscoverer.pas) |
-| `$2A` + `$2C` linker (Format-A)    | [DPT.Rsm.FormatALinker.pas](DPT.Rsm.FormatALinker.pas) |
+| `$2A` type registry of the whole file (what is left of the Format-A linker) | [DPT.Rsm.FormatALinker.pas](DPT.Rsm.FormatALinker.pas) |
 | Public facade, parents and properties of the classes | [DPT.Rsm.Reader.pas](DPT.Rsm.Reader.pas) |
 | Scanner-only contract tests        | [Test.DPT.Rsm.Scanner.pas](../Test/Test.DPT.Rsm.Scanner.pas) |
 | Reader facade contract tests       | [Test.DPT.Rsm.Reader.pas](../Test/Test.DPT.Rsm.Reader.pas) |
@@ -8150,3 +8529,4 @@ uniformly without nil checks.
 | Properties from the definitions (fixture units `DebugTarget.Properties*`) | [Test.DPT.Rsm.Properties.pas](../Test/Test.DPT.Rsm.Properties.pas) |
 | The debug loop's pause and continue signals (same fixture units) | [Test.DPT.PauseSignals.pas](../Test/Test.DPT.PauseSignals.pas) |
 | Fields from the definitions (fixture units `DebugTarget.Fields*`) | [Test.DPT.Rsm.Fields.pas](../Test/Test.DPT.Rsm.Fields.pas) |
+| Size and reading of a value from the definition of its type, the first definition of a unit (fixture units `DebugTarget.FieldTypes*`, `DebugTarget.UnitConsts`) | [Test.DPT.Rsm.FieldTypes.pas](../Test/Test.DPT.Rsm.FieldTypes.pas) |

@@ -85,11 +85,12 @@ type
       out AFormatted: String): Boolean;
     function AutoDetectFormatterName(AIsLocal: Boolean;
       AMatchedLocalTypeIdx: UInt32; AMatchedLocalOrigin: TRsmTypeIndexOrigin;
-      const AMatchedLocalTypeName: String; AMatchedLocalSourceFileIdx: Integer;
+      AMatchedLocalSourceFileIdx: Integer;
       AUnitVarKnown: Boolean; const AUnitVar: TRsmUnitVariable;
       const AMember: TRsmClassMember): String;
-    function FormatterForImportedType(const ATypeName: String;
-      out AWidth: Integer; out ASigned: Boolean): String;
+    function FormatterForTypeDef(const ADef: TRsmTypeDef; out AWidth: Integer; out ASigned: Boolean): String;
+    function FormatterForUnitType(ASourceFileIdx: Integer; ATypeIdx: UInt32; out AWidth: Integer;
+      out ASigned: Boolean): String;
     function ClosureClassOf(ASourceFileIdx: Integer; ATypeIdx: UInt32): Integer;
     function FindCapturedObject(ABodyClsIdx: Integer; const ASelfName: String; out APrefix: String;
       out AObjectField: TRsmClassMember; out ALinkOffsets: TArray<UInt32>): Boolean;
@@ -513,7 +514,7 @@ var
 begin
   Result := grUnsupported;
   LocalsReader.ResolveUnitTypeIndex(AProp.SourceFileIdx, AProp.UnitTypeIdx, ATypeName);
-  Formatter := FormatterForImportedType(ATypeName, Width, Signed);
+  Formatter := FormatterForUnitType(AProp.SourceFileIdx, AProp.UnitTypeIdx, Width, Signed);
   if (Formatter = 'int') or (Formatter = 'bool') or (Formatter = 'char') or (Formatter = 'ansichar') then
     Exit(grRegister);
   if Formatter = 'int64' then
@@ -946,10 +947,9 @@ var
   /// formatter without an explicit <c>type</c>. Stays 0 for
   /// non-local lookups (globals / dotted).
   MatchedLocalTypeIdx: UInt32;
-  /// What that type index means in the routine's unit, and the imported
-  /// type's name when it is an import (TLocalVar.TypeOrigin / TypeName).
+  /// What that type index means in the routine's unit
+  /// (TLocalVar.TypeOrigin), and the unit it counts in.
   MatchedLocalTypeOrigin: TRsmTypeIndexOrigin;
-  MatchedLocalTypeName  : String;
   MatchedLocalSourceFileIdx: Integer;
   /// The unit-level variable the WHOLE name stands for, as the unit of
   /// the paused routine binds it (IEvalProcessAccess.ResolveUnitVariable):
@@ -1005,7 +1005,6 @@ begin
   RawBytes := nil;
   MatchedLocalTypeIdx := 0;
   MatchedLocalTypeOrigin := tioUnknown;
-  MatchedLocalTypeName := '';
   MatchedLocalSourceFileIdx := -1;
   UnitVar := Default(TRsmUnitVariable);
   UnitVarKnown := False;
@@ -1083,7 +1082,6 @@ begin
       RawBytes := Locals[I].RawBytes;
       MatchedLocalTypeIdx := Locals[I].TypeIdx;
       MatchedLocalTypeOrigin := Locals[I].TypeOrigin;
-      MatchedLocalTypeName := Locals[I].TypeName;
       if MatchedLocalTypeOrigin <> tioUnknown then
         MatchedLocalSourceFileIdx := Locals[I].TypeSourceFileIdx;
       Break;
@@ -1975,12 +1973,10 @@ begin
       RawBytes := ReadProcessMemory(FieldAddr, 8);
       // Hand the field's declared width down to the int / int64
       // formatter. Member is the LAST resolved member at this point
-      // (the terminal segment of the dotted path); its Size was
-      // derived at parse time from the gap to the next field's
-      // offset. A non-zero Size means we KNOW the field is narrower
-      // than the user's requested type, and the read should be
-      // clamped to that width instead of carrying neighbour bytes
-      // into the high part of the result.
+      // (the terminal segment of the dotted path); its Size is the
+      // size of its type. A non-zero Size narrower than the requested
+      // type means the read should be clamped to that width instead
+      // of carrying neighbour bytes into the high part of the result.
       FieldKnownSize := Integer(Member.Size);
     end;
     Phase('end dotted-walk');
@@ -2040,50 +2036,51 @@ begin
     end;
     if AType = '' then
       AType := AutoDetectFormatterName(IsLocal, MatchedLocalTypeIdx,
-        MatchedLocalTypeOrigin, MatchedLocalTypeName, MatchedLocalSourceFileIdx,
+        MatchedLocalTypeOrigin, MatchedLocalSourceFileIdx,
         UnitVarKnown, UnitVar, Member);
-    // A whole-name local or unit-level variable whose type is known by
-    // its imported name: the name also says how wide the value is,
+    // The definition of the value's type also says how wide the value is,
     // whichever source picked the formatter above. The 8 bytes read from
     // the slot reach into the neighbouring variable for a Byte / Word /
     // Boolean, so clamp the read -- and sign-extend a ShortInt /
     // SmallInt, which the integer formatter would otherwise show as 251 /
-    // 65531 for -5.
-    var WholeNameOrigin  : TRsmTypeIndexOrigin := MatchedLocalTypeOrigin;
-    var WholeNameTypeName: String := MatchedLocalTypeName;
-    if UnitVarKnown and Assigned(LocalsReader) and (Length(RawBytes) > 0) then
-      WholeNameOrigin := LocalsReader.ResolveUnitTypeIndex(UnitVar.SourceFileIdx,
-        UnitVar.TypeIdx, WholeNameTypeName);
-    // A terminal field with a type index of its own: the name of its
-    // declared type says the same. Member.Size is only the gap to the next
-    // field's offset and overstates a Byte / Word / Boolean field in front
-    // of alignment padding.
-    var WidthByTypeName: Boolean := (FieldKnownSize = 0) and (WholeNameOrigin = tioImported);
-    if (Member.UnitTypeIdx <> 0) and Assigned(LocalsReader) and (Length(RawBytes) > 0) then
+    // 65531 for -5. The type is that of the terminal field, of the
+    // unit-level variable or of the local the whole name is.
+    var ValueTypeUnit: Integer := -1;
+    var ValueTypeIdx : UInt32 := 0;
+    if Member.Name <> '' then
     begin
-      WholeNameOrigin := LocalsReader.ResolveUnitTypeIndex(Member.SourceFileIdx,
-        Member.UnitTypeIdx, WholeNameTypeName);
-      WidthByTypeName := WholeNameOrigin <> tioUnknown;
+      ValueTypeUnit := Member.SourceFileIdx;
+      ValueTypeIdx := Member.UnitTypeIdx;
+    end
+    else if UnitVarKnown then
+    begin
+      ValueTypeUnit := UnitVar.SourceFileIdx;
+      ValueTypeIdx := UnitVar.TypeIdx;
+    end
+    else if MatchedLocalTypeOrigin <> tioUnknown then
+    begin
+      ValueTypeUnit := MatchedLocalSourceFileIdx;
+      ValueTypeIdx := MatchedLocalTypeIdx;
     end;
-    if WidthByTypeName then
+    if (ValueTypeIdx <> 0) and (Length(RawBytes) > 0) then
     begin
-      var ImpWidth : Integer;
-      var ImpSigned: Boolean;
-      if SameText(FormatterForImportedType(WholeNameTypeName, ImpWidth, ImpSigned), AType) and
-         (ImpWidth > 0) and (Length(RawBytes) >= ImpWidth) then
+      var TypeWidth : Integer;
+      var TypeSigned: Boolean;
+      if SameText(FormatterForUnitType(ValueTypeUnit, ValueTypeIdx, TypeWidth, TypeSigned), AType) and
+         (TypeWidth > 0) and (Length(RawBytes) >= TypeWidth) then
       begin
-        if ImpSigned and (ImpWidth < 4) and (Length(RawBytes) >= 4) then
+        if TypeSigned and (TypeWidth < 4) and (Length(RawBytes) >= 4) then
         begin
           RawBytes := Copy(RawBytes);
           var Fill: Byte := 0;
-          if (RawBytes[ImpWidth - 1] and $80) <> 0 then
+          if (RawBytes[TypeWidth - 1] and $80) <> 0 then
             Fill := $FF;
-          for var FillIdx := ImpWidth to 3 do
+          for var FillIdx := TypeWidth to 3 do
             RawBytes[FillIdx] := Fill;
           FieldKnownSize := 0;
         end
         else
-          FieldKnownSize := ImpWidth;
+          FieldKnownSize := TypeWidth;
       end;
     end;
   end;
@@ -2393,114 +2390,6 @@ begin
   AFormatted := ClassName + ' @ ' +
                 Format('%.*x', [TargetPointerSize * 2, PtrVal]);
   Result := True;
-end;
-
-
-/// <summary>
-///   Formatter for a variable whose type is known by the NAME under which
-///   its unit imports it (TLocalVar.TypeName): the built-in scalar, string
-///   and floating-point types and their usual aliases. AWidth is the byte
-///   width of an integer / Boolean type (0 when the formatter needs none),
-///   ASigned tells whether a narrow integer is signed. Empty for every
-///   other name -- classes, records, enums and pointers have no formatter
-///   that could be chosen by name alone.
-/// </summary>
-function TVariableEvaluator.FormatterForImportedType(const ATypeName: String;
-  out AWidth: Integer; out ASigned: Boolean): String;
-
-  function IsOneOf(const ANames: array of String): Boolean;
-  var
-    Name: String;
-  begin
-    for Name in ANames do
-      if SameText(ATypeName, Name) then
-        Exit(True);
-    Result := False;
-  end;
-
-begin
-  Result := '';
-  AWidth := 0;
-  ASigned := False;
-  if IsOneOf(['Integer', 'LongInt', 'Int32', 'FixedInt']) then
-  begin
-    Result := 'int';
-    AWidth := 4;
-    ASigned := True;
-  end
-  else if IsOneOf(['Cardinal', 'LongWord', 'UInt32', 'FixedUInt', 'DWORD']) then
-  begin
-    Result := 'int';
-    AWidth := 4;
-  end
-  else if IsOneOf(['Byte', 'UInt8']) then
-  begin
-    Result := 'int';
-    AWidth := 1;
-  end
-  else if IsOneOf(['ShortInt', 'Int8']) then
-  begin
-    Result := 'int';
-    AWidth := 1;
-    ASigned := True;
-  end
-  else if IsOneOf(['Word', 'UInt16']) then
-  begin
-    Result := 'int';
-    AWidth := 2;
-  end
-  else if IsOneOf(['SmallInt', 'Int16']) then
-  begin
-    Result := 'int';
-    AWidth := 2;
-    ASigned := True;
-  end
-  else if IsOneOf(['Int64', 'UInt64']) then
-    Result := 'int64'
-  else if IsOneOf(['NativeInt', 'NativeUInt', 'IntPtr', 'UIntPtr']) then
-  begin
-    // Pointer-sized: 4 bytes in a 32-bit target, 8 in a 64-bit one.
-    if TargetIs32Bit then
-    begin
-      Result := 'int';
-      AWidth := 4;
-    end
-    else
-      Result := 'int64';
-  end
-  else if IsOneOf(['Boolean']) then
-  begin
-    Result := 'bool';
-    AWidth := 1;
-  end
-  else if IsOneOf(['Char', 'WideChar']) then
-  begin
-    Result := 'char';
-    AWidth := 2;
-  end
-  else if IsOneOf(['AnsiChar']) then
-  begin
-    Result := 'ansichar';
-    AWidth := 1;
-  end
-  else if IsOneOf(['string', 'UnicodeString']) then
-    Result := 'string'
-  else if IsOneOf(['AnsiString', 'RawByteString', 'UTF8String']) then
-    Result := 'ansistring'
-  else if IsOneOf(['WideString']) then
-    Result := 'widestring'
-  else if IsOneOf(['ShortString']) then
-    Result := 'shortstring'
-  else if IsOneOf(['Single']) then
-    Result := 'single'
-  else if IsOneOf(['Double', 'Real', 'TDateTime', 'TDate', 'TTime']) then
-    Result := 'double'
-  else if IsOneOf(['Extended']) then
-    Result := 'extended'
-  else if IsOneOf(['Currency']) then
-    Result := 'currency'
-  else if IsOneOf(['TGUID']) then
-    Result := 'guid';
 end;
 
 /// <summary>
@@ -3290,19 +3179,118 @@ begin
 end;
 
 /// <summary>
+///   Formatter for a value by the definition of its type
+///   (DPT.Rsm.Format.md, type definitions of a unit): the tag says what
+///   kind of type it is, the size how wide the value is, the lower bound
+///   of an ordinal type whether it is signed and the format byte of a
+///   floating-point type which one it is. <paramref name="AWidth"/> is
+///   the width of an integer, Boolean or character type (0 when the
+///   formatter needs none), <paramref name="ASigned"/> tells whether a
+///   narrow integer is signed. Empty for a type no formatter reads by its
+///   definition alone: an enumeration, a pointer, a class, a record, a
+///   set, an array, and Real48.
+/// </summary>
+function TVariableEvaluator.FormatterForTypeDef(const ADef: TRsmTypeDef; out AWidth: Integer;
+  out ASigned: Boolean): String;
+begin
+  Result := '';
+  AWidth := 0;
+  ASigned := False;
+  case ADef.Tag of
+    TRsmTypeDefTag.BOOLEAN_RANGE:
+    begin
+      Result := 'bool';
+      AWidth := Integer(ADef.Size);
+    end;
+    TRsmTypeDefTag.CHAR_RANGE:
+    begin
+      Result := 'ansichar';
+      AWidth := 1;
+    end;
+    TRsmTypeDefTag.WIDECHAR_RANGE:
+    begin
+      Result := 'char';
+      AWidth := 2;
+    end;
+    TRsmTypeDefTag.INTEGER_RANGE, TRsmTypeDefTag.INT64_RANGE:
+      // The tag names the type the bounds are of, the size what is stored.
+      if ADef.Size = 8 then
+        Result := 'int64'
+      else
+      begin
+        Result := 'int';
+        AWidth := Integer(ADef.Size);
+        ASigned := ADef.MinValue < 0;
+      end;
+    TRsmTypeDefTag.FLOAT:
+      case ADef.FloatKind of
+        TRsmFloatKind.SINGLE:   Result := 'single';
+        TRsmFloatKind.DOUBLE:   Result := 'double';
+        TRsmFloatKind.EXTENDED: Result := 'extended';
+        // Comp is a 64-bit integer the floating-point unit counts with.
+        TRsmFloatKind.COMP:     Result := 'int64';
+        TRsmFloatKind.CURRENCY: Result := 'currency';
+      end;
+    TRsmTypeDefTag.SHORT_STRING:
+      Result := 'shortstring';
+    TRsmTypeDefTag.ANSI_STRING:
+      Result := 'ansistring';
+    TRsmTypeDefTag.WIDE_STRING:
+      Result := 'widestring';
+    TRsmTypeDefTag.UNICODE_STRING:
+      Result := 'string';
+  end;
+end;
+
+/// <summary>
+///   Formatter for a value whose type is the index
+///   <paramref name="ATypeIdx"/> of the unit
+///   <paramref name="ASourceFileIdx"/>: the index is followed to the
+///   definition of the type in the unit that declares it
+///   (TRsmReader.TryGetTypeDef), and that definition decides
+///   (FormatterForTypeDef). The name of the type decides nothing: another
+///   unit can declare a record TDate or a string type AnsiString. One
+///   record has a formatter of its own, the 16 bytes of TGUID, and a
+///   record carries nothing but its name to tell it by. An index that
+///   leads to no definition gives no formatter: there is no list of
+///   built-in type names to fall back on.
+/// </summary>
+function TVariableEvaluator.FormatterForUnitType(ASourceFileIdx: Integer; ATypeIdx: UInt32;
+  out AWidth: Integer; out ASigned: Boolean): String;
+var
+  Def     : TRsmTypeDef;
+  DefUnit : Integer;
+  TypeName: String;
+begin
+  Result := '';
+  AWidth := 0;
+  ASigned := False;
+  if (ATypeIdx = 0) or (not Assigned(LocalsReader)) then Exit;
+  if not LocalsReader.TryGetTypeDef(ASourceFileIdx, ATypeIdx, DefUnit, Def) then Exit;
+  Result := FormatterForTypeDef(Def, AWidth, ASigned);
+  if (Result = '') and (Def.Tag = TRsmTypeDefTag.RECORD_TYPE) and (Def.Size = SizeOf(TGUID)) then
+  begin
+    LocalsReader.ResolveUnitTypeIndex(ASourceFileIdx, ATypeIdx, TypeName);
+    if SameText(TypeName, 'TGUID') then
+      Result := 'guid';
+  end;
+end;
+
+/// <summary>
 ///   Resolution order for omitted <c>type</c> arguments:
 ///   <list type="number">
-///     <item>Dotted-terminal field: by the type index of its field record
-///       in the numbering of the record's unit -- an enum of that unit's
-///       tables, else the name of the type (FormatterForImportedType);
-///       the captured primitive type id only while that index could not
-///       be resolved.</item>
+///     <item>Dotted-terminal field: by the type index of the field in the
+///       numbering of the unit that declares it -- an enum of that unit's
+///       tables, else the definition of the type
+///       (FormatterForUnitType). A member without a type index is the
+///       published property the run-time type information resolved, and
+///       has the primitive type id of that.</item>
 ///     <item>Dotted-terminal field whose TypeIdx resolves to a class
 ///       -> <c>"object"</c>.</item>
-///     <item>Whole-name local: by the name of its imported type when
-///       the type index resolved to one (FormatterForImportedType),
-///       otherwise its TypeIdx as a primitive id; then an enum or a class
-///       of the routine's unit.</item>
+///     <item>Whole-name local: by the definition of its type when the
+///       type index was resolved in the routine's unit
+///       (FormatterForUnitType), otherwise its TypeIdx as a primitive id;
+///       then an enum or a class of the routine's unit.</item>
 ///     <item>Whole-name unit-level variable (AUnitVar, the declaration the
 ///       paused routine's unit binds the name to): the same, in the
 ///       numbering of the unit that declares the variable.</item>
@@ -3313,7 +3301,7 @@ end;
 /// </summary>
 function TVariableEvaluator.AutoDetectFormatterName(AIsLocal: Boolean;
   AMatchedLocalTypeIdx: UInt32; AMatchedLocalOrigin: TRsmTypeIndexOrigin;
-  const AMatchedLocalTypeName: String; AMatchedLocalSourceFileIdx: Integer;
+  AMatchedLocalSourceFileIdx: Integer;
   AUnitVarKnown: Boolean; const AUnitVar: TRsmUnitVariable;
   const AMember: TRsmClassMember): String;
 
@@ -3387,32 +3375,23 @@ var
   GlobOrigin  : TRsmTypeIndexOrigin;
   GlobTypeIdx : UInt32;
   GlobTypeName: String;
-  MemberOrigin: TRsmTypeIndexOrigin;
-  MemberTypeName: String;
 begin
   Result := '';
-  // Path 1: terminal field. The type index its field record carries, in
-  // the numbering of the unit the record stands in, decides first: when
-  // that unit's tables know the type as an enum, it is one.
-  MemberOrigin := tioUnknown;
+  // Path 1: terminal field. Its type index, in the numbering of the unit
+  // that declares the field, decides first: when that unit's tables know
+  // the type as an enum, it is one. Then the definition of the type.
   if AMember.UnitTypeIdx <> 0 then
   begin
     Result := UnitEnumLookup(AMember.SourceFileIdx, AMember.UnitTypeIdx, Decided);
     if Result <> '' then Exit;
-    // Then the NAME of the field's type, as for a local (Path 3).
-    if Assigned(LocalsReader) then
-      MemberOrigin := LocalsReader.ResolveUnitTypeIndex(AMember.SourceFileIdx,
-        AMember.UnitTypeIdx, MemberTypeName);
-    if MemberOrigin <> tioUnknown then
-    begin
-      Result := FormatterForImportedType(MemberTypeName, DummyWidth, DummySigned);
-      if Result <> '' then Exit;
-    end;
-  end;
-  // The primitive type id captured during the field-scan is keyed like the
-  // fixed table of Path 3 and is only consulted while the field's type
-  // index could not be resolved.
-  if (AMember.PrimitiveTypeId <> 0) and (MemberOrigin = tioUnknown) then
+    Result := FormatterForUnitType(AMember.SourceFileIdx, AMember.UnitTypeIdx, DummyWidth, DummySigned);
+    if Result <> '' then Exit;
+  end
+  // A member without a type index is not a field of a type definition
+  // but the published property the run-time type information resolved
+  // (TryResolveRttiProperty); its primitive type id is keyed like the
+  // fixed table of Path 3.
+  else if AMember.PrimitiveTypeId <> 0 then
   begin
     if PrimitiveTypeFormatters.TryGetValue(AMember.PrimitiveTypeId, Result) then
       Exit;
@@ -3425,22 +3404,20 @@ begin
   // then the class registry.
   if AIsLocal and (AMatchedLocalTypeIdx <> 0) then
   begin
-    // The index counts through the import list of the routine's unit
-    // (TRsmReader.ResolveProcTypeIndex). When it resolved to an imported
-    // type, that type's NAME decides -- the same number means another
-    // type in every unit. The fixed table below is the import order of
-    // one particular program (Integer first, string second, ...) and is
-    // only consulted while the index could not be resolved.
-    if AMatchedLocalOrigin = tioImported then
+    // The index counts through the types of the routine's unit
+    // (TRsmReader.ResolveProcTypeIndex). When it was resolved there, the
+    // definition of the type decides, be it imported or declared in the
+    // unit -- the same number means another type in every unit. The
+    // fixed table below is the import order of one particular program
+    // (Integer first, string second, ...) and is only consulted while
+    // the index could not be resolved.
+    if AMatchedLocalOrigin <> tioUnknown then
     begin
-      Result := FormatterForImportedType(AMatchedLocalTypeName, DummyWidth, DummySigned);
+      Result := FormatterForUnitType(AMatchedLocalSourceFileIdx, AMatchedLocalTypeIdx, DummyWidth, DummySigned);
       if Result <> '' then Exit;
     end
-    else if AMatchedLocalOrigin = tioUnknown then
-    begin
-      if PrimitiveTypeFormatters.TryGetValue(UInt16(AMatchedLocalTypeIdx), Result) then
-        Exit;
-    end;
+    else if PrimitiveTypeFormatters.TryGetValue(UInt16(AMatchedLocalTypeIdx), Result) then
+      Exit;
     // Enum: by the tables of the routine's unit.
     Result := UnitEnumLookup(AMatchedLocalSourceFileIdx, AMatchedLocalTypeIdx, Decided);
     if Result <> '' then Exit;
@@ -3449,7 +3426,7 @@ begin
   end;
   // Path 4: whole-name unit-level variable. Its type index is as local to
   // the unit that declares it as a local's is to the routine's, so the
-  // same order applies: the imported type's name first, the fixed table
+  // same order applies: the definition of the type first, the fixed table
   // only while the index could not be resolved, then the enum and class
   // lookups. Which declaration the name means was settled by the caller
   // (ResolveUnitVariable); a name only the .map knows has no type here.
@@ -3460,16 +3437,13 @@ begin
       GlobTypeName);
     if GlobTypeIdx <> 0 then
     begin
-      if GlobOrigin = tioImported then
+      if GlobOrigin <> tioUnknown then
       begin
-        Result := FormatterForImportedType(GlobTypeName, DummyWidth, DummySigned);
+        Result := FormatterForUnitType(AUnitVar.SourceFileIdx, GlobTypeIdx, DummyWidth, DummySigned);
         if Result <> '' then Exit;
       end
-      else if GlobOrigin = tioUnknown then
-      begin
-        if PrimitiveTypeFormatters.TryGetValue(UInt16(GlobTypeIdx), Result) then
-          Exit;
-      end;
+      else if PrimitiveTypeFormatters.TryGetValue(UInt16(GlobTypeIdx), Result) then
+        Exit;
       if GlobOrigin <> tioUnknown then
       begin
         Result := UnitEnumLookup(AUnitVar.SourceFileIdx, GlobTypeIdx, Decided);

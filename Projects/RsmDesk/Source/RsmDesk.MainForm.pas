@@ -618,6 +618,10 @@ begin
     Exit;
   end;
   Result := ResolveStructType(AMember.TypeIdx);
+  // A field of any other type -- built-in, enumeration, set, array --
+  // has the name its type index leads to in the unit that declares it.
+  if (Result = '') and (AMember.UnitTypeIdx <> 0) then
+    FReader.ResolveUnitTypeIndex(AMember.SourceFileIdx, AMember.UnitTypeIdx, Result);
 end;
 
 /// <summary>

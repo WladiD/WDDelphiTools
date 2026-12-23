@@ -142,7 +142,7 @@ type
     /// change leaks onto neither a body=14 UnicodeString nor a non-string
     /// neighbour.
     [Test]
-    procedure TestManagedStringFieldIdsOffsetIndependent32;
+    procedure TestStringFieldsByTheirDefinition32;
 
     /// <summary>
     ///   §4.17 LinkToken-semantics pin (the Step-1 investigation outcome).
@@ -231,7 +231,8 @@ uses
 
   DPT.Rsm.Model,
   DPT.Rsm.Scanner,
-  DPT.Rsm.Reader;
+  DPT.Rsm.Reader,
+  DPT.Rsm.TypeDefs;
 
 function TRsmReaderTests.ResolveExePath(AUse64Bit: Boolean): String;
 var
@@ -648,57 +649,45 @@ begin
 end;
 {$ENDIF}
 
-procedure TRsmReaderTests.TestManagedStringFieldIdsOffsetIndependent32;
+/// <summary>
+///   The string fields the field linker once typed by the byte shape of
+///   their field record (a "primitive type id": $1C AnsiString, $1E
+///   WideString, $0C ShortString, $0401 UnicodeString -- an id that meant
+///   another type in every unit) are told by the definition of their type:
+///   its tag. The reader gives no member a primitive type id any more.
+/// </summary>
+procedure TRsmReaderTests.TestStringFieldsByTheirDefinition32;
 var
-  R   : TRsmReader;
-  Mem : TRsmClassMember;
+  R: TRsmReader;
+
+  procedure Expect(const AClass, AField: String; ATag: Byte; ASize: UInt64);
+  var
+    Def    : TRsmTypeDef;
+    DefUnit: Integer;
+    Mem    : TRsmClassMember;
+  begin
+    Assert.IsTrue(R.FindClassMember(AClass, AField, Mem), AField + ' resolves');
+    Assert.AreEqual<UInt16>(0, Mem.PrimitiveTypeId, AField + ': no primitive type id from the reader');
+    Assert.IsTrue(R.TryGetTypeDef(Mem.SourceFileIdx, Mem.UnitTypeIdx, DefUnit, Def), AField + ': its type has a definition');
+    Assert.AreEqual<Byte>(ATag, Def.Tag, AField + ': tag of the definition of its type');
+    if ASize > 0 then
+    begin
+      Assert.AreEqual<UInt64>(ASize, Def.Size, AField + ': size of its type');
+      Assert.AreEqual<UInt32>(UInt32(ASize), Mem.Size, AField + ': size of the field');
+    end;
+  end;
+
 begin
   R := TRsmReader.Create;
   try
     R.LoadFromFile(ResolveExePath(False));
-    // §6.33 defect B: managed-reference string fields (body=9, "$9C $01"
-    // marker at +5) carry the offset-INDEPENDENT single-byte primitive id
-    // read from After+3 alone. The old "After+3 | (2*offset) shl 8" read
-    // baked the field's instance offset into the id (After+4 = 2x offset),
-    // so the same managed type at a different offset produced a different,
-    // unmapped id -- the source of the §6.33 bare-evaluate failure.
-    Assert.IsTrue(R.FindClassMember('TPrimitives', 'FAnsi', Mem), 'FAnsi resolves');
-    Assert.AreEqual<UInt16>($1C, Mem.PrimitiveTypeId,
-      'FAnsi@0 -> ansistring $1C (offset-independent; was the baked $001C)');
-    Assert.IsTrue(R.FindClassMember('TPrimitives', 'FWide', Mem), 'FWide resolves');
-    Assert.AreEqual<UInt16>($1E, Mem.PrimitiveTypeId,
-      'FWide@4 -> widestring $1E (was the offset-baked $081E)');
-    Assert.IsTrue(R.FindClassMember('TPrimitives', 'FShort', Mem), 'FShort resolves');
-    Assert.AreEqual<UInt16>($0C, Mem.PrimitiveTypeId,
-      'FShort@8 -> shortstring $0C (was the offset-baked $100C)');
-
-    // §6.33 defect A: the relaxed payload guard ("$00 <scope> $00", not
-    // the fixed "$00 $02 $00") admits a field record whose scope byte is
-    // not $02. TPropHost.FBackingStr's record carries scope byte $00 and
-    // was previously dropped entirely, leaving PrimitiveTypeId=0; it now
-    // links to UnicodeString $0401.
-    Assert.IsTrue(R.FindClassMember('TPropHost', 'FBackingStr', Mem),
-      'FBackingStr resolves');
-    Assert.AreEqual<UInt16>($0401, Mem.PrimitiveTypeId,
-      'FBackingStr -> UnicodeString $0401 (now admitted by the relaxed guard)');
-
-    // Leakage guard 1: a body=14 UnicodeString field is unaffected by the
-    // body=9 single-byte change -- it still resolves to the 2-byte $0401,
-    // not a single-byte managed id.
-    Assert.IsTrue(R.FindClassMember('TInner', 'FInnerStr', Mem), 'FInnerStr resolves');
-    Assert.AreEqual<UInt16>($0401, Mem.PrimitiveTypeId,
-      'FInnerStr stays UnicodeString $0401 (body=14, not a managed single-byte id)');
-
-    // Leakage guard 2: the widened guard / body=9 hoist must not stamp a
-    // managed-string id onto a non-string neighbour. FMixedInt (plain
-    // Integer) must keep a non-zero, non-managed-string primitive id.
-    Assert.IsTrue(R.FindClassMember('TMixedRec', 'FMixedInt', Mem), 'FMixedInt resolves');
-    Assert.AreNotEqual<UInt16>(0, Mem.PrimitiveTypeId,
-      'FMixedInt keeps a primitive id');
-    Assert.IsFalse(
-      (Mem.PrimitiveTypeId = $04) or (Mem.PrimitiveTypeId = $0C) or
-      (Mem.PrimitiveTypeId = $1C) or (Mem.PrimitiveTypeId = $1E),
-      'FMixedInt (Integer) must not be mis-stamped with a managed-string id');
+    Expect('TPrimitives', 'FAnsi', TRsmTypeDefTag.ANSI_STRING, 4);
+    Expect('TPrimitives', 'FWide', TRsmTypeDefTag.WIDE_STRING, 4);
+    Expect('TPrimitives', 'FShort', TRsmTypeDefTag.SHORT_STRING, 256);
+    Expect('TPropHost', 'FBackingStr', TRsmTypeDefTag.UNICODE_STRING, 4);
+    Expect('TInner', 'FInnerStr', TRsmTypeDefTag.UNICODE_STRING, 4);
+    // Leakage guard: the Integer next to the strings of a record is none.
+    Expect('TMixedRec', 'FMixedInt', TRsmTypeDefTag.INTEGER_RANGE, 4);
   finally
     R.Free;
   end;
@@ -853,23 +842,26 @@ begin
   try
     R.LoadFromFile(ResolveExePath(False));
 
-    // (1) Aggregate layout. CxR2's SLOT is 12 (TCxRec2 is 8 bytes, the
-    // parent inserts 4 alignment-padding bytes so the Int64-bearing CxR3
-    // starts 8-aligned at offset 16). This is the slack the nested-record
-    // bridge must tolerate.
+    // (1) Aggregate layout. CxR2 is a TCxRec2 of 8 bytes; the parent
+    // inserts 4 alignment-padding bytes behind it so the Int64-bearing
+    // CxR3 starts 8-aligned at offset 16. The size of the member is that
+    // of its type, not the 12 bytes up to the next field.
     Ci := R.FindClassByName('TComplexRec');
     Assert.IsTrue(Ci >= 0, 'TComplexRec record not discovered');
     Cx := R.Classes[Ci];
     Assert.AreEqual<Integer>(Ord(skRecord), Ord(Cx.Kind), 'TComplexRec must be a record');
     Assert.AreEqual<UInt32>(0,  MemberByName(Cx, 'CxR1').Offset, 'CxR1 offset');
     Assert.AreEqual<UInt32>(4,  MemberByName(Cx, 'CxR2').Offset, 'CxR2 offset');
-    Assert.AreEqual<UInt32>(12, MemberByName(Cx, 'CxR2').Size,
-      'CxR2 SLOT size must be 12 (TCxRec2 is 8 + 4 parent alignment padding)');
+    Assert.AreEqual<UInt32>(8, MemberByName(Cx, 'CxR2').Size,
+      'CxR2 has the size of TCxRec2 (8), not that of its slot (12 with the padding of the parent)');
     Assert.AreEqual<UInt32>(16, MemberByName(Cx, 'CxR3').Offset, 'CxR3 offset (8-aligned)');
     Assert.AreEqual<UInt32>(32, MemberByName(Cx, 'CxTag').Offset, 'CxTag offset');
 
-    // (2) Nested-record bridge tolerates the alignment slack: the 12-byte
-    // slot resolves to TCxRec2 via its member name.
+    // (2) The nested-record bridge finds TCxRec2 by the size of the
+    // member and by a slot with alignment slack alike.
+    Assert.AreEqual<Integer>(R.FindClassByName('TCxRec2'),
+      R.FindRecordBySizeAndMemberName(MemberByName(Cx, 'CxR2').Size, 'C2Int'),
+      'the size of CxR2 must bridge to TCxRec2');
     Assert.AreEqual<Integer>(R.FindClassByName('TCxRec2'),
       R.FindRecordBySizeAndMemberName(12, 'C2Int'),
       'CxR2 slot (12) must bridge to TCxRec2 despite the 4-byte alignment slack');

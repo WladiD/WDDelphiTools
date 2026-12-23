@@ -89,8 +89,9 @@ move the coverage forward. Look for:
 The reader still leans on Delphi naming conventions in a few places —
 the `IsPrintableAscii` identifier charset and the evaluator's `T<X>`
 fallbacks (§6.41–§6.44) are the survivors; the §4.15 field-alias enum
-bridges, the §5.3 scope-local bridge and the `F<X>` → `P<X>`
-pointer-alias rule for members (§4.9 "Removed") are gone. The user wants these crutches
+bridges, the §5.3 scope-local bridge, the `F<X>` → `P<X>`
+pointer-alias rule for members (§4.9 "Removed") and the evaluator's
+list of built-in type names (§4.24 "§6.95") are gone. The user wants these crutches
 **retired incrementally** (the `'T'`-prefix class-discovery gate was the
 first to go; §6.31). Two hard-won rules for the next one:
 
@@ -872,10 +873,10 @@ Per-tag handlers (all in [DPT.Rsm.Scanner.pas](../../../Projects/DPT/Source/DPT.
 | `$03`  | `HandleEnumDefRecord`                                                         |
 | `$2A`  | `HandleTypeRegistryRecord` (file-wide ids) + `HandleUnitTypeEntry` (per-unit type table, §4.20; third byte `$08` with `{Unit}` brace prefix marks generic-instance entries `IsInstance`) + `ScanTypeRegistry` in [DPT.Rsm.FormatALinker.pas](../../../Projects/DPT/Source/DPT.Rsm.FormatALinker.pas) |
 | `$43`  | `HandleEnumTypeDefRecord` (enumeration definition; candidates validated by `TRsmUnitTypes.Seal` in [DPT.Rsm.UnitTypes.pas](../../../Projects/DPT/Source/DPT.Rsm.UnitTypes.pas)) |
-| `$40` .. `$5B` | the run of type definitions of a unit (§4.21): `TRsmTypeDefWalker` (grammar of one definition) and `TRsmTypeDefScanner` (finds the run of each unit) in [DPT.Rsm.TypeDefs.pas](../../../Projects/DPT/Source/DPT.Rsm.TypeDefs.pas), driven by `ScanTypeDefinitions` (own load phase); read back with `ReadTypeDef` / `TypeDefTagOf`. Not part of the tag dispatch — a definition has no name and no own number, its number is its place in the run |
-| `$2C`  | `LinkFieldsFromFormatA` in [DPT.Rsm.FormatALinker.pas](../../../Projects/DPT/Source/DPT.Rsm.FormatALinker.pas) (provisional members; the final member list is that of the type definition, `TRsmReader.ResolveDeclaredMembers` / `ListDeclaredFields`, §4.14) |
+| `$40` .. `$5B` | the run of type definitions of a unit (§4.21): `TRsmTypeDefWalker` (grammar of one definition) and `TRsmTypeDefScanner` (finds the run of each unit) in [DPT.Rsm.TypeDefs.pas](../../../Projects/DPT/Source/DPT.Rsm.TypeDefs.pas), driven by `ScanTypeDefinitions` (own load phase); read back with `ReadTypeDef` / `TypeDefTagOf` / `TypeDefSizeOf`. **The first definition of a run is the weak spot** (§4.21 "The first definition", §6.77): the bytes in front can follow the grammar, so `SettleStart` weighs the candidates by `TRsmTypeDef.HasSizeOfItsTag` (the sizes a tag can have) and by a complete `$A9 <number>` record in front, and `ScanRange` refuses a first definition whose size its tag cannot have. A wrong start shows as a field whose size reaches into the next one, a wrong numbering as an ordinal type whose base is narrower than itself — the whole-file checks `RsmCompareFieldSizesWithDefinitions`, `RsmListUnfitDefinitions` and `RsmListOrdinalBaseMismatches` in `Test.DPT.Rsm.FieldTypes` run on TFW and Test.Lib. Not part of the tag dispatch — a definition has no name and no own number, its number is its place in the run |
+| `$2C`  | no handler in the scanner and no pass over the file: a field is a member of the definition of its type (§4.21 "Members", §4.9). `TRsmReader.ResolveDeclaredMembers` / `ListDeclaredFields` in [DPT.Rsm.Reader.pas](../../../Projects/DPT/Source/DPT.Rsm.Reader.pas) list the fields with offset, type index, size (`TypeSizeOf`: the size of the field's type, from its definition) and pointer target (§4.14). The pass `LinkFieldsFromFormatA` is removed; [DPT.Rsm.FormatALinker.pas](../../../Projects/DPT/Source/DPT.Rsm.FormatALinker.pas) holds `ScanTypeRegistry` alone |
 | `$31`  | no handler in the scanner: a property is a member of the definition of its type (§4.21 "Members", §4.16). `TRsmScanner.ReadTypeDefMembers` reads the members; `ResolveDeclaredMembers` / `ResolvePropertyRead` in [DPT.Rsm.Reader.pas](../../../Projects/DPT/Source/DPT.Rsm.Reader.pas) list them as `TRsmClassInfo.Properties` and find what the *read* number names — a field, a method, a virtual method by its slot, a class variable; in the same definition, in an ancestor of the unit, through the generic type of an ancestor that is an instance (`MatchThroughGenericType`), or as an imported routine of another unit (`TRsmScanner.ImportedDeclaration`). Consumer: `TryReadDeclaredProperty` in [DPT.Debugger.Evaluate.pas](../../../Projects/DPT/Source/DPT.Debugger.Evaluate.pas), behind the runtime type information. Open: §6.93 |
-| `…$ActRec` | no tag of its own: the class of the variables an anonymous method captures (§4.22). `TryReadFieldRecord` reads the field leads `04 00 00` / `04 00 01 04`; such a class takes its members from its field records alone, by name and offset; classes of one name are told apart by `ResolveStructInUnit` / `SameNameTypeOrdinal` in [DPT.Rsm.Reader.pas](../../../Projects/DPT/Source/DPT.Rsm.Reader.pas); its parent is `TInterfacedObject`, from its definition like every parent (§5.2); `TryRewriteCapturedVariable` in [DPT.Debugger.Evaluate.pas](../../../Projects/DPT/Source/DPT.Debugger.Evaluate.pas) reads a captured variable by its plain name, and `TryRewriteBodySelf` there reads `Self` in the body of an anonymous method as the captured object, the way the source means it; `TryRewriteMemberOfSelf` there reads a member written without `Self` (`FCount` for `Self.FCount`), in a method and in such a body, by the class the routine's `Self` is declared with and its ancestors — `TRsmReader.DeclaredClassChain`, which takes the parents from the type definitions (§4.21) and not from `ParentName`; `WithCapturedVariables` there adds the captured variables to the list `get_locals` answers with (`TDebugger.GetLocalsAndCaptured`), and `IsClosureInstance` tells a real instance from what `__frame` holds on a routine's first line |
+| `…$ActRec` | no tag of its own: the class of the variables an anonymous method captures (§4.22). its fields are the `$2C` members of its definition like those of any class (leads `04 00 00`, and `04 00 01 04` for an inline variable — §4.21 "Members"), told apart by name and offset; classes of one name are told apart by `ResolveStructInUnit` / `SameNameTypeOrdinal` in [DPT.Rsm.Reader.pas](../../../Projects/DPT/Source/DPT.Rsm.Reader.pas); its parent is `TInterfacedObject`, from its definition like every parent (§5.2); `TryRewriteCapturedVariable` in [DPT.Debugger.Evaluate.pas](../../../Projects/DPT/Source/DPT.Debugger.Evaluate.pas) reads a captured variable by its plain name, and `TryRewriteBodySelf` there reads `Self` in the body of an anonymous method as the captured object, the way the source means it; `TryRewriteMemberOfSelf` there reads a member written without `Self` (`FCount` for `Self.FCount`), in a method and in such a body, by the class the routine's `Self` is declared with and its ancestors — `TRsmReader.DeclaredClassChain`, which takes the parents from the type definitions (§4.21) and not from `ParentName`; `WithCapturedVariables` there adds the captured variables to the list `get_locals` answers with (`TDebugger.GetLocalsAndCaptured`), and `IsClosureInstance` tells a real instance from what `__frame` holds on a routine's first line |
 | inline variables | no tag of their own: a `$20` local with `n = 1` (`TRsmLocal.BlockScoped`, set by `HandleLocalRecord`). Several blocks of a routine can declare one name (§4.23); the `.rsm` has no block for them, the TD32 `BLOCK32` record has: `TTd32Reader.WalkAlignSymbols` in [DPT.Td32.Reader.pas](../../../Projects/DPT/Source/DPT.Td32.Reader.pas) (frame and `REGISTER` locals with their block), `TDebugger.Td32LocalOf` / `Td32ScopeEnd` (the block of a loop variable mostly ends in front of the code that steps the loop; the scope takes that code from the `.map` line table) / `Td32LocalInScope` / `LocalBlockScope` / `LocalGivesWay` (so `GetLocals`, `GetLocalAddress` and `TryGetTd32FrameLocalTypeIdx` pick one variable), `TVariableEvaluator.NamesSeveralLocals` (declines where no namesake is in scope or the blocks are not known) and `OutOfScopeNote` (the only variable of a name read outside its scope). Open: §6.84 (residue), §6.86 (exception variables of several handlers), §6.87 (TD32 `$0211`, the live range of a register variable), §6.88 (`Char` locals not auto-typed) |
 
 Class trailer / record sentinel discovery:
@@ -895,11 +896,20 @@ auto-resolve in `evaluate`" work, e.g. §6.24):
   (when no explicit `type=`) calls `AutoDetectFormatterName(Member)`.
 - `AutoDetectFormatterName` goes by the **type index of the unit**
   (§4.17, §4.20): for a field `Member.SourceFileIdx` / `UnitTypeIdx`
-  (stamped from the `$2C` field record, §4.9), for a local or parameter
-  the routine's unit, for a unit-level variable its unit. The index is
-  followed to the declaration of the type; its name picks the formatter
-  of a built-in type, `Member.TypeIdx` / `PointerTargetTypeIdx` (set by
-  the linker from the same index) say class or record.
+  (set by `ListDeclaredFields` from the field's member in the definition
+  of its struct, §4.9), for a local or parameter the routine's unit, for
+  a unit-level variable its unit. The index is followed to the
+  **definition** of the type, and `FormatterForUnitType` →
+  `FormatterForTypeDef` reads kind, width and sign from it (§4.24
+  "§6.95"): tag `$41` → `bool` in its width, `$44`/`$56` → `int` /
+  `int64` with the sign of the lower bound, `$49` → the floating-point
+  format of its format byte, `$4B`/`$52`/`$55`/`$5B` → the string kinds,
+  `$42`/`$51` → the character types. **The name of a type decides
+  nothing** — a type of the program's own (`type Cardinal`, a subrange,
+  `string[7]`) has no built-in name, and another unit can declare a
+  record `TDate`. The one exception is `TGUID`, a record of 16 bytes
+  told by its name. `Member.TypeIdx` / `PointerTargetTypeIdx` (set from
+  the same index) say class or record.
 - Enumerations: `UnitEnumLookup` asks
   `TRsmReader.ClassifyEnumTypeIndex(unit, type index)`. Only `eaEnum`
   selects the `'enum'` formatter, which reads the definition
@@ -917,8 +927,14 @@ auto-resolve in `evaluate`" work, e.g. §6.24):
   the fallback for a type whose unit has no run of definitions. A
   subrange of an enumeration is a `$43` definition of its own that names
   the enumeration as its base (`TryGetEnumTypeDef`).
-- `Member.PrimitiveTypeId` and the fixed formatter table are consulted
-  only for a field whose type index could not be resolved to a name.
+- `Member.PrimitiveTypeId` is 0 for every field the reader lists; only
+  the member the evaluator makes up for a published property resolved
+  through the run-time type information has one, and only for that and
+  for a whole-name variable whose type index is `tioUnknown` is the
+  fixed formatter table still asked (§6.58).
+- `Member.Size` is the size of the field's type, not the distance to
+  the next field (§4.14 "The size of a field"); 0 is a real size (an
+  empty record, `array[0..-1]`).
 - **Which variable a name means** is `TRsmReader.FindUnitVariable`
   (§4.4): `Unit.Name`, else the constant of the paused routine, the
   unit's own variable, the one it imports (`$67` entry,

@@ -278,6 +278,7 @@ type
     function ReadTypeDefMembers(ASourceFileIdx: Integer; ANumber: UInt32; out ADef: TRsmTypeDef;
       out AMembers: TArray<TRsmTypeDefMember>): Boolean;
     function TypeDefMemberName(const AMember: TRsmTypeDefMember): String;
+    function TypeDefSizeOf(ASourceFileIdx: Integer; ANumber: UInt32; out ASize: UInt64): Boolean;
     function TypeDefTagOf(ASourceFileIdx: Integer; ANumber: UInt32): Byte;
     /// Units whose type definitions were looked for, and found.
     property TypeDefScanner: TRsmTypeDefScanner read FTypeDefScanner;
@@ -2964,6 +2965,21 @@ begin
   ADef := Default(TRsmTypeDef);
   Result := FUnitTypes.FindTypeDef(ASourceFileIdx, ANumber, Pos) and
     FTypeDefScanner.Walker.ReadDefinition(NativeInt(Pos), ADef, EndPos);
+end;
+
+/// <summary>
+///   Size of the type <paramref name="ANumber"/> that the unit
+///   <paramref name="ASourceFileIdx"/> declares, as the head of its
+///   definition gives it, without reading the definition. False for an
+///   imported type and for a unit whose definitions were not found.
+/// </summary>
+function TRsmScanner.TypeDefSizeOf(ASourceFileIdx: Integer; ANumber: UInt32; out ASize: UInt64): Boolean;
+var
+  Pos: NativeUInt;
+begin
+  ASize := 0;
+  Result := FUnitTypes.FindTypeDef(ASourceFileIdx, ANumber, Pos) and
+    FTypeDefScanner.Walker.ReadSize(NativeInt(Pos), ASize);
 end;
 
 /// <summary>

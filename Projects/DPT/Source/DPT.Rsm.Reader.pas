@@ -42,8 +42,8 @@ type
     /// Maps an RSM 2-byte type id (as encoded in $66 $00 $00
     /// <lo><hi> payloads on locals / globals and on $2A registry
     /// entries) to the index of the matching struct in Classes.
-    /// Populated by LinkMemberTypeIdsFromFormatA's ScanTypeRegistry
-    /// pass. Needed because Classes[i].TypeIdx holds the file
+    /// Populated by the scan of the type registry
+    /// (TRsmFormatALinker). Needed because Classes[i].TypeIdx holds the file
     /// offset of the class name (used as a unique internal token),
     /// NOT the RSM 2-byte id; without this map a lookup from a
     /// global's encoded type id would never find the right struct.
@@ -88,21 +88,11 @@ type
     /// same lower-cased Name in stream order, -1 for none
     /// (BuildSameNameClassChain).
     FNextSameNameClass        : TArray<Integer>;
-    /// FieldRecordOwner's memory of its last answer: field records of one
-    /// class follow each other, so unit and owner rarely change.
-    FFieldOwnerClass          : Integer;
-    FFieldOwnerKind           : TRsmFieldOwnerKind;
-    FFieldOwnerNumber         : UInt32;
-    FFieldOwnerUnit           : Integer;
-    FFieldUnitEnd             : NativeUInt;
-    FFieldUnitStart           : NativeUInt;
     procedure BuildSameNameClassChain;
     function  ClassChainOfDefinition(ADefSourceFileIdx: Integer; ADefNumber: UInt32;
       AMaxStructs: Integer): TArray<Integer>;
     function  DecodeTypeIndex(ATypeIdx: UInt32; out ANumber: UInt32): Boolean;
     function  EncodeTypeIndex(ANumber: UInt32): UInt32;
-    function  FieldRecordOwner(ARecordPos: NativeUInt; AOwnerNumber: UInt32;
-      out ASourceFileIdx, AClassIdx: Integer): TRsmFieldOwnerKind;
     function  FieldRecordType(ASourceFileIdx: Integer; AUnitTypeIdx: UInt32;
       out AStructIdx: Integer; out ATypeName: String; out ADefTag: Byte;
       out APointerTargetIdx: Integer): Boolean;
@@ -119,6 +109,7 @@ type
       const AName: String; AMinOff, AMaxOff: NativeUInt): Integer;
     function  SameNameTypeOrdinal(ASourceFileIdx: Integer; ANumber: UInt32;
       const AName: String): Integer;
+    function  TypeSizeOf(ASourceFileIdx: Integer; ATypeIdx: UInt32): UInt32;
     procedure GetSourceFileRange(ASourceFileIdx: Integer;
       out AStartOff, AEndOff: NativeUInt);
     function  FollowTypeNumber(ASourceFileIdx: Integer; ANumber: UInt32;
@@ -370,8 +361,6 @@ begin
   FFormatALinker             := TRsmFormatALinker.Create(
     FScanner.Classes, FScanner.ClassByName,
     FRsmTypeIdToClassIdx, FTypeIdByName);
-  FFormatALinker.OnFieldOwner := FieldRecordOwner;
-  FFormatALinker.OnFieldType := FieldRecordType;
 end;
 
 destructor TRsmReader.Destroy;
@@ -839,78 +828,7 @@ begin
 end;
 
 /// <summary>
-///   TRsmFieldOwnerFunc of the field linker: classifies and resolves the
-///   class or record whose type number is <paramref name="AOwnerNumber"/>
-///   in the unit the field record at <paramref name="ARecordPos"/> stands
-///   in. When <paramref name="AOwnerNumber"/> is 0, reports only
-///   <paramref name="ASourceFileIdx"/> for <paramref name="ARecordPos"/>.
-///   A type can have several names in its unit, each with an entry under
-///   the number (<c>TAlias = TType</c>), and the alias comes first when
-///   it is declared in front of the class, behind a forward declaration:
-///   the struct is known under one of the names, so each is tried, the
-///   one FindType names first.
-/// </summary>
-function TRsmReader.FieldRecordOwner(ARecordPos: NativeUInt; AOwnerNumber: UInt32;
-  out ASourceFileIdx, AClassIdx: Integer): TRsmFieldOwnerKind;
-var
-  EndIdx  : Integer;
-  Entry   : TRsmUnitTypeEntry;
-  FirstIdx: Integer;
-  Name    : String;
-  SrcFiles: IList<TRsmSourceFile>;
-begin
-  AClassIdx := -1;
-  if (FFieldOwnerUnit < -1) or (ARecordPos < FFieldUnitStart) or (ARecordPos >= FFieldUnitEnd) then
-  begin
-    SrcFiles := FScanner.SourceFiles;
-    FFieldOwnerUnit := FScanner.FindSourceFileAt(ARecordPos);
-    FFieldOwnerNumber := 0;
-    FFieldOwnerClass := -1;
-    FFieldOwnerKind := fokUnknown;
-    if FFieldOwnerUnit < 0 then
-    begin
-      FFieldUnitStart := 0;
-      FFieldUnitEnd := 0;
-    end
-    else
-      GetSourceFileRange(FFieldOwnerUnit, FFieldUnitStart, FFieldUnitEnd);
-    if (FFieldOwnerUnit >= 0) and (SrcFiles <> nil) and
-       not SrcFiles[FFieldOwnerUnit].TypeImportsComplete then
-      FFieldOwnerUnit := -1;
-  end;
-  ASourceFileIdx := FFieldOwnerUnit;
-  if (FFieldOwnerUnit < 0) or (AOwnerNumber = 0) then Exit(fokUnknown);
-  if AOwnerNumber <> FFieldOwnerNumber then
-  begin
-    FFieldOwnerNumber := AOwnerNumber;
-    FFieldOwnerClass := -1;
-    if FScanner.UnitTypes.FindType(FFieldOwnerUnit, AOwnerNumber, Entry) then
-    begin
-      Name := FScanner.UnitTypes.NameAt(Entry.RecordPos);
-      FFieldOwnerClass := ResolveStructInUnit(
-        FFieldOwnerUnit, AOwnerNumber, Name, FFieldUnitStart, FFieldUnitEnd);
-      if (FFieldOwnerClass < 0) and
-         FScanner.UnitTypes.FindTypeEntries(FFieldOwnerUnit, AOwnerNumber, FirstIdx, EndIdx) then
-        for var I: Integer := FirstIdx to EndIdx - 1 do
-        begin
-          FFieldOwnerClass := ResolveStructInUnit(FFieldOwnerUnit, AOwnerNumber,
-            FScanner.UnitTypes.NameAt(FScanner.UnitTypes.TypeAt(I).RecordPos), FFieldUnitStart, FFieldUnitEnd);
-          if FFieldOwnerClass >= 0 then Break;
-        end;
-      if FFieldOwnerClass >= 0 then
-        FFieldOwnerKind := fokResolved
-      else
-        FFieldOwnerKind := fokNamedNoStruct;
-    end
-    else
-      FFieldOwnerKind := fokUnnamed;
-  end;
-  AClassIdx := FFieldOwnerClass;
-  Result := FFieldOwnerKind;
-end;
-
-/// <summary>
-///   TRsmFieldTypeFunc of the field linker: follows the type index
+///   The type of a field as a struct: follows the type index
 ///   <paramref name="AUnitTypeIdx"/> of the unit
 ///   <paramref name="ASourceFileIdx"/> to the declaration of the type and
 ///   reports its name there and, when it is a discovered class or record
@@ -1582,6 +1500,26 @@ begin
 end;
 
 /// <summary>
+///   Size of the type with the index <paramref name="ATypeIdx"/> of the
+///   unit <paramref name="ASourceFileIdx"/>: the index is followed to the
+///   definition of the type in the unit that declares it, and the head of
+///   that definition gives the size. 0 for a type whose definition is not
+///   found.
+/// </summary>
+function TRsmReader.TypeSizeOf(ASourceFileIdx: Integer; ATypeIdx: UInt32): UInt32;
+var
+  DefNumber: UInt32;
+  DefUnit  : Integer;
+  Number   : UInt32;
+  Size     : UInt64;
+begin
+  Result := 0;
+  if DecodeTypeIndex(ATypeIdx, Number) and FollowTypeNumber(ASourceFileIdx, Number, DefUnit, DefNumber) and
+     FScanner.TypeDefSizeOf(DefUnit, DefNumber, Size) and (Size <= High(UInt32)) then
+    Result := UInt32(Size);
+end;
+
+/// <summary>
 ///   Gives the struct <paramref name="AClassIdx"/> the fields its type
 ///   definition declares, <paramref name="AMembers"/> of a definition of
 ///   the unit <paramref name="ASourceFileIdx"/>: each named field member
@@ -1593,10 +1531,11 @@ end;
 ///   <para>The type of a field as a struct comes from the declaration
 ///   of its type (FieldRecordType): a class or record gives
 ///   <c>TypeIdx</c>, a pointer type whose definition names a record
-///   <c>PointerTargetTypeIdx</c>. Only the primitive type id is taken
-///   from the member listed before for the same name and offset, which
-///   the field linker read from the bytes of the field's record. The
-///   sizes are the distances between the offsets, as everywhere.</para>
+///   <c>PointerTargetTypeIdx</c>. The size of a field is the size of its
+///   type by the definition of that type (TypeSizeOf), not the distance
+///   to the next field: the distance counts the padding in front of the
+///   next field in, is nothing for the last field of a class and nothing
+///   for the fields of a variant part that share an offset.</para>
 /// </summary>
 procedure TRsmReader.ListDeclaredFields(ASourceFileIdx, AClassIdx: Integer;
   const AMembers: TArray<TRsmTypeDefMember>);
@@ -1605,13 +1544,11 @@ var
   Info         : TRsmClassInfo;
   List         : IList<TRsmClassMember>;
   Member       : TRsmClassMember;
-  Old          : IList<TRsmClassMember>;
   PointerTarget: Integer;
   StructIdx    : Integer;
   TypeName     : String;
 begin
   Info := FScanner.Classes[AClassIdx];
-  Old := Info.Members;
   List := Collections.NewPlainList<TRsmClassMember>;
   for var M: Integer := 0 to High(AMembers) do
   begin
@@ -1621,15 +1558,7 @@ begin
     Member.Offset := UInt32(AMembers[M].Value);
     Member.UnitTypeIdx := EncodeTypeIndex(AMembers[M].TypeNo);
     Member.SourceFileIdx := ASourceFileIdx;
-    // The member the field linker typed, if the field was listed. An
-    // instance of a generic type can list a field twice, once typed.
-    if Old <> nil then
-      for var O: Integer := 0 to Old.Count - 1 do
-        if (Old[O].PrimitiveTypeId <> 0) and (Old[O].Offset = Member.Offset) and (Old[O].Name = Member.Name) then
-        begin
-          Member.PrimitiveTypeId := Old[O].PrimitiveTypeId;
-          Break;
-        end;
+    Member.Size := TypeSizeOf(ASourceFileIdx, Member.UnitTypeIdx);
     if FieldRecordType(ASourceFileIdx, Member.UnitTypeIdx, StructIdx, TypeName, DefTag, PointerTarget) then
     begin
       if StructIdx >= 0 then
@@ -1638,15 +1567,6 @@ begin
         Member.PointerTargetTypeIdx := FScanner.Classes[PointerTarget].TypeIdx;
     end;
     List.Add(Member);
-  end;
-  for var M: Integer := 0 to List.Count - 1 do
-  begin
-    Member := List[M];
-    if (M + 1 < List.Count) and (List[M + 1].Offset > Member.Offset) then
-      Member.Size := List[M + 1].Offset - Member.Offset
-    else if (M + 1 = List.Count) and (Info.Size > Member.Offset) then
-      Member.Size := Info.Size - Member.Offset;
-    List[M] := Member;
   end;
   Info.Members := List;
   FScanner.Classes[AClassIdx] := Info;
@@ -2419,9 +2339,8 @@ begin
   // filtering here is complete.
   FilterPhantomEnumDefs;
   Report('FilterPhantomEnumDefs');
-  FFieldOwnerUnit := -2;   // FieldRecordOwner: nothing remembered yet
   FFormatALinker.Run(FScanner.Buf, FScanner.Sz);
-  Report('LinkMemberTypeIdsFromFormatA');
+  Report('ScanTypeRegistry');
   // Last, when no pass adds a struct any more: the parents are indices.
   ResolveDeclaredParents;
   Report('DeriveClassParents');
@@ -2814,13 +2733,13 @@ end;
 
 function TRsmReader.FindRecordBySizeAndMemberName(ARecordSize: UInt32;
   const AFieldName: String): Integer;
-// §6.36 nested-record bridge. A record-typed member of another record
-// (e.g. TXAdresse.Anschrift: TXAnschrift) carries TypeIdx = 0 -- the
-// §4.14 "record-field id = 0" gap -- so the dotted walk can't resolve
-// the nested record by id. Two structural signals recover it: (1) the
-// member's Size (gap to the next field, or RecordSize - offset for the
-// terminal field) equals the nested record's TOTAL byte size, and
-// (2) the next dotted segment names a field of that nested record.
+// §6.36 nested-record bridge, for a record-typed member of another
+// record whose type leads to no listed struct (Member.TypeIdx = 0; a
+// member whose type is a listed record has that record as TypeIdx and
+// needs none of this). Two structural signals recover it: (1) the
+// member's Size -- the size of its type -- is the nested record's byte
+// size, and (2) the next dotted segment names a field of that nested
+// record.
 // Among skRecords whose summed layout extent == ARecordSize AND which
 // declare AFieldName, return the index iff exactly one qualifies --
 // the unique-match guard from the §6.18 / §6.19 pointer-to-record
@@ -2850,17 +2769,14 @@ begin
       if Ext > Total then Total := Ext;
       if SameText(Info.Members[M].Name, AFieldName) then HasField := True;
     end;
-    // ARecordSize is the member's SLOT size in the parent -- the gap to
-    // the next field -- which can exceed the nested record's own extent
-    // (Total) by up to 7 bytes of alignment padding the PARENT inserts to
-    // align a following field. E.g. TComplexRec.CxR2's slot is 12 because
-    // the next field CxR3 embeds an Int64 and must start 8-aligned, even
-    // though TCxRec2 is only 8 bytes. A pre-padding fixture (TXAdresse:
-    // shortstrings, no alignment slack) matched with Total = ARecordSize
-    // exactly, which masked this. Accept Total <= ARecordSize when the
-    // slack is pure alignment padding (< 8, the largest standard Delphi
-    // record alignment); the member-name match + the MatchCnt = 1
-    // unique-match guard still protect against a wrong-record pick.
+    // ARecordSize is the size of the member's type, which can exceed the
+    // extent of the nested record's fields (Total) by the padding at the
+    // end of that record, up to 7 bytes; a caller that knows only the
+    // slot of the member in its parent adds the padding in front of the
+    // next field to that. Accept Total <= ARecordSize when the slack is
+    // pure alignment padding (< 8, the largest standard Delphi record
+    // alignment); the member-name match + the MatchCnt = 1 unique-match
+    // guard still protect against a wrong-record pick.
     if HasField and (Total <= ARecordSize) and (ARecordSize - Total < 8) then
     begin
       if MatchCnt = 0 then FoundIdx := I;

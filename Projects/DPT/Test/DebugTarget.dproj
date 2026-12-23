@@ -57,6 +57,9 @@
         <DCCReference Include="DebugTarget.Fields.Next.pas"/>
         <DCCReference Include="DebugTarget.Fields.Last.pas"/>
         <DCCReference Include="DebugTarget.Attributes.pas"/>
+        <DCCReference Include="DebugTarget.FieldTypes.pas"/>
+        <DCCReference Include="DebugTarget.FieldTypes.Other.pas"/>
+        <DCCReference Include="DebugTarget.UnitConsts.pas"/>
         <DCCReference Include="DebugTarget.Parents.pas"/>
         <DCCReference Include="DebugTarget.Parents.Other.pas"/>
         <DCCReference Include="DebugTarget.Properties.pas"/>

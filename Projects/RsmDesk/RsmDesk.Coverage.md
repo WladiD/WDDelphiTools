@@ -139,6 +139,12 @@ longer exist), `IsRecordTypeIdx`,
     short-circuits `$0` → unresolved (blank), the honest result for a
     raw/untyped pointer field. Same "a plausible name is not a correct
     one" trap as §6.27, different id.
+    Since 2026-12-23 the reader gives no field a `PrimitiveTypeId`
+    (Format.md §4.9 "Removed"; the column shows `$0`). A member that
+    is neither a struct nor a pointer to one shows the name its type
+    index leads to in the unit that declares it
+    (`ResolveUnitTypeIndex(Member.SourceFileIdx, Member.UnitTypeIdx)`),
+    and `Size` is the size of the field's type (Format.md §4.14).
   - **Outdated since December 2026 — the two bullets below describe a
     claim that was refuted.** The `TypeIdx` of a local or parameter is
     the type index of the routine's **unit** (its type imports, then its

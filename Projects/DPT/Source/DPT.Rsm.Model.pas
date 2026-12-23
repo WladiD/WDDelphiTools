@@ -174,9 +174,10 @@ type
   end;
 
   /// <summary>
-  ///   A field of a Delphi class or record extracted from an RSM type
-  ///   record: the field's name, its byte offset within the parent
-  ///   instance, and the RSM type-id of the field's declared type.
+  ///   A field of a Delphi class, record or old-style object, as the
+  ///   definition of the type declares it (DPT.Rsm.Format.md, type
+  ///   definitions of a unit, "Members"): the field's name, its byte
+  ///   offset within the parent instance, and its type.
   ///   For class fields the offset is relative to the instance pointer
   ///   (so the first field sits at offset SizeOf(Pointer), past the
   ///   VMT slot); for record fields the offset is relative to the
@@ -185,50 +186,51 @@ type
   TRsmClassMember = record
     Name   : String;
     Offset : UInt32;
+    /// <c>TRsmClassInfo.TypeIdx</c> of the class or record the field's
+    /// type is; 0 for every other type and for a type whose struct is
+    /// not listed.
     TypeIdx: UInt32;
-    /// Byte width of this field as inferred from the gap to the next
-    /// field's offset, or 0 when the field is the last in its
-    /// structure and the size therefore can't be derived from the
-    /// offset chain alone. Used by <c>EvaluateVariable</c> to clamp
-    /// the read at a sub-DWORD field (e.g. Word at offset 20 in TMdt,
-    /// where the user asks for type "int" -- without the clamp, the
-    /// read pulls 4 bytes and visibly concatenates the next field's
-    /// bytes into the result).
+    /// Byte width of the field: the size of its type, as the head of
+    /// the type's definition gives it. 0 for a type whose definition was
+    /// not found and for a type of no size (an empty record). Used by
+    /// <c>EvaluateVariable</c> to clamp the read at a sub-DWORD field
+    /// (e.g. Word at offset 20 in TMdt, where the user asks for type
+    /// "int" -- without the clamp, the read pulls 4 bytes and visibly
+    /// concatenates the next field's bytes into the result).
+    /// <para>The fields of a struct that has no type definition of its
+    /// own in reach -- the second record of one name -- are still the
+    /// ones the struct discovery listed, and their size is still the
+    /// gap to the next field's offset.</para>
     Size   : UInt32;
-    /// Well-known 2-byte primitive type id emitted by the Delphi
-    /// compiler for built-in types (Integer = $03FD, Word = $0415,
-    /// Double = $041D, etc.). Populated by
-    /// <c>LinkFieldsFromFormatA</c> from the "$9C $09" primitive-
-    /// reference block inside a $2C field record. Zero for class-
-    /// or record-typed fields (use <c>TypeIdx</c> for those instead).
-    /// Drives evaluate-tool auto-detection: when the caller omits
-    /// the <c>type</c> argument, this id is mapped to a formatter
-    /// name through a fixed compiler-built-in table.
+    /// Primitive type id of a value that is no field of a type
+    /// definition: the debugger gives it to the member it makes up for
+    /// a published property resolved through the run-time type
+    /// information, keyed like its fixed table of built-in types. The
+    /// reader leaves it 0: the type of a field is <c>UnitTypeIdx</c>.
     PrimitiveTypeId: UInt16;
     /// File-offset-based <c>TypeIdx</c> of the record this field's
     /// declared type POINTS AT, for pointer-to-record fields like
     /// <c>FRecPtr: PMixedRec</c> or <c>FAd: PAd</c>. Zero for every
     /// other shape (class-typed, inline-record-typed, primitive-typed).
-    /// Populated by <c>TRsmFormatALinker.ScanTypeRegistry</c> /
-    /// <c>LinkFieldsFromFormatA</c> when the field's declared type
-    /// resolves to a Delphi pointer alias following the
-    /// <c>P&lt;X&gt; = ^T&lt;X&gt;</c> naming convention. Drives the
-    /// §6.19 closure in <c>DPT.Debugger.EvaluateVariable</c>: when the
-    /// inter-segment context-priming sees this field is non-zero, it
-    /// performs the pointer dereference and routes the next segment
-    /// through the record-hop branch directly, bypassing the §6.18
-    /// name-based fallback (whose unique-match guard would bail on
-    /// member-name collisions like TFW's <c>Land</c>).
+    /// It comes from the definition of the pointer type, which names
+    /// the type it points to (<c>TRsmReader.PointerTargetOfTypeDef</c>).
+    /// When the inter-segment context-priming of
+    /// <c>DPT.Debugger.EvaluateVariable</c> sees this field is non-zero,
+    /// it performs the pointer dereference and routes the next segment
+    /// through the record-hop branch directly.
     PointerTargetTypeIdx: UInt32;
-    /// The type index the field's <c>$2C</c> record carries, as the raw
-    /// little-endian bytes of its varint (the convention of
-    /// <c>TRsmLocal.TypeIdx</c>). It counts through the types of the unit
-    /// the record stands in, <c>SourceFileIdx</c>; resolve it with
-    /// <c>TRsmReader.ResolveUnitTypeIndex</c>. 0 while no field record was
-    /// linked to the member -- then <c>SourceFileIdx</c> means nothing.
+    /// The type index of the field, as the raw little-endian bytes of
+    /// its varint (the convention of <c>TRsmLocal.TypeIdx</c>). It counts
+    /// through the types of the unit whose definition declares the
+    /// field, <c>SourceFileIdx</c>; resolve it with
+    /// <c>TRsmReader.ResolveUnitTypeIndex</c> or follow it to the
+    /// definition with <c>TRsmReader.TryGetTypeDef</c>. 0 for a field
+    /// that no type definition lists -- then <c>SourceFileIdx</c> means
+    /// nothing.
     UnitTypeIdx  : UInt32;
-    /// Index into <c>TRsmScanner.SourceFiles</c> of the unit the field's
-    /// record stands in. Only valid with <c>UnitTypeIdx &lt;&gt; 0</c>.
+    /// Index into <c>TRsmScanner.SourceFiles</c> of the unit whose
+    /// definition declares the field. Only valid with
+    /// <c>UnitTypeIdx &lt;&gt; 0</c>.
     SourceFileIdx: Integer;
   end;
 

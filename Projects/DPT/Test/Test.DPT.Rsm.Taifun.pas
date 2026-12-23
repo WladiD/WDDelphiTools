@@ -47,6 +47,7 @@ uses
   DPT.Td32.Reader,
 
   Test.DPT.Rsm.Fields,
+  Test.DPT.Rsm.FieldTypes,
   Test.DPT.Rsm.GenericInstances,
   Test.DPT.Rsm.Scanner,
   Test.DPT.Rsm.SubRecords,
@@ -99,6 +100,16 @@ type
     /// were compared.
     procedure CheckFieldsAgainstDefinitions(AReader: TRsmReader; const ATag: String;
       AMinStructs, AMinFields: Integer);
+    /// Compares the size of every field of `AReader` with the definition
+    /// of its type (RsmCompareFieldSizesWithDefinitions), reads every
+    /// definition for a size its tag does not allow
+    /// (RsmListUnfitDefinitions) and checks the base of every ordinal
+    /// type (RsmListOrdinalBaseMismatches). Fails on a field without the
+    /// size of its type, on a field that reaches into the next one or
+    /// beyond its record, on a definition of an unfit size, on an ordinal
+    /// type whose base is none or narrower, and when fewer than
+    /// `AMinFields` fields were compared.
+    procedure CheckFieldSizes(AReader: TRsmReader; const ATag: String; AMinFields: Integer);
   end;
 
   [TestFixture]
@@ -519,6 +530,29 @@ type
     procedure TestTfwPropertiesFromDefinitions;
     [Test]
     procedure TestTfwFieldsFromDefinitions;
+    /// <summary>
+    ///   The size of every field is the size of its type, no field of a
+    ///   class reaches into the next one and none of a record beyond the
+    ///   record; every definition has a size of its tag and every ordinal
+    ///   type a base that is at least as wide.
+    ///   <para>Fields whose type is the first definition of its unit,
+    ///   where bytes in front of the definition follow the grammar as well
+    ///   (TRsmTypeDefWalker.SettleStart): CMigrationBase.FTasks is a
+    ///   dynamic array and TTextEditor.FIMELayout an object, each as wide
+    ///   as a pointer -- read from the false start they were a WideString
+    ///   of 404,224 bytes and a class of 391. In the Win64 file the field
+    ///   pivot of TArray.TQuickSortPartitionHelper&lt;TDictFieldInfo&gt;
+    ///   is a record of 9 bytes, the distance to the end of its record; it
+    ///   was one of 1152, read from the last byte of the type number in
+    ///   front of the definition.</para>
+    ///   <para>Units of constants of the Win64 file: the first definition
+    ///   of Tfw.Ah.Typ is a subrange of one byte whose base is the
+    ///   definition behind it. The end of the record of the unit's unwind
+    ///   data, read as a pointer of 20 bytes, was counted as the first one
+    ///   in 39 units and moved their type numbers by one.</para>
+    /// </summary>
+    [Test]
+    procedure TestTfwFieldSizes;
     [Test]
     procedure TestTfwClassesByNameAndUnit;
   end;
@@ -616,6 +650,9 @@ type
     /// </summary>
     [Test]
     procedure TestFieldsFromDefinitions;
+    /// The size of every field is the size of its type (CheckFieldSizes).
+    [Test]
+    procedure TestFieldSizes;
   end;
 
 implementation
@@ -767,6 +804,46 @@ begin
     FMap := TMapFileParser.Create(MapPath);
 
   Result := True;
+end;
+
+procedure TRsmHeavyFixtureTests.CheckFieldSizes(AReader: TRsmReader; const ATag: String; AMinFields: Integer);
+var
+  BehindFirst: Integer;
+  Definitions: Integer;
+  Empty      : Integer;
+  Fields     : Integer;
+  LastOfClass: Integer;
+  Mismatches : TStringList;
+  Ordinals   : Integer;
+  Padded     : Integer;
+  Unfit      : Integer;
+  UnfitList  : TStringList;
+begin
+  Mismatches := TStringList.Create;
+  UnfitList := TStringList.Create;
+  try
+    RsmCompareFieldSizesWithDefinitions(AReader, Mismatches, 20, Fields, Empty, Padded, LastOfClass);
+    Writeln(Format('  [%s] %d fields have the size of their type; %d of a type without bytes, %d in front of padding, ' +
+      '%d last of a class', [ATag, Fields, Empty, Padded, LastOfClass]));
+    RsmListUnfitDefinitions(AReader, UnfitList, 60, Definitions, Unfit, BehindFirst);
+    Writeln(Format('  [%s] %d definitions; %d with a size their tag does not allow, %d of them behind the first of a unit',
+      [ATag, Definitions, Unfit, BehindFirst]));
+    Writeln(Format('  [%s] the first definition starts at another byte than it was read from in %d units; in %d units a ' +
+      'reading in front of the run was not taken for it', [ATag, AReader.Scanner.TypeDefScanner.StartsMoved,
+      AReader.Scanner.TypeDefScanner.StartsRefused]));
+    for var I: Integer := 0 to UnfitList.Count - 1 do
+      Writeln('    ' + UnfitList[I]);
+    Assert.AreEqual('', Mismatches.Text.Trim, ATag);
+    Assert.IsTrue(Fields >= AMinFields, Format('%s: only %d fields compared', [ATag, Fields]));
+    Assert.AreEqual(0, Unfit, ATag + ': definitions of a size their tag does not allow');
+    Mismatches.Clear;
+    RsmListOrdinalBaseMismatches(AReader, Mismatches, 20, Ordinals);
+    Writeln(Format('  [%s] %d ordinal types name another definition of their unit as their base', [ATag, Ordinals]));
+    Assert.AreEqual('', Mismatches.Text.Trim, ATag + ': bases of the ordinal types');
+  finally
+    UnfitList.Free;
+    Mismatches.Free;
+  end;
 end;
 
 procedure TRsmHeavyFixtureTests.CheckFieldsAgainstDefinitions(AReader: TRsmReader; const ATag: String;
@@ -982,7 +1059,7 @@ const
   // message. Each is roughly 5-10x the observed post-fix value.
   // Names must match the strings emitted by OnPhase in
   // TRsmReader (ScanSymbolStream / ScanTypeDefinitions / RecomputeProcSizes /
-  // DiscoverAndParseAllStructs / LinkMemberTypeIdsFromFormatA /
+  // DiscoverAndParseAllStructs / ScanTypeRegistry /
   // DeriveClassParents / ResolveDeclaredMembers); a typo here silently
   // passes.
   // Raised 45 -> 90 s post-§6.16 (field-discovery cap 128 -> 2048
@@ -994,7 +1071,10 @@ const
   // the cumulative feature cost.
   PhaseBudget_DiscoverAndParseAllStructs   = 90 * 1000;
   PhaseBudget_RecomputeProcSizes           = 20 * 1000;
-  PhaseBudget_LinkMemberTypeIdsFromFormatA = 25 * 1000;
+  // What is left of the phase that linked the fields from their records
+  // (LinkMemberTypeIdsFromFormatA, 25 s): one search for the tag of the
+  // type registry through the file, 0.13 to 0.17 s on TFW.
+  PhaseBudget_ScanTypeRegistry             = 3 * 1000;
   PhaseBudget_DeriveClassParents           = 30 * 1000;
   // ScanSymbolStream now also processes $25 enum-constant records
   // (both program-local $0A and cross-unit $8A forms) and $2A
@@ -1073,7 +1153,7 @@ begin
     'ScanTypeDefinitions',
     'RecomputeProcSizes',
     'DiscoverAndParseAllStructs',
-    'LinkMemberTypeIdsFromFormatA',
+    'ScanTypeRegistry',
     'DeriveClassParents',
     'ResolveDeclaredMembers'
   ];
@@ -1082,7 +1162,7 @@ begin
     PhaseBudget_ScanTypeDefinitions,
     PhaseBudget_RecomputeProcSizes,
     PhaseBudget_DiscoverAndParseAllStructs,
-    PhaseBudget_LinkMemberTypeIdsFromFormatA,
+    PhaseBudget_ScanTypeRegistry,
     PhaseBudget_DeriveClassParents,
     PhaseBudget_ResolveDeclaredMembers
   ];
@@ -1632,19 +1712,20 @@ begin
 end;
 
 procedure TRsmTfwTests.TestTfwPointerAliasFAdBindsToTAd;
-// §6.19 closure pin against TFW.rsm. The fix has three pieces:
-//   1. ScanTypeRegistry captures P-prefix $2A entries (relaxed
-//      first-byte filter from 'T' only to 'T' or 'P').
-//   2. FAliasToTargetTypeIdx[PAd_id] = TAd.TypeIdx via the strict
-//      P<X> = ^T<X> name-stripping convention.
-//   3. The field linker populates Member.PointerTargetTypeIdx for
-//      TFormAd.FAd from the type number of its $2C record: resolved in
-//      the declaring unit it is PAd, the alias bound in step 2.
+// §6.19 closure pin against TFW.rsm: the pointer field TFormAd.FAd
+// leads to the record TAd.
+//   1. ScanTypeRegistry captures the $2A entry of PAd.
+//   2. The field is a member of the definition of TFormAd; its type
+//      number, in the numbering of the declaring unit, is PAd.
+//   3. The definition of PAd names the type it points to, and
+//      Member.PointerTargetTypeIdx is the record that leads to. (The
+//      name rule P<X> = ^T<X> and its alias map, which did this first,
+//      are removed.)
 //
 // If this pin fails, the message names which piece broke. The
 // DebugTarget sibling
 // Test.DPT.MCP.Server.TestMcpEvaluateAmbiguousMemberNameDisambiguation
-// covers the $2C path with a poison-sentinel leakage guard.
+// covers the same path with a poison-sentinel leakage guard.
 var
   AliasName: String;
   M        : TRsmClassMember;
@@ -1666,9 +1747,9 @@ begin
     'TFormAd.FAd must be captured (closed by §6.16). Without it ' +
     'the §6.19 bridge has nothing to bind.');
   Assert.AreNotEqual<UInt32>(0, M.PointerTargetTypeIdx,
-    'TFormAd.FAd.PointerTargetTypeIdx must be populated by the ' +
-    'type number of its $2C field record (a pointer alias the ' +
-    'registry binds to TAd).');
+    'TFormAd.FAd.PointerTargetTypeIdx must be populated from the ' +
+    'type number of the field: a pointer type whose definition ' +
+    'names TAd.');
   Assert.IsTrue(FReader.ResolveUnitTypeIndex(M.SourceFileIdx, M.UnitTypeIdx,
     AliasName) <> tioUnknown, 'the type number of TFormAd.FAd must resolve in its unit');
   Assert.AreEqual('PAd', AliasName,
@@ -1677,12 +1758,12 @@ begin
   Assert.AreEqual(TAdIdx, StructIx,
     'TFormAd.FAd.PointerTargetTypeIdx must resolve back to the ' +
     'same TAd index FindClassByName returns. A mismatch means the ' +
-    'P-alias bridge picked a different record than the FClasses ' +
+    'definition of PAd led to a different record than the FClasses ' +
     'lookup.');
   Assert.AreEqual(skRecord, FReader.Classes[StructIx].Kind,
     'TFormAd.FAd''s target type must be a record (skRecord). ' +
-    'Anything else means the strip-P-prepend-T convention bound ' +
-    'to the wrong shape.');
+    'Anything else means the pointer target was bound to the ' +
+    'wrong shape.');
 end;
 
 procedure TRsmTfwTests.TestTfwRecordFieldLandResolvesByUnit;
@@ -3185,6 +3266,19 @@ procedure TRsmTfwTests.TestTfwTypeIndexConsumers;
     Assert.IsTrue(Int64(Audit.LocalTypes.NotLocated) * 10000 <= Audit.LocalTypes.Total,
       Format('%s: the type declaration of %d of %d parameters and locals is not located',
         [ATag, Audit.LocalTypes.NotLocated, Audit.LocalTypes.Total]));
+    // Every resolved type index leads to the definition of its type, the
+    // one thing the evaluator reads a value by. The handful that do not
+    // are no variables of their routine (DPT.Rsm.Format.md §6.100) and
+    // have no type name either: there is no variable a list of built-in
+    // type names could decide.
+    Assert.AreEqual(0, Audit.UnitVarTypes.NoDefinition,
+      Format('%s: %d unit-level variables whose type index leads to no type definition:%s',
+        [ATag, Audit.UnitVarTypes.NoDefinition, Audit.UnitVarTypes.NoDefinitionExamples]));
+    Assert.IsTrue(Int64(Audit.LocalTypes.NoDefinition) * 100000 <= Audit.LocalTypes.Total,
+      Format('%s: %d of %d parameters and locals whose type index leads to no type definition:%s',
+        [ATag, Audit.LocalTypes.NoDefinition, Audit.LocalTypes.Total, Audit.LocalTypes.NoDefinitionExamples]));
+    Assert.AreEqual(0, Audit.LocalTypes.NoDefinitionNamed,
+      ATag + ': a local whose type has a name and no definition:' + Audit.LocalTypes.NoDefinitionExamples);
     ExpectPointerLocal(AReader, ATag, 'CKonsMisDict.DataLoad', 'KonsMis', 'PKonsMis', 'TKonsMis');
     ExpectPointerLocal(AReader, ATag, 'CComputerDict.DataLoad', 'Computer', 'PComputer', 'TComputer');
   end;
@@ -3483,6 +3577,76 @@ end;
 ///   name of 67 characters, and the unit in front of it took its types
 ///   while the reader capped that name.</para>
 /// </summary>
+procedure TRsmTfwTests.TestTfwFieldSizes;
+const
+  MinFields = 200000;
+
+  procedure ExpectFieldType(AReader: TRsmReader; const ATag, AClass, AField: String; ADefTag: Byte);
+  var
+    Cls    : Integer;
+    Def    : TRsmTypeDef;
+    DefUnit: Integer;
+    Member : TRsmClassMember;
+  begin
+    Cls := AReader.FindClassByName(AClass);
+    Assert.IsTrue(Cls >= 0, Format('%s: %s', [ATag, AClass]));
+    Assert.IsTrue(AReader.FindClassMember(Cls, AField, Member), Format('%s: %s.%s', [ATag, AClass, AField]));
+    Assert.IsTrue(AReader.TryGetTypeDef(Member.SourceFileIdx, Member.UnitTypeIdx, DefUnit, Def),
+      Format('%s: definition of the type of %s.%s', [ATag, AClass, AField]));
+    Assert.AreEqual<Byte>(ADefTag, Def.Tag, Format('%s: tag of the type of %s.%s', [ATag, AClass, AField]));
+    Assert.IsTrue(Def.HasSizeOfItsTag, Format('%s: the type of %s.%s is %d bytes wide', [ATag, AClass, AField, Def.Size]));
+    Assert.AreEqual<UInt32>(UInt32(Def.Size), Member.Size, Format('%s: size of %s.%s', [ATag, AClass, AField]));
+  end;
+
+  procedure ExpectUnitOfConstants(AReader: TRsmReader; const ATag, AUnit: String);
+  var
+    Base : TRsmTypeDef;
+    Def  : TRsmTypeDef;
+    First: UInt32;
+    U    : Integer;
+  begin
+    U := AReader.Scanner.FindSourceFileByUnitName(AUnit);
+    Assert.IsTrue(U >= 0, Format('%s: unit %s', [ATag, AUnit]));
+    First := AReader.Scanner.UnitTypes.TypeDefFirstNumber(U);
+    Assert.IsTrue(AReader.Scanner.ReadTypeDef(U, First, Def), Format('%s: first definition of %s', [ATag, AUnit]));
+    Assert.AreEqual<Byte>(TRsmTypeDefTag.INTEGER_RANGE, Def.Tag, Format('%s: tag of the first definition of %s',
+      [ATag, AUnit]));
+    Assert.AreEqual<UInt64>(1, Def.Size, Format('%s: size of the first definition of %s', [ATag, AUnit]));
+    Assert.AreEqual<UInt32>(First + 1, Def.RefNumber, Format('%s: base of the first definition of %s', [ATag, AUnit]));
+    Assert.IsTrue(AReader.Scanner.ReadTypeDef(U, Def.RefNumber, Base), Format('%s: second definition of %s',
+      [ATag, AUnit]));
+    Assert.AreEqual<UInt64>(4, Base.Size, Format('%s: size of the base in %s', [ATag, AUnit]));
+    Assert.AreEqual<UInt32>(First + 1, Base.RefNumber, Format('%s: the base in %s is its own base', [ATag, AUnit]));
+  end;
+
+const
+  Helper = 'TArray.TQuickSortPartitionHelper<Base.Db.Dict.FieldCheck.TDictFieldInfo>';
+var
+  Cls   : Integer;
+  Member: TRsmClassMember;
+begin
+  if ShouldSkip then Exit;
+  CheckFieldSizes(FReader, 'TFW Win32', MinFields);
+  ExpectFieldType(FReader, 'TFW Win32', 'CMigrationBase', 'FTasks', TRsmTypeDefTag.DYNAMIC_ARRAY);
+  ExpectFieldType(FReader, 'TFW Win32', 'TTextEditor', 'FIMELayout', TRsmTypeDefTag.CLASS_TYPE);
+  ExpectUnitOfConstants(FReader, 'TFW Win32', 'Tfw.Ah.Typ');
+  {$IFDEF CPUX64}
+  if not ShouldSkipWin64 then
+  begin
+    CheckFieldSizes(FReaderWin64, 'TFW Win64', MinFields);
+    ExpectFieldType(FReaderWin64, 'TFW Win64', 'CMigrationBase', 'FTasks', TRsmTypeDefTag.DYNAMIC_ARRAY);
+    ExpectFieldType(FReaderWin64, 'TFW Win64', Helper, 'pivot', TRsmTypeDefTag.RECORD_TYPE);
+    Cls := FReaderWin64.FindClassByName(Helper);
+    Assert.IsTrue(FReaderWin64.FindClassMember(Cls, 'pivot', Member), 'TFW Win64: pivot of ' + Helper);
+    Assert.AreEqual<UInt32>(9, Member.Size, 'TFW Win64: size of pivot of ' + Helper);
+    Assert.AreEqual<UInt32>(FReaderWin64.Classes[Cls].Size, Member.Offset + Member.Size,
+      'TFW Win64: pivot is the last field of ' + Helper);
+    ExpectUnitOfConstants(FReaderWin64, 'TFW Win64', 'Tfw.Ah.Typ');
+    ExpectUnitOfConstants(FReaderWin64, 'TFW Win64', 'Base.Db.Field.Constants');
+  end;
+  {$ENDIF}
+end;
+
 procedure TRsmTfwTests.TestTfwTypeDefinitions;
 
   procedure ExpectPointerType(AReader: TRsmReader; const ATag, AProc, ALocal, ARecord: String);
@@ -4235,6 +4399,12 @@ begin
   Assert.IsTrue(FReader.Scanner.ReadTypeDef(U, Entry.Number, Def), 'the definition of TestLicense');
   Assert.AreEqual(Integer(TRsmTypeDefTag.CLASS_TYPE), Integer(Def.Tag), 'definition tag of TestLicense');
   Assert.AreEqual(Entry.Number, Def.MemberOwner, 'the type the members of TestLicense name');
+end;
+
+procedure TRsmTestLibTests.TestFieldSizes;
+begin
+  if ShouldSkip then Exit;
+  CheckFieldSizes(FReader, 'Test.Lib', 75000);
 end;
 
 procedure TRsmTestLibTests.TestFieldsFromDefinitions;
