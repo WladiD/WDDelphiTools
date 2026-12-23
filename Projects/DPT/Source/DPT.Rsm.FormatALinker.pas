@@ -84,9 +84,8 @@ type
   ///   Second-pass linker that walks the RSM byte stream for Format-A
   ///   records ($2A type-registry + $2C field) and joins the parsed
   ///   data against the already-discovered <c>Classes</c> / member
-  ///   lists. Stateless across runs apart from the (buf, sz) and the
-  ///   per-run "confirmed members" scratch set cached at the start
-  ///   of each <see cref="Run"/>.
+  ///   lists. Stateless across runs apart from the (buf, sz) cached at
+  ///   the start of each <see cref="Run"/>.
   /// </summary>
   TRsmFormatALinker = class
   private
@@ -114,16 +113,6 @@ type
       /// dotted-walk evaluator falls back to the §6.18 name-based
       /// record search, which bails on ambiguous member names.
       FAliasToTargetTypeIdx: IKeyValue<UInt32, UInt32>;
-      /// Format-A-confirmed (classIdx, field-name) pairs. The backward
-      /// Format-B scan over-collects field candidates from neighbouring
-      /// class declarations because its window is fixed, so we keep an
-      /// authoritative ownership map here and use it to prune Members
-      /// before downstream code (the evaluator) sees them.
-      /// Stored as a key/value set keyed on "<classIdx>:<lower-field-name>"
-      /// so lookups are O(1) instead of O(N): on large binaries the
-      /// earlier linear scan turned PruneSpuriousMembers into the single
-      /// biggest hot spot, blowing past 30 seconds for 800MB+ files.
-      FConfirmed          : IKeyValue<String, Boolean>;
       /// Sorted byte offsets of every skRecord's $0E name marker
       /// + parallel array of Classes indices. Used by the
       /// build-map walker to translate a $0E sentinel position
@@ -145,16 +134,8 @@ type
       FBlockStarts        : TArray<UInt32>;
       FBlockOwners        : TArray<Integer>;
     function  ByteAt(AOffset: NativeInt): Byte; inline;
-    /// True when the 4 bytes at AOffset equal AB0..AB3 in stream order
-    /// (one 32-bit load; the call spells out the anchor bytes — see
-    /// RsmDwordAtEquals).
-    function  DwordAtEquals(AOffset: NativeInt;
-      AB0, AB1, AB2, AB3: Byte): Boolean; inline;
     function  ReadIdentifier(AOffset: NativeInt; out AName: String): Boolean; inline;
     function  RawIdKey(const ARaw: TRawId): UInt32; inline;
-    function  ConfirmedKey(AClsIdx: Integer; const AFieldName: String): String;
-    procedure ConfirmedAdd(AClsIdx: Integer; const AFieldName: String);
-    function  IsConfirmed(AClsIdx: Integer; const AFieldName: String): Boolean;
     function  FindClassIdxByName(const AName: String): Integer;
     function  FindClassIdxForRawId(const ARaw: TRawId): Integer;
     procedure BuildRecordOffsetIndex;
@@ -162,37 +143,6 @@ type
     procedure BuildBlockOwnerIndex;
     procedure ScanTypeRegistry;
     procedure LinkFieldsFromFormatA;
-    procedure PruneSpuriousMembers;
-    /// <summary>
-    ///   §6.19 pass for members no field record (<c>$2C</c>) was read
-    ///   for: they come from the field-table scan alone and carry no
-    ///   type. Uses the <c>F&lt;X&gt;: P&lt;X&gt;</c> naming convention with
-    ///   the $2A registry as ground truth: for every member where
-    ///   <c>TypeIdx</c>, <c>PrimitiveTypeId</c>,
-    ///   <c>PointerTargetTypeIdx</c> and <c>UnitTypeIdx</c> are all 0 and
-    ///   the name is <c>F</c> + upper-case letter, look up
-    ///   <c>P&lt;X&gt;</c> in <c>FTypeIdByName</c>. A hit that is bound to
-    ///   <c>T&lt;X&gt;</c> gives the member's
-    ///   <c>PointerTargetTypeIdx</c>. The combined F-name + P-alias-exists
-    ///   condition keeps this from over-binding (FName: AnsiString,
-    ///   FCount: Integer have no matching P-alias in the registry).
-    ///   A member with a field record is typed by its declared type in
-    ///   <see cref="LinkFieldsFromFormatA"/> and not touched here.
-    /// </summary>
-    procedure BindPointerAliasMembersByNameConvention;
-    /// <summary>
-    ///   §6.33-C. Attributes a contiguous block of field records ($2C)
-    ///   to the discovered struct whose member-name SET uniquely matches
-    ///   the block's field names, but only when that struct has no typed
-    ///   member yet. This is for blocks whose owner no other rule could
-    ///   name. The member-name set is the disambiguator; a set shared by
-    ///   several structs is skipped. A matching member gets the record's
-    ///   type index (struct and block in the same unit) and the
-    ///   PrimitiveTypeId of the unambiguous body shapes. Runs after
-    ///   <see cref="PruneSpuriousMembers"/> so link state from the normal
-    ///   path is final.
-    /// </summary>
-    procedure BindUnresolvedWideBlocksByMemberNameSet;
     function  SourceFileIdxAt(AOffset: NativeUInt): Integer;
     function  FindBlockOwnerAt(AOffset: UInt32): Integer;
     procedure StampMemberUnitTypeIndex(AClsIdx, ASourceFileIdx: Integer;
@@ -211,8 +161,8 @@ type
       ATypeIdByName        : IKeyValue<String, UInt32>);
 
     /// <summary>
-    ///   Run the three Format-A passes (type-registry scan, field
-    ///   linking, spurious-member prune) over the supplied buffer.
+    ///   Run the Format-A passes (type-registry scan, field linking)
+    ///   over the supplied buffer.
     ///   Caller is responsible for clearing the output containers
     ///   beforehand if needed (typically already done by the reader's
     ///   <c>RunPostProcess</c> at the start of every load).
@@ -227,8 +177,6 @@ type
 implementation
 
 uses
-  System.Classes,
-
   DPT.Rsm.BufferIO,
   DPT.Rsm.TypeDefs;
 
@@ -252,12 +200,6 @@ begin
   Result := RsmByteAt(FBuf, AOffset);
 end;
 
-function TRsmFormatALinker.DwordAtEquals(AOffset: NativeInt;
-  AB0, AB1, AB2, AB3: Byte): Boolean;
-begin
-  Result := RsmDwordAtEquals(FBuf, AOffset, AB0, AB1, AB2, AB3);
-end;
-
 function TRsmFormatALinker.ReadIdentifier(AOffset: NativeInt;
   out AName: String): Boolean;
 begin
@@ -267,24 +209,6 @@ end;
 function TRsmFormatALinker.RawIdKey(const ARaw: TRawId): UInt32;
 begin
   Result := UInt32(ARaw.Lo) or (UInt32(ARaw.Hi) shl 8);
-end;
-
-function TRsmFormatALinker.ConfirmedKey(AClsIdx: Integer;
-  const AFieldName: String): String;
-begin
-  Result := IntToStr(AClsIdx) + ':' + LowerCase(AFieldName);
-end;
-
-procedure TRsmFormatALinker.ConfirmedAdd(AClsIdx: Integer;
-  const AFieldName: String);
-begin
-  FConfirmed[ConfirmedKey(AClsIdx, AFieldName)] := True;
-end;
-
-function TRsmFormatALinker.IsConfirmed(AClsIdx: Integer;
-  const AFieldName: String): Boolean;
-begin
-  Result := FConfirmed.ContainsKey(ConfirmedKey(AClsIdx, AFieldName));
 end;
 
 function TRsmFormatALinker.FindClassIdxByName(const AName: String): Integer;
@@ -1014,8 +938,7 @@ end;
 ///   Stores <paramref name="AUnitTypeIdx"/> and
 ///   <paramref name="ASourceFileIdx"/> on member
 ///   <paramref name="AFieldName"/> of <c>FClasses[AClsIdx]</c> (if not yet
-///   stamped) and marks the member as Format-A-confirmed so
-///   <see cref="PruneSpuriousMembers"/> retains it. With
+///   stamped). With
 ///   <paramref name="AMatchOffset"/> the member must also stand at
 ///   <paramref name="AFieldOffset"/>: a class of captured variables can
 ///   have two fields of one name.
@@ -1041,7 +964,6 @@ begin
       Member.SourceFileIdx := ASourceFileIdx;
       Members[M] := Member;
     end;
-    ConfirmedAdd(AClsIdx, AFieldName);
     Break;
   end;
 end;
@@ -1072,36 +994,30 @@ var
   TypeOff     : Integer;
   UnitTypeIdx : UInt32;
 begin
-  // A struct the discoverer found without a single field takes its
-  // members from its field records: a class or record declared with the
-  // type information of fields switched off ($RTTI EXPLICIT FIELDS([]))
-  // has no field table, while its field records name every field with
-  // type and offset. A record without fields has the size 0 and a class
-  // without fields of its own has no field records, so neither gains
-  // anything. Members are only added where the owner number of the field
-  // record resolves to the struct by name in its unit (fokResolved).
+  // A struct the discoverer registered without a single field takes its
+  // members from its field records: every class (the discoverer reads no
+  // fields of a class), and a record declared with the type information
+  // of fields switched off ($RTTI EXPLICIT FIELDS([])), which has no field
+  // table. A record without fields has the size 0 and a class without
+  // fields of its own has no field records, so neither gains anything.
+  // Members are only added where the owner number of the field record
+  // resolves to the struct by name in its unit (fokResolved).
   //
-  // A class of captured variables (RsmIsClosureClassName) always takes its
-  // members from its field records. It has one for every field, and what
-  // the backward scan from its class trailer collected belongs to the
-  // classes in front of it as often as to itself -- always so where the
-  // anonymous method captures nothing. Such a class can have two fields of
-  // one name (inline variables of two blocks), so its fields are told
-  // apart by name and offset.
+  // What is listed here is provisional. TRsmReader.ResolveDeclaredMembers
+  // lists the fields of every struct from its type definition afterwards
+  // and keeps of these members only the primitive type id.
+  //
+  // A class of captured variables (RsmIsClosureClassName) can have two
+  // fields of one name (inline variables of two blocks), so its fields
+  // are told apart by name and offset.
   SetLength(FromRecords, FClasses.Count);
   SetLength(ClosureCls, FClasses.Count);
   for I := 0 to FClasses.Count - 1 do
   begin
     ClosureCls[I] := (FClasses[I].Kind = skClass) and (FClasses[I].Members <> nil) and
       RsmIsClosureClassName(FClasses[I].Name);
-    if ClosureCls[I] then
-    begin
-      FClasses[I].Members.Clear;
-      FromRecords[I] := True;
-    end
-    else
-      FromRecords[I] := (FClasses[I].Members <> nil) and (FClasses[I].Members.Count = 0) and
-        ((FClasses[I].Kind = skClass) or (FClasses[I].Size > 0));
+    FromRecords[I] := (FClasses[I].Members <> nil) and (FClasses[I].Members.Count = 0) and
+      ((FClasses[I].Kind = skClass) or (FClasses[I].Size > 0));
   end;
 
   // Same SSE2-accelerated scanning as ScanTypeRegistry, hunting for $2C
@@ -1176,10 +1092,7 @@ begin
         StampMemberUnitTypeIndex(ParentIdx, SrcIdx, Name, UnitTypeIdx, FieldOffset,
           (ParentIdx < Length(ClosureCls)) and ClosureCls[ParentIdx]);
     end;
-    // Find the member by name in the parent class and type it. Also
-    // record that this (class, field-name) pair was authoritatively
-    // confirmed by Format A so PruneSpuriousMembers can drop members the
-    // backward field scan over-eagerly attributed to this class.
+    // Find the member by name in the parent class and type it.
     //
     // The type index of the record counts through the types of the
     // record's unit. Where the unit is known and the index can be followed
@@ -1267,7 +1180,6 @@ begin
               (UInt16(ByteAt(EndOff - 4)) shl 8);
         end;
         FClasses[ParentIdx].Members[M] := Member;
-        ConfirmedAdd(ParentIdx, Name);
         Break;
       end;
     end;
@@ -1279,343 +1191,16 @@ begin
       DeriveMemberSizes(I);
 end;
 
-procedure TRsmFormatALinker.PruneSpuriousMembers;
-var
-  I, M    : Integer;
-  Info    : TRsmClassInfo;
-  Pruned  : IList<TRsmClassMember>;
-  AnyHit  : Boolean;
-begin
-  for I := 0 to FClasses.Count - 1 do
-  begin
-    Info := FClasses[I];
-    if Info.Kind <> skClass then Continue;
-    // Records emit their fields forward from the record name with
-    // explicit offsets, so the Format-B scan can't over-collect
-    // for them; skip records to avoid touching their layout.
-    AnyHit := False;
-    for M := 0 to Info.Members.Count - 1 do
-      if IsConfirmed(I, Info.Members[M].Name) then
-      begin
-        AnyHit := True;
-        Break;
-      end;
-    // If no Format A field record confirmed ANY member, the class
-    // has no Format A coverage at all (e.g. system classes without
-    // user fields). Leave its Members untouched in that case so
-    // we don't accidentally erase legitimate data we just haven't
-    // verified yet.
-    if not AnyHit then Continue;
-    Pruned := Collections.NewPlainList<TRsmClassMember>;
-    for M := 0 to Info.Members.Count - 1 do
-      if IsConfirmed(I, Info.Members[M].Name) then
-        Pruned.Add(Info.Members[M]);
-    Info.Members := Pruned;
-    FClasses[I]  := Info;
-  end;
-end;
-
-procedure TRsmFormatALinker.BindPointerAliasMembersByNameConvention;
-var
-  Member  : TRsmClassMember;
-  N       : String;
-  Suffix  : String;
-  PAliasId: UInt32;
-  Aliased : UInt32;
-  TargetIx: Integer;
-  Ci, Mi  : Integer;
-begin
-  // §6.19 for members the $2C pass could not type: a member the backward
-  // Format-B scan found but no field record was attributed to carries no
-  // type information. This pass bridges that gap via the F<X>:P<X> Delphi
-  // naming convention plus the $2A registry as ground truth. See the
-  // interface declaration for the predicate details. (A field whose record
-  // was read -- TFW's TFormAd.FAd: PAd among them -- is bound by the name
-  // of its declared type in LinkFieldsFromFormatA instead.)
-  for Ci := 0 to FClasses.Count - 1 do
-    for Mi := 0 to FClasses[Ci].Members.Count - 1 do
-    begin
-      Member := FClasses[Ci].Members[Mi];
-      if (Member.TypeIdx <> 0) or (Member.PrimitiveTypeId <> 0) or
-         (Member.PointerTargetTypeIdx <> 0) then
-        Continue;
-      // A member with a type index of its own was typed from its field
-      // record in LinkFieldsFromFormatA; its declared type decides, not
-      // its name.
-      if Member.UnitTypeIdx <> 0 then
-        Continue;
-      N := Member.Name;
-      if (Length(N) < 2) or (N[1] <> 'F') or
-         not CharInSet(N[2], ['A'..'Z']) then
-        Continue;
-      Suffix := Copy(N, 2, MaxInt);  // 'FAd' -> 'Ad'
-      // The field's declared type must be the P-alias for the
-      // strip-and-prepend-T mapping to be safe. Asking the $2A
-      // registry directly: is there a "P<suffix>" $2A entry whose
-      // raw id we captured?
-      if not FTypeIdByName.TryGetValue(LowerCase('P' + Suffix), PAliasId) then
-        Continue;
-      // The alias must have been bound to T<suffix> during
-      // ScanTypeRegistry. If not, the convention doesn't hold for
-      // this entry and we leave the member alone (rather than
-      // guess wrong).
-      if not FAliasToTargetTypeIdx.TryGetValue(PAliasId, Aliased) then
-        Continue;
-      // Last sanity: the target must still exist as a class/record
-      // in the current FClasses snapshot.
-      TargetIx := FindRecordAtOffset(Aliased);
-      if TargetIx < 0 then
-      begin
-        // Fall back to a direct TypeIdx scan -- FindRecordAtOffset
-        // only covers skRecord entries built into the offset index,
-        // and we want a class-or-record match either way.
-        var Found: Boolean := False;
-        for var Ti := 0 to FClasses.Count - 1 do
-          if FClasses[Ti].TypeIdx = Aliased then
-          begin
-            Found := True;
-            Break;
-          end;
-        if not Found then Continue;
-      end;
-      Member.PointerTargetTypeIdx := Aliased;
-      FClasses[Ci].Members[Mi] := Member;
-    end;
-end;
-
-procedure TRsmFormatALinker.BindUnresolvedWideBlocksByMemberNameSet;
-var
-  // Sorted member-name-set -> classIdx (last-wins) and its collision
-  // count. The collision count is what makes the match SAFE: a key
-  // shared by >1 class is ambiguous and skipped, so we never guess.
-  KeyToIdx     : IKeyValue<String, Integer>;
-  KeyCount     : IKeyValue<String, Integer>;
-  UnitKeyToIdx : IKeyValue<String, Integer>;
-  UnitKeyCount : IKeyValue<String, Integer>;
-  SortBuf      : TStringList;
-  // Current block's records, in stream order.
-  RecName        : TArray<String>;
-  RecTypeOff     : TArray<Integer>;
-  RecEnd         : TArray<Integer>;
-  RecUnitTypeIdx : TArray<UInt32>;
-  RecCount       : Integer;
-  BlockSrcIdx    : Integer;
-  BlockOwnerKind : TRsmFieldOwnerKind;
-  P              : Integer;
-  Skip           : PtrInt;
-  Name           : String;
-  I              : Integer;
-
-  function SortedKey(const AList: TStringList): String;
-  var
-    K: Integer;
-  begin
-    Result := '';
-    for K := 0 to AList.Count - 1 do
-    begin
-      if K > 0 then Result := Result + '|';
-      Result := Result + AList[K];
-    end;
-  end;
-
-  function ClassFullyUnlinked(ACi: Integer): Boolean;
-  var
-    K: Integer;
-    Mb: TRsmClassMember;
-  begin
-    Result := True;
-    for K := 0 to FClasses[ACi].Members.Count - 1 do
-    begin
-      Mb := FClasses[ACi].Members[K];
-      if (Mb.TypeIdx <> 0) or (Mb.PrimitiveTypeId <> 0) or
-         (Mb.PointerTargetTypeIdx <> 0) or (Mb.UnitTypeIdx <> 0) then
-        Exit(False);
-    end;
-  end;
-
-  procedure FlushBlock;
-  var
-    K, N, Idx, Cnt, Mi, BodyLen: Integer;
-    Key     : String;
-    UnitKey : String;
-    Matched : Boolean;
-    SameUnit: Boolean;
-    Member  : TRsmClassMember;
-  begin
-    N := RecCount;
-    RecCount := 0;            // reset for the next block right away
-    if (N = 0) or (BlockOwnerKind = fokNamedNoStruct) then Exit;
-    SortBuf.Clear;
-    for K := 0 to N - 1 do
-      SortBuf.Add(RecName[K]);
-    SortBuf.Sort;
-    Key := SortedKey(SortBuf);
-    Idx := -1;
-    Matched := False;
-    SameUnit := False;
-    if BlockSrcIdx >= 0 then
-    begin
-      UnitKey := IntToStr(BlockSrcIdx) + '#' + Key;
-      if UnitKeyCount.TryGetValue(UnitKey, Cnt) and (Cnt = 1) and
-         UnitKeyToIdx.TryGetValue(UnitKey, Idx) then
-      begin
-        Matched := True;
-        SameUnit := True;
-      end;
-    end;
-    if (not Matched) and (BlockSrcIdx < 0) then
-    begin
-      if KeyCount.TryGetValue(Key, Cnt) and (Cnt = 1) and
-         KeyToIdx.TryGetValue(Key, Idx) then
-        Matched := True;
-    end;
-    if (not Matched) or (Idx < 0) or (not ClassFullyUnlinked(Idx)) then Exit;
-    // Attribute each block record's per-unit type index (when matched
-    // within the same unit) and unambiguous primitive body shape to the
-    // matching member by NAME.
-    for K := 0 to N - 1 do
-    begin
-      Mi := -1;
-      for var J := 0 to FClasses[Idx].Members.Count - 1 do
-        if SameText(FClasses[Idx].Members[J].Name, RecName[K]) then
-        begin Mi := J; Break; end;
-      if Mi < 0 then Continue;
-      Member := FClasses[Idx].Members[Mi];
-      var Changed: Boolean := False;
-      if SameUnit and (BlockSrcIdx >= 0) and (Member.UnitTypeIdx = 0) and
-         (RecUnitTypeIdx[K] <> 0) then
-      begin
-        Member.UnitTypeIdx := RecUnitTypeIdx[K];
-        Member.SourceFileIdx := BlockSrcIdx;
-        Changed := True;
-      end;
-      if (Member.TypeIdx = 0) and (Member.PrimitiveTypeId = 0) then
-      begin
-        BodyLen := RecEnd[K] - RecTypeOff[K] + 3;
-        if (ByteAt(RecTypeOff[K] + 2) = $9C) and
-           (((BodyLen = 9)  and (ByteAt(RecTypeOff[K] + 3) = $01)) or
-            ((BodyLen = 13) and (ByteAt(RecTypeOff[K] + 3) = $09))) then
-        begin
-          Member.PrimitiveTypeId := UInt16(ByteAt(RecTypeOff[K]));
-          Changed := True;
-        end
-        else if (BodyLen = 14) or (BodyLen = 15) then
-        begin
-          Member.PrimitiveTypeId :=
-            UInt16(ByteAt(RecEnd[K] - 5)) or
-            (UInt16(ByteAt(RecEnd[K] - 4)) shl 8);
-          Changed := True;
-        end;
-      end;
-      if Changed then
-        FClasses[Idx].Members[Mi] := Member;
-    end;
-  end;
-
-begin
-  if (FClasses = nil) or (FClasses.Count = 0) or (FBuf = nil) then Exit;
-  KeyToIdx     := Collections.NewPlainKeyValue<String, Integer>;
-  KeyCount     := Collections.NewPlainKeyValue<String, Integer>;
-  UnitKeyToIdx := Collections.NewPlainKeyValue<String, Integer>;
-  UnitKeyCount := Collections.NewPlainKeyValue<String, Integer>;
-  SortBuf      := TStringList.Create;
-  try
-    // 1. Index every discovered class/record that is still fully unlinked
-    //    by its SORTED member-name set (both per-unit and file-wide).
-    for I := 0 to FClasses.Count - 1 do
-    begin
-      if (FClasses[I].Members.Count = 0) or (not ClassFullyUnlinked(I)) then Continue;
-      SortBuf.Clear;
-      for var M := 0 to FClasses[I].Members.Count - 1 do
-        SortBuf.Add(LowerCase(FClasses[I].Members[M].Name));
-      SortBuf.Sort;
-      var Key: String := SortedKey(SortBuf);
-      KeyToIdx[Key] := I;
-      var C: Integer;
-      if KeyCount.TryGetValue(Key, C) then KeyCount[Key] := C + 1
-      else KeyCount[Key] := 1;
-      var ClsUnit: Integer := SourceFileIdxAt(FClasses[I].TypeIdx);
-      if ClsUnit >= 0 then
-      begin
-        var UKey: String := IntToStr(ClsUnit) + '#' + Key;
-        UnitKeyToIdx[UKey] := I;
-        if UnitKeyCount.TryGetValue(UKey, C) then UnitKeyCount[UKey] := C + 1
-        else UnitKeyCount[UKey] := 1;
-      end;
-    end;
-
-    // 2. Walk the byte stream for $2C field records, grouping them into
-    //    contiguous blocks (a block starts at a $2C NOT preceded by the
-    //    $FF continuation marker and runs through the $FF $2C records
-    //    that follow).
-    RecCount := 0;
-    BlockSrcIdx := -1;
-    BlockOwnerKind := fokUnknown;
-    SetLength(RecName, 16);
-    SetLength(RecTypeOff, 16);
-    SetLength(RecEnd, 16);
-    SetLength(RecUnitTypeIdx, 16);
-    P := 0;
-    while P + 14 < FSz do
-    begin
-      Skip := ByteScanIndex(PByteArray(FBuf + P), FSz - P - 14, $2C);
-      if Skip < 0 then Break;
-      Inc(P, Skip);
-      var TagOff: Integer := P;
-      var After, TypeOff, EndOff, NextPos, OwnerOff: Integer;
-      var UnitTypeIdx, OwnerNumber: UInt32;
-      var FieldOffset: UInt64;
-      if not TryReadFieldRecord(TagOff, True, Name, After, TypeOff, EndOff, NextPos,
-               OwnerOff, UnitTypeIdx, OwnerNumber, FieldOffset) then
-      begin Inc(P); Continue; end;
-      var IsContinuation: Boolean :=
-        (TagOff > 0) and (ByteAt(TagOff - 1) = $FF);
-      if not IsContinuation then
-      begin
-        FlushBlock;
-        BlockSrcIdx := -1;
-        BlockOwnerKind := fokUnknown;
-        if Assigned(FOnFieldOwner) then
-        begin
-          var DummyCls: Integer;
-          BlockOwnerKind := FOnFieldOwner(NativeUInt(TagOff), OwnerNumber,
-            BlockSrcIdx, DummyCls);
-        end;
-      end;
-      if RecCount >= Length(RecName) then
-      begin
-        SetLength(RecName, Length(RecName) * 2);
-        SetLength(RecTypeOff, Length(RecTypeOff) * 2);
-        SetLength(RecEnd, Length(RecEnd) * 2);
-        SetLength(RecUnitTypeIdx, Length(RecUnitTypeIdx) * 2);
-      end;
-      RecName[RecCount]        := LowerCase(Name);
-      RecTypeOff[RecCount]     := TypeOff;
-      RecEnd[RecCount]         := EndOff;
-      RecUnitTypeIdx[RecCount] := UnitTypeIdx;
-      Inc(RecCount);
-      P := NextPos;
-    end;
-    FlushBlock;
-  finally
-    SortBuf.Free;
-  end;
-end;
-
 procedure TRsmFormatALinker.Run(ABuf: PByte; ASz: NativeInt);
 begin
   FBuf := ABuf;
   FSz  := ASz;
   if (FBuf = nil) or (FSz < 8) then Exit;
-  FConfirmed := Collections.NewPlainKeyValue<String, Boolean>;
   FAliasToTargetTypeIdx := Collections.NewPlainKeyValue<UInt32, UInt32>;
   ScanTypeRegistry;
   BuildRecordOffsetIndex;
   BuildBlockOwnerIndex;
   LinkFieldsFromFormatA;
-  PruneSpuriousMembers;
-  BindUnresolvedWideBlocksByMemberNameSet;
-  BindPointerAliasMembersByNameConvention;
 end;
 
 end.

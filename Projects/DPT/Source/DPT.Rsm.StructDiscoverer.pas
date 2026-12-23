@@ -6,12 +6,14 @@
 
 unit DPT.Rsm.StructDiscoverer;
 
-// Discovers class + record declarations in the RSM (CSH7) byte stream
-// and parses their member fields. Pulled out of DPT.Rsm.Scanner so the
-// "second pass" -- scanning the file byte-by-byte looking for the
-// duplicate-name class trailer (Win32 / Win64 layouts) and the $0E /
-// $16 record sentinel, then walking each struct's fields -- has a
-// single home, separate from the symbol-stream walker.
+// Discovers class + record declarations in the RSM (CSH7) byte stream.
+// Pulled out of DPT.Rsm.Scanner so the "second pass" -- scanning the
+// file byte-by-byte looking for the duplicate-name class trailer
+// (Win32 / Win64 layouts) and the $0E / $16 record sentinel, then
+// reading the field table of each record -- has a single home,
+// separate from the symbol-stream walker. The fields of a class are
+// not read here: TRsmReader.ResolveDeclaredMembers lists them from the
+// type definition of the class.
 //
 // The scanner owns the FClasses / FClassByName containers and passes
 // them in at construction; this class writes into them. Buffer access
@@ -55,9 +57,8 @@ type
       out ARecordSize: UInt32): Boolean;
     function  FindClassIdxByName(const AName: String): Integer;
     function  ClassUnitName(ATypeInfoNameOff: NativeInt; APointerSize: Integer): String;
-    procedure ScanFieldsBackwardFromClassName(AClassNameOff: NativeInt;
-      AKind: TRsmStructKind; const AClassName, AUnitName: String; ATakesName: Boolean;
-      AMinStartOff: NativeInt = 0);
+    procedure AddClass(AClassNameOff: NativeInt; const AClassName, AUnitName: String;
+      ATakesName: Boolean);
     procedure ScanFieldsForwardFromRecordName(ARecordNameOff: NativeInt;
       const ARecordName: String);
   public
@@ -338,223 +339,31 @@ begin
     Result := '';
 end;
 
-procedure TRsmStructDiscoverer.ScanFieldsBackwardFromClassName(
-  AClassNameOff: NativeInt; AKind: TRsmStructKind; const AClassName, AUnitName: String;
-  ATakesName: Boolean; AMinStartOff: NativeInt = 0);
-// Scan a fixed window of bytes BEFORE the class-trailer position
-// looking for <DWORD-offset-LE> <namelen> <name> patterns. The
-// class trailer (the bytes between the last field's name and the
-// class name itself) varies in length but is always small, so a
-// wider window catches whatever sits between the fields and the
-// class name. Each <offset, namelen, name> triple is recorded as
-// a candidate; duplicates and overlaps are filtered out, and the
-// surviving members are sorted by offset to give source-declaration
-// order back.
-//
-// AMinStartOff caps the backward scan: bytes at or below this
-// offset are NOT considered. This prevents a class's scan from
-// reaching across the previous class's class-def region (which on
-// closely-packed classes like TDerived -> TDeepDerived would
-// otherwise leak the previous class's own fields into the next
-// class's member list). Callers pass the previous class's TypeIdx;
-// pass 0 (the default) for the very first class in the file.
-//
-// AUnitName is the unit that declares the class. With ATakesName the
-// class becomes the one FClassByName gives for its name; without, the
-// name stays with the class that has it -- the class of the same name
-// that another unit declares.
-const
-  // Upper bound on captured fields per class. Was 128, which silently
-  // truncated very large legacy VCL forms: TFW's TFormAd has ~496 real
-  // fields (controls + strict-private F-fields), and at 128 every field
-  // past scan position #128 — including `FAd` (offset 0x0C5C, the field
-  // the live `evaluate Self.FAd.Land` repro needs) — was dropped while
-  // the early published-control run filled the slots (§6.16). 2048 gives
-  // ~4x headroom over the largest observed class and still bounds the
-  // O(Count^2) overlap-reject and offset-sort loops below to a few
-  // million ops on the worst class (negligible against the 45 s
-  // DiscoverAndParseAllStructs budget). Cross-class leakage is prevented
-  // by AMinStartOff (the previous class's TypeIdx), NOT by this cap, so
-  // raising it does not pull in a neighbouring class's fields.
-  MaxFields    = 2048;
-  // Generous backward window so the scan reaches whatever
-  // distance separates the class anchor from its earliest field
-  // record. The AMinStartOff cap at the previous class's
-  // TypeIdx keeps the window from leaking across class
-  // boundaries no matter how large this constant is, so the
-  // effective per-class scan is naturally bounded by class
-  // packing. RTL classes such as TStrings emit ~6 KB of method
-  // records between their last field and the class trailer
-  // (TStringList similar), and TComponent has ~1 KB; 64 KB
-  // comfortably covers all observed cases.
-  ScanWindow   = 65536;
-type
-  TCandidate = record
-    Pos    : NativeInt; // start of the offset DWORD
-    Off    : UInt32;
-    Name   : String;
-  end;
+/// <summary>
+///   Registers the class whose name stands at
+///   <paramref name="AClassNameOff"/> in its class trailer, without
+///   members: the fields of a class are listed from its type definition
+///   (<c>TRsmReader.ResolveDeclaredMembers</c>). The entries of the
+///   class's field table stand in front of the trailer, but nothing
+///   says where the table starts, and a class without fields of its own
+///   has none (DPT.Rsm.Format.md, field table of a class).
+///   <paramref name="AUnitName"/> is the unit that declares the class.
+///   With <paramref name="ATakesName"/> the class becomes the one
+///   <c>FClassByName</c> gives for its name; without, the name stays
+///   with the class that has it -- the class of the same name that
+///   another unit declares.
+/// </summary>
+procedure TRsmStructDiscoverer.AddClass(AClassNameOff: NativeInt; const AClassName, AUnitName: String;
+  ATakesName: Boolean);
 var
-  AttrLen  : Integer;
-  Cands    : array[0..MaxFields - 1] of TCandidate;
-  Count    : Integer;
-  StartOff : NativeInt;
-  P        : NativeInt;
-  NameLen  : Byte;
-  Name     : String;
-  Off      : UInt32;
-  Info     : TRsmClassInfo;
-  List     : IList<TRsmClassMember>;
-  I, J     : Integer;
-  Tmp      : TCandidate;
-  Member   : TRsmClassMember;
-  Skip     : Boolean;
+  Info: TRsmClassInfo;
 begin
-  Count := 0;
-  StartOff := AClassNameOff - ScanWindow;
-  if StartOff < 0 then StartOff := 0;
-  if StartOff < AMinStartOff then StartOff := AMinStartOff;
-
-  // Walk forward across the candidate window, recording every
-  // position that successfully parses as <DWORD offset> <namelen>
-  // <printable-name>. The DWORD-offset gate (must be small and the
-  // high two bytes must be zero) keeps random byte sequences from
-  // matching.
-  P := StartOff;
-  while (P + 5 < AClassNameOff) and (Count < MaxFields) do
-  begin
-    Off := DwordAt(P);
-    // Off = 0 is reserved for the VMT pointer (offset 0..3 / 0..7
-    // depending on platform); real class fields always sit past
-    // it. Skip Off = 0 to avoid the false-positive that fires on
-    // an incidental "<4 zero bytes> 04 Self <typeinfo-anchor>"
-    // sequence emitted near every method-bearing class (the
-    // $21 REGVAR record for the method's implicit Self parameter
-    // sits in the backward window after the class trailer).
-    if (Off > $FFFF) or (Off = 0) then
-    begin
-      Inc(P);
-      Continue;
-    end;
-    NameLen := ByteAt(P + 4);
-    if (NameLen < 1) or (NameLen > 254) then
-    begin
-      Inc(P);
-      Continue;
-    end;
-    // Structural anchor: every real class-field record is followed
-    // immediately by a 4-byte typeinfo prefix `$02 $00 <section-flag>
-    // $00`. Check the anchor BEFORE allocating a String via
-    // RsmReadIdentifier so random offsets in the 64 KB window never
-    // pay heap allocations.
-    // The marker is the visibility byte of the NEXT entry of the field
-    // table (pinned by TestVisibilityMarkerTaxonomy32): 0 private, 1
-    // protected, 2 public, 3 published, strict or not; behind the last
-    // field it is what follows the table.
-    // The walker accepts marker in [$00..$0F]; the predicate is
-    // intentionally looser than the observed set because the linker
-    // may introduce additional markers for visibilities we haven't
-    // probed yet (interface fields, class-helper-added members),
-    // and the surrounding bytes 0/1/3 of the anchor still pin the
-    // shape tightly.
-    //
-    // This anchor is far more selective than the previous Name[1]='F'
-    // heuristic and admits classes whose fields don't follow the
-    // conventional F-prefix (e.g. DebugTarget's TNoFPrefixHost, or
-    // real-world TFW-style CamelCase fields). The 6-byte anchor
-    // RsmIsValidFieldTypeinfoPrefix (the attribute data of an entry plus
-    // the type reference of the next one) would be tighter but breaks on
-    // the terminal field of a class
-    // that declares methods (e.g. TDerived.FDerivedLabel), where
-    // byte +4 of the typeinfo is non-zero.
-    //
-    // What the anchor is: the entries are those of the class's extended
-    // field table (run-time type information, TVmtFieldExEntry):
-    //   <visibility: u8> <type ref: ptr> <offset: u32> <NL> <name> <attribute data>
-    // "$02 $00" is the attribute data of a field without attributes (a
-    // 16-bit length that counts itself), the marker is the visibility of
-    // the NEXT entry and the zero behind it the first byte of that entry's
-    // type reference, a pointer the linker fills in. A field WITH
-    // attributes has longer attribute data (AttributeDataLength); the
-    // same two bytes follow it.
-    if P + 4 + 1 + NameLen + 3 >= FSz then
-    begin
-      Inc(P);
-      Continue;
-    end;
-    AttrLen := 2;
-    if (ByteAt(P + 4 + 1 + NameLen) <> $02) or (ByteAt(P + 4 + 1 + NameLen + 1) <> $00) then
-      AttrLen := AttributeDataLength(P + 4 + 1 + NameLen);
-    if (AttrLen = 0) or (P + 4 + 1 + NameLen + AttrLen + 1 >= FSz) or
-       (ByteAt(P + 4 + 1 + NameLen + AttrLen) > $0F) or
-       (ByteAt(P + 4 + 1 + NameLen + AttrLen + 1) <> $00) then
-    begin
-      Inc(P);
-      Continue;
-    end;
-    if not RsmReadIdentifier(FBuf, FSz, P + 4, 254, Name) then
-    begin
-      Inc(P);
-      Continue;
-    end;
-    // Reject when this match overlaps an earlier-recorded one
-    // (e.g. when the same span produces both <off, name> and
-    // <off+1, name>-shifted). Earlier wins.
-    Skip := False;
-    for I := 0 to Count - 1 do
-      if Cands[I].Pos + 5 + Length(Cands[I].Name) > P then
-      begin
-        Skip := True;
-        Break;
-      end;
-    if Skip then
-    begin
-      Inc(P);
-      Continue;
-    end;
-    Cands[Count].Pos  := P;
-    Cands[Count].Off  := Off;
-    Cands[Count].Name := Name;
-    Inc(Count);
-    Inc(P);
-  end;
-
-  // Sort by offset (ascending) so members come out in declaration
-  // order, regardless of the byte-stream order.
-  for I := 0 to Count - 2 do
-    for J := I + 1 to Count - 1 do
-      if Cands[J].Off < Cands[I].Off then
-      begin
-        Tmp := Cands[I];
-        Cands[I] := Cands[J];
-        Cands[J] := Tmp;
-      end;
-
-  List := Collections.NewPlainList<TRsmClassMember>;
-  for I := 0 to Count - 1 do
-  begin
-    Member := Default(TRsmClassMember);
-    Member.Name    := Cands[I].Name;
-    Member.Offset  := Cands[I].Off;
-    Member.TypeIdx := 0;
-    // Member size = gap to the next member's offset. The members
-    // are already sorted by offset above, so the gap is the natural
-    // proxy for sub-DWORD field widths (Byte, Word, ...). Last
-    // member's size stays 0 (unknown -- caller falls back to the
-    // user-requested type's width).
-    if (I + 1 < Count) and (Cands[I + 1].Off > Cands[I].Off) then
-      Member.Size := Cands[I + 1].Off - Cands[I].Off
-    else
-      Member.Size := 0;
-    List.Add(Member);
-  end;
-
   Info := Default(TRsmClassInfo);
   Info.Name     := AClassName;
   Info.UnitName := AUnitName;
   Info.TypeIdx  := UInt32(AClassNameOff);
-  Info.Kind     := AKind;
-  Info.Members  := List;
+  Info.Kind     := skClass;
+  Info.Members  := Collections.NewPlainList<TRsmClassMember>;
   if ATakesName then
     FClassByName[LowerCase(AClassName)] := FClasses.Count;
   FClasses.Add(Info);
@@ -643,8 +452,8 @@ procedure TRsmStructDiscoverer.Run(ABuf: PByte; ASz: NativeInt);
 //     (tkRecord / tkMRecord) and precedes every record name in the type
 //     stream; a class has the kind $07 and is found by its trailer.
 //
-// Each detected struct is parsed by its field walker (backward window
-// for classes, the field table of the type information for records). Duplicate names that happen
+// A record is registered with the field table of its type information,
+// a class without members. Duplicate names that happen
 // to match more than once (e.g. the same class name copied into
 // multiple sub-streams) are filtered by checking the existing
 // class index before re-adding.
@@ -1091,23 +900,13 @@ begin
         // Generic closure instances (@TList`1.Pack[1]$ActRec<Args>) carry the
         // same concrete layout across instantiating units and stay singletons.
         var UnitName : String := ClassUnitName(TypeInfoNameOff, PointerSize);
-        var UnitKey  : String := LowerCase(Name) + #0 + LowerCase(UnitName);
+        var UnitKey  : String := RsmClassOfUnitKey(Name, UnitName);
         var TakesName: Boolean := (FindClassIdxByName(Name) < 0) or
           (RsmIsClosureClassName(Name) and (Pos('<', Name) = 0));
         if (UnitName <> '') and (TakesName or not ClassOfUnitSeen.ContainsKey(UnitKey)) then
         begin
           ClassOfUnitSeen[UnitKey] := True;
-          // Cap the backward field-scan at the previous class's
-          // anchor position so a tightly-packed sibling (e.g.
-          // TDerived immediately followed by TDeepDerived) cannot
-          // leak its own fields into this class's member list.
-          // FClasses is filled in source-declaration order, so the
-          // last-added entry is the closest preceding class in the
-          // byte stream.
-          var PrevAnchor: NativeInt := 0;
-          if FClasses.Count > 0 then
-            PrevAnchor := NativeInt(FClasses[FClasses.Count - 1].TypeIdx);
-          ScanFieldsBackwardFromClassName(P, skClass, Name, UnitName, TakesName, PrevAnchor);
+          AddClass(P, Name, UnitName, TakesName);
         end;
       end
       else if (P > 0) and IsRecordSentinel(ByteAt(P - 1)) then

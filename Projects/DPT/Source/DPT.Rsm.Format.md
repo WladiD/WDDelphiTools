@@ -31,18 +31,24 @@ known to be missing.
   explicit sentinel bytes such as `$63 SCOPE_END`). The scanner is a
   tolerant byte-walker that single-byte-advances on shape mismatch and
   relies on tight anchor patterns to keep false positives low.
-* **Two complementary "formats"** sitting in the same byte stream:
-  * **Format B** (offset-only) — fields emitted right after their
-    parent record name (`$0E ... $02 NameLen ...`). Decoded by
-    `TRsmStructDiscoverer.ScanFieldsForwardFromRecordName` /
-    `ScanFieldsBackwardFromClassName`.
+* **Three descriptions of a struct's fields** sit in the same byte
+  stream:
+  * **Format B** (offset-only) — the field table of the run-time type
+    information, behind a record's name (`$0E ... $02 NameLen ...`) and
+    in front of a class's trailer. `TRsmStructDiscoverer` reads the one
+    of a record (`ScanFieldsForwardFromRecordName`, §4.13) and finds the
+    classes by their trailer (§4.11); the field table of a class is not
+    read (§4.14).
   * **Format A** (named, typed) — `$2A` type-registry entries plus
     `$2C` field records that join each field to its declaring type and
-    parent record. Decoded by `TRsmFormatALinker.LinkFieldsFromFormatA`.
-  Both encodings cover overlapping but not identical information; the
-  reader runs Format-B first (during the scanner's struct-discovery
-  phase) and Format-A as a post-process to fill in member type ids and
-  prune over-collected members.
+    parent record. Decoded by `TRsmFormatALinker.LinkFieldsFromFormatA`
+    (§4.9).
+  * **The type definition** of the class, record or object (§4.21),
+    which lists every field with name, offset and type number.
+  The member list of a struct is that of its definition
+  (`TRsmReader.ResolveDeclaredMembers`, §4.14). The two older readers
+  run first; of what they list, the record's size and the primitive
+  type id of a member are kept (§6.95).
 * **Endianness**: little-endian throughout for multi-byte integers.
 * **String encoding**: ANSI (`TEncoding.ANSI.GetString`), see
   [DPT.Rsm.BufferIO.pas `RsmReadIdentifier`](DPT.Rsm.BufferIO.pas).
@@ -68,10 +74,10 @@ while P + 2 < Sz do
 ```
 
 After the symbol-stream walk completes, the scanner runs
-`TRsmStructDiscoverer.Run` (class / record discovery, Format-B field
-walks) and the reader's post-process passes
+`TRsmStructDiscoverer.Run` (class / record discovery, the field tables
+of records) and the reader's post-process passes
 (`TRsmFormatALinker.Run` → `TRsmReader.ResolveDeclaredParents` →
-`TRsmReader.ResolveDeclaredProperties`).
+`TRsmReader.ResolveDeclaredMembers`).
 
 ---
 
@@ -287,7 +293,9 @@ name may hold:
 * **an ampersand `&`** — an operator routine: `TGiPoint.&op_Addition`,
   `TTextFormatFlags.&op_Implicit` (closes §6.74);
 * **parentheses `(` `)`** — a type argument declared local to a routine
-  carries that routine's parameter list in the instantiated name.
+  carries that routine's parameter list in the instantiated name. They
+  come in pairs: a `)` closes a `(`, and none is open at the end of the
+  name. A name that breaks this is no routine name (below).
 
 Plain methods are stored as `Class.Method` **without** the unit, `@`-aliased
 RTL routines with a leading `@`, closures with the `$ActRec` suffix, a
@@ -323,6 +331,25 @@ routines to 544,127 and from 973,614 parameters and locals to
 a routine, written with the routine's parameter list:
 `{System.TypInfo}TPropSet<System.TypInfo.GetDynArrayProp(System.TObject,System.TypInfo.PPropInfo).TDynamicArray>.GetProc`;
 the fixture has such routines as references without an address only.
+
+**Why the parentheses are counted.** `(` is `$28`, the tag of a routine
+record, and `)` is `$29`, a length a name can have. A byte `$28` in
+front of a `$2A` type-registry entry whose name is 41 characters long
+reads as a routine record: the tag `$2A` is its name length 42, the
+entry's length byte `$29` the first character `)` of the name, and the
+head `20 00 00` of the entry passes for a payload header. TFW had four
+such routines on Win32 — `)CExtAccessRightDefinitionIterationVisitor`,
+`)CKtoChange.ProcessSachKtoMainTable$ActRec`, and two named `(` and `)`
+alone — and three on Win64. Each swallowed the type entry it was read
+from: the class had no type number in its unit, so no definition led to
+it, it had no parent and no members. With the pairs counted, 298
+routines of TFW have a parenthesis in their name on either platform and
+all of them are balanced. Pinned by
+`Test.DPT.Rsm.Scanner.TestRoutineNameParenthesesComeInPairs` (the
+reader of the name, on the names above) and on TFW by
+`TestTfwFieldsFromDefinitions`
+(`CExtAccessRightDefinitionIterationVisitor.FResultDict` is listed with
+its type).
 
 The length used to be capped at 64 like every other identifier (§2).
 That silently dropped each routine whose qualified name is longer — the
@@ -1120,9 +1147,9 @@ other record.
 > live. A single-unit program such as DebugTarget.dpr cannot reproduce the
 > alias collision (type numbers are per unit, §4.17), so this is verified against the live large-binary MCP
 > session rather than a DebugTarget unit pin. (Bare `evaluate` without an
-> explicit `type=` now *auto*-types these String fields too: §6.33's
-> three defects — the `$2C` guard, the body=9 offset-baked id, and the
-> unit-local-colliding parent-id attribution — are all closed; see §4.9.)
+> explicit `type=` *auto*-types these String fields too: the type number
+> of the field resolves to `UnicodeString` in the unit of the class
+> (§4.14; `TRsmTestLibTests.TestCJwksValidatorFieldsAreTyped`).)
 
 > **The type number of a parameter or local is the per-unit type index
 > — the earlier "per-proc reference, design limit" reading is refuted.**
@@ -2285,18 +2312,19 @@ units (`Winapi.Windows._LIST_ENTRY`) keep the underscore in the registry.
 A struct the discoverer registered **without a single field** takes its
 members from its field records
 ([`TRsmFormatALinker.AddMemberFromFieldRecord`](DPT.Rsm.FormatALinker.pas),
-decided once at the start of `LinkFieldsFromFormatA`): a class or record
+decided once at the start of `LinkFieldsFromFormatA`): every class —
+the discoverer reads no fields of a class (§4.14) — and a record
 declared with the type information of fields switched off
-(`{$RTTI EXPLICIT FIELDS([])}`, §4.13) has no field table, while its
-field records name every field with type and offset. Name and `offset`
-of the record become the member; the sizes are the distances between
-the offsets afterwards (`DeriveMemberSizes`). The `offset` of a field
-record is the offset the type information gives — compared for the
-records of the fixture with at least three fields whose field list
-occurs once: 112 of 113 (Win32) and 111 of 112 (Win64) agree on every
-field, the remaining one is the definition of a generic type
-(`TValueMDataImpl<T>`) matched against an instantiation. For a class it
-counts from the start of the instance (`TUefPlain.FUefKind` 4 / 8).
+(`{$RTTI EXPLICIT FIELDS([])}`, §4.13), which has no field table. Name
+and `offset` of the record become the member; the sizes are the
+distances between the offsets afterwards (`DeriveMemberSizes`). The
+`offset` of a field record is the offset the type information gives —
+compared for the records of the fixture with at least three fields
+whose field list occurs once: 112 of 113 (Win32) and 111 of 112 (Win64)
+agree on every field, the remaining one is the definition of a generic
+type (`TValueMDataImpl<T>`) matched against an instantiation. For a
+class it counts from the start of the instance (`TUefPlain.FUefKind`
+4 / 8).
 
 Members are added only for the owner kind `fokResolved`, only to a
 struct that had no member at all (a record additionally needs a size
@@ -2304,10 +2332,17 @@ above 0, and the offset must lie inside it), and only when no member of
 that name exists. A record without fields has the size 0; a class
 without fields of its own has no field records.
 
-A **class of captured variables** always takes its members from its
-field records, whatever the discoverer listed for it: those members are
-dropped first, and a field is told from another by name **and** offset
-(§4.22 "Fields").
+**These members are provisional.** `TRsmReader.ResolveDeclaredMembers`
+runs afterwards and lists the fields of every class, record and object
+from its type definition (§4.14); of the member listed here it keeps
+the `PrimitiveTypeId` (step 4 below) and nothing else. The list of this
+pass is final only for a struct no definition leads to — on the fixture
+none with a field, on TFW two records that are listed a second time
+(§6.67).
+
+In a **class of captured variables** a field is told from another by
+name **and** offset: it can have two fields of one name (§4.22
+"Fields").
 
 #### Typing the member
 
@@ -2354,11 +2389,12 @@ In the owner, the first member of that name without a type is filled:
    `$0429` Currency, …). The evaluator uses it only for a field whose
    type number resolves to no name (§4.20 consumer note).
 
-A record's member is also marked **confirmed**.
-[`PruneSpuriousMembers`](DPT.Rsm.FormatALinker.pas) then drops from every
-class with at least one confirmed member the members no record
-confirmed (the class field scan of §4.14 over-collects). Records are not
-pruned, and a class without any confirmed member is left as it is.
+Steps 1 to 3 are done again, from the definition, when the members are
+listed for good (§4.14 "Typing"): the type number of a field in the
+definition is the one of its field record, and the same
+`FieldRecordType` answers. Compared over TFW, either platform: every
+one of the 219,763 / 219,680 members gets the same struct and the same
+pointer target both ways.
 
 > **The field → type edge is in the `.rsm`.** Earlier versions of this
 > document (§6.34, §6.45) concluded that the type of a field declared in
@@ -2377,54 +2413,38 @@ pruned, and a class without any confirmed member is left as it is.
 > `TestComputerLocalRecordBridgePreconditions`). The comparison with
 > TD32 over whole files is in §6.45, the coverage counts in §6.67.
 
-#### §6.33-C: member-name-set attribution
+#### Removed: the prune, the name-set attribution, `F<X>` → `P<X>`
 
-A block of records whose owner could not be named by any rule above is
-still attributed when its field-name **set** matches exactly one
-discovered struct that has no typed member yet.
-[`BindUnresolvedWideBlocksByMemberNameSet`](DPT.Rsm.FormatALinker.pas)
-runs after the prune:
+Three passes ran behind the field records until 2026-12-23. Each made
+up for something the field records or the scan of a class's field table
+(§4.14) did not give, and none changes a member now that the fields
+come from the definitions. Measured by switching each off and comparing
+every member of every struct — name, offset, type index, struct, pointer
+target, primitive id — on the fixture and on TFW, both platforms:
 
-1. Every struct without any typed member is indexed by its sorted
-   member-name set, once for the whole file and once per unit, with a
-   collision count.
-2. The records are grouped into blocks (a block starts at a record not
-   directly preceded by a record's closing `$FF`).
-3. A block whose name set matches exactly one such struct gives each
-   matching member the record's unit type index (when struct and block
-   are in the same unit) and the `PrimitiveTypeId` of step 4 above.
-   Ambiguous and unmatched blocks are skipped.
+| Pass | What it did | Members that differ without it |
+|------|-------------|--------------------------------|
+| `PruneSpuriousMembers` | dropped from a class the members no field record confirmed; the scan of §4.14 collected entries of neighbours | none |
+| `BindUnresolvedWideBlocksByMemberNameSet` (§6.33-C) | gave a block of field records whose owner no rule could name to the struct with exactly that set of member names | none. For `CJwksValidator` of Test.Lib, the class it was written for, the pass had stopped working earlier: since the owner number of a field record is read (above), the block has an owner and the pass did not see it. The primitive id `$04` it gave the three string fields was gone, and the test that pinned it was red at the commit before the pass was removed — unnoticed, because the Test.Lib tests are skipped on a machine without `Test.Lib.exe` next to the `.rsm`. The fields are typed by their type number, which is what the evaluator formats by (`TestCJwksValidatorFieldsAreTyped`) |
+| `BindPointerAliasMembersByNameConvention` (§6.19) | a member without any type and named `F<X>` got the record `T<X>` as pointer target when a pointer type `P<X>` existed | one: `TValueHack.FTypeInfo` of TFW, a record no definition leads to (§6.67), loses a target that was a guess from its name |
 
-On Test.Lib this was the only way to the fields of `CJwksValidator`
-(name set `FCache|FExpectedAudience|FExpectedIssuer|FExpectedProductId|
-FExpectedTenantId`, unique among 14,405 classes) while the owner was read
-as a colliding 2-byte id. Pinned by
-[Test.DPT.Rsm.Taifun.TestWideBlockNameSetBindsCJwksValidatorStrings](../Test/Test.DPT.Rsm.Taifun.pas)
-and the record shape by
-[TestExpectedTenantIdFieldRecordShapePinned](../Test/Test.DPT.Rsm.Taifun.pas)
-(both need the Test.Lib corpus); the managed-string ids by
-[Test.DPT.Rsm.Reader.TestManagedStringFieldIdsOffsetIndependent32](../Test/Test.DPT.Rsm.Reader.pas).
-How many blocks still reach this pass now that the owner number is read
-has not been counted (§6.67).
-
-#### Fields without a record: `F<X>` → `P<X>`
-
-[`BindPointerAliasMembersByNameConvention`](DPT.Rsm.FormatALinker.pas)
-is the last pass. A member that has no type of any kind **and no unit
-type index** (so no field record was read for it), and whose name is
-`F` + an upper-case letter, gets `PointerTargetTypeIdx` when a pointer
-alias `P<rest>` exists and is bound to `T<rest>`. It is a naming
-convention kept for members the record pass does not reach; a member
-with a record is typed by its declared type (`TFormAd.FAd: PAd` in TFW
-— `TestTfwPointerAliasFAdBindsToTAd` asserts the type name `PAd`).
+The last one could also be wrong: `COdxColumnSettings.FTypeInfo` of TFW
+is a `PTypeInfo` of `System.TypInfo`, whose `TTypeInfo` is not listed
+(§6.67, one record per name), and got the `TTypeInfo` of `System` as
+target from its name. The file-wide alias map the pass read
+(`FAliasToTargetTypeIdx`) is still built; `LinkFieldsFromFormatA` reads
+it for a field whose declaring unit has no definitions (§6.78).
 
 #### Pins
 
+* `Test.DPT.Rsm.Reader.TestManagedStringFieldIdsOffsetIndependent32`
+  and `Test.DPT.Rsm.Taifun.TRsmTestLibTests.TestExpectedTenantIdFieldRecordShapePinned`
+  — the byte shapes step 4 reads the primitive type id from.
 * `Test.DPT.Rsm.UnitEnums.TestRecordFieldTables32/64` — `TUefBare` and
-  `TUefBareClass` (declared with `$RTTI EXPLICIT FIELDS([])`) get their
-  members from the field records, at the offsets of `TUefBareTwin`, typed
-  like any member; `TUefAfterBare`, which follows `TUefBare`, keeps
-  exactly its own two (leakage guard). `_CACHE_DESCRIPTOR._Type` and
+  `TUefBareClass` (declared with `$RTTI EXPLICIT FIELDS([])`) have their
+  members at the offsets of `TUefBareTwin`, typed like any member;
+  `TUefAfterBare`, which follows `TUefBare`, keeps exactly its own two
+  (leakage guard). `_CACHE_DESCRIPTOR._Type` and
   `_SYSTEM_LOGICAL_PROCESSOR_INFORMATION.Cache` pin the at-sign name.
   `TestRecordFieldTablesLive32/64` reads the values in a running fixture.
 
@@ -2546,6 +2566,19 @@ and unit together are what makes a class one struct (former §6.91):
   listed.
 * The classes of captured variables are listed once per class, also
   where name and unit are the same (the overloads of a routine, §4.22).
+
+Whether a class of a unit was already listed is remembered under one
+string for name and unit ([`RsmClassOfUnitKey`](DPT.Rsm.Model.pas)).
+The two parts are separated by the character `#1`. Until 2026-12-23 it
+was `#0`, and the string keys of the collections are compared as
+zero-terminated text: two keys with the same class name were the same
+key whenever their hashes met in the table. The hash is seeded anew in
+every process, so the second class of a name was left out in one load
+and listed in the next — seen once in about ten loads of TFW
+(`EOleSysError` of `mormot.core.os` behind the one of
+`System.Win.ComObj`, on both platforms of the same run). Pinned by
+`Test.DPT.Rsm.Model.TestClassOfUnitKeysStayApart`, which was red after
+thirty units of one class name.
 
 `ClassByName` (the index by name alone) gives the class that is listed
 first, and for a class of captured variables the last.
@@ -2807,34 +2840,139 @@ Pins: `Test.DPT.Rsm.UnitEnums.TestRecordFieldTables32/64` — `TUefEmpty`
 has no members and `TUefAfterEmpty` exactly its two; `TUefGuarded`
 (private field, attribute, method) in `TestFieldRecordItems32/64`.
 
-### 4.14 Format-B field record (for classes, between fields and class trailer)
+### 4.14 The fields of a class, record or object — from the type definition
 
-For **classes**, the field walker is **backward**, not forward —
-`TRsmStructDiscoverer.ScanFieldsBackwardFromClassName`. Each field
-record has the shape:
+[`TRsmReader.ResolveDeclaredMembers`, `ListDeclaredFields`](DPT.Rsm.Reader.pas)
+(phase `ResolveDeclaredMembers`) — the definition of a class, record or
+old-style object (§4.21 "Members") has one `$2C` member for each field
+the type declares, with name, type number and offset. The pass walks
+every class, record and object definition of every unit once, takes the
+struct the definition leads to (`FindStructByTypeNumber`; a type with
+several names and the copies of a generic instance lead to one struct,
+which is listed from the first definition that reaches it) and
+**replaces** its member list by the named field members of the
+definition. The same walk lists the properties (§4.16).
 
-```
-<DWORD field-offset>  <NL: u8>  <field-name>  $02 $00 <section-flag> $00  <pad..>
-```
+* **Order.** That of the definition, which is the order of the
+  declaration. For a record with a variant part that is not the order
+  of the offsets (`TVarData`: `VRecord` at 8 stands before `VLongs` at
+  4).
+* **Unnamed field members** are left out: the storage of a property
+  that has no field of its own (§4.16).
+* **Offset.** As declared; for a class from the start of the instance.
+  Any offset is taken.
+* **Inherited fields** are not in the definition of a descendant.
+  `FindClassMember` walks the parents (`ParentOf`, §5.2), each listed
+  from its own definition.
+* **Size** of a member: the distance to the next higher offset. The
+  last member of a record reaches to the record's size
+  (`TRsmClassInfo.Size`, from the field table of §4.13); the last field
+  of a class keeps 0 (§6.96).
 
-The DWORD must satisfy `1 <= Off <= $FFFF`: high two bytes zero, and
-`Off = 0` is reserved for the VMT pointer (no real class field can
-sit at offset 0). The backward window is bounded by `ScanWindow =
-64 KB` upward but capped at the previous class's anchor
-(`AMinStartOff`) to prevent cross-class leakage.
+#### Typing
 
-Up to `MaxFields = 2048` candidates are captured per class. This cap
-exists only to bound the `O(Count^2)` overlap-reject and offset-sort
-loops; cross-class leakage is prevented by `AMinStartOff`, **not** by
-the cap. It must be generous: large legacy VCL forms carry far more
-fields than intuition suggests — TFW's `TFormAd` has ~496 (published
-controls + strict-private `F`-fields), and the historical `128` cap
-silently truncated the list to the earliest-positioned 128, dropping
-`FAd` (offset `0x0C5C`) and every later private field. That was the
-live `evaluate("Self.FAd")` failure on `Tfw.Ad.Form:2274`; pinned by
-`Test.DPT.Rsm.Taifun.TestTfwClassInstanceFieldResolves` (TFormAd.FAd
-resolves at `0x0C5C`, with a leakage guard asserting the neighbouring
-`TAdPriorityInfo.FPriorityInfoGUID` does not bleed in).
+`SourceFileIdx` is the unit of the definition and `UnitTypeIdx` the type
+number of the field, in the encoding of a type index (§4.20).
+[`FieldRecordType`](DPT.Rsm.Reader.pas) follows it to the declaration
+(§4.9 "Typing the member", steps 1 and 2): a class or record gives
+`TypeIdx`, a pointer type whose definition names a record gives
+`PointerTargetTypeIdx`. `PrimitiveTypeId` is copied from the member the
+field linker listed for the same name and offset (§4.9 step 4; §6.95).
+
+#### What no definition leads to
+
+A struct keeps the members the discoverer and the field linker gave it
+when no class, record or object definition leads to it
+(`Test.DPT.Rsm.Fields.RsmCompareFieldsWithDefinitions`, which also
+checks that every other struct lists exactly the named fields of its
+definition, with offset, type number and unit):
+
+| File | structs listed from a definition | their fields | helpers | records listed a second time |
+|------|----------------------------------|--------------|---------|------------------------------|
+| DebugTarget Win32 | 1,847 | 6,910 | 25 | 0 |
+| DebugTarget Win64 | 1,876 | 7,116 | 25 | 0 |
+| TFW Win32 | 60,870 | 219,763 | 178 | 2 |
+| TFW Win64 | 60,901 | 219,680 | 178 | 2 |
+| Test.Lib | 24,517 | 84,178 | 126 | 2 |
+
+* An **interface** is a struct without fields (§4.17).
+* A **helper** (`class helper for`, `record helper for`) is found by
+  its class trailer like a class. Its definition has the tag `$57` and
+  no fields; it is listed without members.
+* A **record listed a second time**: the field table of a record
+  stands in the file under a name the unit it stands in knows as
+  another struct. `TValueHack = type TValue` of Spring has the table of
+  `TValue` under its own name while its type entry is an import that
+  leads to `TValue`; `TOFNotifyEx` stands in `Vcl.Dialogs` again, where
+  the name leads to the record of `Winapi.CommDlg`. Their members are
+  those of the field table, typed by nothing (§6.67).
+
+Every class of the three files has a definition. On Test.Lib that
+holds since the attributes of a member are read whatever their number
+(§4.21 "Finding the run"): before, nine units had no definitions at
+all, and 104 classes — their own and the instances of generic classes
+they instantiate — kept the members of their field records.
+
+#### What this replaced
+
+Until 2026-12-23 the fields of a class were collected by a scan in
+front of the class name (`ScanFieldsBackwardFromClassName`): over up to
+64 KB, stopped at the class in front, every run of bytes of the shape
+`<offset: u32, 1..65,535> <NL> <name> 02 00 <x> 00` was a field, up to
+2,048 of them, and afterwards `PruneSpuriousMembers` dropped from a
+class with at least one field record what no field record confirmed
+(§4.9). The entries it looked for are real — the class's field table,
+below — but nothing in the file says where the table of a class
+starts, and a class without fields of its own has none. What that got
+wrong, each case rebuilt in the fixture units `DebugTarget.Fields*`:
+
+| Case | The scan | Fixture | TFW |
+|------|----------|---------|-----|
+| a field above offset 65,535 | not listed | `TFdBig.FFdBigTail`, `FFdBigLast` behind an array of 70,000 bytes | `CMemoryPool.FMaxBlockCount` |
+| a class without fields of its own, first of its unit, behind the instance of a generic class | listed with the fields of that instance: nothing confirmed any member, so nothing was dropped | `EFdLast` listed `FFdBoxPad`, `FFdValue`, `FFdBoxTail` of `TFdBox<System.Integer>` | `ERegistryException` listed `FEquals`, `FGetHashCode` of a comparer |
+| an instance of a generic class | every field twice | `TFdBox<System.string>`: six members for three fields; `TDelegatedEqualityComparer<System.Classes.TPersistentClass>` four for two | |
+| a parent whose entries stand in front of the class before it | no fields, so none inherited | `TStringList.FUpdateCount`, a field of `TStrings` | the same |
+| a helper | listed with a neighbour's entry | | `TUserAccessRestrictionHelper` listed `IsEmpty` |
+
+Against the reader as it was, `Test.DPT.Rsm.Fields` was red in 8 of 8
+tests on Win32 and 16 of 16 on Win64. Two of the cases were recorded
+here as design limits ("the terminal field of a class", "inheritance
+visibility for loosely-packed RTL hierarchies"): the first assumed the
+size of a field can only come from the next entry of the table, the
+second that a class's fields can only come from that table. Neither
+holds — see §6.96 for the first, which is still not used; the second
+is closed, `TStringList.FUpdateCount` resolves
+(`Test.DPT.Rsm.LocalsReader.DoTestNonComponentRtlInheritance`).
+
+Removing the scan, with the fields already those of the definitions,
+changed this, member for member over TFW Win32 (219,787 members; name,
+offset, type index, struct, pointer target, primitive id):
+
+* `TUserAccessRestrictionHelper.IsEmpty` is gone;
+* 22 members have a primitive type id they did not have — fields above
+  offset 65,535 (`CMemoryPool.FMaxBlockCount`,
+  `CBindingBrowseList.FColMax`) and fields of instances that were
+  listed twice: the field linker lists a member only for a struct that
+  starts empty (§4.9);
+* `TListBindSourceAdapter<System.TObject>.FList` is typed with its
+  class where it had a pointer target;
+* `COdxColumnSettings.FTypeInfo` lost the target the naming rule gave
+  it (§4.9 "Removed");
+* `CExtAccessRightDefinitionIterationVisitor` lost its one field, and
+  got it back when the parentheses of a routine name were counted
+  (§4.1): a phantom routine had cut its type entry out of its unit.
+
+The load did not get slower. P-core-pinned, TFW Win32: 20.3 to 21.6 s
+in all (before: 21 to 22.4), `DiscoverAndParseAllStructs` 6.7 to 7.4 s
+(7.3 to 8.1), `LinkMemberTypeIdsFromFormatA` 3.0 s (3.3 to 3.6),
+`ResolveDeclaredMembers` 1.0 s (0.5 to 0.6 when it listed the
+properties alone).
+
+#### The field table of a class (not read)
+
+The entries the scan collected stand in front of the class trailer
+(§4.11). They are described here because they are in the file; no
+reader uses them.
 
 **What the entries are**: the class's extended field table of the
 run-time type information (`TVmtFieldExEntry`), pointers left zero:
@@ -2846,8 +2984,8 @@ run-time type information (`TVmtFieldExEntry`), pointers left zero:
 `visibility` and `attribute data` are as in §4.13 (0 private, 1
 protected, 2 public, 3 published; `02 00` without attributes).
 
-**Structural anchor**: the 4 bytes immediately after `<field-name>`
-must form `$02 $00 <x> $00` — the attribute data `02 00` of this entry,
+The 4 bytes behind `<field-name>` of a field without attributes are
+`$02 $00 <x> $00` — the attribute data `02 00` of this entry,
 then the **visibility byte of the next entry** and the first byte of its
 type reference. Byte +2 was first taken for a marker of the field
 itself; it is the next field's visibility, and the field's own stands
@@ -2868,36 +3006,19 @@ The earlier table ("`$00` terminal or private, `$01` strict private /
 protected, `$02` strict protected / public, `$03` public in `$M+`
 classes") was this column shifted by one field.
 
-The walker predicate accepts `byte+2 in [$00..$0F]` -- looser than
-the observed set so future visibility additions (interface fields,
-class-helper-added members, ...) surface as discovered phantoms
-rather than as silently dropped fields. The surrounding bytes 0/1/3
-of the anchor still pin the shape tightly. This
-is the same anchor's leading 4 bytes that the forward record-field
-walker validates via `RsmIsValidFieldTypeinfoPrefix` (which checks 6
-bytes). The shorter
-4-byte form is used here because the terminal field of a class that
-declares methods carries non-zero data at byte +4 of its typeinfo
-(e.g. `TDerived.FDerivedLabel` ends with `02 00 00 00 01 00 BC 00 ...`);
-a strict 6-byte check would drop those fields. The 4-byte anchor plus
-the `Off > 0` floor proved sufficient on the DebugTarget + TFW corpus
-to filter every phantom match (the known case being the
-`<00 00 00 00> 04 Self <typeinfo>` byte sequence that every method-
-bearing class emits via its implicit `Self` register-var record). See
-[DPT.Rsm.StructDiscoverer.pas `ScanFieldsBackwardFromClassName`](DPT.Rsm.StructDiscoverer.pas)
-for the implementation and
+The last field of a class that declares methods is followed by other
+bytes than the fields before it (`TDerived.FDerivedLabel` ends with
+`02 00 00 00 01 00 BC 00 ...`), and the implicit `Self` of a method
+stands near the class as `<00 00 00 00> 04 Self …`, which has the shape
+of an entry at offset 0.
 [Test.DPT.Rsm.Scanner.TestNonFPrefixClassFieldsDiscovered32/64](../Test/Test.DPT.Rsm.Scanner.pas)
-for the cross-platform pinning test (TNoFPrefixHost surfaces non-F
-fields, TDerived/TClassFieldHost keep their terminal fields, no class
-acquires a phantom `Self`).
+keeps the three guards the scan needed, now against the fields from the
+definition: `TNoFPrefixHost` lists its fields that have no `F` in
+front, `TDerived` and `TClassFieldHost` list their last field, and no
+class lists a `Self`.
 
-The backward walker tends to **over-collect** (the window is wide and
-matches every `<DWORD-off> <namelen> <name>` triple that passes the
-4-byte anchor), so the Format-A linker's `PruneSpuriousMembers` runs
-as a post-process to drop members that the `$2C` records never
-confirmed (see §4.9 and
-[DPT.Rsm.FormatALinker.pas `PruneSpuriousMembers`](DPT.Rsm.FormatALinker.pas)).
-
+> **The field block is preceded by an own-field count — which does not
+> say where the block starts.** Immediately before the first (offset-4)
 > **The field block IS preceded by an own-field COUNT — but it cannot
 > tighten the `ScanWindow`.** Immediately before the first (offset-4)
 > field record sits `<count:u16> 02 00 00 00 00`, where the `u16` is the
@@ -2905,19 +3026,17 @@ confirmed (see §4.9 and
 > `TInner`=2, `TOuter`=3, `TClassFieldHost`=3, `TWithRec`=5,
 > `TDeepDerived`=1, `TMyComp`=1 (pinned by
 > [Test.DPT.Rsm.Scanner.TestClassFieldBlockOwnFieldCount32](../Test/Test.DPT.Rsm.Scanner.pas)).
-> This is the "length" the 64 KB backward `ScanWindow` heuristic stands
-> in for — but it is **not usable as a scan bound**, because the intro's
+> This is the length the 64 KB window of the scan stood in for — but it
+> was **not usable as a bound of the scan**, because the intro's
 > `02 00 00 00 00` is byte-identical to the inter-field separator: a
 > non-terminal field ends `… 02 00 <flag=02> 00`, so the seven bytes
 > before the *next* field's offset-DWORD read as `02 00 02 00 00 00 00`
 > — i.e. a spurious "count = 2" followed by the same `02 00 00 00 00`.
 > The genuine count is therefore only distinguishable **at field 1**, and
-> field 1 cannot be located by pattern alone (that is exactly what the
-> backward walk is trying to find). So the count can *validate* an
-> already-bounded run but cannot *bound* the scan; the `ScanWindow` +
-> `AMinStartOff` + `PruneSpuriousMembers` remains the robust collector.
-> (The decode is recorded as knowledge by the pin above; the negative is
-> the reason this heuristic window stays.)
+> field 1 cannot be located by pattern alone. So the count can
+> *validate* a run whose start is known but cannot *find* it — one more
+> reason the table is not read: the definition of the class (above)
+> says the same without a search.
 
 > **Superseded in part (§4.9).** The two notes below describe the reader
 > before the field records were read by their grammar. A field of a
@@ -2980,8 +3099,9 @@ confirmed (see §4.9 and
 >    `TypeIdx` to `Member.PointerTargetTypeIdx`. Covers DebugTarget's
 >    `TPtrToRecHost.FRecPtr: PMixedRec` and any field of any class
 >    whose `$2C` record the linker actually sees.
-> 3. **`BindPointerAliasMembersByNameConvention` covers the
->    `$2C`-less case.** TFW's strict-private F-prefixed instance
+> 3. **`BindPointerAliasMembersByNameConvention` covered the
+>    `$2C`-less case** (removed 2026-12-23, §4.9 "Removed": every field
+>    has a type number from its definition). TFW's strict-private F-prefixed instance
 >    fields (`TFormAd.FAd: PAd`) are NOT emitted as `$2C` records —
 >    only the backward Format-B scan picks them up, and that carries
 >    no type information. A new post-process pass after
@@ -3111,47 +3231,52 @@ confirmed (see §4.9 and
 > side. The §6.33 primitive-id decode is specific to *class* `$2C` field
 > records; inline record fields don't get one.)
 
-**Terminal-field byte width** (design limitation). Unlike records
-which carry a size DWORD between the name and the field stream
-(§4.13's recovery rule), classes carry no equivalent instance-size
-slot anywhere in the RSM byte stream. The class trailer ends with
-a per-platform constant DWORD (`$58` Win32 / `$C8` Win64) that
-documents the trailer's structural size, NOT the class instance
-size (TInner and TWithRec — wildly different instance sizes —
-both ship `$58` on Win32). The class's true instance size lives in
-its VMT in the `.text` section, out of reach of the symbol container
-reader. Consequence: the terminal class field's `Size` stays 0 and
-the evaluator falls back to the user-requested type's width. This
-covers every concrete evaluation path the debugger needs.
+#### Pins
 
-**Inheritance visibility for loosely-packed RTL hierarchies** (design
-limitation, §6.12 closure). The `AMinStartOff` cap is the load-bearing
-defence against cross-class leakage on tightly-packed sibling pairs
-(`TDerived → TDeepDerived`) where loosening the cap lets the fields of
-one class into the member list of the next. The trade-off: a parent
-class whose field records sit *before* the cap (i.e. before the
-parent's own class anchor on the byte stream's previous-class side)
-never gets its `Members` populated by discovery, and the Format-A
-`$2C` pass updates existing members but does not synthesise missing
-ones. Symptom: dotted evaluations into non-TComponent RTL hierarchies
-(`TStringList.FUpdateCount` via `TStrings`, `TStream` subclasses,
-`TList<T>` subclasses with non-TComponent ancestry) lose inherited-
-field visibility, while TComponent-rooted hierarchies — which happen
-to be packed tightly enough that the cap doesn't bite — resolve fully.
-Pinned by
-[Test.DPT.Rsm.LocalsReader.DoTestNonComponentRtlInheritance](../Test/Test.DPT.Rsm.LocalsReader.pas#L708-L737),
-which asserts the own-field positive (`TStringList.FCount`) and
-documents the inherited-field gap. Closure paths that have been
-considered but not implemented (each carries non-trivial regression
-risk against the leakage defence): (a) `$2C`-driven member synthesis
-with an offset taken from the `$2C` body; (b) a second backward scan
-gated on the parent class being resolved-but-empty, using a tighter
-shape filter; (c) `$25`-region locality matching analogous to the
-discarded `FLastSecondary` experiment (§6.11). The gap is left open
-as an accepted limitation rather than a `GAP` because every
-investigated closure path either (i) over-collects on the
-DebugTarget tight-pair fixtures, or (ii) requires a field-offset
-source that the `$2C` body shape does not currently carry.
+[Test.DPT.Rsm.Fields.pas](../Test/Test.DPT.Rsm.Fields.pas), each for
+Win32 and Win64, on the fixture units `DebugTarget.Fields`,
+`DebugTarget.Fields.Other`, `DebugTarget.Fields.Next` and
+`DebugTarget.Fields.Last`:
+
+* `TestFieldsMatchTheSource` — the test reads the four fixture sources
+  and expects for every class, record and object declared there exactly
+  the declared fields, in the declared order, each with the name of its
+  declared type: a variant record, an old-style object, a class nested
+  in a class, a generic class with two parameters, a class declared
+  with `$RTTI EXPLICIT FIELDS([])`, a class with a field behind 70,000
+  bytes.
+* `TestFieldsMatchTheDefinitions` — over the whole file: every struct a
+  definition leads to lists the named fields of that definition, with
+  offset, type number and unit, and nothing else; no struct with
+  members is left without a definition.
+* `TestGenericInstances` — `TFdBox<System.Integer>`,
+  `TFdBox<System.string>` and `TFdPair<…>` list each field once, at the
+  offsets of the instance.
+* `TestClassesWithoutFields` — `TFdEmptyFirst`, `EFdPlain`,
+  `TFdEmptyAfter` and `EFdLast` list nothing of their own (leakage
+  guard: not the fields of the type in front), and `EFdLast` still has
+  `FMessage` from `Exception`.
+* `TestFieldsOfSelfLive`, `TestFieldsOfLocalsLive` (`RsmOnly` twins
+  included) — the values in the running fixture, through `evaluate`, at
+  the markers `shapes`, `quiet`, `box`, `next`, `locals` and `last`;
+  the expected values follow from the arguments `DebugTarget.dpr`
+  passes to the probes.
+
+Elsewhere:
+`Test.DPT.Td32.Reader.RsmFieldStructTypesAgreeWithTd32OnTheFixture`
+compares the layout with the TD32 information of the same build (6,310
+fields of 1,304 structs of a unique name: 6,281 at the same offset,
+none at another, 29 that TD32 lists for the outer record of an
+anonymous inner one);
+`Test.DPT.Rsm.Taifun.TestTfwFieldsFromDefinitions` and
+`TRsmTestLibTests.TestFieldsFromDefinitions` run the comparison with
+the definitions over the two large files and pin the TFW cases of the
+table above; the Test.Lib test adds a leakage guard
+(`TComparer<System.AnsiChar>`, which declares no field, lists none —
+the scan gave it seven of its neighbours) and
+`TestCJwksValidatorFieldsAreTyped` the string fields of
+`CJwksValidator`; `Test.DPT.Rsm.LocalsReader.DoTestNonComponentRtlInheritance`
+pins `TStringList.FUpdateCount`.
 
 ### 4.15 Per-binary RTL type alias → enum bridge (removed)
 
@@ -3187,11 +3312,11 @@ A property is a member of the definition of its type (§4.21
 "Members"): the definition of a class, record, old-style object,
 helper or interface has one `$31` member for each property the type
 declares.
-[`TRsmReader.ResolveDeclaredProperties`](DPT.Rsm.Reader.pas) (phase
-`ResolveDeclaredProperties`) reads them for every class, record and
-object definition that leads to a struct and stores them as
-`TRsmClassInfo.Properties`; nothing is searched for and nothing is
-attached by position.
+[`TRsmReader.ResolveDeclaredMembers`](DPT.Rsm.Reader.pas) (phase
+`ResolveDeclaredMembers`; the same walk lists the fields, §4.14) reads
+them for every class, record and object definition that leads to a
+struct and stores them as `TRsmClassInfo.Properties`; nothing is
+searched for and nothing is attached by position.
 
 ```
 $31  <name>  <form: varint>  <flags: b>  <third: b>
@@ -4697,7 +4822,11 @@ number of `TTdoPoint`.
 
 The **attributes** (`[Volatile]`, `[TdmMark(9)]`): a count, and per
 attribute `v` its type, `v`, `v` its constructor, `v` the number of
-arguments and per argument `$00`, `v` and a value.
+arguments and per argument `$00`, `v` and a value. Neither count has a
+bound: a method of a unit-test class carries one attribute per case
+(`[TestCase('…', '…')]`), up to 155 on one method in Test.Lib. What is
+left of the buffer is the only limit the reader sets
+(`TRsmTypeDefWalker.Attribute`).
 
 A **template** is the value of a typed constant that a generic type
 declares (`TTdmThunks<T>.TdmSizes: array[0..1] of Integer = (SizeOf(T),
@@ -4806,7 +4935,7 @@ Three memories keep the tries linear in the size of the unit:
 * a walk of 16 or more definitions that arrives at a code block has
   found the code block of the unit; nothing behind it is tried.
 
-Two ways a run was lost, each with a pin:
+Three ways a run was lost, each with a pin:
 
 * **The unit is missing.** The `$70` introducer names the source file
   behind one length byte. `HandleSourceFileIntroRecord` capped that
@@ -4820,6 +4949,15 @@ Two ways a run was lost, each with a pin:
 * **A template.** Without the template of a typed constant of a
   generic type the walk through `Spring.Collections` broke inside the
   definition that holds one.
+* **A count taken for a chance hit.** The walk gave up at more than 16
+  attributes on a member, and at more than 16 arguments of an
+  attribute — two of the bounds that "fit the samples" (§6.77). Nine
+  units of Test.Lib, all of them unit tests whose methods carry 17 to
+  155 `[TestCase]` attributes, had no run at all, and with the runs
+  went the definitions of 104 classes: those the units declare and the
+  instances of generic classes they instantiate. Rebuilt in the fixture
+  unit `DebugTarget.Attributes` (a method with twenty attributes, an
+  attribute with twenty arguments); both bounds are gone.
 
 #### Instances of generic types
 
@@ -4902,9 +5040,9 @@ it:
   of the trailer, and by tag the type and offset of a field, the slot
   and routine of a method, the type and the index, read and write
   numbers of a property.
-* [`TRsmReader.ResolveDeclaredProperties`](DPT.Rsm.Reader.pas) lists
-  the properties of every class, record and old-style object from them
-  (§4.16).
+* [`TRsmReader.ResolveDeclaredMembers`](DPT.Rsm.Reader.pas) lists the
+  fields (§4.14) and the properties (§4.16) of every class, record and
+  old-style object from them.
 * [`TRsmReader.TryGetTypeDef`](DPT.Rsm.Reader.pas) — the same for a
   type index of any unit: the index is followed to the unit that
   declares the type first (§4.17 "From an import to the declaration").
@@ -4950,6 +5088,7 @@ it:
 |---|---|---|---|---|
 | TFW Win32 | 4,456 | 4,455 | 2,618,341 | 1,750 |
 | TFW Win64 | 4,452 | 4,451 | 4,966,948 | 1,765 |
+| Test.Lib | 1,639 | 1,638 | 541,429 | 830 |
 
 The unit without a run is the program file, which declares no type.
 Every run is confirmed by a definition that names its own number; none
@@ -4977,7 +5116,8 @@ The Win64 files hold many more definitions because of the untyped ones
 
 [Test.DPT.Rsm.TypeDefs.pas](../Test/Test.DPT.Rsm.TypeDefs.pas), each
 for Win32 and Win64, on the fixture units `DebugTarget.TypeDefs`,
-`DebugTarget.TypeDefs.Other` and `DebugTarget.TypeDefs.Members`:
+`DebugTarget.TypeDefs.Other`, `DebugTarget.TypeDefs.Members` and
+`DebugTarget.Attributes`:
 
 * `TestDefinitionRunOfEveryUnit` — every unit of the fixture has its
   run, starting at the type behind its imports, and no registered type
@@ -5010,6 +5150,10 @@ for Win32 and Win64, on the fixture units `DebugTarget.TypeDefs`,
 * `TestUnitWithLongFileName` — a unit whose file name has 75
   characters is a unit of its own, with its types, its routine and its
   run.
+* `TestAttributesInLargeNumbers` — `DebugTarget.Attributes` has its
+  run: the classes with twenty attributes on a method and with an
+  attribute of twenty arguments have their definitions, with members
+  that name their own type, and the walk arrives at the code block.
 
 [Test.DPT.Rsm.GenericInstances.pas](../Test/Test.DPT.Rsm.GenericInstances.pas),
 each for Win32 and Win64, on the fixture units
@@ -5054,7 +5198,10 @@ has a run, no run is taken by names alone, at most a handful of
 registered types lie behind their run (§6.79), and the units named
 above (`Spring.Collections`, `Base.Tel.Preferences`, the unit with the
 long file name) have theirs. `TestTfwLoadDiagnostic` holds a budget
-for the phase.
+for the phase. `TRsmTestLibTests.TestTypeDefinitions` asserts the same
+for Test.Lib and names two of the nine units that had no run
+(`Test.Base.Utils` with more than 2,000 definitions, the class
+`TestLicense` of `Test.Base.License`).
 
 ### 4.22 Classes of captured variables (`…$ActRec`)
 
@@ -6737,9 +6884,10 @@ leakage/non-vacuity: a cross-unit homonym still survives).
 > and §6.85 is the subsection on `Self` in §4.22. §6.91 — two classes
 > of one name, one struct — is closed and stands in §4.11; §6.90 — a
 > property outside the runtime type information — is closed and stands
-> in §4.16.) The
-> highest §6 number ever used is **§6.94**; the next
-> gap discovered MUST be numbered **§6.95**. Numbers are never reused or recycled — commit
+> in §4.16; §6.71 — the fields of a class, found by a scan in front of
+> its name — is closed and stands in §4.14.) The
+> highest §6 number ever used is **§6.96**; the next
+> gap discovered MUST be numbered **§6.97**. Numbers are never reused or recycled — commit
 > messages, code comments, and pin docstrings reference closed §6.N entries
 > by their original number long after the §6 entry itself is gone, and
 > renumbering would silently invalidate those references.
@@ -6826,7 +6974,7 @@ found at `$7560ED`). For the `.dpr` offsets line 18 @ `$DA004` (entry),
 | Encoding | proc ENTRY `$DA004` | every mid-statement line |
 |---|---|---|
 | proc-addr token `(O+$401000) shl 4 or 7` | **present** (its `$28` slot) | absent |
-| plain absolute VA `O+$401000` | absent | absent |
+| plain absolute VA `O+$401000` | no neighbouring pair † | no neighbouring pair † |
 | raw u32 segment offset `O` | no neighbouring pair † | no neighbouring pair † |
 | raw 3-byte offset `O` | no neighbouring pair † | no neighbouring pair † |
 
@@ -6838,7 +6986,10 @@ u32 form is no safer once the offset has a zero byte: with a statement
 at `$DCD00` the needle is `00 CD 0D 00`, and that occurred as well. What
 a raw line *table* would show — the offsets of two neighbouring source
 lines within a few bytes of each other — does not occur in either width,
-and that is what the pin asserts now (64-byte window).
+and that is what the pin asserts now (64-byte window). The absolute VA
+is a u32 needle of the same kind — `$004F2100` for a statement at
+`$F1100`, two bytes between zeros, which occurred after another fixture
+rebuild — and is checked the same way.
 
 Plus: NOT a plain `lines[]` array in source order — neither `0D 00 0E 00
 0F 00 10 00` (lines 13–16 u16) nor `E2 02 E3 02 E4 02` (`.itext` lines
@@ -7306,101 +7457,61 @@ The list grammar is the one of the field and method records (§4.9,
 Next step: tabulate the item kinds with their lengths over all record
 types and consume the list in one place.
 
-### 6.67 Members without a field record of their struct (`UNCERTAIN`)
+### 6.67 One record per name for the whole file (`UNCERTAIN`)
 
-[DPT.Rsm.FormatALinker.pas `LinkFieldsFromFormatA`, `StampMemberUnitTypeIndex`](DPT.Rsm.FormatALinker.pas),
-[DPT.Rsm.Reader.pas `FieldRecordOwner`](DPT.Rsm.Reader.pas),
-[DPT.Rsm.StructDiscoverer.pas `Run`, `ScanFieldsBackwardFromClassName`](DPT.Rsm.StructDiscoverer.pas)
-— a `$2C` field record names its struct by the owner number (§4.9). A
-member gets its per-unit type index from the record whose owner resolves
-to the struct the member is listed in. Where that stands
+[DPT.Rsm.StructDiscoverer.pas `Run`, `FindClassIdxByName`](DPT.Rsm.StructDiscoverer.pas),
+[DPT.Rsm.Reader.pas `FindStructByTypeNumber`](DPT.Rsm.Reader.pas)
+— the members of a struct are the fields of its type definition
+(§4.14), each with its type number. What is still missing is on the
+side of the structs: `FindClassIdxByName` in the discoverer keeps the
+**first record of a name**. A class is listed once per name and
+declaring unit (§4.11), a class of captured variables once per class
+(§4.22); the type information of a record does not name its unit, so
+the byte range the record stands in or the number of its type entry
+would have to tell two of a name apart. Old-style objects are listed as
+records and share this.
+
+* A second record of a name in another unit is **not listed**
+  (`_CACHE_DESCRIPTOR` of System and of Winapi.Windows;
+  `TGiSameName<Byte>` of the two fixture units, two different generic
+  records of one name). Its field records answer `fokNamedNoStruct` and
+  are skipped, no definition is listed for it, and a field or variable
+  of that type leads to no struct.
+* The most frequent case in TFW: `TTypeInfo` is a record of `System`
+  and of `System.TypInfo`. Only the first is listed, so `PTypeInfo` of
+  `System.TypInfo`, the type of 2,641 members on Win32, has no target
+  struct (of TFW's 17,504 members of a pointer type, 6,712 have one;
+  most of the rest point to no struct at all — `Pointer`, `PWideChar`,
+  `PInteger`).
+* For an instance that is the same type in several units,
+  `FindInstanceStruct` takes the one listed struct after checking the
+  `{Unit}Name<Arguments>` entry of the unit it stands in (§4.21);
+  `TestInstanceLeakageGuards32/64` pins that the other unit's type of
+  the same name does not get it.
+* **A record listed a second time** under a name its unit knows as
+  another struct (`TValueHack`, `TOFNotifyEx` of TFW, §4.14 "What no
+  definition leads to") is the reverse case: a struct that no
+  definition leads to. It keeps the members of its field table, without
+  types.
+
+Where the typing of the members stands
 (`Test.DPT.Rsm.UnitEnums.AuditMemberTyping`; structs with at least one
 member):
 
 | File | structs | members | with type index | typed with a struct | structs without any index (members) |
 |------|---------|---------|-----------------|---------------------|-------------------------------------|
-| DebugTarget Win32 | 1,427 | 6,742 | 6,740 | 991 | 0 |
-| DebugTarget Win64 | 1,443 | 6,948 | 6,946 | 1,023 | 0 |
-| TFW Win32 | 37,094 | 221,741 | 218,374 | 71,697 | 268 (2,456) |
-| TFW Win64 | 37,077 | 221,254 | 218,288 | 72,383 | 238 (2,060) |
+| DebugTarget Win32 | 1,501 | 6,910 | 6,910 | 1,012 | 0 |
+| DebugTarget Win64 | 1,517 | 7,116 | 7,116 | 1,044 | 0 |
+| TFW Win32 | 37,004 | 219,786 | 219,763 | 72,644 | 2 (23) |
+| TFW Win64 | 37,014 | 219,703 | 219,680 | 73,327 | 2 (23) |
 
-What the structs without any index are:
-
-| File | classes of captured variables (`…$ActRec`) | instances of generic types | neither |
-|------|--------------------------------------------|----------------------------|---------|
-| TFW Win32 | 0 | 154 | 114 |
-| TFW Win64 | 0 | 144 | 94 |
-
-Seven of TFW's are records, on either platform.
-
-(Before the classes of captured variables were read, §4.22: TFW Win32
-37,132 structs with 224,094 members, 214,188 of them with an index and
-69,395 typed with a struct; 2,751 structs with 8,995 members had no
-index, 2,484 of them such classes. TFW has fewer members now because
-those classes lost the fields of their neighbours.)
-
-(When this entry was opened: 136,922 of 157,874 TFW members with an
-index, 2,555 typed with a struct. Before the registry entries of
-generic instances were read — third head byte `$08`, §4.20 — TFW Win32
-had 32,711 structs with 197,833 members, 150,983 of them with an index
-and 51,548 typed with a struct; 12,730 structs with 46,624 members had
-no index, 10,952 of them with a `<` in the name.)
-
-Closed since: records with a message, attribute or further item in
-their field record; one-character and long field names; struct names
-over 40 characters; records with more than 32 fields; System types
-whose registry name starts with `@` for `_`; records with the field
-count 0, which were listed with the fields of the **next** record
-(`_TP_WAIT` with `StackReserve`, `StackCommit`; in TFW 13,738 records,
-§4.13); managed records, which were not listed (§4.12); structs
-declared without type information of fields, which now take their
-members from the field records (§4.9); **instances of generic types**,
-which every unit that uses them registers as a type of its own under
-`{Unit}Name<Arguments>` (§4.20, §4.21): their field records resolve
-now, and an instance listed in another unit is taken from there
-(`FindInstanceStruct`); **classes of captured variables**
-(`…$ActRec`), whose field records begin with `$04` and which exist
-several times under one name (§4.22).
-
-Open, in the order of what they cost:
-
-1. **Classes that list a neighbour's fields.** The fields of a class
-   are still collected by a backward scan over a window (§4.14, §6.71).
-   A class without fields of its own (`ERegistryException`, listed with
-   4 members; `TCustomActionListClass` with 10) picks up a neighbour's
-   entries when nothing confirms any member; `TSingleRec` was listed
-   with those of `TInitContext`. The owner number of the field records
-   says whose they are; a member whose record names another struct is
-   wrong where it is. Not used as a check yet. The 154 instances of
-   generic types still without an index are of this kind as far as
-   their names tell: `TComparer<…>` (56), `TEnumerator<…>` (32),
-   `TEqualityComparer<…>` (24), `TSetBase<…>` (10). (An earlier example
-   here, `TList<…>` listed with the fields of `TListHelper`, was a
-   misreading: `TList<T>` declares `FItems`, `FCount`, `FTypeInfo`,
-   `FNotify`, `FCompare` itself, in the layout of `TListHelper`; the
-   field records of the instance confirm them, pinned by
-   `Test.DPT.Rsm.GenericInstances.TestInstanceFieldTypes32/64`.)
-2. **One record per name for the whole file.** `FindClassIdxByName` in
-   the discoverer keeps the first record of a name. A class is listed
-   once per name and declaring unit (§4.11), a class of captured
-   variables once per class (§4.22); the type information of a record
-   does not name its unit, so the byte range the record stands in or
-   the owner number of its field records would have to tell two of a
-   name apart. Old-style objects are listed as records and share this.
-   A second one in
-   another unit (`_CACHE_DESCRIPTOR` of System and of Winapi.Windows;
-   `TGiSameName<Byte>` of the two fixture units, two different generic
-   records of one name) is not listed; its field records answer
-   `fokNamedNoStruct` and are skipped, and a field or variable of that
-   type leads to no struct. For an instance that is the same type in
-   several units, `FindInstanceStruct` takes the one listed struct
-   after checking the `{Unit}Name<Arguments>` entry of the unit it
-   stands in (§4.21); `TestInstanceLeakageGuards32/64` pins that the
-   other unit's type of the same name does not get it.
-
-How many members still get their type from the name-set pass
-(`BindUnresolvedWideBlocksByMemberNameSet`) or the `F<X>` → `P<X>`
-convention has not been counted.
+(Before the fields came from the definitions, 2026-12-22: TFW Win32
+37,094 structs with 221,741 members, 218,374 of them with an index and
+71,697 typed with a struct; 268 structs with 2,456 members had no
+index, 154 of them instances of generic types that listed a
+neighbour's fields. Earlier states — before the classes of captured
+variables, before the registry entries of generic instances — are in
+the history of this file.)
 
 ### 6.68 File-wide enum id tables of `TRsmEnumDecoder` (`unused`)
 
@@ -7434,21 +7545,6 @@ separating them from the `$2A` flush that synthesises `EnumDefs`
   of a variable record (§4.2); a captured `const` parameter has the same
   `04 00 00` as a captured `var`-list local, so the `$04` is not the
   "assignable" bit of that form.
-
-### 6.71 The field table of a class is found by a window scan (`UNCERTAIN`)
-
-[DPT.Rsm.StructDiscoverer.pas `ScanFieldsBackwardFromClassName`](DPT.Rsm.StructDiscoverer.pas)
-— the entries of a class's field table are known (§4.14,
-`TVmtFieldExEntry`), but the table is not read from its start: the
-scan walks backward from the class name over up to 64 KB and collects
-what looks like an entry, and `PruneSpuriousMembers` drops what no
-field record confirms. A class without a table (declared with
-`$RTTI EXPLICIT FIELDS([])`, or without fields of its own) can collect
-entries of a neighbour when nothing confirms any member (§6.67 item
-2). The record side of this is closed (§4.13); for classes the count
-and the start of the table still have to be located (the class's type
-information precedes the name: `TVmtFieldTable` with a count, then the
-extended entries).
 
 ### 6.72 The number in square brackets of a closure name (`GAP`)
 
@@ -7578,9 +7674,9 @@ phase reads each one) and nothing else.
 [DPT.Rsm.TypeDefs.pas `TRsmTypeDefScanner.ScanUnit`, `ScanRange`](DPT.Rsm.TypeDefs.pas)
 — no record or count is known that says where the definitions of a
 unit begin, so every definition tag behind a starting point is tried
-(§4.21 "Finding the run"). It finds the run of every unit of TFW that
-declares a type, each confirmed by a definition that names its own
-number. What remains a guess:
+(§4.21 "Finding the run"). It finds the run of every unit of TFW and
+of Test.Lib that declares a type, each confirmed by a definition that
+names its own number. What remains a guess:
 
 * what stands between the record of the unit's last routine and the
   first definition. For 1,750 of 4,455 TFW units the search from the
@@ -7596,18 +7692,24 @@ number. What remains a guess:
   win (`Base.Tel.Preferences` and `Tfw.Select.VerkFilter.Utils` of
   TFW were taken by such a walk — a run of one definition inside a name
   string — until walks with a fixed numbering were preferred);
-* the bounds on counts in the walker (`MaxAttributes`, `MaxGroupItems`,
+* the bounds on counts in the walker (`MaxGroupItems`,
+  `MaxGenericArgs`, `MaxInterfaces`, `MaxPathItems`, `MaxTailItems`,
   `MaxTemplateRefs`, ...) and the 16 leading definitions that are tried
-  as not belonging to the run are numbers that fit the samples.
+  as not belonging to the run are numbers that fit the samples. A
+  bound that is too small costs the unit its whole run: the two on the
+  attributes of a member did that to nine units of Test.Lib and are
+  removed (§4.21 "Finding the run"). None of the others is reached in
+  the three corpora — every unit has its run —, which says nothing
+  about a fourth.
 
 ### 6.78 What does not use the type definitions yet (`unused`)
 
 [DPT.Rsm.Reader.pas `PointerTargetOfTypeDef`, `TryGetEnumTypeDef`](DPT.Rsm.Reader.pas)
-— five consumers read the definitions: the target of a pointer type,
+— six consumers read the definitions: the target of a pointer type,
 the subrange of an enumeration, the ancestors of the class of a method
-(§4.24, "§6.89"), the parent of every class (§5.2) and the properties
-of every class, record and object (§4.16). Everything else the run
-says is there and unused:
+(§4.24, "§6.89"), the parent of every class (§5.2), and the fields
+(§4.14) and properties (§4.16) of every class, record and object.
+Everything else the run says is there and unused:
 
 * **Enumerations.** `HandleEnumTypeDefRecord` still collects `$43`
   candidates from the byte stream and `TRsmUnitTypes.Seal` confirms
@@ -7617,24 +7719,18 @@ says is there and unused:
   object is taken from its definition (§5.2). The definition of an
   interface names its parent as well; an interface struct has no
   `ParentName`, and nothing asks for one.
-* **Fields.** The definition of a record or class lists its fields
-  with type, offset and name. `TRsmStructDiscoverer` and the field
-  linker still find them by shape, by window and by the `$2C` records
-  elsewhere in the unit (§4.9, §4.11 .. §4.14, §6.67, §6.71). (Generic
-  instances do not need `$5A` to recover their fields: each instance has
-  its own `$2A` entry with third byte `$08` and its own class/record
-  definition at its concrete offsets, §4.20 / §4.21.)
+* **The size of a field.** §6.96.
 * **Kinds.** Set, array, dynamic array, metaclass, procedural type,
   interface: the evaluator has no formatter that asks for the element
   type or the index range of a variable's type.
 * **Old routes behind the new ones.** The file-wide alias map
   (`FAliasToTargetTypeIdx`) and the `PX` → `TX` rule in
   `DescribeUnitType` remain for a type whose unit has no run (`DefTag`
-  0); every unit of the fixture and of TFW that registers a type has
-  one. The
-  evaluator's first-hop recoveries by name (§6.41, §6.42) and
-  `BindPointerAliasMembersByNameConvention` (§4.9) were not removed;
-  whether an expression still reaches them was not counted.
+  0); every unit of the fixture, of TFW and of Test.Lib that registers
+  a type has one. The
+  evaluator's first-hop recoveries by name (§6.41, §6.42) were not
+  removed; whether an expression still reaches them was not counted.
+  (`BindPointerAliasMembersByNameConvention` is removed, §4.9.)
 
 ### 6.79 The per-unit type table takes chance entries (`UNCERTAIN`)
 
@@ -7842,7 +7938,7 @@ looked at.
 
 ### 6.93 Declared properties: what is listed and not read, and what is not listed (`GAP`, `unused`)
 
-[DPT.Rsm.Reader.pas `ResolveDeclaredProperties`, `FindMethodProc`](DPT.Rsm.Reader.pas),
+[DPT.Rsm.Reader.pas `ResolveDeclaredMembers`, `FindMethodProc`](DPT.Rsm.Reader.pas),
 [DPT.Debugger.Evaluate.pas `TryReadDeclaredProperty`, `GetterResultOf`](DPT.Debugger.Evaluate.pas)
 — the properties come from the definitions (§4.16). What `evaluate`
 does not do with them:
@@ -7920,6 +8016,47 @@ every name of the number (`TypeIsNamed`); `TestOffsetsOfAccessors…`
 and `Test.DPT.Td32.Reader.RsmFieldStructTypesAgreeWithTd32OnTheFixture`
 pin the typed fields.
 
+### 6.95 The field linker runs for the primitive type id alone (`unused`)
+
+[DPT.Rsm.FormatALinker.pas `LinkFieldsFromFormatA`, `BuildBlockOwnerIndex`, `ScanTypeRegistry`](DPT.Rsm.FormatALinker.pas),
+[DPT.Rsm.Reader.pas `ListDeclaredFields`](DPT.Rsm.Reader.pas),
+[DPT.Debugger.Evaluate.pas `AutoDetectFormatterName`](DPT.Debugger.Evaluate.pas)
+— the field linker still walks the whole file for `$2C` records,
+names the owner of each, lists provisional members and types them
+(§4.9); on TFW that is about 3 s of the 20 to 22 s a load takes. Of all
+it writes, the member list of §4.14 keeps one value:
+`Member.PrimitiveTypeId`, read from three byte shapes of the field
+record (§4.9 step 4). 51,860 members of TFW Win32 carry one.
+The evaluator consults it only for a field whose type number resolves
+to no name.
+
+The definition of the field's type says what the type is (its tag and
+size, §4.21), for every field and not only for the three shapes. A
+formatter chosen from the definition would make the id unnecessary,
+and with it the pass, the owner indexes it builds and the file-wide
+`$2A` id maps it fills (`FRsmTypeIdToClassIdx`, `FTypeIdByName`,
+`FAliasToTargetTypeIdx`, as far as nothing else reads them). Not
+counted: for how many members the evaluator actually falls back to the
+id, and what else reads those maps.
+
+### 6.96 The size of a field is the size of its type, and is not read (`unused`)
+
+[DPT.Rsm.Reader.pas `ListDeclaredFields`](DPT.Rsm.Reader.pas) —
+`Member.Size` is the distance to the next higher offset. The last field
+of a class therefore has the size 0 (a record has its own size to
+measure against), and a field in front of padding is as wide as field
+and padding together. Earlier versions of this document called the
+first a design limit: "classes carry no instance-size slot anywhere in
+the RSM byte stream". The size of the instance is not needed — every
+field has a type number, and the definition of a type carries the size
+of a value of that type (`TRsmTypeDef.Size`, §4.21). Not read for the
+members yet; whether every kind of definition carries a size (a
+built-in type, a type of another unit that is only imported) has not
+been checked. The evaluator uses the width of the requested or
+detected type and does not ask for `Member.Size` at the last field, so
+nothing is wrong today; `FindRecordBySizeAndMemberName` (§4.14 notes)
+compares member sizes and tolerates padding because of this.
+
 ---
 
 ## 7. Loader contract (caller perspective)
@@ -7940,12 +8077,13 @@ pin the typed fields.
    sharing a `$03` def's `(name, unit)`, or fully covered by a single
    authoritative `$03` enum — §6.25; `FClasses` and the `$03`-sourced defs
    are already populated by step 4) →
-   `TRsmFormatALinker.Run` (type registry, field records incl. members
-   from field records, prune, name-set and pointer-alias passes — §4.9) →
+   `TRsmFormatALinker.Run` (type registry, field records incl.
+   provisional members from field records — §4.9) →
    `ResolveDeclaredParents` (the parent of every class, from its
    definition — §5.2) →
-   `ResolveDeclaredProperties` (the properties of every class, record
-   and old-style object, from its definition — §4.16).
+   `ResolveDeclaredMembers` (the fields and the properties of every
+   class, record and old-style object, from its definition — §4.14,
+   §4.16).
 6. Reports each phase via `OnPhase: TProc<String>` when assigned.
 
 Failure modes are **silent** by design:
@@ -7965,7 +8103,7 @@ uniformly without nil checks.
 | Field on `TRsmReader` / `TRsmScanner` | Source pass                       | Key                                     | Value                          |
 |--------------------------------------|-----------------------------------|-----------------------------------------|--------------------------------|
 | `Procs: IList<TRsmProc>`             | `HandleProcRecord`; `Locals` by `HandleParamRecord` / `HandleLocalRecord` | (index)       | `TRsmProc { Name, SegmentOffset, Size, Locals }`; a local is `TRsmLocal { Name, Kind, Form, BlockScoped, TypeIdx, BpOffset, RegParamIdx, CpuRegIndex, StreamOffset }` |
-| `Classes: IList<TRsmClassInfo>`      | `TRsmStructDiscoverer.Run`        | (index)                                 | `TRsmClassInfo { Name, UnitName, TypeIdx, Kind, Members, ParentName, Size, Properties }`; a member is `TRsmClassMember { Name, Offset, Size, TypeIdx, PointerTargetTypeIdx, PrimitiveTypeId, UnitTypeIdx, SourceFileIdx }`; a property (`ResolveDeclaredProperties`, §4.16) is `TRsmClassProperty { Name, Read, FieldOffset, UnderlyingField, GetterName, GetterClass, GetterUnit, GetterSlot, UnitTypeIdx, SourceFileIdx, HasIndex, Index, IsArray, IsDefault, IsClassProperty }` |
+| `Classes: IList<TRsmClassInfo>`      | `TRsmStructDiscoverer.Run`; `Members` and `Properties` by `TRsmReader.ResolveDeclaredMembers` | (index)                                 | `TRsmClassInfo { Name, UnitName, TypeIdx, Kind, Members, ParentName, Size, Properties }`; a member is `TRsmClassMember { Name, Offset, Size, TypeIdx, PointerTargetTypeIdx, PrimitiveTypeId, UnitTypeIdx, SourceFileIdx }`; a property (`ResolveDeclaredProperties`, §4.16) is `TRsmClassProperty { Name, Read, FieldOffset, UnderlyingField, GetterName, GetterClass, GetterUnit, GetterSlot, UnitTypeIdx, SourceFileIdx, HasIndex, Index, IsArray, IsDefault, IsClassProperty }` |
 | `ProcByName`                         | `HandleProcRecord`                | lower(name) + lower(stripped `@`) + lower(stripped `{Unit}`) | `Procs` index                  |
 | `ClassByName`                        | `TRsmStructDiscoverer.Run`        | lower(name)                             | `Classes` index — of the classes of one name the first, of classes of captured variables the last; by name and unit: `TRsmReader.FindClassByName(AName, AUnitName)` (§4.11) |
 | `UnitVariables: IList<TRsmUnitVariable>` | `$20` + `$27` records with a static address (`PublishUnitVariable`, §4.4); routine of a local constant by `ClaimRoutineConstants` (§4.5) | (index); by name through `LastUnitVariableNamed` + `PrevSameName` | `TRsmUnitVariable { Name, SourceFileIdx, TypeIdx, RecordPos, Address, PrevSameName, OwnerNumber, ScopeProcOffset }` |
@@ -8007,7 +8145,8 @@ uniformly without nil checks.
 | Wider behavioural tests + perf     | [Test.DPT.Rsm.LocalsReader.pas](../Test/Test.DPT.Rsm.LocalsReader.pas) |
 | Model smoke tests (tag constants)  | [Test.DPT.Rsm.Model.pas](../Test/Test.DPT.Rsm.Model.pas) |
 | Enums by unit (fixture units `DebugTarget.UnitEnums*`) | [Test.DPT.Rsm.UnitEnums.pas](../Test/Test.DPT.Rsm.UnitEnums.pas) |
-| Type definitions (fixture units `DebugTarget.TypeDefs*`) | [Test.DPT.Rsm.TypeDefs.pas](../Test/Test.DPT.Rsm.TypeDefs.pas) |
+| Type definitions (fixture units `DebugTarget.TypeDefs*`, `DebugTarget.Attributes`) | [Test.DPT.Rsm.TypeDefs.pas](../Test/Test.DPT.Rsm.TypeDefs.pas) |
 | Generic instances, instance routines and operators (fixture units `DebugTarget.GenericInstances*`) | [Test.DPT.Rsm.GenericInstances.pas](../Test/Test.DPT.Rsm.GenericInstances.pas) |
 | Properties from the definitions (fixture units `DebugTarget.Properties*`) | [Test.DPT.Rsm.Properties.pas](../Test/Test.DPT.Rsm.Properties.pas) |
 | The debug loop's pause and continue signals (same fixture units) | [Test.DPT.PauseSignals.pas](../Test/Test.DPT.PauseSignals.pas) |
+| Fields from the definitions (fixture units `DebugTarget.Fields*`) | [Test.DPT.Rsm.Fields.pas](../Test/Test.DPT.Rsm.Fields.pas) |

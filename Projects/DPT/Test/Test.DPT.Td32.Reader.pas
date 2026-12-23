@@ -63,7 +63,23 @@ type
     Examples       : String;
     UntypedExamples: String;
     AbsentExamples : String;
+    /// The layout: structs of a unique name both readers list, and the
+    /// fields TD32 lists for them, of whatever type.
+    LayoutStructs : Integer;
+    LayoutFields  : Integer;
+    /// The .rsm reader lists the field at the same offset.
+    LayoutAgree   : Integer;
+    /// The .rsm reader lists a field of the name at another offset.
+    LayoutMoved   : Integer;
+    /// The .rsm reader does not list the field for the struct.
+    LayoutMissing : Integer;
+    /// Fields the .rsm reader lists for these structs and TD32 does not.
+    LayoutExtra   : Integer;
+    /// The first fields counted under LayoutMoved, LayoutMissing and
+    /// LayoutExtra.
+    LayoutExamples: String;
     function Summary: String;
+    function LayoutSummary: String;
   end;
 
   [TestFixture]
@@ -96,6 +112,9 @@ const
   // fixture has a little over 400 fields that TD32 types with a class or
   // record whose name is unique in the file.
   FixtureEdgesFloor = 350;
+  // Floor of the layout comparison of the same test: the Win32 fixture
+  // has over 6,000 fields in structs whose name is unique in the file.
+  FixtureLayoutFieldsFloor = 5000;
 
 function TFieldTypeCensus.Summary: String;
 begin
@@ -105,10 +124,19 @@ begin
     [Edges, Agree, Wrong, Untyped, Absent, ClassAbsent, Skipped]);
 end;
 
+function TFieldTypeCensus.LayoutSummary: String;
+begin
+  Result := Format('fields of %d structs by TD32 (unique names): %d; the .rsm reader lists %d at the same offset, ' +
+    '%d at another, %d not at all, and %d that TD32 does not list',
+    [LayoutStructs, LayoutFields, LayoutAgree, LayoutMoved, LayoutMissing, LayoutExtra]);
+end;
+
 /// <summary>
 ///   Compares the two readers on every field the TD32 information types
 ///   with a class or record: does the .rsm reader name the same struct for
-///   it?
+///   it? And on the layout of every struct both list: does the .rsm
+///   reader list the fields TD32 lists, at the same offsets, and no
+///   other? Both list the fields a type declares itself.
 ///   <para>The structs are matched by name. TD32 names a nested type
 ///   <c>Outer@Inner</c>, a type of a precompiled unit <c>@Unit@Type</c>
 ///   and a generic instance <c>%Name__N$args%</c> (with C++-mangled type
@@ -564,6 +592,65 @@ var
       AList := AList + ' ' + AText + ';';
   end;
 
+  // The fields of one struct, by name and offset. A class of captured
+  // variables can have two fields of one name: a field counts as listed
+  // when one of that name stands at its offset.
+  procedure CompareLayout(const ATdCls: TTd32ClassInfo; ARsmIdx: Integer);
+  var
+    Listed   : IList<TRsmClassMember>;
+    NameFound: Boolean;
+    Same     : Boolean;
+  begin
+    Listed := ARsm.Classes[ARsmIdx].Members;
+    Inc(Result.LayoutStructs);
+    for var T: Integer := 0 to ATdCls.Members.Count - 1 do
+    begin
+      Inc(Result.LayoutFields);
+      NameFound := False;
+      Same := False;
+      for var R: Integer := 0 to Listed.Count - 1 do
+        if Listed[R].Name = ATdCls.Members[T].Name then
+        begin
+          NameFound := True;
+          if Listed[R].Offset = ATdCls.Members[T].Offset then
+          begin
+            Same := True;
+            Break;
+          end;
+        end;
+      if Same then
+        Inc(Result.LayoutAgree)
+      else if NameFound then
+      begin
+        Inc(Result.LayoutMoved);
+        AddExample(Result.LayoutExamples, Result.LayoutMoved, Format('%s.%s: TD32 has it at %d',
+          [ATdCls.Name, ATdCls.Members[T].Name, ATdCls.Members[T].Offset]));
+      end
+      else
+      begin
+        Inc(Result.LayoutMissing);
+        AddExample(Result.LayoutExamples, Result.LayoutMissing, Format('%s.%s at %d: not listed',
+          [ATdCls.Name, ATdCls.Members[T].Name, ATdCls.Members[T].Offset]));
+      end;
+    end;
+    for var R: Integer := 0 to Listed.Count - 1 do
+    begin
+      NameFound := False;
+      for var T: Integer := 0 to ATdCls.Members.Count - 1 do
+        if Listed[R].Name = ATdCls.Members[T].Name then
+        begin
+          NameFound := True;
+          Break;
+        end;
+      if not NameFound then
+      begin
+        Inc(Result.LayoutExtra);
+        AddExample(Result.LayoutExamples, Result.LayoutExtra, Format('%s.%s at %d: not in TD32',
+          [ATdCls.Name, Listed[R].Name, Listed[R].Offset]));
+      end;
+    end;
+  end;
+
 begin
   Result := Default(TFieldTypeCensus);
   // Both readers find a struct by its TypeIdx with a linear search; asked
@@ -602,6 +689,12 @@ begin
     if Cls.Members = nil then Continue;
     ClsParts := TdParts[I];
     OwnerIdx := -2;
+    if LeafCount[LeafKey(ClsParts)] = 1 then
+    begin
+      OwnerIdx := FindRsmStruct(ClsParts);
+      if OwnerIdx >= 0 then
+        CompareLayout(Cls, OwnerIdx);
+    end;
     for M := 0 to Cls.Members.Count - 1 do
     begin
       if not TdsByType.TryGetValue(Cls.Members[M].TypeIdx, TargetIdx) then Continue;
@@ -836,6 +929,13 @@ end;
 ///   of the .rsm reader. Both files come from the same build, so the
 ///   reader must name the same struct for every one of them: none typed
 ///   with another struct, none left untyped.
+///   <para>The layout is compared as well, for the structs of a unique
+///   name: no field the reader lists under a name TD32 has stands at
+///   another offset than TD32 gives. A field of TD32 the reader does
+///   not list is tolerated up to one in a hundred -- TD32 lists the
+///   members of an anonymous record inside a record as fields of the
+///   outer one (<c>_WINTRUST_DATA</c>), the type definition does
+///   not.</para>
 /// </summary>
 procedure TTd32VsRsmCrossUnitEdgeTests.RsmFieldStructTypesAgreeWithTd32OnTheFixture;
 var
@@ -858,6 +958,9 @@ begin
     Assert.IsTrue(Td32.Classes.Count > 0, 'no structs in the TD32 information of ' + ExePath);
     Census := CompareFieldStructTypes(Rsm, Td32);
     System.Writeln('  ' + Census.Summary);
+    System.Writeln('  ' + Census.LayoutSummary);
+    if Census.LayoutExamples <> '' then
+      System.Writeln('  layout:' + Census.LayoutExamples);
     if Census.Examples <> '' then
       System.Writeln('  other struct:' + Census.Examples);
     if Census.UntypedExamples <> '' then
@@ -868,6 +971,12 @@ begin
     Assert.AreEqual(0, Census.Wrong, 'fields typed with another struct than TD32 names:' + Census.Examples);
     Assert.AreEqual(0, Census.Untyped, 'fields TD32 types with a struct and the reader leaves untyped:' +
       Census.UntypedExamples);
+    Assert.IsTrue(Census.LayoutFields > FixtureLayoutFieldsFloor,
+      Format('only %d fields to compare the layout of', [Census.LayoutFields]));
+    Assert.AreEqual(0, Census.LayoutMoved, 'fields at another offset than TD32 gives:' + Census.LayoutExamples);
+    Assert.IsTrue(Census.LayoutMissing * 100 < Census.LayoutFields,
+      Format('%d of %d fields of TD32 are not listed:%s',
+        [Census.LayoutMissing, Census.LayoutFields, Census.LayoutExamples]));
   finally
     Rsm.Free;
     Td32.Free;

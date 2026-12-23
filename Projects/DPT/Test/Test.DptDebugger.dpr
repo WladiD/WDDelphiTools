@@ -23,6 +23,7 @@ uses
   Test.DPT.Rsm.SubRecords,
   Test.DPT.Rsm.TypeDefs,
   Test.DPT.Rsm.Closures,
+  Test.DPT.Rsm.Fields,
   Test.DPT.InlineBlocks,
   Test.DPT.CharTypes,
   Test.DPT.ClosureSelf,

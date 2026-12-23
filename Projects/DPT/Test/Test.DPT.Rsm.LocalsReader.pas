@@ -777,32 +777,15 @@ begin
 end;
 
 /// <summary>
-///   Verification probe for a non-TComponent RTL hierarchy:
+///   A hierarchy of the RTL that does not go through TComponent:
 ///   <c>TStringList -> TStrings -> TPersistent -> TObject</c>.
-///   Establishes how much of the fix is structurally general vs
-///   how much is bounded by Delphi's RSM emission shape for a
-///   specific hierarchy. Asserts what currently holds:
-///   <list type="bullet">
-///     <item><c>TStrings</c> is discovered as a class (proves the
-///       8 KB forward-scan window in the discovery is general --
-///       <c>TStrings</c> sits ~5.6 KB between its first name and
-///       its trailer in this binary, and the previous 2 KB window
-///       missed it entirely).</item>
-///     <item><c>TStringList.FCount</c> (an own field) resolves --
-///       the leaf class's field-scan window is wide enough.</item>
-///   </list>
-///   Does NOT assert
-///   <c>TStringList.FUpdateCount via TStrings</c>: the RSM emits
-///   <c>TStrings</c>'s field records in a region the per-class
-///   backward scan cannot currently reach (the records sit BEFORE
-///   the previous discovered class's anchor, which the
-///   AMinStartOff cap excludes to prevent cross-class leakage).
-///   Closed as a documented design limitation in
-///   <c>DPT.Rsm.Format.md</c> §4.14 -- the cap is load-bearing
-///   against cross-class leakage on tightly-packed sibling pairs,
-///   and every investigated relaxation either over-collects on
-///   DebugTarget fixtures or requires an offset source the $2C
-///   body shape does not carry.
+///   <c>TStringList.FCount</c> is a field of its own,
+///   <c>FUpdateCount</c> one it has from <c>TStrings</c>. The fields of
+///   <c>TStrings</c> come from its type definition like those of every
+///   class (DPT.Rsm.Format.md §4.14). They were long held to be out of
+///   reach: the search for field entries in front of a class name
+///   stopped at the class in front, and the entries of <c>TStrings</c>
+///   stand before that one.
 /// </summary>
 procedure TRsmReaderLegacyTests.DoTestNonComponentRtlInheritance(
   AUse64Bit: Boolean);
@@ -822,14 +805,14 @@ begin
       'TStrings must be discovered as a class (general discovery, ' +
       'not TComponent-specific)');
 
-    // TStringList's OWN fields (the ones whose records sit close
-    // enough behind the class anchor) are reachable via the chain
-    // walker. This validates that the same FindClassMember walker
-    // works regardless of which RTL family the hierarchy comes
-    // from.
     Assert.IsTrue(
       Reader.FindClassMember('TStringList', 'FCount', Member),
       'TStringList.FCount (own field) must resolve');
+    Assert.IsTrue(Reader.FindClassMember(StrIdx, 'FUpdateCount', Member), 'TStrings.FUpdateCount (own field)');
+    Assert.IsTrue(Reader.FindClassMember('TStringList', 'FUpdateCount', Member),
+      'TStringList.FUpdateCount (a field of TStrings) must resolve');
+    Assert.IsFalse(Reader.FindClassMember(StrIdx, 'FCount', Member),
+      'TStrings has no FCount: that is a field of TStringList');
   finally
     Reader.Free;
   end;

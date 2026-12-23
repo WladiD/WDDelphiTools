@@ -149,8 +149,9 @@ type
       out AClassName, AUnitName: String);
     procedure NameVirtualGetter(ASourceFileIdx: Integer; const ADef: TRsmTypeDef;
       var AProperty: TRsmClassProperty);
+    procedure ListDeclaredFields(ASourceFileIdx, AClassIdx: Integer; const AMembers: TArray<TRsmTypeDefMember>);
+    procedure ResolveDeclaredMembers;
     procedure ResolveDeclaredParents;
-    procedure ResolveDeclaredProperties;
     procedure ResolvePropertyRead(ASourceFileIdx: Integer; ADefNumber: UInt32; const ADef: TRsmTypeDef;
       const AMembers: TArray<TRsmTypeDefMember>; ANumber: UInt32; var AProperty: TRsmClassProperty);
   public
@@ -1581,20 +1582,94 @@ begin
 end;
 
 /// <summary>
-///   Lists the properties of every class, record and old-style object
-///   from the type definitions (DPT.Rsm.Format.md, type definitions of a
-///   unit, "Members"): the definition of a type has a member for each
-///   property it declares, with the type of the property, its index and
-///   the declaration it reads. The struct the definition leads to
-///   (FindStructByTypeNumber) gets them as <c>Properties</c>.
+///   Gives the struct <paramref name="AClassIdx"/> the fields its type
+///   definition declares, <paramref name="AMembers"/> of a definition of
+///   the unit <paramref name="ASourceFileIdx"/>: each named field member
+///   with its name, its offset and its type, in the order of the
+///   definition, which is that of the declaration. Whatever the struct
+///   listed before is replaced: a field the definition does not have is
+///   none of this type. An unnamed field member is the storage of a
+///   property without a field of its own and no field to name.
+///   <para>The type of a field as a struct comes from the declaration
+///   of its type (FieldRecordType): a class or record gives
+///   <c>TypeIdx</c>, a pointer type whose definition names a record
+///   <c>PointerTargetTypeIdx</c>. Only the primitive type id is taken
+///   from the member listed before for the same name and offset, which
+///   the field linker read from the bytes of the field's record. The
+///   sizes are the distances between the offsets, as everywhere.</para>
+/// </summary>
+procedure TRsmReader.ListDeclaredFields(ASourceFileIdx, AClassIdx: Integer;
+  const AMembers: TArray<TRsmTypeDefMember>);
+var
+  DefTag       : Byte;
+  Info         : TRsmClassInfo;
+  List         : IList<TRsmClassMember>;
+  Member       : TRsmClassMember;
+  Old          : IList<TRsmClassMember>;
+  PointerTarget: Integer;
+  StructIdx    : Integer;
+  TypeName     : String;
+begin
+  Info := FScanner.Classes[AClassIdx];
+  Old := Info.Members;
+  List := Collections.NewPlainList<TRsmClassMember>;
+  for var M: Integer := 0 to High(AMembers) do
+  begin
+    if (AMembers[M].Tag <> TRsmTypeDefMemberTag.FIELD) or (AMembers[M].NameLen = 0) then Continue;
+    Member := Default(TRsmClassMember);
+    Member.Name := FScanner.TypeDefMemberName(AMembers[M]);
+    Member.Offset := UInt32(AMembers[M].Value);
+    Member.UnitTypeIdx := EncodeTypeIndex(AMembers[M].TypeNo);
+    Member.SourceFileIdx := ASourceFileIdx;
+    // The member the field linker typed, if the field was listed. An
+    // instance of a generic type can list a field twice, once typed.
+    if Old <> nil then
+      for var O: Integer := 0 to Old.Count - 1 do
+        if (Old[O].PrimitiveTypeId <> 0) and (Old[O].Offset = Member.Offset) and (Old[O].Name = Member.Name) then
+        begin
+          Member.PrimitiveTypeId := Old[O].PrimitiveTypeId;
+          Break;
+        end;
+    if FieldRecordType(ASourceFileIdx, Member.UnitTypeIdx, StructIdx, TypeName, DefTag, PointerTarget) then
+    begin
+      if StructIdx >= 0 then
+        Member.TypeIdx := FScanner.Classes[StructIdx].TypeIdx
+      else if (DefTag = TRsmTypeDefTag.POINTER) and (PointerTarget >= 0) then
+        Member.PointerTargetTypeIdx := FScanner.Classes[PointerTarget].TypeIdx;
+    end;
+    List.Add(Member);
+  end;
+  for var M: Integer := 0 to List.Count - 1 do
+  begin
+    Member := List[M];
+    if (M + 1 < List.Count) and (List[M + 1].Offset > Member.Offset) then
+      Member.Size := List[M + 1].Offset - Member.Offset
+    else if (M + 1 = List.Count) and (Info.Size > Member.Offset) then
+      Member.Size := Info.Size - Member.Offset;
+    List[M] := Member;
+  end;
+  Info.Members := List;
+  FScanner.Classes[AClassIdx] := Info;
+end;
+
+/// <summary>
+///   Lists the fields and the properties of every class, record and
+///   old-style object from the type definitions (DPT.Rsm.Format.md, type
+///   definitions of a unit, "Members"): the definition of a type has a
+///   member for each field and each property it declares. The struct the
+///   definition leads to (FindStructByTypeNumber) gets the fields as
+///   <c>Members</c> (ListDeclaredFields) and the properties, with the
+///   type of each, its index and the declaration it reads, as
+///   <c>Properties</c>.
 ///   An instance of a generic type has a definition in every unit that
 ///   uses it; the first one is taken. A property declared again without a
 ///   type (<c>property Name;</c>, to change its visibility) has no type
 ///   number and is not listed: the ancestor that declares it has it.
-///   The property of an ancestor is not listed for the descendant;
-///   FindClassProperty follows the parents.
+///   The field or property of an ancestor is not listed for the
+///   descendant; FindClassMember and FindClassProperty follow the
+///   parents.
 /// </summary>
-procedure TRsmReader.ResolveDeclaredProperties;
+procedure TRsmReader.ResolveDeclaredMembers;
 var
   Classes : IList<TRsmClassInfo>;
   Def     : TRsmTypeDef;
@@ -1633,6 +1708,7 @@ begin
       if (Own < 0) or Done[Own] then Continue;
       if not FScanner.ReadTypeDefMembers(U, Number, Def, Members) then Continue;
       Done[Own] := True;
+      ListDeclaredFields(U, Own, Members);
       List := nil;
       for var M: Integer := 0 to High(Members) do
       begin
@@ -2349,8 +2425,8 @@ begin
   // Last, when no pass adds a struct any more: the parents are indices.
   ResolveDeclaredParents;
   Report('DeriveClassParents');
-  ResolveDeclaredProperties;
-  Report('ResolveDeclaredProperties');
+  ResolveDeclaredMembers;
+  Report('ResolveDeclaredMembers');
   Report('done');
 end;
 

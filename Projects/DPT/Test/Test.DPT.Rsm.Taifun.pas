@@ -46,6 +46,7 @@ uses
   DPT.Rsm.UnitTypes,
   DPT.Td32.Reader,
 
+  Test.DPT.Rsm.Fields,
   Test.DPT.Rsm.GenericInstances,
   Test.DPT.Rsm.Scanner,
   Test.DPT.Rsm.SubRecords,
@@ -88,6 +89,16 @@ type
     /// Returns True (and `Assert.Pass(FSkipReason)`) when the fixture was
     /// missing, so a [Test] can bail before touching FReader / FMap.
     function ShouldSkip: Boolean;
+    /// Compares the fields of every struct of `AReader` with the type
+    /// definitions (RsmCompareFieldsWithDefinitions) and looks at the
+    /// structs no class, record or object definition leads to: an
+    /// interface is passed over; a class must be a helper without
+    /// members; a record must be a second listing, its name leading to
+    /// another struct in the unit it stands in. Fails on any mismatch
+    /// and when fewer than `AMinStructs` structs or `AMinFields` fields
+    /// were compared.
+    procedure CheckFieldsAgainstDefinitions(AReader: TRsmReader; const ATag: String;
+      AMinStructs, AMinFields: Integer);
   end;
 
   [TestFixture]
@@ -507,6 +518,8 @@ type
     [Test]
     procedure TestTfwPropertiesFromDefinitions;
     [Test]
+    procedure TestTfwFieldsFromDefinitions;
+    [Test]
     procedure TestTfwClassesByNameAndUnit;
   end;
 
@@ -549,23 +562,60 @@ type
     ///   CJwksValidator.FExpectedTenantId in Test.Lib.rsm: After+3 is
     ///   the single-byte UnicodeString id ($04) and After+4 is 2x the
     ///   field's instance offset (positional, not a type-id byte). The
-    ///   end-to-end attribution that consumes this shape is pinned
-    ///   separately by TestWideBlockNameSetBindsCJwksValidatorStrings
-    ///   (§6.33-C); this pins the byte shape only.
+    ///   typing of the fields is pinned separately by
+    ///   TestCJwksValidatorFieldsAreTyped; this pins the byte shape only.
     /// </summary>
     [Test]
     procedure TestExpectedTenantIdFieldRecordShapePinned;
 
     /// <summary>
-    ///   §6.33-C PIN (large binary). The member-name-set pass attributes
-    ///   CJwksValidator's wide-$2C field block (unit-local parent id
-    ///   $0391, colliding across ~18 types) to the class via a unique
-    ///   sorted member-name-set match, so its string fields carry the
-    ///   single-byte UnicodeString id $04 and auto-type without type=.
-    ///   Leakage guard: the class-typed FCache stays unstamped.
+    ///   The three string fields of CJwksValidator are typed by their
+    ///   type number: it resolves to UnicodeString in the unit of the
+    ///   class, which is what the evaluator formats a field by
+    ///   (AutoDetectFormatterName), so a bare
+    ///   `evaluate ...FExpectedTenantId` shows a string. FCache, a
+    ///   field of a class type, is typed with that class.
+    ///   <para>This test was TestWideBlockNameSetBindsCJwksValidatorStrings
+    ///   and asserted the primitive type id $04 for the three fields,
+    ///   which a pass gave them that matched a block of field records to
+    ///   a class by the set of its member names (Format.md §4.9
+    ///   "Removed"). Since the owner number of a field record is read,
+    ///   the block has an owner and that pass no longer touched the
+    ///   class: the assertion was red at the commit before the pass was
+    ///   removed, unnoticed where Test.Lib.exe is missing and the
+    ///   fixture is skipped.</para>
     /// </summary>
     [Test]
-    procedure TestWideBlockNameSetBindsCJwksValidatorStrings;
+    procedure TestCJwksValidatorFieldsAreTyped;
+
+    /// <summary>
+    ///   The type definitions of the second large corpus: every unit
+    ///   that registers a type has its run of definitions, each run
+    ///   confirmed by a member that names its own type. Nine units of
+    ///   this program had none: their test methods carry up to 155
+    ///   [TestCase] attributes, and the walk took a count above sixteen
+    ///   for a chance hit (Format.md §4.21). Named: Test.Base.Utils with
+    ///   its 2,072 definitions, and the definition of TestLicense in
+    ///   Test.Base.License, whose members name their own type.
+    /// </summary>
+    [Test]
+    procedure TestTypeDefinitions;
+
+    /// <summary>
+    ///   The fields of the second large corpus, from the type
+    ///   definitions: every struct a definition leads to lists the named
+    ///   fields of that definition and nothing else, and what no
+    ///   definition leads to is a helper or the second listing of a
+    ///   record (CheckFieldsAgainstDefinitions). The classes of this
+    ///   corpus begin with a C; CJwksValidator lists exactly its five
+    ///   fields.
+    ///   <para>Leakage guard: TComparer&lt;System.AnsiChar&gt; declares
+    ///   no field and lists none -- the scan in front of the class name
+    ///   gave it seven of its neighbours --, and
+    ///   TEnumerableBase&lt;System.Boolean&gt; lists its one.</para>
+    /// </summary>
+    [Test]
+    procedure TestFieldsFromDefinitions;
   end;
 
 implementation
@@ -719,6 +769,72 @@ begin
   Result := True;
 end;
 
+procedure TRsmHeavyFixtureTests.CheckFieldsAgainstDefinitions(AReader: TRsmReader; const ATag: String;
+  AMinStructs, AMinFields: Integer);
+var
+  Copies    : Integer;
+  Entry     : TRsmUnitTypeEntry;
+  Fields    : Integer;
+  HasEntry  : Boolean;
+  Helpers   : Integer;
+  Info      : TRsmClassInfo;
+  Mismatches: TStringList;
+  Other     : Integer;
+  Reached   : TArray<Boolean>;
+  State     : String;
+  Structs   : Integer;
+  U         : Integer;
+begin
+  Mismatches := TStringList.Create;
+  try
+    RsmCompareFieldsWithDefinitions(AReader, Mismatches, 20, Structs, Fields, Reached);
+    Helpers := 0;
+    Copies := 0;
+    for var I: Integer := 0 to AReader.Classes.Count - 1 do
+    begin
+      if Reached[I] then Continue;
+      Info := AReader.Classes[I];
+      if Info.Kind = skInterface then Continue;
+      U := AReader.Scanner.FindSourceFileAt(Info.TypeIdx);
+      HasEntry := (U >= 0) and AReader.Scanner.UnitTypes.FindTypeByName(U, Info.Name, Entry);
+      if Info.Kind = skClass then
+      begin
+        if HasEntry and (AReader.Scanner.TypeDefTagOf(U, Entry.Number) = TRsmTypeDefTag.HELPER) and
+           (Info.Members.Count = 0) then
+          Inc(Helpers)
+        else if Mismatches.Count < 20 then
+        begin
+          if not HasEntry then
+            State := 'no type entry of that name in its unit'
+          else
+            State := Format('type %d of its unit, definition tag $%.2x', [Entry.Number,
+              AReader.Scanner.TypeDefTagOf(U, Entry.Number)]);
+          Mismatches.Add(Format('%s of "%s": a class with %d members that no definition leads to (%s)',
+            [Info.Name, Info.UnitName, Info.Members.Count, State]));
+        end;
+      end
+      else
+      begin
+        Other := -1;
+        if HasEntry then
+          Other := AReader.DescribeUnitType(U, RsmTypeIndexOfNumber(Entry.Number)).StructIdx;
+        if (Other >= 0) and (Other <> I) then
+          Inc(Copies)
+        else if Mismatches.Count < 20 then
+          Mismatches.Add(Format('%s: a record with %d members that no definition leads to', [Info.Name,
+            Info.Members.Count]));
+      end;
+    end;
+    Writeln(Format('  [%s] %d fields of %d structs agree with the definitions; without one: %d helpers, ' +
+      '%d second listings of a record', [ATag, Fields, Structs, Helpers, Copies]));
+    Assert.IsTrue(Structs >= AMinStructs, Format('%s: only %d structs compared', [ATag, Structs]));
+    Assert.IsTrue(Fields >= AMinFields, Format('%s: only %d fields compared', [ATag, Fields]));
+    Assert.AreEqual('', Mismatches.Text.Trim, ATag);
+  finally
+    Mismatches.Free;
+  end;
+end;
+
 procedure TRsmHeavyFixtureTests.FreePrimaryFixture;
 begin
   FreeAndNil(FMap);
@@ -867,7 +983,7 @@ const
   // Names must match the strings emitted by OnPhase in
   // TRsmReader (ScanSymbolStream / ScanTypeDefinitions / RecomputeProcSizes /
   // DiscoverAndParseAllStructs / LinkMemberTypeIdsFromFormatA /
-  // DeriveClassParents / ResolveDeclaredProperties); a typo here silently
+  // DeriveClassParents / ResolveDeclaredMembers); a typo here silently
   // passes.
   // Raised 45 -> 90 s post-§6.16 (field-discovery cap 128 -> 2048
   // lifts the trailer-scan cost into the 50-65 s band on cold-
@@ -906,7 +1022,7 @@ const
   // records, which had no budget; no other budget and not the hard limit
   // were touched for it. The budget catches a lookup that goes through
   // all definitions of a unit for each property instead of once.
-  PhaseBudget_ResolveDeclaredProperties    = 5 * 1000;
+  PhaseBudget_ResolveDeclaredMembers       = 5 * 1000;
 var
   PhaseMs: Int64;
 begin
@@ -959,7 +1075,7 @@ begin
     'DiscoverAndParseAllStructs',
     'LinkMemberTypeIdsFromFormatA',
     'DeriveClassParents',
-    'ResolveDeclaredProperties'
+    'ResolveDeclaredMembers'
   ];
   var BudgetMs: TArray<Int64> := [
     PhaseBudget_ScanSymbolStream,
@@ -968,7 +1084,7 @@ begin
     PhaseBudget_DiscoverAndParseAllStructs,
     PhaseBudget_LinkMemberTypeIdsFromFormatA,
     PhaseBudget_DeriveClassParents,
-    PhaseBudget_ResolveDeclaredProperties
+    PhaseBudget_ResolveDeclaredMembers
   ];
   for var Bi := 0 to High(BudgetNames) do
   begin
@@ -2393,8 +2509,80 @@ begin
 end;
 
 /// <summary>
+///   The fields of the large corpus, from the type definitions
+///   (TRsmReader.ResolveDeclaredMembers, ListDeclaredFields; Format.md
+///   §4.14). Every struct a definition leads to lists the named fields
+///   of that definition, at their offsets and with their types, and
+///   nothing else.
+///   What no class, record or object definition leads to: an interface;
+///   a helper, which has a definition of its own kind and no fields; and
+///   a record whose field table stands in the file a second time, under
+///   a name the unit it stands in knows as another struct
+///   (<c>TValueHack = type TValue</c> of Spring; <c>TOFNotifyEx</c>
+///   listed again in Vcl.Dialogs). Every class has a definition.
+///   Pinned by name, each a case the search for field entries in front
+///   of the class name got wrong:
+///   ERegistryException declares no field and lists none -- it was
+///   listed with FEquals and FGetHashCode of a comparer instance that
+///   stands in front of it -- and has FMessage from Exception;
+///   CMemoryPool.FMaxBlockCount stands above 65,535 and was not listed;
+///   TStringList has FUpdateCount from TStrings, whose own fields were
+///   out of the search's reach; CExtAccessRightDefinitionIterationVisitor
+///   has its field, and with it a type entry (Win32: the byte in front
+///   of the entry made it read as a routine, see
+///   TestRoutineNameParenthesesComeInPairs).
+///   The time of the pass is checked with the other phases
+///   (TestTfwLoadDiagnostic).
+/// </summary>
+procedure TRsmTfwTests.TestTfwFieldsFromDefinitions;
+const
+  MinStructs = 55000;
+  MinFields  = 200000;
+
+  procedure Check(AReader: TRsmReader; const ATag: String);
+  var
+    Cls   : Integer;
+    Member: TRsmClassMember;
+  begin
+    CheckFieldsAgainstDefinitions(AReader, ATag, MinStructs, MinFields);
+
+    Cls := AReader.FindClassByName('ERegistryException', 'System.Win.Registry');
+    Assert.IsTrue(Cls >= 0, ATag + ': ERegistryException');
+    Assert.AreEqual(0, Integer(AReader.Classes[Cls].Members.Count), ATag + ': fields of ERegistryException');
+    Assert.IsTrue(AReader.FindClassMember(Cls, 'FMessage', Member), ATag + ': ERegistryException.FMessage');
+    Assert.IsFalse(AReader.FindClassMember(Cls, 'FEquals', Member), ATag + ': ERegistryException.FEquals');
+
+    Cls := AReader.FindClassByName('CMemoryPool', 'Base.Classes');
+    Assert.IsTrue(Cls >= 0, ATag + ': CMemoryPool');
+    Assert.IsTrue(AReader.FindClassMember(Cls, 'FMaxBlockCount', Member), ATag + ': CMemoryPool.FMaxBlockCount');
+    Assert.IsTrue(Member.Offset > $FFFF, Format('%s: CMemoryPool.FMaxBlockCount at %d', [ATag, Member.Offset]));
+
+    Cls := AReader.FindClassByName('TStrings', 'System.Classes');
+    Assert.IsTrue(Cls >= 0, ATag + ': TStrings');
+    Assert.IsTrue(AReader.Classes[Cls].Members.Count > 0, ATag + ': TStrings lists no field');
+    Cls := AReader.FindClassByName('TStringList', 'System.Classes');
+    Assert.IsTrue(AReader.FindClassMember(Cls, 'FUpdateCount', Member), ATag + ': TStringList.FUpdateCount');
+    Assert.IsTrue(AReader.FindClassMember(Cls, 'FCount', Member), ATag + ': TStringList.FCount');
+
+    Cls := AReader.FindClassByName('CExtAccessRightDefinitionIterationVisitor',
+      'Business.AuthScheme.AccessRights.Configuration');
+    Assert.IsTrue(Cls >= 0, ATag + ': CExtAccessRightDefinitionIterationVisitor');
+    Assert.IsTrue(AReader.FindClassMember(Cls, 'FResultDict', Member) and (Member.UnitTypeIdx <> 0),
+      ATag + ': CExtAccessRightDefinitionIterationVisitor.FResultDict');
+  end;
+
+begin
+  if ShouldSkip then Exit;
+  Check(FReader, 'TFW Win32');
+  {$IFDEF CPUX64}
+  if not ShouldSkipWin64 then
+    Check(FReaderWin64, 'TFW Win64');
+  {$ENDIF}
+end;
+
+/// <summary>
 ///   The properties of the large corpus, from the type definitions
-///   (TRsmReader.ResolveDeclaredProperties; Format.md §4.16). For every
+///   (TRsmReader.ResolveDeclaredMembers; Format.md §4.16). For every
 ///   listed property what it reads is found: a field stands inside its
 ///   record, a method has a name. No struct lists a property twice,
 ///   except for the array properties a class overloads.
@@ -3638,6 +3826,9 @@ begin
     Assert.IsTrue(Td32.Classes.Count > 0, 'no structs in ' + TdsPath);
     Census := CompareFieldStructTypes(FReader, Td32);
     Writeln('  ' + Census.Summary);
+    Writeln('  ' + Census.LayoutSummary);
+    if Census.LayoutExamples <> '' then
+      Writeln('  layout:' + Census.LayoutExamples);
     if Census.Examples <> '' then
       Writeln('  other struct:' + Census.Examples);
     if Census.UntypedExamples <> '' then
@@ -3929,12 +4120,10 @@ begin
   // reference form (a newer Delphi managed-field encoding -- the
   // secondary-id section grew from 2 to 6 bytes); the older builds
   // emitted body=9 / "$9C $01". The UnicodeString id stays at After+3
-  // either way, which is what the §6.33-C attribution reads.
-  // The end-to-end member resolution that consumes it -- the field
-  // record's parent id $0391 is a unit-local id colliding across ~18
-  // unrelated types -- is closed by §6.33-C
-  // (BindUnresolvedWideBlocksByMemberNameSet) and pinned separately by
-  // TestWideBlockNameSetBindsCJwksValidatorStrings. This test pins the
+  // either way. The number behind the secondary bytes ($0391 here) is
+  // the type number of the owning class in its unit (Format.md §4.9
+  // "Whose field: the owner"). How the field is typed is pinned
+  // separately by TestCJwksValidatorFieldsAreTyped. This test pins the
   // byte shape only.
   Sz    := FReader.Scanner.Sz;
   P     := 0;
@@ -3984,38 +4173,90 @@ begin
     'CJwksValidator.FExpectedTenantId $2C field record not found in Test.Lib.rsm');
 end;
 
-procedure TRsmTestLibTests.TestWideBlockNameSetBindsCJwksValidatorStrings;
+procedure TRsmTestLibTests.TestCJwksValidatorFieldsAreTyped;
+const
+  StringFields: array[0..2] of String = ('FExpectedTenantId', 'FExpectedAudience', 'FExpectedProductId');
 var
-  Member: TRsmClassMember;
+  Cls     : Integer;
+  Member  : TRsmClassMember;
+  TypeName: String;
 begin
   if ShouldSkip then Exit;
-  // §6.33-C PIN (large binary). BindUnresolvedWideBlocksByMemberNameSet
-  // attributes CJwksValidator's wide-$2C field block to the class via
-  // the unique sorted member-name-set match (its wide parent id $0391 is
-  // a unit-local id colliding across ~18 unrelated types, so neither the
-  // registry path nor the block-owner index can). The three string
-  // fields now carry the single-byte UnicodeString id $04, so a bare
-  // `evaluate ...FExpectedTenantId` auto-types as 'string' without an
-  // explicit type=.
-  Assert.IsTrue(FReader.FindClassMember('CJwksValidator', 'FExpectedTenantId', Member),
-    'FExpectedTenantId resolves');
-  Assert.AreEqual<UInt16>($04, Member.PrimitiveTypeId,
-    'FExpectedTenantId -> UnicodeString $04 (attributed via member-name-set match)');
-  Assert.IsTrue(FReader.FindClassMember('CJwksValidator', 'FExpectedAudience', Member),
-    'FExpectedAudience resolves');
-  Assert.AreEqual<UInt16>($04, Member.PrimitiveTypeId, 'FExpectedAudience -> $04');
-  Assert.IsTrue(FReader.FindClassMember('CJwksValidator', 'FExpectedProductId', Member),
-    'FExpectedProductId resolves');
-  Assert.AreEqual<UInt16>($04, Member.PrimitiveTypeId, 'FExpectedProductId -> $04');
+  Cls := FReader.FindClassByName('CJwksValidator');
+  Assert.IsTrue(Cls >= 0, 'CJwksValidator');
+  for var I: Integer := Low(StringFields) to High(StringFields) do
+  begin
+    Assert.IsTrue(FReader.FindClassMember(Cls, StringFields[I], Member), StringFields[I] + ' resolves');
+    Assert.IsTrue(Member.UnitTypeIdx <> 0, StringFields[I] + ' has a type number');
+    Assert.IsTrue(FReader.ResolveUnitTypeIndex(Member.SourceFileIdx, Member.UnitTypeIdx, TypeName) <> tioUnknown,
+      StringFields[I] + ': the type number resolves');
+    Assert.AreEqual('UnicodeString', TypeName, StringFields[I] + ': the type the number resolves to');
+    Assert.AreEqual<UInt32>(0, Member.TypeIdx, StringFields[I] + ' is no struct');
+  end;
+  Assert.IsTrue(FReader.FindClassMember(Cls, 'FCache', Member), 'FCache resolves');
+  Assert.IsTrue(Member.TypeIdx <> 0, 'FCache is typed with its class');
+  Assert.AreEqual<UInt16>(0, Member.PrimitiveTypeId, 'FCache carries no primitive type id');
+end;
 
-  // Leakage guard: FCache is a class-typed field (body=10, marker@+6) --
-  // its FieldId is the unreliable unit-local id, so the pass deliberately
-  // skips the enum/class shapes and leaves FCache's PrimitiveTypeId at 0
-  // rather than stamping a bogus id.
-  Assert.IsTrue(FReader.FindClassMember('CJwksValidator', 'FCache', Member),
-    'FCache resolves as a member');
-  Assert.AreEqual<UInt16>(0, Member.PrimitiveTypeId,
-    'FCache (class-typed) must NOT be stamped with a primitive id');
+procedure TRsmTestLibTests.TestTypeDefinitions;
+var
+  Audit: TTypeDefAudit;
+  Def  : TRsmTypeDef;
+  Entry: TRsmUnitTypeEntry;
+  U    : Integer;
+begin
+  if ShouldSkip then Exit;
+  Audit := AuditTypeDefinitions(FReader);
+  Writeln('  [Test.Lib] ' + Audit.Summary);
+  Writeln(Format('  [Test.Lib] runs found from the record of the last routine: %d of %d; runs that only fit the names: %d',
+    [FReader.Scanner.TypeDefScanner.UnitsByHint, FReader.Scanner.TypeDefScanner.UnitsFound,
+     FReader.Scanner.TypeDefScanner.UnitsByNames]));
+  if Audit.MissingUnits <> '' then
+    Writeln('  [Test.Lib] units without a run of definitions:' + Audit.MissingUnits);
+  Assert.IsTrue(Audit.UnitsComplete > 1500, Format('only %d units with complete imports', [Audit.UnitsComplete]));
+  Assert.AreEqual(Int64(0), Audit.Unreadable, 'definitions that cannot be read again');
+  // A unit without a run is one that declares no type -- the program
+  // file is the only one.
+  Assert.AreEqual(0, Audit.MissingWithTypes,
+    'units that register types and have no run of definitions:' + Audit.MissingUnits);
+  Assert.IsTrue(Audit.UnitsComplete - Audit.UnitsWithRun <= 1,
+    Format('%d units without a run of definitions:%s', [Audit.UnitsComplete - Audit.UnitsWithRun, Audit.MissingUnits]));
+  Assert.AreEqual(0, FReader.Scanner.TypeDefScanner.UnitsByNames,
+    'runs no member confirms -- they only fit the names the unit registers');
+
+  U := FReader.Scanner.FindSourceFileByUnitName('Test.Base.Utils');
+  Assert.IsTrue(U >= 0, 'unit Test.Base.Utils');
+  Assert.IsTrue(FReader.Scanner.UnitTypes.TypeDefCount(U) >= 2000,
+    Format('Test.Base.Utils has %d definitions', [FReader.Scanner.UnitTypes.TypeDefCount(U)]));
+
+  U := FReader.Scanner.FindSourceFileByUnitName('Test.Base.License');
+  Assert.IsTrue(U >= 0, 'unit Test.Base.License');
+  Assert.IsTrue(FReader.Scanner.UnitTypes.FindTypeByName(U, 'TestLicense', Entry), 'Test.Base.License declares TestLicense');
+  Assert.IsTrue(FReader.Scanner.ReadTypeDef(U, Entry.Number, Def), 'the definition of TestLicense');
+  Assert.AreEqual(Integer(TRsmTypeDefTag.CLASS_TYPE), Integer(Def.Tag), 'definition tag of TestLicense');
+  Assert.AreEqual(Entry.Number, Def.MemberOwner, 'the type the members of TestLicense name');
+end;
+
+procedure TRsmTestLibTests.TestFieldsFromDefinitions;
+const
+  MinStructs = 22000;
+  MinFields  = 75000;
+var
+  Cls: Integer;
+begin
+  if ShouldSkip then Exit;
+  CheckFieldsAgainstDefinitions(FReader, 'Test.Lib', MinStructs, MinFields);
+  Cls := FReader.FindClassByName('CJwksValidator');
+  Assert.IsTrue(Cls >= 0, 'CJwksValidator');
+  Assert.AreEqual(5, Integer(FReader.Classes[Cls].Members.Count), 'fields of CJwksValidator');
+
+  Cls := FReader.FindClassByName('TComparer<System.AnsiChar>', 'System.Generics.Defaults');
+  Assert.IsTrue(Cls >= 0, 'TComparer<System.AnsiChar>');
+  Assert.AreEqual(0, Integer(FReader.Classes[Cls].Members.Count), 'fields of TComparer<System.AnsiChar>');
+  Cls := FReader.FindClassByName('TEnumerableBase<System.Boolean>', 'Spring.Collections.Base');
+  Assert.IsTrue(Cls >= 0, 'TEnumerableBase<System.Boolean>');
+  Assert.AreEqual(1, Integer(FReader.Classes[Cls].Members.Count), 'fields of TEnumerableBase<System.Boolean>');
+  Assert.AreEqual('fComparer', FReader.Classes[Cls].Members[0].Name, 'the field of TEnumerableBase<System.Boolean>');
 end;
 
 initialization

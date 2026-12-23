@@ -202,13 +202,14 @@ type
     [Test]
     procedure TestGlobalVADecodedFromGlobalRecord64;
 
-    /// Pins the non-F-prefixed class-field decoding (RSM format
-    /// §6.3 closed). The backward class-field walker no longer
-    /// uses the Name[1]='F' heuristic; it now anchors on the
-    /// 4-byte typeinfo prefix `$02 $00 <last-flag> $00` immediately
-    /// after the field name. DebugTarget's TNoFPrefixHost class
-    /// declares PlainInt + PlainLabel (no F-prefix). After scanning,
-    /// both fields must surface in Classes[TNoFPrefixHost].Members.
+    /// The fields of a class are listed whatever they are called (RSM
+    /// format §6.3 closed): DebugTarget's TNoFPrefixHost declares
+    /// PlainInt + PlainLabel without an F in front, and both must be in
+    /// Classes[TNoFPrefixHost].Members of a loaded reader. The fields
+    /// come from the type definition of the class (§4.14); the scan
+    /// over the class's field table, which first went by the F and then
+    /// by the four bytes behind a name, is gone. No class lists a
+    /// "Self", and the last field of a class with methods is there.
     [Test]
     procedure TestNonFPrefixClassFieldsDiscovered32;
     [Test]
@@ -230,13 +231,12 @@ type
     procedure TestSimpleRecordHeaderFieldCount64;
 
     /// <summary>
-    ///   Pin test for §6.14 closure -- the class-field anchor byte +2
-    ///   visibility/section marker taxonomy. Verifies that all seven
+    ///   Pin test for §6.14 closure -- the visibility bytes of the
+    ///   entries of a class's field table. Verifies that all seven
     ///   TNoFPrefixHost fields (one per visibility section: private,
     ///   strict private, protected×2, strict protected, public,
-    ///   published) are discovered after the walker predicate widened
-    ///   from `[$00..$02]` to `[$00..$0F]`, and pins the observed
-    ///   marker values for each section against the byte stream.
+    ///   published) are listed by a loaded reader, and pins the
+    ///   visibility byte of each entry against the byte stream.
     /// </summary>
     [Test]
     procedure TestVisibilityMarkerTaxonomy32;
@@ -505,6 +505,21 @@ type
     /// pins); Win32-only like the sibling.
     [Test]
     procedure TestLineStatementAddrAbsentInAllIntegerForms32;
+    /// <summary>
+    ///   The name of a routine record can contain parentheses: a type
+    ///   argument that is local to a routine is named with the routine's
+    ///   parameter list. They come in pairs. A name with a closing
+    ///   parenthesis that opens nothing is no routine name: the byte
+    ///   <c>$28</c> in front of a type-registry entry (<c>$2A</c>) whose
+    ///   name is 41 characters long reads as a routine record with the
+    ///   name length <c>$2A</c> and the name ")" + the type name -- the
+    ///   length byte <c>$29</c> of the entry is the character ")". Read
+    ///   as a routine it took the entry with it; in TFW Win32 the class
+    ///   CExtAccessRightDefinitionIterationVisitor had no type entry
+    ///   for that reason.
+    /// </summary>
+    [Test]
+    procedure TestRoutineNameParenthesesComeInPairs;
     /// §6.29 reconnaissance pin -- the CSH7 container header layout.
     /// The first 32 bytes are a
     /// fixed-field header preceding the directory / path table at the
@@ -1512,16 +1527,17 @@ end;
 
 procedure TRsmScannerTests.DoTestNonFPrefixClassFieldsDiscovered(
   AUse64Bit: Boolean);
-// Pins the non-F-prefixed class-field decode for both platforms.
-// After the structural-anchor swap (DPT.Rsm.StructDiscoverer:
-// 4-byte typeinfo prefix + Off > 0 floor), DebugTarget's
-// TNoFPrefixHost class must surface both its non-F-prefixed
-// fields. The previous F-prefix heuristic dropped them silently;
-// the regression guard for the broader change is also exercised
-// here by asserting TDerived / TClassFieldHost keep their
-// terminal fields (FDerivedLabel, FHostRtlList) which broke
-// during the investigation when the anchor was too strict.
+// The fields of a class are listed whatever they are called, on both
+// platforms: DebugTarget's TNoFPrefixHost must list its two fields
+// without an F in front. The fields come from the type definition of
+// the class, so a loaded reader is asked, not the scanner alone. The
+// guards of the scan this replaced stay as they were: no class lists
+// a "Self" (the scan could take the implicit Self of a method for an
+// entry of the field table), and TDerived / TClassFieldHost list
+// their last field (FDerivedLabel, FHostRtlList), behind which other
+// bytes follow than behind the fields before.
 var
+  R      : TRsmReader;
   S      : TRsmScanner;
   HostIdx: Integer;
   DerIdx : Integer;
@@ -1539,9 +1555,10 @@ var
   end;
 
 begin
-  S := TRsmScanner.Create;
+  R := TRsmReader.Create;
   try
-    S.LoadFromFile(ResolveExePath(AUse64Bit));
+    R.LoadFromFile(ResolveExePath(AUse64Bit));
+    S := R.Scanner;
     Assert.IsTrue(S.Sz > 8, 'RSM buffer empty');
 
     if not S.ClassByName.TryGetValue('tnofprefixhost', HostIdx) then
@@ -1555,40 +1572,25 @@ begin
       'TNoFPrefixHost not discovered -- StructDiscoverer.Run missed ' +
       'the class anchor entirely');
 
-    // Non-F fields the new structural anchor brings in:
     Assert.IsTrue(HasMember(HostIdx, 'PlainInt'),
-      'TNoFPrefixHost.PlainInt not discovered -- 4-byte anchor ' +
-      'check failed for the first non-F class field');
+      'TNoFPrefixHost.PlainInt is not listed -- a field without an F in front');
     Assert.IsTrue(HasMember(HostIdx, 'PlainLabel'),
-      'TNoFPrefixHost.PlainLabel not discovered -- terminal non-F ' +
-      'field lost despite the anchor accepting the broader pattern');
+      'TNoFPrefixHost.PlainLabel is not listed -- the last field without an F in front');
 
-    // Phantom-Self regression guard: the previous F-prefix check
-    // implicitly rejected "Self" because of the leading 'F'. The new
-    // 4-byte anchor accepts arbitrary names, so the explicit Off>0
-    // floor is what now keeps phantom <DWORD-off=0> 04 Self ... bytes
-    // (emitted by every method's $21 REGVAR record) from leaking in.
-    Assert.IsFalse(HasMember(HostIdx, 'Self'),
-      'TNoFPrefixHost has a phantom "Self" member -- Off>0 floor ' +
-      'regressed');
-    if DerIdx >= 0 then
-      Assert.IsFalse(HasMember(DerIdx, 'Self'),
-        'TDerived has a phantom "Self" member');
+    // "Self" is no field: the implicit Self of every method stands
+    // near the class and was once taken for an entry of the field table.
+    Assert.IsFalse(HasMember(HostIdx, 'Self'), 'TNoFPrefixHost lists a "Self"');
+    Assert.IsTrue(DerIdx >= 0, 'TDerived is listed');
+    Assert.IsTrue(CFHIdx >= 0, 'TClassFieldHost is listed');
+    Assert.IsFalse(HasMember(DerIdx, 'Self'), 'TDerived lists a "Self"');
 
-    // Terminal-field-in-class-with-methods regression guard. These
-    // failed under the strict 6-byte anchor (byte +4 carries
-    // method-related data, not $00); the looser 4-byte anchor fixes
-    // them while still rejecting random matches.
-    if DerIdx >= 0 then
-      Assert.IsTrue(HasMember(DerIdx, 'FDerivedLabel'),
-        'TDerived.FDerivedLabel regressed -- terminal field of ' +
-        'method-bearing class must still surface');
-    if CFHIdx >= 0 then
-      Assert.IsTrue(HasMember(CFHIdx, 'FHostRtlList'),
-        'TClassFieldHost.FHostRtlList regressed -- terminal RTL-' +
-        'typed field of method-bearing class must still surface');
+    // The last field of a class that declares methods.
+    Assert.IsTrue(HasMember(DerIdx, 'FDerivedLabel'),
+      'TDerived.FDerivedLabel is not listed -- the last field of a class with methods');
+    Assert.IsTrue(HasMember(CFHIdx, 'FHostRtlList'),
+      'TClassFieldHost.FHostRtlList is not listed -- the last field of a class with methods');
   finally
-    S.Free;
+    R.Free;
   end;
 end;
 
@@ -1702,20 +1704,20 @@ end;
 procedure TRsmScannerTests.TestVisibilityMarkerTaxonomy32;
 // §6.14 PIN. TNoFPrefixHost in DebugTarget declares one field per
 // visibility section (private, strict private, protected×2, strict
-// protected, public, published). All seven fields must appear in
-// the discovered members list after the walker predicate widened
-// from [$00..$02] to [$00..$0F].
+// protected, public, published). All seven fields must be listed for
+// the class by a loaded reader, which takes them from the type
+// definition of the class.
 //
-// The entries are those of the class's extended field table (run-time
-// type information):
+// The entries read here are those of the class's extended field table
+// (run-time type information), which the reader does not use:
 //   <visibility: u8> <type ref: ptr> <offset: u32> <NL> <name> <attribute data>
 // The byte in FRONT of an entry is the field's own visibility: 0 private
 // (strict or not), 1 protected (strict or not), 2 public, 3 published.
-// The "marker" two bytes behind a name, which the walker's anchor checks,
-// is the visibility byte of the NEXT entry (behind the attribute data
-// `02 00` of a field without attributes); behind the last field it is
-// what follows the table. Both are pinned, so a linker change that
-// re-numbers visibilities surfaces here.
+// The "marker" two bytes behind a name is the visibility byte of the
+// NEXT entry (behind the attribute data `02 00` of a field without
+// attributes); behind the last field it is what follows the table. Both
+// are pinned, so a linker change that re-numbers visibilities surfaces
+// here.
 type
   TProbe = record
     Name           : String;
@@ -1735,6 +1737,7 @@ const
     (Name: 'PublicInt';          OwnVisibility: 2; ExpectedMarker: $03; SectionKind: 'public'),
     (Name: 'PublishedObj';       OwnVisibility: 3; ExpectedMarker: $00; SectionKind: 'published (last field)'));
 var
+  R       : TRsmReader;
   S       : TRsmScanner;
   ClassIdx: Integer;
   Members : IList<TRsmClassMember>;
@@ -1745,8 +1748,7 @@ var
     var AMarker, AOwnVisibility: Byte): Boolean;
   // Walk the byte stream for the structural pattern
   //   <visibility> <type ref> <DWORD-off> <NL> <name> $02 $00 <marker> $00
-  // and return the marker byte and the entry's own visibility byte,
-  // independently of the walker's internal logic.
+  // and return the marker byte and the entry's own visibility byte.
   var
     P, EndP, NL: NativeInt;
     FoundName  : String;
@@ -1785,9 +1787,10 @@ var
   ActualMarker: Byte;
   ActualOwn   : Byte;
 begin
-  S := TRsmScanner.Create;
+  R := TRsmReader.Create;
   try
-    S.LoadFromFile(ResolveExePath(False));
+    R.LoadFromFile(ResolveExePath(False));
+    S := R.Scanner;
     Assert.IsTrue(S.Sz > 8, 'RSM buffer empty');
 
     Assert.IsTrue(S.ClassByName.TryGetValue('tnofprefixhost', ClassIdx),
@@ -1805,9 +1808,7 @@ begin
           Break;
         end;
       Assert.IsTrue(Has,
-        Format('Probe %s (%s) not in TNoFPrefixHost.Members -- the ' +
-               'walker predicate likely rejected a marker the §6.14 ' +
-               'closure widened in.',
+        Format('Probe %s (%s) not in TNoFPrefixHost.Members',
           [Probes[I].Name, Probes[I].SectionKind]));
 
       Assert.IsTrue(ProbeMarkerInByteStream(Probes[I].Name, ActualMarker, ActualOwn),
@@ -1824,7 +1825,7 @@ begin
            Probes[I].ExpectedMarker, ActualMarker]));
     end;
   finally
-    S.Free;
+    R.Free;
   end;
 end;
 
@@ -2833,6 +2834,33 @@ begin
   end;
 end;
 
+procedure TRsmScannerTests.TestRoutineNameParenthesesComeInPairs;
+
+  function Reads(const AName: AnsiString): Boolean;
+  var
+    Buf : TBytes;
+    Name: String;
+  begin
+    SetLength(Buf, Length(AName) + 1);
+    Buf[0] := Length(AName);
+    Move(AName[1], Buf[1], Length(AName));
+    Result := RsmReadRoutineName(@Buf[0], Length(Buf), 0, Name);
+    if Result then
+      Assert.AreEqual(String(AName), Name);
+  end;
+
+begin
+  Assert.IsTrue(Reads('TPropSet<System.TypInfo.GetDynArrayProp(System.TObject,System.TypInfo.PPropInfo).TDynamicArray>.GetProc'),
+    'a type argument local to a routine');
+  Assert.IsTrue(Reads('TCollections.CreateList<U.CImpl.ToStr(System.string,System.string).TInfo>'), 'two parameters');
+  Assert.IsTrue(Reads('TOuter<U.A(System.Integer).TX>.TInner<U.B().TY>.Run'), 'two pairs');
+  Assert.IsFalse(Reads(')CExtAccessRightDefinitionIterationVisitor'), 'the length byte of a type-registry entry');
+  Assert.IsFalse(Reads(')'), 'a closing parenthesis alone');
+  Assert.IsFalse(Reads('('), 'an opening parenthesis alone');
+  Assert.IsFalse(Reads('(nTIterator<U.T>.Clone'), 'an opening parenthesis that is not closed');
+  Assert.IsFalse(Reads('TFoo.Bar)('), 'closed before it is opened');
+end;
+
 procedure TRsmScannerTests.TestLineStatementAddrAbsentInAllIntegerForms32;
 // §6.29 round-2 pin -- see the [Test] docstring. Asserts no .dpr
 // per-statement line address is stored in any integer-address form.
@@ -2872,14 +2900,6 @@ var
     DW := (UInt32(AOffset + TextBase) shl 4) or $07;
     Result := ScanBytes([DW and $FF, (DW shr 8) and $FF,
                          (DW shr 16) and $FF, (DW shr 24) and $FF]);
-  end;
-
-  function AbsVa(AOffset: UInt32): Boolean;
-  var V: UInt32;
-  begin
-    V := AOffset + TextBase;
-    Result := ScanBytes([V and $FF, (V shr 8) and $FF,
-                         (V shr 16) and $FF, (V shr 24) and $FF]);
   end;
 
   // Raw offset forms, 3 or 4 bytes wide. A single needle proves nothing in
@@ -2932,12 +2952,6 @@ var
     end;
   end;
 
-  procedure AssertAllFormsAbsent(AOffset: UInt32; const AName: String);
-  begin
-    Assert.IsFalse(TokenForm(AOffset), AName + ': token form present (§6.29)');
-    Assert.IsFalse(AbsVa(AOffset),     AName + ': abs-VA form present (§6.29)');
-  end;
-
 begin
   S := TRsmScanner.Create;
   try
@@ -2949,16 +2963,26 @@ begin
     // table (no hardcoded addresses -- they track fixture drift).
     Stmts := TargetProcLineOffsets(EntryOffset);
 
-    // CONTROL: the proc ENTRY appears ONLY in the `$28` record's token form,
-    // and in NONE of the other integer forms.
+    // CONTROL: the proc ENTRY appears in the `$28` record's token form.
     Assert.IsTrue(TokenForm(EntryOffset),
       Format('TargetProcedure entry $%x token must be present (its $28 ' +
         'address slot) -- finder sanity / control', [EntryOffset]));
-    Assert.IsFalse(AbsVa(EntryOffset),  'entry abs-VA must NOT appear');
 
-    // Mid-statement line addresses: absent in the token and the abs-VA form.
+    // Mid-statement line addresses: absent in the token form.
     for SOff in Stmts do
-      AssertAllFormsAbsent(SOff, Format('line offset $%x', [SOff]));
+      Assert.IsFalse(TokenForm(SOff), Format('line offset $%x: token form present (§6.29)', [SOff]));
+
+    // The abs-VA form is a 4-byte needle like the raw offsets below, and
+    // with the same weakness: the address of the statement at $F1100 is
+    // $004F2100, two bytes between zeros, and it went red by chance after
+    // a fixture rebuild. A table of addresses would hold those of two
+    // neighbouring lines close together and in ascending order.
+    Assert.IsFalse(RawPairNearby(EntryOffset + TextBase, Stmts[0] + TextBase, 4),
+      'entry and first statement address both present as abs-VA values within one window (§6.29)');
+    for I := 0 to High(Stmts) - 1 do
+      Assert.IsFalse(RawPairNearby(Stmts[I] + TextBase, Stmts[I + 1] + TextBase, 4),
+        Format('line offsets $%x and $%x both present as abs-VA values within one window -- an address table? ' +
+          '(§6.29)', [Stmts[I], Stmts[I + 1]]));
 
     // Raw offset forms: no two neighbouring line offsets sit close together.
     for var Width: Integer := 3 to 4 do

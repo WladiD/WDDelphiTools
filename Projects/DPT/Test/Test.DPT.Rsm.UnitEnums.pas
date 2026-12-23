@@ -91,7 +91,8 @@ type
     /// Classes and records with at least one member.
     Structs        : Integer;
     Members        : Integer;
-    /// Members with the type index of their field record ($2C).
+    /// Members with a type index: the type number the definition of
+    /// their struct gives the field.
     WithUnitIndex  : Integer;
     /// ... whose index resolves to a type name in the record's unit.
     Named          : Integer;
@@ -272,7 +273,7 @@ const
 
 function TMemberTypingAudit.Summary: String;
 begin
-  Result := Format('%d structs with %d members: %d with the type index of a field record (%d of those ' +
+  Result := Format('%d structs with %d members: %d with a type index (%d of those ' +
     'resolve to a type name), %d typed with a class or record, %d as a pointer to a record; ' +
     '%d structs (%d members) without any type index -- %d of them records, %d instantiations of a ' +
     'generic type (most often:%s), %d classes of closures, %d with a name over 40 characters; others e.g.%s',
@@ -282,8 +283,8 @@ end;
 
 /// <summary>
 ///   Counts how far the members of the loaded file's classes and records
-///   are typed: by the type index of their field record, by a type name
-///   that index resolves to, by a class or record, by a pointer target.
+///   are typed: by a type index, by a type name that index resolves to,
+///   by a class or record, by a pointer target.
 /// </summary>
 function AuditMemberTyping(AReader: TRsmReader): TMemberTypingAudit;
 var
@@ -927,9 +928,10 @@ begin
 end;
 
 /// <summary>
-///   Fields: the field record carries the type index in the numbering of
-///   the unit it stands in. FUeLevel's enum has values up to 300, FUeMode's
-///   is nested in the class itself.
+///   Fields: the definition of the class gives each field its type
+///   number, in the numbering of the unit the definition stands in.
+///   FUeLevel's enum has values up to 300, FUeMode's is nested in the
+///   class itself.
 /// </summary>
 procedure TRsmUnitEnumTests.DoTestEnumFieldsResolve(AUse64Bit: Boolean);
 
@@ -1231,7 +1233,7 @@ end;
 
 /// <summary>
 ///   Fields of enumerated types in structs the field linker used to leave
-///   without the type index of their field record
+///   without a type index
 ///   (DebugTarget.UnitEnums.Fields): a field name of one character and one
 ///   of more than 40, a variant part, a class of the implementation
 ///   section, a record nested in a class. The member must carry the type
@@ -1426,11 +1428,11 @@ begin
 end;
 
 /// <summary>
-///   The type of a field is the type number of its field record, followed
-///   from the unit of the record to the declaration of the type (Format.md
-///   §4.9): a record by value, a record through a pointer alias -- found
-///   by the NAME OF THE TYPE, the field is not named after it --, and a
-///   class.
+///   The type of a field is the type number the definition of its struct
+///   gives it, followed from the unit of the definition to the declaration
+///   of the type (Format.md §4.14): a record by value, a record through a
+///   pointer type -- the record the definition of the pointer type names,
+///   the field is not named after it --, and a class.
 ///   <para>Leakage guard: the Integer field next to them names no struct.</para>
 /// </summary>
 procedure TRsmUnitEnumTests.DoTestFieldStructTypes(AUse64Bit: Boolean);
@@ -1671,7 +1673,7 @@ begin
   Writeln('  ' + Audit.Summary);
   Assert.IsTrue(Audit.Members > 3000, Format('only %d members', [Audit.Members]));
   Assert.IsTrue(Audit.WithUnitIndex * 100 >= Audit.Members * MemberIndexFloorPercent,
-    Format('%d of %d members carry the type index of a field record, expected at least %d %%',
+    Format('%d of %d members carry a type index, expected at least %d %%',
       [Audit.WithUnitIndex, Audit.Members, MemberIndexFloorPercent]));
   Assert.IsTrue(Audit.Named * 100 >= Audit.WithUnitIndex * MemberNamedFloorPercent,
     Format('%d of %d type indexes resolve to a name, expected at least %d %%',
@@ -1687,9 +1689,8 @@ begin
 end;
 
 /// <summary>
-///   The members of a record come from the field table of its type
-///   information when there is one, and from its field records when there
-///   is none (Format.md §4.13):
+///   The members of a record are the fields of its type definition,
+///   whatever its type information says (Format.md §4.13, §4.14):
 ///   <para>TUefEmpty has no fields. Its table has the count 0; the fields
 ///   of TUefAfterEmpty, whose type information follows directly, are not
 ///   its fields.</para>
@@ -1699,13 +1700,13 @@ end;
 ///   <para>TUefBare and TUefBareClass are declared with the type
 ///   information of fields switched off: the table of the record has the
 ///   count 0 although it has three fields, the class has none. Their
-///   members are taken from the field records, with the offsets a record
-///   of the same layout with type information has (TUefBareTwin).
-///   TUefAfterBare, which follows TUefBare, keeps exactly its own.</para>
+///   members have the offsets a record of the same layout with type
+///   information has (TUefBareTwin). TUefAfterBare, which follows
+///   TUefBare, keeps exactly its own.</para>
 ///   <para>The run-time library writes the type name of a System type
 ///   that begins with an underscore with an at-sign instead
-///   (<c>@CACHE_DESCRIPTOR</c>); the field records of such a record still
-///   belong to it, and a field of that type is typed with it.</para>
+///   (<c>@CACHE_DESCRIPTOR</c>); such a record still has its fields, and
+///   a field of that type is typed with it.</para>
 /// </summary>
 procedure TRsmUnitEnumTests.DoTestRecordFieldTables(AUse64Bit: Boolean);
 var
