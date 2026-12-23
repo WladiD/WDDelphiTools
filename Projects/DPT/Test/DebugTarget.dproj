@@ -60,6 +60,8 @@
         <DCCReference Include="DebugTarget.FieldTypes.pas"/>
         <DCCReference Include="DebugTarget.FieldTypes.Other.pas"/>
         <DCCReference Include="DebugTarget.UnitConsts.pas"/>
+        <DCCReference Include="DebugTarget.Numbers.pas"/>
+        <DCCReference Include="DebugTarget.Numbers.Plain.pas"/>
         <DCCReference Include="DebugTarget.Parents.pas"/>
         <DCCReference Include="DebugTarget.Parents.Other.pas"/>
         <DCCReference Include="DebugTarget.Properties.pas"/>

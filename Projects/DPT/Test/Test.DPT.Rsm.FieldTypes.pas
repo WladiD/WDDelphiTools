@@ -66,7 +66,6 @@ type
     function  Evaluated(ADebugger: TDebugger; const AName: String; out AHint: String): String;
     function  ExePath(AUse64Bit: Boolean): String;
     procedure Expect(ADebugger: TDebugger; const AName, AExpected: String);
-    procedure ExpectDeclined(ADebugger: TDebugger; const AName: String);
     procedure ExpectNoMismatch(const AWhere: String);
     procedure ExpectSize(AReader: TRsmReader; const AStruct, AField: String; ASize: UInt32);
     procedure ExpectType(AReader: TRsmReader; const AField: String; ATag: Byte; ASize: UInt64; ASigned: Boolean);
@@ -611,20 +610,6 @@ begin
 end;
 
 /// <summary>
-///   Notes a mismatch unless evaluate declines AName: a value no
-///   formatter reads is not to be shown as something else.
-/// </summary>
-procedure TRsmFieldTypeTests.ExpectDeclined(ADebugger: TDebugger; const AName: String);
-var
-  Actual: String;
-  Hint  : String;
-begin
-  Actual := Evaluated(ADebugger, AName, Hint);
-  if Hint = '' then
-    FMismatches.Add(Format('%s: expected to be declined, got "%s"', [AName, Actual]));
-end;
-
-/// <summary>
 ///   The size of a field is that of its type. FtFlagByte is one byte
 ///   although the next field starts further on; FtLast, the last field of
 ///   the class, has a size at all; the fields of the variant part of
@@ -1031,11 +1016,11 @@ end;
 ///   in their width and with their sign, a Boolean of four and one of two
 ///   bytes whose low byte is zero, strings of the three kinds and a short
 ///   string under names of the unit, the floating-point formats -- with
-///   Extended as the platform has it --, a character, and a TGUID, the
-///   one record that is shown as a value. Leakage guards: AnsiString of
-///   the other unit is read as the UTF-16 string it is, and its TDate as a
-///   record and not as a Double; TFtVariant, a record as wide as a TGUID,
-///   stays a record; Real48, which no formatter reads, is declined.
+///   Extended as the platform has it, and Real48 by its six bytes --, a
+///   character, and a TGUID, the one record that is shown as a value.
+///   Leakage guards: AnsiString of the other unit is read as the UTF-16
+///   string it is, and its TDate as a record and not as a Double;
+///   TFtVariant, a record as wide as a TGUID, stays a record.
 /// </summary>
 procedure TRsmFieldTypeTests.DoTestFieldsByTheirDefinition(AUse64Bit, AUseTd32: Boolean);
 var
@@ -1075,7 +1060,7 @@ begin
     Expect(Debugger, 'Self.FtGuid', GuidOfSeed(Seed));
     Expect(Debugger, 'Self.FtVariant', 'record TFtVariant');
     Expect(Debugger, 'Self.FtLast', IntToStr(HolderLast));
-    ExpectDeclined(Debugger, 'Self.FtReal48');
+    Expect(Debugger, 'Self.FtReal48', IntToStr(Seed));
     Expect(Debugger, 'FtTiny', IntToStr(HolderTiny));
     Expect(Debugger, 'FtLong', 'True');
     Expect(Debugger, 'FtCode', 'C' + IntToStr(Seed));

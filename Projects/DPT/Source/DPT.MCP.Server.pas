@@ -824,7 +824,11 @@ begin
     'the source ("FCount" for "Self.FCount"): a name that is no local is such a member ' +
     'when the class the method belongs to, or one of its ancestors, has it, and it is ' +
     'then read in place of a global of the same name (write that one as Unit.VarName). ' +
-    'Allowed types: "int" (4-byte signed), "int64" (8-byte signed), "string" ' +
+    'Allowed types: "int" (4-byte signed), "uint" (4-byte unsigned), "int64" ' +
+    '(8-byte signed), "uint64" (8-byte unsigned), "single", "double", "extended" ' +
+    '(Extended as the program has it: 10 bytes in a 32-bit program, a Double in a ' +
+    '64-bit one), "extended80" (always the 10-byte format), "real48" (6 bytes), ' +
+    '"currency", "bool", "string" ' +
     '(UnicodeString, the default Delphi string type), "ansistring", "widestring" ' +
     '(BSTR), "shortstring" (length-prefixed inline buffer; works for both locals ' +
     'and globals), "char" (Char / WideChar, two bytes; shown as ''A'' (#65), or as ' +
@@ -853,7 +857,7 @@ begin
   SchemaEvaluate.AddPair('type', 'object');
   var PropEvaluate := TJSONObject.Create;
   PropEvaluate.AddPair('name', TJSONObject.Create.AddPair('type', 'string'));
-  PropEvaluate.AddPair('type', TJSONObject.Create.AddPair('type', 'string').AddPair('description', 'Optional. Output type: "int", "int64", "string", "ansistring", "widestring", "shortstring", "char", "ansichar", "single", "double", "extended", "object", or "guid". Omit (or pass empty) to let the server auto-detect from the field''s RSM type id.'));
+  PropEvaluate.AddPair('type', TJSONObject.Create.AddPair('type', 'string').AddPair('description', 'Optional. Output type: "int", "uint", "int64", "uint64", "string", "ansistring", "widestring", "shortstring", "char", "ansichar", "bool", "single", "double", "extended", "extended80", "real48", "currency", "object", or "guid". Omit (or pass empty) to let the server auto-detect from the field''s RSM type id.'));
   SchemaEvaluate.AddPair('properties', PropEvaluate);
   var ReqEvaluate := TJSONArray.Create;
   ReqEvaluate.Add('name');

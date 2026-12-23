@@ -422,6 +422,8 @@ type
     /// dispatched through <see cref="FFormatters"/>.
     function  FormatInt        (const ARawBytes: TBytes; AAddr: Pointer; AFieldKnownSize: Integer; out AValue: String): Boolean;
     function  FormatInt64      (const ARawBytes: TBytes; AAddr: Pointer; AFieldKnownSize: Integer; out AValue: String): Boolean;
+    function  FormatUInt       (const ARawBytes: TBytes; AAddr: Pointer; AFieldKnownSize: Integer; out AValue: String): Boolean;
+    function  FormatUInt64     (const ARawBytes: TBytes; AAddr: Pointer; AFieldKnownSize: Integer; out AValue: String): Boolean;
     function  FormatString     (const ARawBytes: TBytes; AAddr: Pointer; AFieldKnownSize: Integer; out AValue: String): Boolean;
     function  FormatAnsiString (const ARawBytes: TBytes; AAddr: Pointer; AFieldKnownSize: Integer; out AValue: String): Boolean;
     function  FormatWideString (const ARawBytes: TBytes; AAddr: Pointer; AFieldKnownSize: Integer; out AValue: String): Boolean;
@@ -429,6 +431,8 @@ type
     function  FormatSingle     (const ARawBytes: TBytes; AAddr: Pointer; AFieldKnownSize: Integer; out AValue: String): Boolean;
     function  FormatDouble     (const ARawBytes: TBytes; AAddr: Pointer; AFieldKnownSize: Integer; out AValue: String): Boolean;
     function  FormatExtended   (const ARawBytes: TBytes; AAddr: Pointer; AFieldKnownSize: Integer; out AValue: String): Boolean;
+    function  FormatExtended80 (const ARawBytes: TBytes; AAddr: Pointer; AFieldKnownSize: Integer; out AValue: String): Boolean;
+    function  FormatReal48     (const ARawBytes: TBytes; AAddr: Pointer; AFieldKnownSize: Integer; out AValue: String): Boolean;
     function  FormatBool       (const ARawBytes: TBytes; AAddr: Pointer; AFieldKnownSize: Integer; out AValue: String): Boolean;
     function  FormatChar       (const ARawBytes: TBytes; AAddr: Pointer; AFieldKnownSize: Integer; out AValue: String): Boolean;
     function  FormatAnsiChar   (const ARawBytes: TBytes; AAddr: Pointer; AFieldKnownSize: Integer; out AValue: String): Boolean;
@@ -722,6 +726,8 @@ begin
   FFormatters := Collections.NewPlainKeyValue<String, TEvaluateFormatter>;
   FFormatters['int']         := FormatInt;
   FFormatters['int64']       := FormatInt64;
+  FFormatters['uint']        := FormatUInt;
+  FFormatters['uint64']      := FormatUInt64;
   FFormatters['string']      := FormatString;
   FFormatters['ansistring']  := FormatAnsiString;
   FFormatters['widestring']  := FormatWideString;
@@ -729,6 +735,8 @@ begin
   FFormatters['single']      := FormatSingle;
   FFormatters['double']      := FormatDouble;
   FFormatters['extended']    := FormatExtended;
+  FFormatters['extended80']  := FormatExtended80;
+  FFormatters['real48']      := FormatReal48;
   FFormatters['bool']        := FormatBool;
   FFormatters['boolean']     := FormatBool;       // alias for the Delphi keyword
   FFormatters['char']        := FormatChar;
@@ -742,12 +750,14 @@ begin
   // Auto-detection without a type definition: maps primitive type ids
   // to the formatter that handles them. The table is consulted for a
   // whole name whose type index could not be resolved in its unit, and
-  // for the member the evaluator makes up for a published property it
-  // resolved through the run-time type information
-  // (Member.PrimitiveTypeId). A field, a local or a unit variable whose
-  // type is known is read by the definition of that type instead
-  // (TVariableEvaluator.FormatterForUnitType). Narrow integer types
-  // (Byte / Word / SmallInt / ShortInt / Boolean) map to "int".
+  // for the member the evaluator makes up for a property it resolved
+  // through the run-time type information when the type definitions do
+  // not declare that property (Member.PrimitiveTypeId;
+  // TVariableEvaluator.RttiPropertyMember). A field, a local, a unit
+  // variable or a declared property is read by the definition of its
+  // type instead (TVariableEvaluator.FormatterForUnitType). Narrow
+  // integer types (Byte / Word / SmallInt / ShortInt / Boolean) map to
+  // "int".
   FPrimitiveTypeFormatters := Collections.NewPlainKeyValue<UInt16, String>;
   FPrimitiveTypeFormatters[$03FD] := 'int';        // Integer / LongInt
   FPrimitiveTypeFormatters[$0411] := 'int';        // Byte
@@ -4981,6 +4991,54 @@ begin
 end;
 
 /// <summary>
+///   An integer of up to four bytes without a sign: a Cardinal above
+///   High(Integer) is the number it is and not a negative one. The
+///   evaluator picks this formatter for a four-byte integer whose type has
+///   no negative value; a narrower one (Byte, Word) reads the same either
+///   way and stays with <c>FormatInt</c>. The width clamp is that of
+///   FormatInt.
+/// </summary>
+function TDebugger.FormatUInt(const ARawBytes: TBytes; AAddr: Pointer;
+  AFieldKnownSize: Integer; out AValue: String): Boolean;
+var
+  ReadSize: Integer;
+  Value   : Cardinal;
+begin
+  Result := False;
+  AValue := '';
+  ReadSize := 4;
+  if (AFieldKnownSize > 0) and (AFieldKnownSize < 4) then
+    ReadSize := AFieldKnownSize;
+  if Length(ARawBytes) < ReadSize then Exit;
+  Value := 0;
+  Move(ARawBytes[0], Value, ReadSize);
+  AValue := UIntToStr(Value) + ' (0x' + IntToHex(Value, ReadSize * 2) + ')';
+  Result := True;
+end;
+
+/// <summary>
+///   The same for eight bytes: UInt64, and NativeUInt of a 64-bit
+///   program. The width clamp is that of FormatInt64.
+/// </summary>
+function TDebugger.FormatUInt64(const ARawBytes: TBytes; AAddr: Pointer;
+  AFieldKnownSize: Integer; out AValue: String): Boolean;
+var
+  ReadSize: Integer;
+  Value   : UInt64;
+begin
+  Result := False;
+  AValue := '';
+  ReadSize := 8;
+  if (AFieldKnownSize > 0) and (AFieldKnownSize < 8) then
+    ReadSize := AFieldKnownSize;
+  if Length(ARawBytes) < ReadSize then Exit;
+  Value := 0;
+  Move(ARawBytes[0], Value, ReadSize);
+  AValue := UIntToStr(Value) + ' (0x' + IntToHex(Value, ReadSize * 2) + ')';
+  Result := True;
+end;
+
+/// <summary>
 ///   UnicodeString (the Delphi <c>string</c> default since D2009):
 ///   pointer to UTF-16 data, 4-byte length at -4 in characters.
 /// </summary>
@@ -5099,11 +5157,41 @@ begin
 end;
 
 /// <summary>
-///   The 80-bit floating-point format (10 bytes): <c>Extended</c> of a
-///   32-bit program, and <c>Extended80</c>. In a 64-bit program
-///   <c>Extended</c> is a Double of 8 bytes -- the definition of the type
-///   says so, and the evaluator then picks the formatter for Double; this
-///   one is reached there only when it is asked for by name.
+///   <c>Extended</c> as the program has it: the 80-bit format of ten
+///   bytes in a 32-bit program, a Double of eight in a 64-bit one. For a
+///   value whose type is known the evaluator picks by the definition of
+///   that type, which says Double for the Extended of a 64-bit program;
+///   this formatter decides for a value read with <c>type=extended</c>.
+/// </summary>
+function TDebugger.FormatExtended(const ARawBytes: TBytes; AAddr: Pointer;
+  AFieldKnownSize: Integer; out AValue: String): Boolean;
+begin
+  if FTargetIs32Bit then
+    Result := FormatExtended80(ARawBytes, AAddr, AFieldKnownSize, AValue)
+  else
+    Result := FormatDouble(ARawBytes, AAddr, AFieldKnownSize, AValue);
+end;
+
+/// <summary>
+///   Real48, the six-byte floating-point type (Real48ToDouble). Its 40
+///   significant bits are 12 decimal digits; 11 are shown, so that what a
+///   decimal fraction was rounded to on its way into the six bytes does
+///   not show.
+/// </summary>
+function TDebugger.FormatReal48(const ARawBytes: TBytes; AAddr: Pointer;
+  AFieldKnownSize: Integer; out AValue: String): Boolean;
+begin
+  Result := False;
+  AValue := '';
+  if Length(ARawBytes) < 6 then Exit;
+  AValue := FloatToStrF(Real48ToDouble(ARawBytes), ffGeneral, 11, 0, TFormatSettings.Invariant);
+  Result := True;
+end;
+
+/// <summary>
+///   The 80-bit floating-point format (10 bytes), whatever the program
+///   is: <c>Extended</c> of a 32-bit program, and the ten bytes of a
+///   <c>TExtended80Rec</c> in either.
 ///   Re-read 10 bytes from <c>AAddr</c> and decode the 80-bit
 ///   format manually into a Double for printing. The manual decode
 ///   avoids depending on the host DPT.exe's own
@@ -5116,7 +5204,7 @@ end;
 ///     <item>bytes 8..9 = 1-bit sign + 15-bit biased exponent (bias $3FFF)</item>
 ///   </list>
 /// </remarks>
-function TDebugger.FormatExtended(const ARawBytes: TBytes; AAddr: Pointer;
+function TDebugger.FormatExtended80(const ARawBytes: TBytes; AAddr: Pointer;
   AFieldKnownSize: Integer; out AValue: String): Boolean;
 var
   ExtBuf    : TBytes;
