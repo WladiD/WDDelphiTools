@@ -77,6 +77,20 @@ type
   end;
 
   /// <summary>
+  ///   Format of a floating-point type (<c>TRsmTypeDef.FloatKind</c>): the
+  ///   byte behind the head of its definition.
+  /// </summary>
+  TRsmFloatKind = record
+  public const
+    REAL48   = 0;
+    SINGLE   = 1;
+    DOUBLE   = 2;
+    EXTENDED = 3;
+    COMP     = 4;
+    CURRENCY = 5;
+  end;
+
+  /// <summary>
   ///   One type definition, as far as it is read.
   /// </summary>
   PRsmTypeDef = ^TRsmTypeDef;
@@ -109,6 +123,9 @@ type
     /// Code page of an AnsiString type; 0 for the type without one
     /// (<c>AnsiString</c> itself) and for every other tag.
     CodePage    : UInt32;
+    /// Format of a floating-point type (<c>TRsmFloatKind</c>); 0 for
+    /// every other tag.
+    FloatKind   : Byte;
     /// The type number the members of a class, record or interface name
     /// as the type they belong to; 0 when no member names one.
     MemberOwner : UInt32;
@@ -125,6 +142,7 @@ type
     /// first of them as type numbers of the unit.
     ArgCount    : Byte;
     Args        : array[0..3] of UInt32;
+    function HasSizeOfItsTag: Boolean;
     function IsOrdinalRange: Boolean;
   end;
 
@@ -223,6 +241,7 @@ type
     procedure Name(AAllowEmpty: Boolean);
     procedure NameBehindLength;
     procedure NoteOwner(AOwner: UInt64);
+    function  EndsNumberRecord(APos: NativeInt): Boolean;
     procedure Ref(ANumber: UInt32); inline;
     function  S: Int64;
     procedure Skip(ACount: UInt64); inline;
@@ -238,6 +257,8 @@ type
     function  ReadDefinition(APos: NativeInt; out ADef: TRsmTypeDef; out AEnd: NativeInt): Boolean;
     function  ReadMembers(APos: NativeInt; out ADef: TRsmTypeDef; out AMembers: TArray<TRsmTypeDefMember>): Boolean;
     function  ReadFiller(APos: NativeInt; out AEnd: NativeInt): Boolean;
+    function  ReadSize(APos: NativeInt; out ASize: UInt64): Boolean;
+    function  SettleStart(APos, AFrom: NativeInt; out AFits: Boolean): NativeInt;
     function  IsCodeBlockAt(APos: NativeInt): Boolean;
     /// Reads stop in front of this offset; Init sets it to the end of
     /// the buffer.
@@ -262,6 +283,10 @@ type
     FTail       : TArray<TRsmTypeDef>;
     FTailCount  : Integer;
     FTailEnd    : NativeInt;
+    FStartMoved : Boolean;
+    FStartRefused: Boolean;
+    FStartsMoved: Integer;
+    FStartsRefused: Integer;
     FUnitTypes  : TRsmUnitTypes;
     FUnitsByHint: Integer;
     FUnitsByNames: Integer;
@@ -292,6 +317,12 @@ type
     /// of them it found from the hint. UnitsByNames counts the runs taken
     /// although no member in them names its own type: they fit the names
     /// the unit registers and nothing more.
+    /// StartsMoved counts the units whose first definition starts at
+    /// another byte than the walk read it from, StartsRefused those where
+    /// a reading in front of the run was not taken for its first
+    /// definition (TRsmTypeDefWalker.SettleStart).
+    property StartsMoved: Integer read FStartsMoved;
+    property StartsRefused: Integer read FStartsRefused;
     property UnitsByHint: Integer read FUnitsByHint;
     property UnitsByNames: Integer read FUnitsByNames;
     property UnitsFound: Integer read FUnitsFound;
@@ -349,6 +380,45 @@ const
   TailGuard        = 16;
 
 { TRsmTypeDef }
+
+/// <summary>
+///   Whether the size is one a type of this tag can have. A reference --
+///   a pointer, a class, a class reference, an interface, a helper, a
+///   dynamic array, a long string -- has the size of a pointer, an
+///   ordinal type 1, 2 or 4 bytes (8 as well when its bounds are 64 bits
+///   wide), a character type its one size, a floating-point type one of
+///   four, a set at most 32 bytes, a Variant 16 or 24. A record, an
+///   array, a short string, a procedural type and the rest have no size
+///   of their kind, and every size fits.
+///   <para>Bytes that are no definition can still follow the grammar of
+///   one (TRsmTypeDefWalker.SettleStart); the size they give is then a
+///   number of another meaning.</para>
+/// </summary>
+function TRsmTypeDef.HasSizeOfItsTag: Boolean;
+begin
+  case Tag of
+    TRsmTypeDefTag.BOOLEAN_RANGE, TRsmTypeDefTag.ENUMERATION, TRsmTypeDefTag.INTEGER_RANGE:
+      Result := (Size = 1) or (Size = 2) or (Size = 4);
+    TRsmTypeDefTag.INT64_RANGE:
+      Result := (Size = 4) or (Size = 8);
+    TRsmTypeDefTag.CHAR_RANGE, TRsmTypeDefTag.GENERIC_PARAM:
+      Result := Size = 1;
+    TRsmTypeDefTag.WIDECHAR_RANGE:
+      Result := Size = 2;
+    TRsmTypeDefTag.POINTER, TRsmTypeDefTag.CLASS_TYPE, TRsmTypeDefTag.METACLASS, TRsmTypeDefTag.INTERFACE_TYPE,
+    TRsmTypeDefTag.HELPER, TRsmTypeDefTag.DYNAMIC_ARRAY, TRsmTypeDefTag.ANSI_STRING, TRsmTypeDefTag.WIDE_STRING,
+    TRsmTypeDefTag.UNICODE_STRING:
+      Result := (Size = 4) or (Size = 8);
+    TRsmTypeDefTag.FLOAT:
+      Result := (Size = 4) or (Size = 6) or (Size = 8) or (Size = 10);
+    TRsmTypeDefTag.SET_TYPE:
+      Result := (Size >= 1) and (Size <= 32);
+    TRsmTypeDefTag.VARIANT:
+      Result := (Size = 16) or (Size = 24);
+  else
+    Result := True;
+  end;
+end;
 
 function TRsmTypeDef.IsOrdinalRange: Boolean;
 begin
@@ -1174,8 +1244,11 @@ begin
     TRsmTypeDefTag.UNTYPED:
       B;
     TRsmTypeDefTag.FLOAT:
-      if (B and $80) <> 0 then
+    begin
+      FDef.FloatKind := B;
+      if (FDef.FloatKind and $80) <> 0 then
         B;
+    end;
     TRsmTypeDefTag.SET_TYPE:
     begin
       B;
@@ -1376,6 +1449,146 @@ begin
 end;
 
 /// <summary>
+///   Whether a record that registers a type number ends directly in front
+///   of <paramref name="APos"/>: the byte $A9 and the number as a prefix
+///   varint, whose first byte says how many bytes it has. A unit lists the
+///   numbers of its types without a name this way, behind those with a
+///   name, and the last of the list is the record in front of its type
+///   definitions.
+/// </summary>
+function TRsmTypeDefWalker.EndsNumberRecord(APos: NativeInt): Boolean;
+const
+  NumberTag = $A9;
+var
+  B0  : Byte;
+  Len : Integer;
+  Head: NativeInt;
+begin
+  Result := False;
+  for var K: Integer := 1 to 5 do
+  begin
+    Head := APos - K - 1;
+    if Head < 0 then Exit;
+    if (FBuf + Head)^ <> NumberTag then Continue;
+    B0 := (FBuf + Head + 1)^;
+    if (B0 and $01) = 0 then
+      Len := 1
+    else if (B0 and $03) = $01 then
+      Len := 2
+    else if (B0 and $07) = $03 then
+      Len := 3
+    else if (B0 and $0F) = $07 then
+      Len := 4
+    else if B0 = $0F then
+      Len := 5
+    else
+      Len := 0;
+    if Len = K then Exit(True);
+  end;
+end;
+
+/// <summary>
+///   The start of the first definition of a run, which
+///   <paramref name="APos"/> was taken for. Nothing in the file says
+///   where the run of a unit begins, so every position is tried. The end
+///   of the first definition is certain -- the second one starts there --
+///   but its start is not:
+///   <list type="bullet">
+///     <item>the last bytes of the record in front of the run can follow
+///       the grammar of a definition together with the first definition
+///       itself (the start is then too early);</item>
+///     <item>a walk from further in front can arrive inside the first
+///       definition, whose last bytes then read as a definition of their
+///       own (the start is then too late).</item>
+///   </list>
+///   Either reading ends where the first definition ends. Two things tell
+///   the definition from such a reading: its size is one a type of its
+///   tag can have (TRsmTypeDef.HasSizeOfItsTag), and it starts where a
+///   record that registers a type number ends (EndsNumberRecord), the
+///   record most units have in front of their definitions. Every position
+///   from <paramref name="AFrom"/> on that starts a definition ending at
+///   the same byte is weighed by these two; one that outweighs
+///   <paramref name="APos"/> and every other is the start. Else
+///   <paramref name="APos"/> stays: nothing better is known.
+///   <paramref name="AFits"/> says whether the reading at the result has a
+///   size of its tag. One that has none is no definition at all.
+/// </summary>
+function TRsmTypeDefWalker.SettleStart(APos, AFrom: NativeInt; out AFits: Boolean): NativeInt;
+var
+  Alt     : TRsmTypeDef;
+  AltEnd  : NativeInt;
+  Best    : Integer;
+  BestFits: Boolean;
+  BestPos : NativeInt;
+  Def     : TRsmTypeDef;
+  DefEnd  : NativeInt;
+  Tag     : Byte;
+  Unique  : Boolean;
+  Weight  : Integer;
+
+  function WeightOf(APosition: NativeInt; AHasSize: Boolean): Integer;
+  begin
+    Result := 0;
+    if AHasSize then
+      Inc(Result, 2);
+    if EndsNumberRecord(APosition) then
+      Inc(Result);
+  end;
+
+begin
+  Result := APos;
+  AFits := False;
+  if not ReadDefinition(APos, Def, DefEnd) then Exit;
+  AFits := Def.HasSizeOfItsTag;
+  Best := WeightOf(APos, AFits);
+  BestPos := APos;
+  BestFits := AFits;
+  Unique := True;
+  if AFrom < 0 then
+    AFrom := 0;
+  for var Q: NativeInt := AFrom to DefEnd - 1 do
+  begin
+    if Q = APos then Continue;
+    Tag := (FBuf + Q)^;
+    if (Tag < TRsmTypeDefTag.FIRST) or (Tag > TRsmTypeDefTag.LAST) then Continue;
+    if (not ReadDefinition(Q, Alt, AltEnd)) or (AltEnd <> DefEnd) then Continue;
+    Weight := WeightOf(Q, Alt.HasSizeOfItsTag);
+    if Weight > Best then
+    begin
+      Best := Weight;
+      BestPos := Q;
+      BestFits := Alt.HasSizeOfItsTag;
+      Unique := True;
+    end
+    else if (Weight = Best) and (BestPos <> APos) then
+      Unique := False;
+  end;
+  if Unique then
+  begin
+    Result := BestPos;
+    AFits := BestFits;
+  end;
+end;
+
+/// <summary>
+///   Reads the size of the type whose definition stands at
+///   <paramref name="APos"/>: the second number behind the tag. Nothing
+///   behind it is read, so the answer costs the same for a class with a
+///   thousand members as for a Byte.
+/// </summary>
+function TRsmTypeDefWalker.ReadSize(APos: NativeInt; out ASize: UInt64): Boolean;
+begin
+  ASize := 0;
+  if (FBuf = nil) or (APos < 0) or (APos >= FLimit) then Exit(False);
+  FP := APos;
+  FOk := True;
+  B;
+  U;
+  ASize := U;
+  Result := FOk;
+end;
+
+/// <summary>
 ///   Reads the definition at <paramref name="APos"/> as ReadDefinition
 ///   does and returns the members of a class, record, object, helper or
 ///   interface in the order of the file. Empty for every other
@@ -1519,6 +1732,8 @@ begin
   FTailCount := 0;
   FDead := nil;
   FDeadCount := 0;
+  FStartsMoved := 0;
+  FStartsRefused := 0;
   FUnitsByHint := 0;
   FUnitsByNames := 0;
   FUnitsFound := 0;
@@ -1852,16 +2067,21 @@ function TRsmTypeDefScanner.ScanRange(ASourceFileIdx: Integer; AFrom, ATo: Nativ
   AExactOnly: Boolean): Boolean;
 var
   ByNames  : TArray<UInt32>;
+  ByNamesMoved: Boolean;
   Candidate: NativeInt;
   Exact    : Boolean;
+  Fits     : Boolean;
   Implied  : Integer;
   MaxSkip  : Integer;
   Positions: TArray<UInt32>;
   Skip     : Integer;
+  Start    : NativeInt;
   Tag      : Byte;
 begin
   Result := False;
   ByNames := nil;
+  ByNamesMoved := False;
+  FStartMoved := False;
   Candidate := AFrom;
   while Candidate < ATo do
   begin
@@ -1896,15 +2116,29 @@ begin
           if (Skip < 0) or ((Attempt >= 0) and (Skip = Implied)) then Continue;
           if not Validate(ASourceFileIdx, AImportCount, Skip, Exact) then Continue;
           if (not Exact) and (AExactOnly or (FDefCount - Skip <= Length(ByNames))) then Continue;
+          // The first definition is the only one whose start no definition
+          // in front of it fixes; the walk may have reached it from the
+          // bytes of whatever stands in front of the run. A reading with a
+          // size its tag cannot have is no definition, and the run does
+          // not start with it: the numbering would be off by one.
+          Start := FWalker.SettleStart(DefAt(Skip).RecordPos, DefAt(0).RecordPos, Fits);
+          if not Fits then
+          begin
+            FStartRefused := True;
+            Continue;
+          end;
           SetLength(Positions, FDefCount - Skip);
           for var I: Integer := Skip to FDefCount - 1 do
             Positions[I - Skip] := DefAt(I).RecordPos;
+          Positions[0] := UInt32(Start);
+          FStartMoved := Start <> NativeInt(DefAt(Skip).RecordPos);
           if Exact then
           begin
             FUnitTypes.SetTypeDefs(ASourceFileIdx, AImportCount + 1, Positions);
             Exit(True);
           end;
           ByNames := Positions;
+          ByNamesMoved := FStartMoved;
           Positions := nil;
         end;
         if FDefCount > FTailCount then
@@ -1913,9 +2147,11 @@ begin
     end;
     Inc(Candidate);
   end;
+  FStartMoved := False;
   if ByNames <> nil then
   begin
     FUnitTypes.SetTypeDefs(ASourceFileIdx, AImportCount + 1, ByNames);
+    FStartMoved := ByNamesMoved;
     Inc(FUnitsByNames);
     Result := True;
   end;
@@ -1957,6 +2193,7 @@ begin
   ClearDead;
   FTailCount := 0;
   FCodeBlock := -1;
+  FStartRefused := False;
   if (AHint > First) and (AHint < AEnd) then
   begin
     Result := ScanRange(ASourceFileIdx, AHint, AEnd, AImportCount, True);
@@ -1970,7 +2207,13 @@ begin
   if not Result then
     Result := ScanRange(ASourceFileIdx, First, AEnd, AImportCount, False);
   if Result then
+  begin
     Inc(FUnitsFound);
+    if FStartMoved then
+      Inc(FStartsMoved);
+    if FStartRefused then
+      Inc(FStartsRefused);
+  end;
   FWalker.Limit := FSz - TailGuard;
 end;
 

@@ -580,7 +580,8 @@ var
   PairIdx       : Integer;
   InnerIdx      : Integer;
 begin
-  // After LinkMemberTypeIdsFromFormatA, every class field whose type
+  // Once the fields are listed from the type definitions
+  // (ResolveDeclaredMembers), every class field whose type
   // is itself a known class or record must have Member.TypeIdx set
   // to that type's surrogate. This is what removes the
   // size+name-heuristic dependency in EvaluateVariable's dotted walk.
@@ -1192,7 +1193,7 @@ procedure TRsmReaderLegacyTests.TestFindGlobalTypeIdx32;
     Assert.IsTrue(StructIdx >= 0,
       Format('Global RSM type id 0x%x for %s did not resolve to a ' +
              'struct via FindClassIdxByRsmTypeId -- the registry built ' +
-             'in LinkMemberTypeIdsFromFormatA is missing that id.',
+             'by the scan of the type registry is missing that id.',
         [TypeIdx, AGlobalName]));
 
     Assert.IsTrue(Reader.Classes[StructIdx].Kind = skRecord,

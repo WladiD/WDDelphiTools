@@ -739,13 +739,15 @@ begin
   FFormatters['enum']        := FormatEnum;
   FFormatters['guid']        := FormatGuid;
 
-  // Auto-detection: maps the Delphi compiler's built-in 2-byte
-  // primitive type ids (captured by LinkFieldsFromFormatA into
-  // Member.PrimitiveTypeId) to the formatter that handles them.
-  // The ids are compiler-defined constants and stable across
-  // binaries of the same Delphi version. Narrow integer types
-  // (Byte / Word / SmallInt / ShortInt / Boolean) map to "int"
-  // because the int formatter already width-clamps via Member.Size.
+  // Auto-detection without a type definition: maps primitive type ids
+  // to the formatter that handles them. The table is consulted for a
+  // whole name whose type index could not be resolved in its unit, and
+  // for the member the evaluator makes up for a published property it
+  // resolved through the run-time type information
+  // (Member.PrimitiveTypeId). A field, a local or a unit variable whose
+  // type is known is read by the definition of that type instead
+  // (TVariableEvaluator.FormatterForUnitType). Narrow integer types
+  // (Byte / Word / SmallInt / ShortInt / Boolean) map to "int".
   FPrimitiveTypeFormatters := Collections.NewPlainKeyValue<UInt16, String>;
   FPrimitiveTypeFormatters[$03FD] := 'int';        // Integer / LongInt
   FPrimitiveTypeFormatters[$0411] := 'int';        // Byte
@@ -757,21 +759,12 @@ begin
   FPrimitiveTypeFormatters[$0421] := 'extended';   // Extended
   FPrimitiveTypeFormatters[$0425] := 'bool';       // Boolean (body=15 form)
   FPrimitiveTypeFormatters[$0429] := 'currency';   // Currency (body=15 form)
-  // Single-byte primitive ids. Three channels feed these, all sharing
-  // the same compiler-built-in single-byte id space:
+  // Single-byte primitive ids. Two channels feed these:
   //   * the LOCAL_TAG record's byte+3 slot (BPRel locals),
-  //   * the $27 tag's byte+3 slot (top-level primitive globals),
-  //   * §6.33: the body=9 managed-reference field record's After+3 slot
-  //     (class/record string fields). Earlier this map keyed the
-  //     managed primitives on the 2-byte values $001C/$081E/$100C read
-  //     as "After+3 | After+4 shl 8", but After+4 is 2x the field
-  //     offset, so those keys only matched DebugTarget's FAnsi@0 /
-  //     FWide@4 / FShort@8 and missed the same types at any other
-  //     offset. The linker now stores After+3 alone, so the single-byte
-  //     ids below cover managed string fields at every offset.
-  // This id space is independent of (and does not overlap) the 2-byte
-  // range used by structured types and the body=14 UnicodeString id
-  // $0401 above.
+  //   * the $27 tag's byte+3 slot (top-level primitive globals).
+  // The numbers are type numbers of the main program of the fixture: a
+  // type number means another type in every unit, which is why the table
+  // is the last resort.
   FPrimitiveTypeFormatters[$02] := 'int';          // Integer / LongInt
   FPrimitiveTypeFormatters[$04] := 'string';       // UnicodeString
   FPrimitiveTypeFormatters[$08] := 'int64';        // Int64
@@ -4930,11 +4923,10 @@ end;
 ///   Zero-extend to 32 bits so a Word like <c>TMdt.Id</c> at offset
 ///   20 returns its actual value (1) instead of getting
 ///   concatenated with the next field's bytes
-///   (1 | (1 shl 16) = 65537). Sign-extending signed narrow types
-///   (SmallInt, ShortInt) would need the type's signedness from
-///   RSM, which we don't track for primitives -- the common case
-///   (unsigned Word / Byte / Boolean) is what users hit in
-///   practice, so default to zero-extend.
+///   (1 | (1 shl 16) = 65537). A narrow signed type (SmallInt,
+///   ShortInt, a subrange with a negative bound) reaches this
+///   formatter already sign-extended to four bytes: the evaluator knows
+///   width and sign from the definition of the type and passes no width.
 /// </summary>
 function TDebugger.FormatInt(const ARawBytes: TBytes; AAddr: Pointer;
   AFieldKnownSize: Integer; out AValue: String): Boolean;
@@ -5107,13 +5099,15 @@ begin
 end;
 
 /// <summary>
-///   Delphi Extended is 80-bit (10 bytes) on both Win32 and Win64
-///   by default (<c>EXCESSPRECISION ON</c> is the dcc64 default).
+///   The 80-bit floating-point format (10 bytes): <c>Extended</c> of a
+///   32-bit program, and <c>Extended80</c>. In a 64-bit program
+///   <c>Extended</c> is a Double of 8 bytes -- the definition of the type
+///   says so, and the evaluator then picks the formatter for Double; this
+///   one is reached there only when it is asked for by name.
 ///   Re-read 10 bytes from <c>AAddr</c> and decode the 80-bit
 ///   format manually into a Double for printing. The manual decode
 ///   avoids depending on the host DPT.exe's own
-///   <c>SizeOf(Extended)</c>, which can be 8 on builds with
-///   <c>EXCESSPRECISION OFF</c>.
+///   <c>SizeOf(Extended)</c>.
 /// </summary>
 /// <remarks>
 ///   80-bit Extended layout (LE):
@@ -5276,8 +5270,8 @@ begin
   // asked for the formatter by name on a variable whose type could not be
   // followed to its declaring unit), or the bytes are too few. Surface
   // the field-size ordinal so the caller still sees something useful.
-  // AFieldKnownSize comes from Member.Size, the gap to the next field's
-  // offset; without it one byte is read.
+  // AFieldKnownSize comes from Member.Size, the size of the field's type;
+  // without it one byte is read.
   W := AFieldKnownSize;
   if W <= 0 then W := 1;
   if W > 4 then W := 4;
