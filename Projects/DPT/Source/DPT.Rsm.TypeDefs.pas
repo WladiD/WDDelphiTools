@@ -129,6 +129,66 @@ type
   end;
 
   /// <summary>
+  ///   One member of the definition of a class, record, object, helper or
+  ///   interface, as far as it is read.
+  /// </summary>
+  TRsmTypeDefMember = record
+    /// <c>TRsmTypeDefMemberTag</c>.
+    Tag      : Byte;
+    /// Stream offset of the first byte of the name and its length in
+    /// bytes; the length is 0 for a member without a name.
+    NamePos  : UInt32;
+    NameLen  : UInt32;
+    Form     : UInt32;
+    Flags    : Byte;
+    /// Number of the member's declaration among the declarations of the
+    /// unit; 0 when the member carries none.
+    Symbol   : UInt32;
+    /// Field, class variable, property: its type, as a type number of the
+    /// unit. 0 for a property that is only declared again.
+    TypeNo   : UInt32;
+    /// Field: its offset in the struct. Class variable: the declaration
+    /// number of the variable. Method: the declaration number of the
+    /// routine, 0 for a method without code of its own.
+    Value    : UInt64;
+    /// Method of a class: the slot of a virtual method in the virtual
+    /// method table, counted from the first slot a class can add.
+    Slot     : Int64;
+    /// Property: the index its accessors are called with
+    /// (<c>PropertyNoIndex</c> for none) and the declaration numbers of
+    /// what it reads and writes, 0 for none.
+    PropIndex: UInt32;
+    PropRead : UInt32;
+    PropWrite: UInt32;
+  end;
+
+  /// <summary>
+  ///   Tag bytes of the members of a definition, and what their lead says.
+  /// </summary>
+  TRsmTypeDefMemberTag = record
+  public const
+    CONSTANT       = $25;
+    NESTED_TYPE    = $2A;
+    FIELD          = $2C;
+    CLASS_VAR      = $2D;
+    METHOD         = $2E;
+    CONSTRUCTOR_   = $2F;
+    DESTRUCTOR_    = $30;
+    PROP           = $31;
+    /// Bit of <c>Form</c> of a method: it is called through the virtual
+    /// method table.
+    FormVirtual    = $40;
+    /// Bit of <c>Form</c> of a property: it is the default property of
+    /// the type (<c>default;</c> behind a property with parameters).
+    FormDefault    = $20;
+    /// Bit of <c>Flags</c>: a member of the class, not of the object
+    /// (class property, class method).
+    FlagOfClass    = $20;
+    /// <c>PropIndex</c> of a property without an index.
+    PropertyNoIndex = $80000000;
+  end;
+
+  /// <summary>
   ///   Strict reader of the grammar of the type definitions. A read that
   ///   meets a byte the grammar does not allow fails as a whole.
   /// </summary>
@@ -140,6 +200,13 @@ type
     FOk   : Boolean;
     FP    : NativeInt;
     FSz   : NativeInt;
+    /// Members of the definition being read; only filled while
+    /// FCollectMembers is set.
+    FCollectMembers: Boolean;
+    FMemberCount   : Integer;
+    FMembers       : TArray<TRsmTypeDefMember>;
+    /// Declaration number the last trailer carried, 0 for none.
+    FTrailerSymbol : UInt32;
     procedure ArgBlock(ADepth: Integer);
     procedure Args;
     procedure ArgTail;
@@ -167,7 +234,9 @@ type
     function  U32: UInt32;
   public
     procedure Init(ABuf: PByte; ASz: NativeInt);
+    function  MemberName(const AMember: TRsmTypeDefMember): String;
     function  ReadDefinition(APos: NativeInt; out ADef: TRsmTypeDef; out AEnd: NativeInt): Boolean;
+    function  ReadMembers(APos: NativeInt; out ADef: TRsmTypeDef; out AMembers: TArray<TRsmTypeDefMember>): Boolean;
     function  ReadFiller(APos: NativeInt; out AEnd: NativeInt): Boolean;
     function  IsCodeBlockAt(APos: NativeInt): Boolean;
     /// Reads stop in front of this offset; Init sets it to the end of
@@ -693,7 +762,7 @@ begin
         Exit;
       $01:
       begin
-        U;
+        FTrailerSymbol := U32;
         Flags := U;
         if (Flags and TrailerHasOwner) <> 0 then
         begin
@@ -763,13 +832,15 @@ end;
 /// </summary>
 procedure TRsmTypeDefWalker.Members;
 var
-  ByDisp: Boolean;
-  Flags : Byte;
-  Form  : UInt64;
-  OfIntf: Boolean;
-  Proc  : UInt64;
-  Tag   : Byte;
-  Third : Byte;
+  ByDisp : Boolean;
+  Flags  : Byte;
+  Form   : UInt64;
+  Member : TRsmTypeDefMember;
+  NameAt : NativeInt;
+  OfIntf : Boolean;
+  Proc   : UInt64;
+  Tag    : Byte;
+  Third  : Byte;
 begin
   while FOk do
   begin
@@ -792,44 +863,62 @@ begin
       Fail;
       Exit;
     end;
-    // A field may have no name (the accessor of a variant part), and so
-    // may a method (a slot nothing is declared for).
+    // A field may have no name (the accessor of a variant part, the
+    // field a property reads through another field), and so may a method
+    // (a slot nothing is declared for).
+    NameAt := FP;
     Name(Tag in [$2C, $2E, $2F, $30]);
+    Member := Default(TRsmTypeDefMember);
+    Member.Tag := Tag;
+    if FOk then
+    begin
+      // One length byte in front of the name, or $FF and four.
+      if (FBuf + NameAt)^ = $FF then
+        Member.NamePos := UInt32(NameAt + 5)
+      else
+        Member.NamePos := UInt32(NameAt + 1);
+      Member.NameLen := UInt32(FP) - Member.NamePos;
+    end;
     Form := U;
     Flags := B;
     Third := B;
     if (Third and not ThirdKnownBits) <> 0 then Fail;
     if FOk and ((Third and ThirdExtraByte) <> 0) and (B <> $04) then Fail;
     if not FOk then Exit;
+    Member.Form := UInt32(Form and High(UInt32));
+    Member.Flags := Flags;
     ByDisp := (Flags and MemberByDispId) = MemberByDispId;
     OfIntf := FDef.Tag = TRsmTypeDefTag.INTERFACE_TYPE;
     case Tag of
       $2C:
       begin
-        TypeNo;
-        U;
+        Member.TypeNo := TypeNo;
+        Member.Value := U;
         if Cur <> $9C then Fail;
       end;
       $2A:
-        TypeNo;
+        Member.TypeNo := TypeNo;
       $2D, $32:
       begin
-        TypeNo;
-        U;
+        Member.TypeNo := TypeNo;
+        Member.Value := U;
       end;
       $2E, $2F, $30:
         if OfIntf then
         begin
           // slot, dispatch id (0 for none), flags: the method of an
           // interface has no code of its own.
-          U;
+          Member.Slot := Int64(U);
           S;
           U;
         end
         else
         begin
-          U;
+          // The slot is a signed number: the slots in front of the first
+          // one a class can add (Destroy) are negative.
+          Member.Slot := S;
           Proc := U;
+          Member.Value := Proc;
           if FOk and (Proc <> 0) and (B <> $01) then Fail;
           U;
         end;
@@ -837,22 +926,43 @@ begin
         if ByDisp then
         begin
           // type, access, dispatch id
-          TypeNo;
+          Member.TypeNo := TypeNo;
           U;
           S;
         end
         else
-          for var I: Integer := 1 to 9 do
+        begin
+          // type, position among the published properties (127 for a
+          // property that is not published), index, read, write, stored,
+          // two numbers, default value. The type is not noted as a
+          // reference of the definition: a property declared again
+          // without a type has 0 there.
+          Member.TypeNo := U32;
+          U;
+          Member.PropIndex := U32;
+          Member.PropRead := U32;
+          Member.PropWrite := U32;
+          for var I: Integer := 1 to 4 do
             U;
+        end;
       $25:
       begin
         if (Form and $40) <> 0 then
           Skip(4);
-        TypeNo;
+        Member.TypeNo := TypeNo;
         ConstValue;
       end;
     end;
+    FTrailerSymbol := 0;
     Trailer(True);
+    if FOk and FCollectMembers then
+    begin
+      Member.Symbol := FTrailerSymbol;
+      if FMemberCount = Length(FMembers) then
+        SetLength(FMembers, FMemberCount * 2 + 32);
+      FMembers[FMemberCount] := Member;
+      Inc(FMemberCount);
+    end;
   end;
 end;
 
@@ -1255,6 +1365,44 @@ begin
     ADef := FDef;
     AEnd := FP;
   end;
+end;
+
+/// <summary>
+///   Reads the definition at <paramref name="APos"/> as ReadDefinition
+///   does and returns the members of a class, record, object, helper or
+///   interface in the order of the file. Empty for every other
+///   definition.
+/// </summary>
+function TRsmTypeDefWalker.ReadMembers(APos: NativeInt; out ADef: TRsmTypeDef;
+  out AMembers: TArray<TRsmTypeDefMember>): Boolean;
+var
+  EndPos: NativeInt;
+begin
+  AMembers := nil;
+  FMemberCount := 0;
+  FCollectMembers := True;
+  try
+    Result := ReadDefinition(APos, ADef, EndPos);
+  finally
+    FCollectMembers := False;
+  end;
+  if Result then
+    AMembers := Copy(FMembers, 0, FMemberCount);
+end;
+
+/// <summary>
+///   The name of a member ReadMembers returned; empty for a member without
+///   one.
+/// </summary>
+function TRsmTypeDefWalker.MemberName(const AMember: TRsmTypeDefMember): String;
+var
+  Raw: RawByteString;
+begin
+  Result := '';
+  if (AMember.NameLen = 0) or (FBuf = nil) or
+     (NativeInt(AMember.NamePos) + NativeInt(AMember.NameLen) > FSz) then Exit;
+  SetString(Raw, PAnsiChar(FBuf + AMember.NamePos), AMember.NameLen);
+  Result := UTF8ToString(Raw);
 end;
 
 /// <summary>

@@ -194,6 +194,7 @@ type
     /// </summary>
     procedure BindUnresolvedWideBlocksByMemberNameSet;
     function  SourceFileIdxAt(AOffset: NativeUInt): Integer;
+    function  FindBlockOwnerAt(AOffset: UInt32): Integer;
     procedure StampMemberUnitTypeIndex(AClsIdx, ASourceFileIdx: Integer;
       const AFieldName: String; AUnitTypeIdx: UInt32; AFieldOffset: UInt64; AMatchOffset: Boolean);
     function  TryReadFieldRecord(ATagOff: Integer; AReadName: Boolean;
@@ -217,16 +218,6 @@ type
     ///   <c>RunPostProcess</c> at the start of every load).
     /// </summary>
     procedure Run(ABuf: PByte; ASz: NativeInt);
-    /// <summary>
-    ///   Returns the FClasses index of the class that owns the
-    ///   $2C / $31 block containing the byte at <paramref name="AOffset"/>,
-    ///   or -1 when no block is registered for that offset.
-    ///   Built during <see cref="Run"/> via the source-order
-    ///   block-to-class pairing. Made public so adjacent post-process
-    ///   passes (the §4.16 property linker) can attribute records to
-    ///   the same class as the surrounding $2C field block.
-    /// </summary>
-    function  FindBlockOwnerAt(AOffset: UInt32): Integer;
     /// Names the owner of a field record; see TRsmFieldOwnerFunc. While
     /// it is not assigned, no member gets a UnitTypeIdx.
     property OnFieldOwner: TRsmFieldOwnerFunc read FOnFieldOwner write FOnFieldOwner;
@@ -544,6 +535,12 @@ begin
   end;
 end;
 
+/// <summary>
+///   The FClasses index of the class that owns the block of $2C field
+///   records containing the byte at <paramref name="AOffset"/>, or -1
+///   when no block is registered for that offset. Built during
+///   <see cref="Run"/> by the source-order pairing of blocks and classes.
+/// </summary>
 function TRsmFormatALinker.FindBlockOwnerAt(AOffset: UInt32): Integer;
 // Binary search for the largest BlockStart <= AOffset. Returns
 // the parallel BlockOwner. -1 if no block contains this offset

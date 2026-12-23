@@ -20,6 +20,7 @@ type
     FBreakpointHit: Boolean;
     FStackTrace: TArray<TStackFrame>;
     FExceptionHitCount: Integer;
+    FOtherExceptions: string;
     FWasTestExceptionCaught: Boolean;
     FCapturedLocals: TArray<TLocalVar>;
     procedure OnBreakpoint(Sender: TObject; Breakpoint: TBreakpoint);
@@ -254,7 +255,9 @@ begin
   Debugger := Sender as TDebugger;
   ExName := Debugger.ReadExceptionClassName(AExceptionRecord);
   if ExName = 'Exception' then
-    FWasTestExceptionCaught := True;
+    FWasTestExceptionCaught := True
+  else
+    FOtherExceptions := FOtherExceptions + ExName + ' ';
   Inc(FExceptionHitCount);
   AHandled := True;
   Debugger.ResumeExecution;
@@ -269,6 +272,7 @@ begin
   MapFile := ChangeFileExt(ExePath, '.map');
 
   FExceptionHitCount := 0;
+  FOtherExceptions := '';
   FWasTestExceptionCaught := False;
   Debugger := TDebugger.Create;
   try
@@ -290,7 +294,15 @@ begin
     end;
 
     Assert.IsTrue(FWasTestExceptionCaught, 'The test Exception was not caught by the debugger');
-    Assert.AreEqual(1, FExceptionHitCount, 'EAbort should have been ignored, so only 1 exception should have been caught');
+    Assert.AreEqual('', FOtherExceptions,
+      'EAbort should have been ignored, so only exceptions of the class Exception should have been caught');
+    // The handler continues from inside the callback. The target raises a
+    // second Exception further on (IbHandlers of DebugTarget.InlineBlocks);
+    // that it is seen shows that this continue took effect. It used to be
+    // wiped out by the debug loop, which left the target frozen at the
+    // first exception -- and this test green with a count of 1.
+    Assert.IsTrue(FExceptionHitCount >= 2, Format('The continue asked for in the exception handler should take ' +
+      'the target on to its next exception, but %d was caught', [FExceptionHitCount]));
   finally
     Debugger.Free;
   end;

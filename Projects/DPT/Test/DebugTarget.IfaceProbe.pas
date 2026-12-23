@@ -14,12 +14,12 @@ unit DebugTarget.IfaceProbe;
 // line, so a BP on the next line can resolve onto the Create call itself,
 // before the store -- the value reads nil).
 //
-// Why a SEPARATE unit: the §6.37 getter-name resolution
-// (TestPropertyGetterNameRecovered32) matches a property's 2-byte TargetId to
-// a method record by file-offset PROXIMITY. Declaring this interface + impl
-// INLINE in DebugTarget.dpr (next to TPropHost) tips CalcProp's getter window
-// onto a colliding method record. Keeping it in its own compiland preserves
-// that resolution. (The fixture tests that count modules / pin RVAs / pin
+// Why a SEPARATE unit: when it was added, the getter of a property was found
+// by a 2-byte id and the nearness of a method record in the file, and this
+// interface + impl INLINE in DebugTarget.dpr (next to TPropHost) tipped
+// CalcProp's getter onto a colliding record. The getter now comes from the
+// definition of the class (DPT.Rsm.Format.md §4.16), so that reason is gone;
+// the unit stays where it is. (The fixture tests that count modules / pin RVAs / pin
 // segment VAs were refactored to derive from the .map so this extra unit
 // doesn't break them.)
 

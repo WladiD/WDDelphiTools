@@ -17,10 +17,18 @@ uses
 
   DPT.Rsm.Model,
   DPT.Rsm.Reader,
+  DPT.Rsm.TypeDefs,
   DPT.Td32.Reader,
   DPT.Debugger.Types;
 
 type
+
+  /// <summary>
+  ///   How the getter of a property hands back its value: not in a way
+  ///   the call injection reads, in the result register, or as a string
+  ///   through the hidden result parameter.
+  /// </summary>
+  TGetterResult = (grUnsupported, grRegister, grString);
 
   TVariableEvaluator = class
   private
@@ -63,7 +71,11 @@ type
     function FindFieldViaVmtWalk(AObjPtr: UIntPtr; const AFieldName: String;
       out AMember: TRsmClassMember): Boolean;
     function FindPropertyViaVmtWalk(AObjPtr: UIntPtr; const APropName: String;
-      out AProp: TRsmClassProperty; out AOwnerClass: String): Boolean;
+      out AProp: TRsmClassProperty; out AOwnerIdx: Integer): Boolean;
+    function DeclaresMember(AClsIdx: Integer; const AName: String): Boolean;
+    function GetterResultOf(const AProp: TRsmClassProperty; out ATypeName: String): TGetterResult;
+    function TryReadDeclaredProperty(ASelf: UIntPtr; AIsObject: Boolean; const AProp: TRsmClassProperty;
+      AOwnerIdx: Integer; out AMember: TRsmClassMember; out AAddress: Pointer; var AHint: String): Boolean;
     function TerminalMemberResolvesToClass(ATypeIdx: UInt32): Boolean;
     // --- moved cluster: auto-detect + hint helpers --------------------
     function BuildAutoDetectHint(const AName: String;
@@ -425,17 +437,18 @@ begin
   end;
 end;
 
-// Property analog of FindFieldViaVmtWalk. FindClassProperty alone walks
-// only the parents of the struct of the start class, and the running
-// object can be of a class the file has no struct of -- so an inherited
-// property misses even though the inherited FIELD path already resolves
-// via the live VMT. Mirror that: try
-// FindClassProperty on the class of the object first, then on each
-// live-VMT ancestor (ClassIdxOfVMT). This is what lets TControl.Caption
-// resolve on a TFormAd instance, the same way FindFieldViaVmtWalk
-// resolves the inherited field TControl.FText.
+/// <summary>
+///   The property <paramref name="APropName"/> of the object at
+///   <paramref name="AObjPtr"/>, as the type definitions declare it
+///   (TRsmClassInfo.Properties), and the struct that declares it. The
+///   class of the object and its declared ancestors are asked first
+///   (TRsmReader.FindClassProperty); the running object can be of a class
+///   the file has no struct of, so each ancestor the virtual method
+///   tables of the process name is asked the same way, as
+///   FindFieldViaVmtWalk does for a field.
+/// </summary>
 function TVariableEvaluator.FindPropertyViaVmtWalk(AObjPtr: UIntPtr; const APropName: String;
-  out AProp: TRsmClassProperty; out AOwnerClass: String): Boolean;
+  out AProp: TRsmClassProperty; out AOwnerIdx: Integer): Boolean;
 const
   MaxDepth = 32;
 var
@@ -445,7 +458,7 @@ var
 begin
   Result := False;
   AProp := Default(TRsmClassProperty);
-  AOwnerClass := '';
+  AOwnerIdx := -1;
   if not Assigned(LocalsReader) then Exit;
   if AObjPtr = 0 then Exit;
   VMTPtr := ReadTargetPointer(Pointer(AObjPtr));
@@ -453,13 +466,197 @@ begin
   Depth := 0;
   while (VMTPtr <> 0) and (Depth < MaxDepth) do
   begin
-    if LocalsReader.FindClassProperty(ClassIdxOfVMT(VMTPtr, ClassName), APropName, AProp, AOwnerClass) then
+    if LocalsReader.FindClassProperty(ClassIdxOfVMT(VMTPtr, ClassName), APropName, AProp, AOwnerIdx) then
       Exit(True);
     if not TryReadParentVMT(VMTPtr, ParentVMT, ClassName) then
       Exit; // TObject reached or unresolvable
     VMTPtr := ParentVMT;
     Inc(Depth);
   end;
+end;
+
+/// <summary>
+///   Whether the struct <paramref name="AClsIdx"/> or one of its ancestors
+///   declares a field or a property named <paramref name="AName"/>: what
+///   can follow a variable of that type in a dotted name.
+/// </summary>
+function TVariableEvaluator.DeclaresMember(AClsIdx: Integer; const AName: String): Boolean;
+var
+  Member  : TRsmClassMember;
+  OwnerIdx: Integer;
+  Prop    : TRsmClassProperty;
+begin
+  Result := LocalsReader.FindClassMember(AClsIdx, AName, Member) or
+    LocalsReader.FindClassProperty(AClsIdx, AName, Prop, OwnerIdx);
+end;
+
+/// <summary>
+///   How a getter of the property hands back its value, by the declared
+///   type of the property; <paramref name="ATypeName"/> is the name of
+///   that type. The call injection (CallTargetFunction) reads the result
+///   register and, for a string, the slot a hidden result parameter
+///   points to. That covers an ordinal value no wider than the register
+///   -- an integer, a Boolean, a character, an element of an enumeration
+///   --, a pointer, an object, a class reference and a UnicodeString.
+///   Every other type comes back another way (a floating-point value, a
+///   64-bit integer of a 32-bit program, a record, an interface, another
+///   kind of string) and is <c>grUnsupported</c>, as is a type that
+///   cannot be named or followed to its definition.
+/// </summary>
+function TVariableEvaluator.GetterResultOf(const AProp: TRsmClassProperty; out ATypeName: String): TGetterResult;
+var
+  Def      : TRsmTypeDef;
+  DefUnit  : Integer;
+  Formatter: String;
+  Signed   : Boolean;
+  Width    : Integer;
+begin
+  Result := grUnsupported;
+  LocalsReader.ResolveUnitTypeIndex(AProp.SourceFileIdx, AProp.UnitTypeIdx, ATypeName);
+  Formatter := FormatterForImportedType(ATypeName, Width, Signed);
+  if (Formatter = 'int') or (Formatter = 'bool') or (Formatter = 'char') or (Formatter = 'ansichar') then
+    Exit(grRegister);
+  if Formatter = 'int64' then
+  begin
+    if not TargetIs32Bit then
+      Result := grRegister;
+    Exit;
+  end;
+  if Formatter = 'string' then
+    Exit(grString);
+  if Formatter <> '' then Exit;
+  if not LocalsReader.TryGetTypeDef(AProp.SourceFileIdx, AProp.UnitTypeIdx, DefUnit, Def) then Exit;
+  case Def.Tag of
+    TRsmTypeDefTag.BOOLEAN_RANGE, TRsmTypeDefTag.CHAR_RANGE, TRsmTypeDefTag.WIDECHAR_RANGE,
+    TRsmTypeDefTag.INTEGER_RANGE, TRsmTypeDefTag.ENUMERATION, TRsmTypeDefTag.POINTER,
+    TRsmTypeDefTag.CLASS_TYPE, TRsmTypeDefTag.METACLASS:
+      Result := grRegister;
+    TRsmTypeDefTag.INT64_RANGE:
+      if not TargetIs32Bit then
+        Result := grRegister;
+    TRsmTypeDefTag.UNICODE_STRING:
+      Result := grString;
+  end;
+end;
+
+/// <summary>
+///   Reads the property <paramref name="AProp"/> of the object or record
+///   at <paramref name="ASelf"/>; <paramref name="AOwnerIdx"/> is the
+///   struct that declares it. <paramref name="AAddress"/> is where the
+///   value stands, <paramref name="AMember"/> the value as a member with
+///   the declared type of the property (TRsmReader.PropertyAsMember).
+///   <list type="bullet">
+///     <item>A property that reads a field stands in the object, at the
+///       offset its definition gives.</item>
+///     <item>A property that reads a method is read by calling the method
+///       on the paused thread; the value then stands in the scratch slot
+///       of the call. A method called directly is found by its name, the
+///       type that declares it and the unit of that type
+///       (TRsmReader.FindMethodProc); a virtual method is taken from the
+///       virtual method table of the object, at the slot the definition
+///       gives, so the method of the object's own class runs.</item>
+///   </list>
+///   False, with the reason in <paramref name="AHint"/>, for a property
+///   that cannot be read that way: one with parameters, a class property,
+///   one without a read part, one whose getter takes an index or returns
+///   a type the call does not read back (GetterResultOf), and one whose
+///   getter was not found or did not return.
+/// </summary>
+function TVariableEvaluator.TryReadDeclaredProperty(ASelf: UIntPtr; AIsObject: Boolean;
+  const AProp: TRsmClassProperty; AOwnerIdx: Integer; out AMember: TRsmClassMember; out AAddress: Pointer;
+  var AHint: String): Boolean;
+var
+  Getter    : String;
+  GetterAddr: UIntPtr;
+  Ordinal   : UInt64;
+  OwnerName : String;
+  ProcIdx   : Integer;
+  ResultKind: TGetterResult;
+  TypeName  : String;
+  VMT       : UIntPtr;
+begin
+  Result := False;
+  AAddress := nil;
+  AMember := LocalsReader.PropertyAsMember(AProp);
+  OwnerName := LocalsReader.Classes[AOwnerIdx].Name;
+  if AProp.IsArray then
+  begin
+    AHint := Format('Property "%s" of %s has parameters; a property with parameters cannot be evaluated.',
+      [AProp.Name, OwnerName]);
+    Exit;
+  end;
+  if AProp.IsClassProperty then
+  begin
+    AHint := Format('"%s" of %s is a class property; a class property cannot be evaluated.',
+      [AProp.Name, OwnerName]);
+    Exit;
+  end;
+  case AProp.Read of
+    prField:
+    begin
+      AAddress := Pointer(ASelf + AProp.FieldOffset);
+      Exit(True);
+    end;
+    prNone:
+    begin
+      AHint := Format('Property "%s" of %s has no read part; it can only be written.', [AProp.Name, OwnerName]);
+      Exit;
+    end;
+    prClassVar, prUnresolved:
+    begin
+      AHint := Format('What property "%s" of %s reads could not be found in the debug information.',
+        [AProp.Name, OwnerName]);
+      Exit;
+    end;
+  end;
+  Getter := AProp.GetterName;
+  if Getter = '' then
+    Getter := '<unknown>';
+  if AProp.HasIndex then
+  begin
+    AHint := Format('Property "%s" of %s passes the index %d to its getter %s; ' +
+      'a getter with a parameter is not called.', [AProp.Name, OwnerName, AProp.Index, Getter]);
+    Exit;
+  end;
+  ResultKind := GetterResultOf(AProp, TypeName);
+  if ResultKind = grUnsupported then
+  begin
+    if TypeName = '' then
+      TypeName := 'a type that could not be determined';
+    AHint := Format('Property "%s" of %s is read through the getter %s, which returns %s. DPT calls a getter ' +
+      'only when it returns an ordinal value, a pointer, an object or a string.',
+      [AProp.Name, OwnerName, Getter, TypeName]);
+    Exit;
+  end;
+  GetterAddr := 0;
+  if AProp.Read = prVirtualMethod then
+  begin
+    if AIsObject then
+    begin
+      // The slot counts from the start of the table; a method of TObject
+      // (ToString) stands before it and has a negative one.
+      VMT := ReadTargetPointer(Pointer(ASelf));
+      if VMT <> 0 then
+        GetterAddr := ReadTargetPointer(
+          Pointer(UIntPtr(Int64(VMT) + Int64(AProp.GetterSlot) * TargetPointerSize)));
+    end;
+  end
+  else
+  begin
+    ProcIdx := LocalsReader.FindMethodProc(AProp.GetterClass, AProp.GetterUnit, AProp.GetterName);
+    if (ProcIdx >= 0) and (LocalsReader.Procs[ProcIdx].SegmentOffset <> 0) then
+      GetterAddr := BaseAddress + $1000 + LocalsReader.Procs[ProcIdx].SegmentOffset;
+  end;
+  if (GetterAddr = 0) or not CallTargetFunction(GetterAddr, ASelf, ResultKind = grString, Ordinal) then
+  begin
+    AHint := Format('Property "%s" of %s is read through the getter %s: its value is computed when the ' +
+      'getter runs. DPT calls the getter on the paused thread, but that could not be completed here ' +
+      '(the address of the getter was not found, or the call did not return).',
+      [AProp.Name, OwnerName, Getter]);
+    Exit;
+  end;
+  AAddress := Pointer(CallResultSlot);
+  Result := True;
 end;
 
 // True when ATypeIdx (a Member's file-offset-based TypeIdx) resolves
@@ -1196,12 +1393,9 @@ begin
         FirstDeclaredRecordIdx := FirstDesc.StructIdx
       else if (FirstDesc.StructIdx < 0) and (FirstDesc.PointerTargetIdx >= 0) then
         FirstDeclaredRecordIdx := FirstDesc.PointerTargetIdx;
-      if (FirstDeclaredRecordIdx >= 0) and (High(Segments) >= 1) then
-      begin
-        var DeclM: TRsmClassMember;
-        if not LocalsReader.FindClassMember(FirstDeclaredRecordIdx, Segments[1], DeclM) then
-          FirstDeclaredRecordIdx := -1;
-      end;
+      if (FirstDeclaredRecordIdx >= 0) and (High(Segments) >= 1) and
+         not DeclaresMember(FirstDeclaredRecordIdx, Segments[1]) then
+        FirstDeclaredRecordIdx := -1;
       var SkipRecordPriming: Boolean := False;
       var ProbeInstancePtr : UIntPtr := 0;
       if FirstHopHasInstancePtr then
@@ -1233,9 +1427,7 @@ begin
         begin
           if LocalsReader.Classes[UnitStructIdx].Kind = skRecord then
           begin
-            var UnitM: TRsmClassMember;
-            if (High(Segments) < 1) or
-               LocalsReader.FindClassMember(UnitStructIdx, Segments[1], UnitM) then
+            if (High(Segments) < 1) or DeclaresMember(UnitStructIdx, Segments[1]) then
             begin
               GStructIdx := UnitStructIdx;
               GStructConfirmedInlineRecord := True;
@@ -1249,9 +1441,7 @@ begin
           // The declared type is a pointer to a record of its unit: the
           // slot holds the record's address, and the record is the
           // context of the next segment.
-          var PtrM: TRsmClassMember;
-          if (High(Segments) < 1) or
-             LocalsReader.FindClassMember(FirstDesc.PointerTargetIdx, Segments[1], PtrM) then
+          if (High(Segments) < 1) or DeclaresMember(FirstDesc.PointerTargetIdx, Segments[1]) then
           begin
             GStructIdx := FirstDesc.PointerTargetIdx;
             GStructConfirmedPointer := True;
@@ -1448,7 +1638,24 @@ begin
           // Own or inherited: an old-style object is listed as a record
           // and has the fields of the object it descends from, at the
           // offsets they have there.
-          if not LocalsReader.FindClassMember(PrevContextIdx, Segments[I], Member) then Exit;
+          if not LocalsReader.FindClassMember(PrevContextIdx, Segments[I], Member) then
+          begin
+            // No field of that name: a property of the record, which
+            // its definition declares (TRsmClassInfo.Properties).
+            var RecProp: TRsmClassProperty;
+            var RecOwnerIdx: Integer;
+            var RecAddr: Pointer;
+            if not LocalsReader.FindClassProperty(PrevContextIdx, Segments[I], RecProp, RecOwnerIdx) then Exit;
+            if not TryReadDeclaredProperty(UIntPtr(FieldAddr), False, RecProp, RecOwnerIdx, Member, RecAddr,
+                 AHint) then Exit;
+            if RecProp.Read <> prField then
+            begin
+              FieldAddr := RecAddr;
+              PrevContextIdx  := -1;
+              ContextIsRecord := False;
+              Continue;
+            end;
+          end;
           FieldAddr := Pointer(NativeUInt(FieldAddr) + Member.Offset);
         end
         else
@@ -1540,89 +1747,29 @@ begin
                     end;
                   end;
                 end;
-                // §6.37 PROPERTY fallback (RSM). The segment is neither an
-                // own field nor an inherited field on the runtime class
-                // chain, and not a published property -- try it as a
-                // property parsed from the $31 records into
-                // TRsmClassInfo.Properties (§4.16). Reliable on small
-                // binaries; on large binaries the id cross-refs collide
-                // (§6.37) so the live-RTTI path above is preferred.
-                //   * Field-backed (read FField): bridge to the
-                //     underlying field's byte offset and continue the
-                //     walk exactly as if the user had named the field.
-                //     Covers the easy, deterministic case.
-                //   * Getter-backed (read GetX): the value only exists
-                //     after running the accessor in the target process,
-                //     so there is nothing to read statically -- emit a
-                //     precise hint instead of the generic "could not
-                //     navigate" failure. (The canonical example is a VCL
-                //     Caption, whose FText backing field is empty because
-                //     the text lives in native window state; only call
-                //     injection -- not yet supported -- can recover it.)
+                // A property the type definitions declare
+                // (TRsmClassInfo.Properties): a private or protected one,
+                // and any property of a class without runtime type
+                // information. One that reads a field is a member at
+                // the offset its definition gives, and the walk goes on
+                // as for a field. One that reads a method has its value
+                // in the scratch slot of the call: the slot is read at
+                // the end, or holds the object the next segment is a
+                // member of.
                 var Prop: TRsmClassProperty;
-                var OwnerClass: String;
-                if not FindPropertyViaVmtWalk(ObjPtr, Segments[I],
-                         Prop, OwnerClass) then
+                var PropOwnerIdx: Integer;
+                var PropAddr: Pointer;
+                if not FindPropertyViaVmtWalk(ObjPtr, Segments[I], Prop, PropOwnerIdx) then
                   Exit;
-                if Prop.UnderlyingField = '' then
+                if not TryReadDeclaredProperty(ObjPtr, True, Prop, PropOwnerIdx, Member, PropAddr, AHint) then
+                  Exit;
+                if Prop.Read <> prField then
                 begin
-                  // Getter-backed: the value only exists once the accessor
-                  // method runs. Resolve the getter's code address
-                  // (declared on OwnerClass, e.g. TControl.GetText for a
-                  // VCL Caption) and CALL-INJECT it on the paused thread.
-                  // The result is deposited in the target-side scratch
-                  // slot (the ordinal value, or -- for a managed string
-                  // return -- the string pointer the getter wrote via the
-                  // hidden @Result arg); point the terminal read at that
-                  // slot so the normal formatter pipeline handles it.
-                  var GetterAddr: UIntPtr := 0;
-                  if (Prop.GetterName <> '') and (OwnerClass <> '') then
-                  begin
-                    var ProcIdx: Integer :=
-                      LocalsReader.FindProcByName(OwnerClass + '.' + Prop.GetterName);
-                    if ProcIdx >= 0 then
-                      GetterAddr := BaseAddress + $1000 +
-                        LocalsReader.Procs[ProcIdx].SegmentOffset;
-                  end;
-                  var IsStrResult: Boolean := Prop.PrimitiveTypeId = $04; // UnicodeString
-                  var GetterOrdinal: UInt64 := 0;
-                  if (GetterAddr <> 0) and
-                     CallTargetFunction(GetterAddr, ObjPtr, IsStrResult, GetterOrdinal) then
-                  begin
-                    FieldAddr := Pointer(CallResultSlot);
-                    Member := Default(TRsmClassMember);
-                    Member.PrimitiveTypeId := Prop.PrimitiveTypeId;
-                    // Property value is terminal data, not a navigable
-                    // class/record context: reset the hop state so a
-                    // following segment (object-returning getter) class-
-                    // hops by dereferencing the slot.
-                    PrevContextIdx  := -1;
-                    ContextIsRecord := False;
-                    Continue;
-                  end;
-                  // Getter not resolvable / call failed -- precise hint.
-                  var GetterDisplay: String := Prop.GetterName;
-                  if GetterDisplay = '' then GetterDisplay := '<unknown>';
-                  AHint := Format(
-                    'Property "%s" on %s is getter-backed (read accessor ' +
-                    '%s): its value is computed at runtime. DPT resolves ' +
-                    'this by calling the getter on the paused thread, but ' +
-                    'that could not be completed here (getter address not ' +
-                    'resolved or the call did not return). A naive backing ' +
-                    'field (e.g. FText for a VCL Caption) is typically ' +
-                    'empty because the value lives in native window/runtime ' +
-                    'state, not the field.',
-                    [Segments[I], ClsName, GetterDisplay]);
-                  Exit;
+                  FieldAddr := PropAddr;
+                  PrevContextIdx  := -1;
+                  ContextIsRecord := False;
+                  Continue;
                 end;
-                // Field-backed: resolve the underlying field by name on
-                // the same runtime/RSM class chain, then fall through to
-                // the FieldAddr advance below as if it had been named.
-                if not LocalsReader.FindClassMember(
-                         RtClsIdx, Prop.UnderlyingField, Member) then
-                  if not FindFieldViaVmtWalk(
-                           ObjPtr, Prop.UnderlyingField, Member) then
-                    Exit;
               end;
             end;
             FieldAddr := Pointer(ObjPtr + Member.Offset);
@@ -2807,11 +2954,13 @@ end;
 ///   declares is no name in the method's source either. A record with
 ///   methods is such a class as well. The ancestors are those the
 ///   definitions of the classes name (TRsmReader.DeclaredClassChain). A
-///   name is a member when one of these classes declares a field of that
-///   name, or when the object has a property of that name in its runtime
-///   type information that the class or one of its ancestors declares
-///   (the first class of the chain bounds the search; a record has no
-///   such information and a search bound by its name finds nothing).
+///   name is a member when one of these classes declares a field or a
+///   property of that name (TRsmClassInfo.Properties, from the type
+///   definitions), or when the object has a property of that name in its
+///   runtime type information that the class or one of its ancestors
+///   declares (the first class of the chain bounds the search; a record
+///   has no such information and a search bound by its name finds
+///   nothing).
 ///   In the body of an anonymous method <c>Self</c> is the instance of
 ///   the class of captured variables; the class that decides is the one
 ///   the captured object is declared with (FindCapturedObject). A body
@@ -2830,6 +2979,7 @@ var
   Chain      : TArray<Integer>;
   Found      : Boolean;
   Ignored    : TRsmClassMember;
+  IgnoredProp: TRsmClassProperty;
   Links      : TArray<UInt32>;
   ObjectField: TRsmClassMember;
   ObjPtr     : UIntPtr;
@@ -2885,6 +3035,13 @@ begin
       Found := True;
       Break;
     end;
+  if not Found then
+    for var C: Integer := 0 to High(Chain) do
+      if LocalsReader.FindOwnProperty(Chain[C], Seg, IgnoredProp) then
+      begin
+        Found := True;
+        Break;
+      end;
   // The runtime type information names a class as the struct is named,
   // also the instance of a generic class.
   if (not Found) and (Length(Chain) > 0) then

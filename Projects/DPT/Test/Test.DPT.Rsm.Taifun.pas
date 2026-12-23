@@ -431,10 +431,9 @@ type
     ///     <item>LEAKAGE GUARDS: genuine enums survive — TPictureFormat
     ///       (T sparse), TZO (all-caps T-prefixed — the scariest case,
     ///       protected by the T&lt;Upper&gt; guard), and
-    ///       TZUGFeRDXMLObjectTyp (genuine enum ALSO registered skRecord,
-    ///       which is why filter (a) stays skClass-only; the stale
-    ///       TThreadPriority example is refuted — it is not skRecord on
-    ///       current TFW).</item>
+    ///       TZUGFeRDXMLObjectTyp (a genuine enum that is no struct; the
+    ///       removed property pass listed it as an empty record, which
+    ///       was the reason given for filter (a) being skClass-only).</item>
     ///   </list>
     /// </summary>
     [Test]
@@ -505,6 +504,8 @@ type
     procedure TestTfwDeclaredClassChainOfSelf;
     [Test]
     procedure TestTfwParentsOfClasses;
+    [Test]
+    procedure TestTfwPropertiesFromDefinitions;
     [Test]
     procedure TestTfwClassesByNameAndUnit;
   end;
@@ -866,7 +867,8 @@ const
   // Names must match the strings emitted by OnPhase in
   // TRsmReader (ScanSymbolStream / ScanTypeDefinitions / RecomputeProcSizes /
   // DiscoverAndParseAllStructs / LinkMemberTypeIdsFromFormatA /
-  // DeriveClassParents); a typo here silently passes.
+  // DeriveClassParents / ResolveDeclaredProperties); a typo here silently
+  // passes.
   // Raised 45 -> 90 s post-§6.16 (field-discovery cap 128 -> 2048
   // lifts the trailer-scan cost into the 50-65 s band on cold-
   // cache Win32/Win64 runs against TFW.rsm) + §6.21 (the new
@@ -896,6 +898,15 @@ const
   // the quadratic form this phase had while it was written: copying the
   // joined walk for every candidate start took 24.6 s here.
   PhaseBudget_ScanTypeDefinitions          = 10 * 1000;
+  // A phase of its own, added with the properties from the type
+  // definitions: it reads the members of every definition of a class or
+  // record once and looks up what each property reads (TFW: 71 thousand
+  // properties of 15.6 thousand structs) -- about 0.4 s. It took the place
+  // of the pass that searched the bytes around each struct for property
+  // records, which had no budget; no other budget and not the hard limit
+  // were touched for it. The budget catches a lookup that goes through
+  // all definitions of a unit for each property instead of once.
+  PhaseBudget_ResolveDeclaredProperties    = 5 * 1000;
 var
   PhaseMs: Int64;
 begin
@@ -947,7 +958,8 @@ begin
     'RecomputeProcSizes',
     'DiscoverAndParseAllStructs',
     'LinkMemberTypeIdsFromFormatA',
-    'DeriveClassParents'
+    'DeriveClassParents',
+    'ResolveDeclaredProperties'
   ];
   var BudgetMs: TArray<Int64> := [
     PhaseBudget_ScanSymbolStream,
@@ -955,7 +967,8 @@ begin
     PhaseBudget_RecomputeProcSizes,
     PhaseBudget_DiscoverAndParseAllStructs,
     PhaseBudget_LinkMemberTypeIdsFromFormatA,
-    PhaseBudget_DeriveClassParents
+    PhaseBudget_DeriveClassParents,
+    PhaseBudget_ResolveDeclaredProperties
   ];
   for var Bi := 0 to High(BudgetNames) do
   begin
@@ -2380,6 +2393,157 @@ begin
 end;
 
 /// <summary>
+///   The properties of the large corpus, from the type definitions
+///   (TRsmReader.ResolveDeclaredProperties; Format.md §4.16). For every
+///   listed property what it reads is found: a field stands inside its
+///   record, a method has a name. No struct lists a property twice,
+///   except for the array properties a class overloads.
+///   A getter that is called directly has its routine
+///   (TRsmReader.FindMethodProc), but for under one in a hundred (105 of
+///   33357 on Win32). Those looked at are getters of classes such as
+///   TInternetExplorer and TGestureManager, and getters with a letter
+///   outside ASCII in their name.
+///   A virtual getter can be a method of TObject (<c>property AsString:
+///   string read ToString</c>), whose slot is before the first one of the
+///   table.
+///   Pinned by name and unit, each for one way of reading:
+///   TList.Count reads the field FCount, TStrings.Count the virtual
+///   method GetCount, TControl.Caption the method GetText, whose routine
+///   is found; TComponent.Components has parameters; TStringList has its
+///   Count from TStrings.
+///   The time of the pass is checked with the other phases
+///   (TestTfwLoadDiagnostic).
+/// </summary>
+procedure TRsmTfwTests.TestTfwPropertiesFromDefinitions;
+const
+  MinProperties = 50000;
+
+  procedure Check(AReader: TRsmReader; const ATag: String);
+  var
+    ByRead    : array[TRsmPropertyRead] of Integer;
+    Cls       : Integer;
+    Field     : TRsmClassMember;
+    Info      : TRsmClassInfo;
+    Listed    : Integer;
+    Mismatches: TStringList;
+    OwnerIdx  : Integer;
+    WithoutRoutine: Integer;
+    WithRoutine: Integer;
+    Prop      : TRsmClassProperty;
+    Seen      : TDictionary<String, Boolean>;
+    Structs   : Integer;
+    Twice     : Integer;
+    Where     : String;
+  begin
+    Listed := 0; Structs := 0; Twice := 0; WithRoutine := 0; WithoutRoutine := 0;
+    for var K: TRsmPropertyRead := Low(TRsmPropertyRead) to High(TRsmPropertyRead) do
+      ByRead[K] := 0;
+    Mismatches := TStringList.Create;
+    Seen := TDictionary<String, Boolean>.Create;
+    try
+      for var I: Integer := 0 to AReader.Classes.Count - 1 do
+      begin
+        Info := AReader.Classes[I];
+        if (Info.Properties = nil) or (Info.Properties.Count = 0) then Continue;
+        Inc(Structs);
+        Seen.Clear;
+        for var P: Integer := 0 to Info.Properties.Count - 1 do
+        begin
+          Prop := Info.Properties[P];
+          Where := Format('%s.%s of %s', [Info.Name, Prop.Name, Info.UnitName]);
+          Inc(Listed);
+          Inc(ByRead[Prop.Read]);
+          if Seen.ContainsKey(LowerCase(Prop.Name)) then
+          begin
+            Inc(Twice);
+            if (not Prop.IsArray) and (Mismatches.Count < 20) then
+              Mismatches.Add(Where + ': listed twice');
+          end;
+          Seen.AddOrSetValue(LowerCase(Prop.Name), True);
+          if Mismatches.Count >= 20 then Continue;
+          case Prop.Read of
+            prField:
+              if (Info.Kind = skRecord) and (Info.Size > 0) and (Prop.FieldOffset >= Info.Size) then
+                Mismatches.Add(Format('%s: offset %d in a record of %d bytes', [Where, Prop.FieldOffset, Info.Size]));
+            prStaticMethod:
+              if (Prop.GetterName = '') or (Prop.GetterClass = '') then
+                Mismatches.Add(Where + ': reads a method without a name')
+              else if AReader.FindMethodProc(Prop.GetterClass, Prop.GetterUnit, Prop.GetterName) >= 0 then
+                Inc(WithRoutine)
+              else
+                Inc(WithoutRoutine);
+            prVirtualMethod:
+              if Prop.GetterName = '' then
+                Mismatches.Add(Format('%s: virtual getter without a name in slot %d', [Where, Prop.GetterSlot]));
+            prUnresolved:
+              Mismatches.Add(Where + ': what it reads was not found');
+          end;
+        end;
+      end;
+
+      Cls := AReader.FindClassByName('TList', 'System.Classes');
+      if not AReader.FindOwnProperty(Cls, 'Count', Prop) then
+        Mismatches.Add('TList.Count of System.Classes: not listed')
+      else if (Prop.Read <> prField) or (Prop.UnderlyingField <> 'FCount') or
+              not AReader.FindClassMember(Cls, 'FCount', Field) or (Field.Offset <> Prop.FieldOffset) then
+        Mismatches.Add(Format('TList.Count: Read %d, field "%s" at %d',
+          [Ord(Prop.Read), Prop.UnderlyingField, Prop.FieldOffset]));
+
+      Cls := AReader.FindClassByName('TStrings', 'System.Classes');
+      if not AReader.FindOwnProperty(Cls, 'Count', Prop) then
+        Mismatches.Add('TStrings.Count of System.Classes: not listed')
+      else if (Prop.Read <> prVirtualMethod) or (Prop.GetterName <> 'GetCount') or (Prop.GetterSlot < 0) then
+        Mismatches.Add(Format('TStrings.Count: Read %d, getter "%s" in slot %d',
+          [Ord(Prop.Read), Prop.GetterName, Prop.GetterSlot]));
+
+      Cls := AReader.FindClassByName('TStringList', 'System.Classes');
+      if AReader.FindOwnProperty(Cls, 'Count', Prop) then
+        Mismatches.Add('TStringList of System.Classes declares no Count of its own')
+      else if not AReader.FindClassProperty(Cls, 'Count', Prop, OwnerIdx) or
+              (AReader.Classes[OwnerIdx].Name <> 'TStrings') then
+        Mismatches.Add('TStringList.Count: not found through the parents on TStrings');
+
+      Cls := AReader.FindClassByName('TControl', 'Vcl.Controls');
+      if not AReader.FindOwnProperty(Cls, 'Caption', Prop) then
+        Mismatches.Add('TControl.Caption of Vcl.Controls: not listed')
+      else if (Prop.Read <> prStaticMethod) or (Prop.GetterName <> 'GetText') or
+              (Prop.GetterClass <> 'TControl') or not SameText(Prop.GetterUnit, 'Vcl.Controls') or
+              (AReader.FindMethodProc(Prop.GetterClass, Prop.GetterUnit, Prop.GetterName) < 0) then
+        Mismatches.Add(Format('TControl.Caption: Read %d, getter "%s" of "%s" in "%s"',
+          [Ord(Prop.Read), Prop.GetterName, Prop.GetterClass, Prop.GetterUnit]));
+
+      Cls := AReader.FindClassByName('TComponent', 'System.Classes');
+      if not AReader.FindOwnProperty(Cls, 'Components', Prop) then
+        Mismatches.Add('TComponent.Components of System.Classes: not listed')
+      else if not Prop.IsArray then
+        Mismatches.Add('TComponent.Components: not listed as a property with parameters');
+
+      Writeln(Format('  [%s] %d properties of %d structs: field %d, method %d, virtual method %d, ' +
+        'class variable %d, no read part %d, unresolved %d; %d names listed more than once',
+        [ATag, Listed, Structs, ByRead[prField], ByRead[prStaticMethod], ByRead[prVirtualMethod],
+         ByRead[prClassVar], ByRead[prNone], ByRead[prUnresolved], Twice]));
+      Writeln(Format('  [%s] getters called directly: %d with a routine, %d without', [ATag, WithRoutine, WithoutRoutine]));
+      Assert.AreEqual(0, Mismatches.Count, ATag + ': ' + Mismatches.Text);
+      Assert.IsTrue(Listed >= MinProperties, Format('%s: only %d properties listed', [ATag, Listed]));
+      Assert.IsTrue(WithoutRoutine * 100 < WithRoutine,
+        Format('%s: %d of %d getters that are called directly have no routine', [ATag, WithoutRoutine,
+          WithRoutine + WithoutRoutine]));
+    finally
+      Seen.Free;
+      Mismatches.Free;
+    end;
+  end;
+
+begin
+  if ShouldSkip then Exit;
+  Check(FReader, 'TFW Win32');
+  {$IFDEF CPUX64}
+  if not ShouldSkipWin64 then
+    Check(FReaderWin64, 'TFW Win64');
+  {$ENDIF}
+end;
+
+/// <summary>
 ///   A class of the large corpus is one type by its name and the unit
 ///   that declares it (TRsmClassInfo.UnitName; Format.md, class trailer).
 ///   For every class: it has a unit, the unit is one of the file, name
@@ -3064,7 +3228,7 @@ procedure TRsmTfwTests.TestTfwUnitBoundaries;
     if Audit.FirstOddSpan <> '' then
       Writeln(Format('  [%s] %s', [ATag, Audit.FirstOddSpan]));
     Assert.AreEqual('', Audit.Broken, ATag + ': the walk over the unit boundaries');
-    Assert.AreEqual<UInt32>(UInt32(AReader.Scanner.SourceFiles.Count), Audit.HeaderCount, ATag + ': units in the header');
+    Assert.AreEqual<UInt32>(UInt32(AReader.SourceFiles.Count), Audit.HeaderCount, ATag + ': units in the header');
     Assert.AreEqual<Integer>(Integer(Audit.HeaderCount) - 1, Audit.Steps, ATag + ': one boundary per unit behind the first');
     Assert.AreEqual<NativeInt>(AReader.Scanner.Sz - 1, Audit.EndPos, ATag + ': the walk ends on the last byte of the file');
     Assert.IsTrue(Audit.Over64K > 1000, Format('%s: only %d units over 64 KB', [ATag, Audit.Over64K]));
@@ -3589,20 +3753,20 @@ begin
     'Leakage guard: all-caps T-prefixed enum TZO must survive -- if it is ' +
     'gone, the ALL-CAPS rule fired before the T<Upper> protection.');
 
-  // (4) skRecord kind-oracle stays UNSAFE: TZUGFeRDXMLObjectTyp is a
-  // genuine large enum ALSO registered skRecord. It survives because (c)
-  // protects T<Upper> -- this is why filter (a) is skClass-only (the
-  // stale TThreadPriority example is refuted below).
+  // (4) TZUGFeRDXMLObjectTyp is a genuine large enum. It survives
+  // because (c) protects T<Upper>. It used to be listed as an empty
+  // record as well -- by the property pass that is gone (Format.md
+  // §4.16), not by the record discovery -- and that was the reason given
+  // for filter (a) being skClass-only; no struct has its name now.
   Zug := EnumDefIndex('TZUGFeRDXMLObjectTyp');
   Assert.IsTrue(Zug >= 0,
     'Leakage guard: genuine enum TZUGFeRDXMLObjectTyp must survive ' +
-    '(T<Upper>-protected) despite also being skRecord.');
+    '(T<Upper>-protected).');
   Assert.IsTrue((Defs[Zug].Elements <> nil) and (Defs[Zug].Elements.Count >= 50),
     'TZUGFeRDXMLObjectTyp must carry its large enum element set (was 131).');
-  Kind := ClassKind('TZUGFeRDXMLObjectTyp', Found);
-  Assert.IsTrue(Found and (Kind = skRecord),
-    'TZUGFeRDXMLObjectTyp must ALSO be skRecord in FClasses -- the dual ' +
-    'registration that makes a skRecord-based phantom drop unsafe.');
+  ClassKind('TZUGFeRDXMLObjectTyp', Found);
+  Assert.IsFalse(Found,
+    'TZUGFeRDXMLObjectTyp is an enum and must not be listed as a struct.');
   Kind := ClassKind('TThreadPriority', Found);
   Assert.IsFalse(Found and (Kind = skRecord),
     'TThreadPriority must NOT be skRecord on current TFW (the old ' +

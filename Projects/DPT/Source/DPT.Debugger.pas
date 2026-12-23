@@ -266,6 +266,7 @@ type
     procedure ApplyBreakpointsToThread(AThreadHandle: THandle);
     procedure BeginStep(AStepType: TStepType);
     procedure CancelPendingStep;
+    procedure ClearContinueSignal;
     function  HasFreeBreakpointSlot: Boolean;
     function  IsCallInstructionAt(AAddress: UIntPtr): Boolean;
     function  Win64LocalsAnchorOffset(ALocalSize: Integer): Integer;
@@ -1138,6 +1139,21 @@ begin
     $9A: Result := FTargetIs32Bit;
     $FF: Result := (I + 1 < Length(Code)) and (((Code[I + 1] shr 3) and 7) in [2, 3]);
   end;
+end;
+
+/// <summary>
+///   Forgets a continue that was signalled earlier, so that the wait which
+///   follows only ends on one that is asked for from now on. The debug
+///   loop has to call this BEFORE it tells anyone that the target has
+///   paused or that a call in the target has returned -- by an event or by
+///   a callback. Whoever is told may ask for the next continue, step or
+///   call at once; clearing the signal after the announcement wiped out
+///   such a request, and the target stayed frozen with the caller waiting
+///   for a pause that could not come.
+/// </summary>
+procedure TDebugger.ClearContinueSignal;
+begin
+  FContinueEvent.ResetEvent;
 end;
 
 procedure TDebugger.WaitForReady(Timeout: Cardinal);
@@ -3967,9 +3983,9 @@ begin
               FLastThreadId := ADebugEvent.dwThreadId;
               FLastPauseWasException := False;
               FLastPauseWasStep := True;
+              ClearContinueSignal;
               FBreakpointHitEvent.SetEvent;
               if Assigned(FOnStepped) then FOnStepped(Self, FLastBreakpointHit);
-              FContinueEvent.ResetEvent;
               FContinueEvent.WaitFor(INFINITE);
               if FStepType <> stNone then
               begin
@@ -4011,11 +4027,11 @@ begin
           FLastThreadId := ADebugEvent.dwThreadId;
           FLastPauseWasException := False;
           FLastPauseWasStep := False;
+          ClearContinueSignal;
           FBreakpointHitEvent.SetEvent;
           if Assigned(FOnBreakpoint) then
             FOnBreakpoint(Self, BP);
 
-          FContinueEvent.ResetEvent;
           FContinueEvent.WaitFor(INFINITE);
           // §6.37 getter call-injection: while paused at this BP an
           // evaluate of a getter-backed property parks a request and
@@ -4029,8 +4045,8 @@ begin
             FCallInjectRequest := False;
             PerformInjectedCallOnDebugThread(ADebugEvent.dwProcessId,
               ADebugEvent.dwThreadId, CurrentThread);
+            ClearContinueSignal;
             FCallReturnEvent.SetEvent;
-            FContinueEvent.ResetEvent;
             FContinueEvent.WaitFor(INFINITE);
           end;
 
@@ -4180,10 +4196,10 @@ begin
             FLastThreadId := ADebugEvent.dwThreadId;
             FLastPauseWasException := False;
             FLastPauseWasStep := True;
+            ClearContinueSignal;
             FBreakpointHitEvent.SetEvent;
             if Assigned(FOnStepped) then
               FOnStepped(Self, FLastBreakpointHit);
-            FContinueEvent.ResetEvent;
             FContinueEvent.WaitFor(INFINITE);
 
             if FStepType <> stNone then
@@ -4247,12 +4263,13 @@ begin
     begin
       FLastThreadHit := CurrentThread;
       Handled := False;
+      // The handler is told of the pause first and may itself continue.
+      ClearContinueSignal;
       if Assigned(FOnException) then FOnException(Self, FLastException, FLastExceptionFirstChance, Handled);
       if Handled then
       begin
         FLastBreakpointHit := nil;
         FBreakpointHitEvent.SetEvent;
-        FContinueEvent.ResetEvent;
         FContinueEvent.WaitFor(INFINITE);
         AContinueStatus := DBG_EXCEPTION_NOT_HANDLED;
       end

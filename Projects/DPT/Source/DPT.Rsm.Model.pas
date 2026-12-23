@@ -233,51 +233,69 @@ type
   end;
 
   /// <summary>
-  ///   A read-accessible Delphi property declared on a class, parsed
-  ///   from a <c>$31</c> property record in the RSM symbol stream.
-  ///   Properties come in two flavours the compiler emits identically
-  ///   at the record level but link differently:
-  ///   <list type="bullet">
-  ///     <item><c>property Foo: Integer read FFoo;</c> — the target
-  ///       id (<see cref="TargetId"/>) equals the secondary id of an
-  ///       existing <c>$2C</c> field record. The reader can resolve
-  ///       <c>Obj.Foo</c> to the same byte offset as
-  ///       <c>Obj.FFoo</c>.</item>
-  ///     <item><c>property Foo: Integer read GetFoo;</c> — the
-  ///       target id points at a getter method (no $2C field has it).
-  ///       Live evaluate cannot read the property without calling
-  ///       the getter, but the reader still surfaces the property
-  ///       and the caller can fall back accordingly.</item>
-  ///   </list>
-  ///   <see cref="UnderlyingField"/> is set to the matching field
-  ///   name when the bridge succeeds, empty otherwise.
+  ///   What a property reads: nothing (it has no read part), a field, a
+  ///   method that is called directly, a method that is called through
+  ///   the virtual method table, a class variable. <c>prUnresolved</c>:
+  ///   the declaration its record names was not found.
+  /// </summary>
+  TRsmPropertyRead = (prNone, prField, prStaticMethod, prVirtualMethod, prClassVar, prUnresolved);
+
+  /// <summary>
+  ///   A property of a class, a record or an old-style object, as the
+  ///   definition of the type declares it (DPT.Rsm.Format.md, type
+  ///   definitions of a unit, "Members": the member with the tag
+  ///   <c>$31</c>). Private and protected properties are listed like
+  ///   public and published ones, with or without runtime type
+  ///   information. A property declared again without a type
+  ///   (<c>property Name;</c>) is not listed; the ancestor has it.
   /// </summary>
   TRsmClassProperty = record
     Name           : String;
-    /// 2-byte alias the Delphi linker emitted as the property's read
-    /// target (byte +10..+11 of the $31 record body). Compared
-    /// against each $2C field record's secondary id (byte +7..+8) to
-    /// resolve field-backed properties.
-    TargetId       : UInt16;
-    /// 1-byte primitive type id sitting at $31-record body+3 (the
-    /// same value the matching $2C field record carries). $02 =
-    /// Integer, $04 = string, etc. Zero when the type is structured
-    /// rather than primitive.
-    PrimitiveTypeId: UInt16;
-    /// Field name when <see cref="TargetId"/> matched a known field
-    /// (i.e. the property is field-backed). Empty for getter-backed
-    /// properties.
+    /// What the property reads; the fields below say which one.
+    Read           : TRsmPropertyRead;
+    /// <c>prField</c>: the offset of the value in the object or record.
+    /// It is the offset of the field itself, of a field inside a record
+    /// field (<c>read FPoint.Y</c>), of an element of an array field
+    /// (<c>read FItems[2]</c>) or of the field of an ancestor.
+    FieldOffset    : UInt32;
+    /// <c>prField</c>: the name of the field when the type that declares
+    /// the property declares the field too. Empty for a field of an
+    /// ancestor and for a value inside a field.
     UnderlyingField: String;
-    /// Getter method's SHORT name when <see cref="TargetId"/> matched a
-    /// <c>$2E</c> method record instead of a <c>$2C</c> field (i.e. the
-    /// property is getter-backed, <c>read GetX</c>). Empty for field-
-    /// backed properties. Qualified with the owning class name
-    /// (<c>&lt;Class&gt;.&lt;GetterName&gt;</c>) this resolves to the
-    /// getter's <c>$28</c> proc record / code address, which the
-    /// evaluator's call-injection path invokes on the paused thread.
-    /// The getter method record carries the same 2-byte id as
-    /// <see cref="TargetId"/> at its <c>name_end+4..+5</c>.
+    /// <c>prStaticMethod</c>, <c>prVirtualMethod</c>: the name of the
+    /// method, the type that declares it -- the type of the property or
+    /// an ancestor -- and the unit of that type. The class is empty when
+    /// that type is no listed struct. A virtual method an ancestor of
+    /// another unit declares is named after the nearest ancestor that
+    /// declares or overrides it; all three are empty when none was found,
+    /// the slot is known all the same.
     GetterName     : String;
+    GetterClass    : String;
+    GetterUnit     : String;
+    /// <c>prVirtualMethod</c>: the slot of the method in the virtual
+    /// method table, counted from the first slot a class can add; the
+    /// code address stands at slot times pointer size from the start of
+    /// the table of the object's class. A virtual method of TObject
+    /// stands before that start and has a negative slot (ToString: -9 on
+    /// Win32). Without meaning for the other kinds.
+    GetterSlot     : Integer;
+    /// The type of the property: a type index in the numbering of the
+    /// unit <c>SourceFileIdx</c> (an index into the source files), kept
+    /// like <c>TRsmClassMember.UnitTypeIdx</c>. An array property has the
+    /// type of its elements there.
+    UnitTypeIdx    : UInt32;
+    SourceFileIdx  : Integer;
+    /// The property passes <c>Index</c> to its accessors
+    /// (<c>index 1 read GetItem</c>).
+    HasIndex       : Boolean;
+    Index          : Integer;
+    /// The property has parameters (<c>property Items[I: Integer]</c>).
+    IsArray        : Boolean;
+    /// The default property of the type (<c>default;</c> behind an array
+    /// property): <c>Obj[I]</c> reads it.
+    IsDefault      : Boolean;
+    /// A class property: it reads a class variable or a class method.
+    IsClassProperty: Boolean;
   end;
 
   /// <summary>
@@ -315,14 +333,10 @@ type
     Kind      : TRsmStructKind;
     Members   : IList<TRsmClassMember>;
     /// <summary>
-    ///   Properties declared on this class or record, parsed from
-    ///   <c>$31</c> property records. Nil for classes/records that
-    ///   declare no properties (the list is allocated lazily on
-    ///   first attribution). Records carry $31 entries identically
-    ///   to classes -- Delphi records have supported properties
-    ///   since the language got method/operator overloading.
-    ///   See <see cref="TRsmClassProperty"/> for the per-property
-    ///   bridge to the underlying field.
+    ///   The properties this class or record declares itself, from its
+    ///   type definition (TRsmReader.ResolveDeclaredProperties). Nil for
+    ///   a type that declares none and for one whose definition was not
+    ///   read. The properties of an ancestor are in its own list.
     /// </summary>
     Properties: IList<TRsmClassProperty>;
     /// <summary>

@@ -25,7 +25,6 @@ uses
   DPT.Rsm.Model,
   DPT.Rsm.Scanner,
   DPT.Rsm.FormatALinker,
-  DPT.Rsm.PropertyLinker,
   DPT.Rsm.TypeDefs,
   DPT.Rsm.UnitTypes;
 
@@ -64,17 +63,19 @@ type
     /// none (ResolveDeclaredParents). Shorter than <c>Classes</c> when
     /// structs were added after the pass.
     FDeclaredParent           : TArray<Integer>;
-    /// §4.16 property-record linker: walks <c>$31</c> records, parses
-    /// each property declaration, attributes it to the owning class
-    /// via byte-offset proximity, and bridges field-backed properties
-    /// to their underlying <c>$2C</c> field via the body+7..+8 alias
-    /// id match. Populates <see cref="TRsmClassInfo.Properties"/>
-    /// per class. Run as a post-process pass after the class list is
-    /// populated; runs independently of the Format-A field linker.
-    FPropertyLinker           : TRsmPropertyLinker;
     /// FollowTypeNumber results: (unit shl 32) or number -> (declaring
     /// unit + 1) shl 32 or number there; 0 for a type that was not found.
     FTypeDefCache             : IKeyValue<UInt64, UInt64>;
+    /// (unit shl 32) or number of the definition of an instance of a
+    /// generic type -> the number the generic type has in that unit
+    /// (GenericTypeOf). Filled unit by unit, as FGenericUnitsDone says.
+    FGenericOfInstance        : IKeyValue<UInt64, UInt32>;
+    FGenericUnitsDone         : TArray<Boolean>;
+    /// The first and the last routine of each unit as indexes into
+    /// <c>Procs</c>, -1 and -2 for a unit without one (ProcRangeOfUnit).
+    /// Empty until the first question.
+    FProcFirstOfUnit          : TArray<Integer>;
+    FProcLastOfUnit           : TArray<Integer>;
     /// Registry name of a generic instance -> index into Classes of the
     /// struct listed for it in another unit, -1 for none
     /// (FindInstanceStruct).
@@ -99,6 +100,7 @@ type
     function  ClassChainOfDefinition(ADefSourceFileIdx: Integer; ADefNumber: UInt32;
       AMaxStructs: Integer): TArray<Integer>;
     function  DecodeTypeIndex(ATypeIdx: UInt32; out ANumber: UInt32): Boolean;
+    function  EncodeTypeIndex(ANumber: UInt32): UInt32;
     function  FieldRecordOwner(ARecordPos: NativeUInt; AOwnerNumber: UInt32;
       out ASourceFileIdx, AClassIdx: Integer): TRsmFieldOwnerKind;
     function  FieldRecordType(ASourceFileIdx: Integer; AUnitTypeIdx: UInt32;
@@ -130,7 +132,27 @@ type
     function  GetSourceFiles: IList<TRsmSourceFile>;
     procedure RunPostProcess;
     procedure FilterPhantomEnumDefs;
+    procedure ApplyPropertyTarget(const AMember: TRsmTypeDefMember; AKind: TRsmPropertyRead;
+      ADefSourceFileIdx: Integer; ADefNumber: UInt32; AIsOwn: Boolean; var AProperty: TRsmClassProperty);
+    function  FindPropertyTarget(const AMembers: TArray<TRsmTypeDefMember>; ANumber: UInt32;
+      out AKind: TRsmPropertyRead): Integer;
+    function  GenericTypeOf(ASourceFileIdx: Integer; ANumber: UInt32; out AGenericNumber: UInt32): Boolean;
+    procedure ProcRangeOfUnit(ASourceFileIdx: Integer; out AFirst, ALast: Integer);
+    function  MatchPropertyTarget(const AMembers: TArray<TRsmTypeDefMember>; ADefSourceFileIdx: Integer;
+      ADefNumber: UInt32; AIsOwn: Boolean; ANumber: UInt32; var AProperty: TRsmClassProperty): Boolean;
+    function  MatchThroughGenericType(AInstanceUnit: Integer; AInstanceNumber: UInt32;
+      const AInstanceMembers: TArray<TRsmTypeDefMember>; ASourceFileIdx: Integer; ANumber: UInt32;
+      var AProperty: TRsmClassProperty): Boolean;
+    procedure OwnerOfGenericMethod(ASourceFileIdx: Integer; const ADef: TRsmTypeDef;
+      var AProperty: TRsmClassProperty);
+    procedure MethodOwnerOf(ADefSourceFileIdx: Integer; ADefNumber: UInt32;
+      out AClassName, AUnitName: String);
+    procedure NameVirtualGetter(ASourceFileIdx: Integer; const ADef: TRsmTypeDef;
+      var AProperty: TRsmClassProperty);
     procedure ResolveDeclaredParents;
+    procedure ResolveDeclaredProperties;
+    procedure ResolvePropertyRead(ASourceFileIdx: Integer; ADefNumber: UInt32; const ADef: TRsmTypeDef;
+      const AMembers: TArray<TRsmTypeDefMember>; ANumber: UInt32; var AProperty: TRsmClassProperty);
   public
     constructor Create;
     destructor Destroy; override;
@@ -178,7 +200,13 @@ type
     function  FindClassProperty(const AClassName, APropertyName: String;
       out AProperty: TRsmClassProperty; out AOwnerClass: String): Boolean; overload;
     function  FindClassProperty(AClassIdx: Integer; const APropertyName: String;
+      out AProperty: TRsmClassProperty; out AOwnerIdx: Integer): Boolean; overload;
+    function  FindClassProperty(AClassIdx: Integer; const APropertyName: String;
       out AProperty: TRsmClassProperty; out AOwnerClass: String): Boolean; overload;
+    function  FindOwnProperty(AClassIdx: Integer; const APropertyName: String;
+      out AProperty: TRsmClassProperty): Boolean;
+    function  PropertyAsMember(const AProperty: TRsmClassProperty): TRsmClassMember;
+    function  FindMethodProc(const AClassName, AUnitName, AMethodName: String): Integer;
     function  FindStructMemberByTypeIdx(ATypeIdx: UInt32; const AFieldName: String;
       out AMember: TRsmClassMember): Boolean;
     function  IsRecordTypeIdx(ATypeIdx: UInt32): Boolean;
@@ -335,6 +363,7 @@ begin
   FRsmTypeIdToClassIdx       := Collections.NewPlainKeyValue<UInt32, Integer>;
   FTypeIdByName              := Collections.NewPlainKeyValue<String, UInt32>;
   FTypeDefCache              := Collections.NewPlainKeyValue<UInt64, UInt64>;
+  FGenericOfInstance         := Collections.NewPlainKeyValue<UInt64, UInt32>;
   FInstanceStructByName      := Collections.NewKeyValue<String, Integer>;
   FFirstSameNameClass        := Collections.NewKeyValue<String, Integer>;
   FFormatALinker             := TRsmFormatALinker.Create(
@@ -342,13 +371,10 @@ begin
     FRsmTypeIdToClassIdx, FTypeIdByName);
   FFormatALinker.OnFieldOwner := FieldRecordOwner;
   FFormatALinker.OnFieldType := FieldRecordType;
-  FPropertyLinker            := TRsmPropertyLinker.Create(
-    FScanner.Classes, FScanner.ClassByName, FRsmTypeIdToClassIdx);
 end;
 
 destructor TRsmReader.Destroy;
 begin
-  FPropertyLinker.Free;
   FFormatALinker.Free;
   FScanner.Free;
   inherited;
@@ -817,11 +843,18 @@ end;
 ///   in the unit the field record at <paramref name="ARecordPos"/> stands
 ///   in. When <paramref name="AOwnerNumber"/> is 0, reports only
 ///   <paramref name="ASourceFileIdx"/> for <paramref name="ARecordPos"/>.
+///   A type can have several names in its unit, each with an entry under
+///   the number (<c>TAlias = TType</c>), and the alias comes first when
+///   it is declared in front of the class, behind a forward declaration:
+///   the struct is known under one of the names, so each is tried, the
+///   one FindType names first.
 /// </summary>
 function TRsmReader.FieldRecordOwner(ARecordPos: NativeUInt; AOwnerNumber: UInt32;
   out ASourceFileIdx, AClassIdx: Integer): TRsmFieldOwnerKind;
 var
+  EndIdx  : Integer;
   Entry   : TRsmUnitTypeEntry;
+  FirstIdx: Integer;
   Name    : String;
   SrcFiles: IList<TRsmSourceFile>;
 begin
@@ -855,6 +888,14 @@ begin
       Name := FScanner.UnitTypes.NameAt(Entry.RecordPos);
       FFieldOwnerClass := ResolveStructInUnit(
         FFieldOwnerUnit, AOwnerNumber, Name, FFieldUnitStart, FFieldUnitEnd);
+      if (FFieldOwnerClass < 0) and
+         FScanner.UnitTypes.FindTypeEntries(FFieldOwnerUnit, AOwnerNumber, FirstIdx, EndIdx) then
+        for var I: Integer := FirstIdx to EndIdx - 1 do
+        begin
+          FFieldOwnerClass := ResolveStructInUnit(FFieldOwnerUnit, AOwnerNumber,
+            FScanner.UnitTypes.NameAt(FScanner.UnitTypes.TypeAt(I).RecordPos), FFieldUnitStart, FFieldUnitEnd);
+          if FFieldOwnerClass >= 0 then Break;
+        end;
       if FFieldOwnerClass >= 0 then
         FFieldOwnerKind := fokResolved
       else
@@ -1172,6 +1213,465 @@ begin
 end;
 
 /// <summary>
+///   Looks among the members of one definition for the declaration with
+///   the number <paramref name="ANumber"/> that a property reads. The
+///   result is the index of the member, -1 for none, and
+///   <paramref name="AKind"/> what it is: a field (the number is that of
+///   the field), a method called directly (the number is that of its
+///   routine), a virtual method (the number is that of the method as a
+///   member; it is called through its slot) or a class variable.
+/// </summary>
+function TRsmReader.FindPropertyTarget(const AMembers: TArray<TRsmTypeDefMember>; ANumber: UInt32;
+  out AKind: TRsmPropertyRead): Integer;
+begin
+  AKind := prNone;
+  for var I: Integer := 0 to High(AMembers) do
+    case AMembers[I].Tag of
+      TRsmTypeDefMemberTag.FIELD:
+        if AMembers[I].Symbol = ANumber then
+        begin
+          AKind := prField;
+          Exit(I);
+        end;
+      TRsmTypeDefMemberTag.METHOD:
+        if AMembers[I].Symbol = ANumber then
+        begin
+          AKind := prVirtualMethod;
+          Exit(I);
+        end
+        else if AMembers[I].Value = ANumber then
+        begin
+          AKind := prStaticMethod;
+          Exit(I);
+        end;
+      TRsmTypeDefMemberTag.CLASS_VAR:
+        if AMembers[I].Value = ANumber then
+        begin
+          AKind := prClassVar;
+          Exit(I);
+        end;
+    end;
+  Result := -1;
+end;
+
+/// <summary>
+///   Fills in <paramref name="AProperty"/> that it reads the member
+///   <paramref name="AMember"/> as <paramref name="AKind"/>
+///   (FindPropertyTarget). The member is one of the definition of the
+///   type <paramref name="ADefNumber"/> of the unit
+///   <paramref name="ADefSourceFileIdx"/>; with
+///   <paramref name="AIsOwn"/> that is the definition that declares the
+///   property, and a field found there is named.
+/// </summary>
+procedure TRsmReader.ApplyPropertyTarget(const AMember: TRsmTypeDefMember; AKind: TRsmPropertyRead;
+  ADefSourceFileIdx: Integer; ADefNumber: UInt32; AIsOwn: Boolean; var AProperty: TRsmClassProperty);
+begin
+  AProperty.Read := AKind;
+  case AKind of
+    prField:
+    begin
+      AProperty.FieldOffset := UInt32(AMember.Value);
+      if AIsOwn then
+        AProperty.UnderlyingField := FScanner.TypeDefMemberName(AMember);
+    end;
+    prStaticMethod, prVirtualMethod:
+    begin
+      if AKind = prVirtualMethod then
+        AProperty.GetterSlot := Integer(AMember.Slot);
+      AProperty.GetterName := FScanner.TypeDefMemberName(AMember);
+      MethodOwnerOf(ADefSourceFileIdx, ADefNumber, AProperty.GetterClass, AProperty.GetterUnit);
+    end;
+  end;
+end;
+
+/// <summary>
+///   FindPropertyTarget and ApplyPropertyTarget for the members of one
+///   definition. False when none of them has the number.
+/// </summary>
+function TRsmReader.MatchPropertyTarget(const AMembers: TArray<TRsmTypeDefMember>; ADefSourceFileIdx: Integer;
+  ADefNumber: UInt32; AIsOwn: Boolean; ANumber: UInt32; var AProperty: TRsmClassProperty): Boolean;
+var
+  Idx : Integer;
+  Kind: TRsmPropertyRead;
+begin
+  Idx := FindPropertyTarget(AMembers, ANumber, Kind);
+  Result := Idx >= 0;
+  if Result then
+    ApplyPropertyTarget(AMembers[Idx], Kind, ADefSourceFileIdx, ADefNumber, AIsOwn, AProperty);
+end;
+
+/// <summary>
+///   The generic type the definition <paramref name="ANumber"/> of the
+///   unit <paramref name="ASourceFileIdx"/> is an instance of, as the type
+///   number it has in that unit. A unit that uses
+///   <c>TList&lt;Integer&gt;</c> has a definition of the instance, with
+///   its fields at their offsets, and a definition that joins it to the
+///   generic type and the type arguments (DPT.Rsm.Format.md, type
+///   definitions, instance of a generic type): its <c>InstanceNumber</c>
+///   is the instance, its <c>RefNumber</c> the generic type. False for a
+///   definition that is no instance.
+/// </summary>
+function TRsmReader.GenericTypeOf(ASourceFileIdx: Integer; ANumber: UInt32; out AGenericNumber: UInt32): Boolean;
+var
+  Def   : TRsmTypeDef;
+  First : UInt32;
+  Key   : UInt64;
+  Number: UInt32;
+begin
+  AGenericNumber := 0;
+  if Length(FGenericUnitsDone) <> FScanner.SourceFiles.Count then
+    SetLength(FGenericUnitsDone, FScanner.SourceFiles.Count);
+  if not FGenericUnitsDone[ASourceFileIdx] then
+  begin
+    FGenericUnitsDone[ASourceFileIdx] := True;
+    First := FScanner.UnitTypes.TypeDefFirstNumber(ASourceFileIdx);
+    for var D: Integer := 0 to FScanner.UnitTypes.TypeDefCount(ASourceFileIdx) - 1 do
+    begin
+      Number := First + UInt32(D);
+      if (FScanner.TypeDefTagOf(ASourceFileIdx, Number) <> TRsmTypeDefTag.GENERIC_INSTANCE) or
+         not FScanner.ReadTypeDef(ASourceFileIdx, Number, Def) or
+         (Def.InstanceNumber = 0) or (Def.RefNumber = 0) then Continue;
+      Key := (UInt64(ASourceFileIdx) shl 32) or Def.InstanceNumber;
+      if not FGenericOfInstance.ContainsKey(Key) then
+        FGenericOfInstance[Key] := Def.RefNumber;
+    end;
+  end;
+  Result := FGenericOfInstance.TryGetValue((UInt64(ASourceFileIdx) shl 32) or ANumber, AGenericNumber);
+end;
+
+/// <summary>
+///   A property that reads a member of an ancestor which is an instance of
+///   a generic type of the same unit carries the number the member has in
+///   the definition of the generic type, not in that of the instance
+///   (<c>TChild = class(TBase&lt;Int64&gt;)</c> with
+///   <c>property P: Integer read FOfBase</c>). The instance
+///   <paramref name="AInstanceNumber"/> of the unit
+///   <paramref name="AInstanceUnit"/> has the same members in the same
+///   order, with the offsets and routines of the instance: the member at
+///   the position of the one found in the generic type is the one read.
+///   False when the definition is no instance, the generic type is not of
+///   the unit <paramref name="ASourceFileIdx"/> whose number
+///   <paramref name="ANumber"/> is, it has no member of that number, or
+///   the instance has another member at that position.
+/// </summary>
+function TRsmReader.MatchThroughGenericType(AInstanceUnit: Integer; AInstanceNumber: UInt32;
+  const AInstanceMembers: TArray<TRsmTypeDefMember>; ASourceFileIdx: Integer; ANumber: UInt32;
+  var AProperty: TRsmClassProperty): Boolean;
+var
+  Def          : TRsmTypeDef;
+  GenericNo    : UInt32;
+  GenericNumber: UInt32;
+  GenericUnit  : Integer;
+  Idx          : Integer;
+  Kind         : TRsmPropertyRead;
+  Members      : TArray<TRsmTypeDefMember>;
+begin
+  Result := False;
+  if not GenericTypeOf(AInstanceUnit, AInstanceNumber, GenericNumber) or
+     not FollowTypeNumber(AInstanceUnit, GenericNumber, GenericUnit, GenericNo) or
+     (GenericUnit <> ASourceFileIdx) or
+     not FScanner.ReadTypeDefMembers(GenericUnit, GenericNo, Def, Members) then Exit;
+  Idx := FindPropertyTarget(Members, ANumber, Kind);
+  if (Idx < 0) or (Idx > High(AInstanceMembers)) or (AInstanceMembers[Idx].Tag <> Members[Idx].Tag) or
+     not SameText(FScanner.TypeDefMemberName(AInstanceMembers[Idx]),
+       FScanner.TypeDefMemberName(Members[Idx])) then Exit;
+  ApplyPropertyTarget(AInstanceMembers[Idx], Kind, AInstanceUnit, AInstanceNumber, False, AProperty);
+  Result := True;
+end;
+
+/// <summary>
+///   A method of a generic type in another unit is imported under the
+///   name of the generic type (<c>TBase`1.GetValue</c>), which no struct
+///   has: the routine belongs to the instance the class descends from.
+///   Among the ancestors of the definition <paramref name="ADef"/> of the
+///   unit <paramref name="ASourceFileIdx"/> the instance of the generic
+///   type <c>GetterClass</c> of the unit <c>GetterUnit</c> is looked for,
+///   and its struct takes their place. They stay when no ancestor is one.
+/// </summary>
+procedure TRsmReader.OwnerOfGenericMethod(ASourceFileIdx: Integer; const ADef: TRsmTypeDef;
+  var AProperty: TRsmClassProperty);
+const
+  MaxDepth = 64;
+var
+  CurUnit      : Integer;
+  Def          : TRsmTypeDef;
+  Entry        : TRsmUnitTypeEntry;
+  GenericNo    : UInt32;
+  GenericNumber: UInt32;
+  GenericUnit  : Integer;
+  NextNo       : UInt32;
+  NextUnit     : Integer;
+begin
+  CurUnit := ASourceFileIdx;
+  Def := ADef;
+  for var Depth: Integer := 1 to MaxDepth do
+  begin
+    if (Def.RefNumber = 0) or not FollowTypeNumber(CurUnit, Def.RefNumber, NextUnit, NextNo) then Exit;
+    if GenericTypeOf(NextUnit, NextNo, GenericNumber) and
+       FollowTypeNumber(NextUnit, GenericNumber, GenericUnit, GenericNo) and
+       SameText(FScanner.SourceFiles[GenericUnit].UnitName, AProperty.GetterUnit) and
+       FScanner.UnitTypes.FindType(GenericUnit, GenericNo, Entry) and
+       SameText(FScanner.UnitTypes.NameAt(Entry.RecordPos), AProperty.GetterClass) then
+    begin
+      MethodOwnerOf(NextUnit, NextNo, AProperty.GetterClass, AProperty.GetterUnit);
+      Exit;
+    end;
+    if not FScanner.ReadTypeDef(NextUnit, NextNo, Def) then Exit;
+    CurUnit := NextUnit;
+  end;
+end;
+
+/// <summary>
+///   The names a method of the type <paramref name="ADefNumber"/> of the
+///   unit <paramref name="ADefSourceFileIdx"/> has its routine under
+///   (FindMethodProc): the name of the type and the unit that declares
+///   it. A listed struct says the name, a class also its unit, for an
+///   instance of a generic class that of the generic class. The table of
+///   the unit's types can name the number otherwise: a type has an entry
+///   for each of its names (<c>TAlias = TType</c>), and an alias declared
+///   in front of the class comes first. A record has no unit of its own:
+///   it is the unit of the definition, or, for an instance of a generic
+///   record, the unit its name in the table has in braces. A type that is
+///   no listed struct goes by that name alone.
+/// </summary>
+procedure TRsmReader.MethodOwnerOf(ADefSourceFileIdx: Integer; ADefNumber: UInt32;
+  out AClassName, AUnitName: String);
+var
+  Close   : Integer;
+  Entry   : TRsmUnitTypeEntry;
+  Registry: String;
+  Struct  : Integer;
+begin
+  AClassName := '';
+  AUnitName := '';
+  Registry := '';
+  if FScanner.UnitTypes.FindType(ADefSourceFileIdx, ADefNumber, Entry) then
+    Registry := FScanner.UnitTypes.NameAt(Entry.RecordPos);
+  Close := Registry.IndexOf('}');
+  if Registry.StartsWith('{') and (Close > 0) then
+  begin
+    AUnitName := Registry.Substring(1, Close - 1);
+    Registry := Registry.Substring(Close + 1);
+  end;
+  Struct := FindStructByTypeNumber(ADefSourceFileIdx, ADefNumber);
+  if Struct >= 0 then
+  begin
+    AClassName := FScanner.Classes[Struct].Name;
+    if FScanner.Classes[Struct].UnitName <> '' then
+      AUnitName := FScanner.Classes[Struct].UnitName;
+  end
+  else
+    AClassName := Registry;
+  if AUnitName = '' then
+    AUnitName := FScanner.SourceFiles[ADefSourceFileIdx].UnitName;
+end;
+
+/// <summary>
+///   A property that reads a virtual method of an ancestor in another
+///   unit names it through a member without a name, which says the slot
+///   alone. The method has its name where an ancestor declares or
+///   overrides it: the nearest one with that slot gives
+///   <c>GetterName</c>, <c>GetterClass</c> and <c>GetterUnit</c>. They
+///   stay empty when no definition of an ancestor has the slot.
+/// </summary>
+procedure TRsmReader.NameVirtualGetter(ASourceFileIdx: Integer; const ADef: TRsmTypeDef;
+  var AProperty: TRsmClassProperty);
+const
+  MaxDepth = 64;
+var
+  CurUnit : Integer;
+  Def     : TRsmTypeDef;
+  Members : TArray<TRsmTypeDefMember>;
+  NextNo  : UInt32;
+  NextUnit: Integer;
+begin
+  CurUnit := ASourceFileIdx;
+  Def := ADef;
+  for var Depth: Integer := 1 to MaxDepth do
+  begin
+    if (Def.RefNumber = 0) or not FollowTypeNumber(CurUnit, Def.RefNumber, NextUnit, NextNo) then Exit;
+    if not FScanner.ReadTypeDefMembers(NextUnit, NextNo, Def, Members) then Exit;
+    CurUnit := NextUnit;
+    for var I: Integer := 0 to High(Members) do
+      if (Members[I].Tag = TRsmTypeDefMemberTag.METHOD) and (Members[I].NameLen > 0) and
+         ((Members[I].Form and TRsmTypeDefMemberTag.FormVirtual) <> 0) and
+         (Members[I].Slot = AProperty.GetterSlot) then
+      begin
+        AProperty.GetterName := FScanner.TypeDefMemberName(Members[I]);
+        MethodOwnerOf(NextUnit, NextNo, AProperty.GetterClass, AProperty.GetterUnit);
+        Exit;
+      end;
+  end;
+end;
+
+/// <summary>
+///   Finds what a property reads. <paramref name="ANumber"/> is the
+///   number its record carries: a declaration number of the unit
+///   <paramref name="ASourceFileIdx"/>, 0 for a property without a read
+///   part. The declaration is, in this order,
+///   <list type="bullet">
+///     <item>a member of the definition that declares the property
+///       (<paramref name="AMembers"/>) -- also for a field of a field, an
+///       element of an array field, a field of an ancestor in another
+///       unit and a virtual method of such an ancestor: the definition
+///       has a member without a name for each, with the offset or the
+///       slot;</item>
+///     <item>a member of an ancestor that the same unit declares, for an
+///       ancestor that is an instance of a generic type of the unit a
+///       member of that generic type (MatchThroughGenericType);</item>
+///     <item>a routine of another unit, which the import block of the unit
+///       names as <c>&lt;Type&gt;.&lt;Method&gt;</c> under the unit that
+///       declares it (Scanner.ImportedDeclaration): a method of an
+///       ancestor there that is called directly. For a method of a
+///       generic type the instance among the ancestors is its owner
+///       (OwnerOfGenericMethod).</item>
+///   </list>
+///   <c>prUnresolved</c> when the number is none of them.
+/// </summary>
+procedure TRsmReader.ResolvePropertyRead(ASourceFileIdx: Integer; ADefNumber: UInt32; const ADef: TRsmTypeDef;
+  const AMembers: TArray<TRsmTypeDefMember>; ANumber: UInt32; var AProperty: TRsmClassProperty);
+const
+  MaxDepth = 64;
+var
+  Def       : TRsmTypeDef;
+  Dot       : Integer;
+  ImportName: String;
+  ImportTag : Byte;
+  ImportUnit: String;
+  Members   : TArray<TRsmTypeDefMember>;
+  NextNo    : UInt32;
+  NextUnit  : Integer;
+begin
+  AProperty.Read := prNone;
+  if ANumber = 0 then Exit;
+  if MatchPropertyTarget(AMembers, ASourceFileIdx, ADefNumber, True, ANumber, AProperty) then
+  begin
+    if (AProperty.Read = prVirtualMethod) and (AProperty.GetterName = '') then
+    begin
+      AProperty.GetterClass := '';
+      AProperty.GetterUnit := '';
+      NameVirtualGetter(ASourceFileIdx, ADef, AProperty);
+    end;
+    Exit;
+  end;
+  Def := ADef;
+  for var Depth: Integer := 1 to MaxDepth do
+  begin
+    if (Def.RefNumber = 0) or
+       not FollowTypeNumber(ASourceFileIdx, Def.RefNumber, NextUnit, NextNo) or
+       (NextUnit <> ASourceFileIdx) or
+       not FScanner.ReadTypeDefMembers(NextUnit, NextNo, Def, Members) then Break;
+    if MatchPropertyTarget(Members, NextUnit, NextNo, False, ANumber, AProperty) or
+       MatchThroughGenericType(NextUnit, NextNo, Members, ASourceFileIdx, ANumber, AProperty) then Exit;
+  end;
+  AProperty.Read := prUnresolved;
+  if FScanner.ImportedDeclaration(ASourceFileIdx, ANumber, ImportTag, ImportName, ImportUnit) and
+     (ImportTag = TRsmTag.UNIT_USE_SYMBOL) then
+  begin
+    Dot := ImportName.LastIndexOf('.');
+    if (Dot > 0) and (Dot < Length(ImportName) - 1) then
+    begin
+      AProperty.Read := prStaticMethod;
+      AProperty.GetterClass := ImportName.Substring(0, Dot);
+      AProperty.GetterName := ImportName.Substring(Dot + 1);
+      AProperty.GetterUnit := ImportUnit;
+      OwnerOfGenericMethod(ASourceFileIdx, ADef, AProperty);
+    end;
+  end;
+end;
+
+/// <summary>
+///   Lists the properties of every class, record and old-style object
+///   from the type definitions (DPT.Rsm.Format.md, type definitions of a
+///   unit, "Members"): the definition of a type has a member for each
+///   property it declares, with the type of the property, its index and
+///   the declaration it reads. The struct the definition leads to
+///   (FindStructByTypeNumber) gets them as <c>Properties</c>.
+///   An instance of a generic type has a definition in every unit that
+///   uses it; the first one is taken. A property declared again without a
+///   type (<c>property Name;</c>, to change its visibility) has no type
+///   number and is not listed: the ancestor that declares it has it.
+///   The property of an ancestor is not listed for the descendant;
+///   FindClassProperty follows the parents.
+/// </summary>
+procedure TRsmReader.ResolveDeclaredProperties;
+var
+  Classes : IList<TRsmClassInfo>;
+  Def     : TRsmTypeDef;
+  DefCount: Integer;
+  Done    : TArray<Boolean>;
+  First   : UInt32;
+  Info    : TRsmClassInfo;
+  List    : IList<TRsmClassProperty>;
+  Members : TArray<TRsmTypeDefMember>;
+  Number  : UInt32;
+  Own     : Integer;
+  Prop    : TRsmClassProperty;
+  Signature: TRsmTypeDef;
+  Tag     : Byte;
+begin
+  Classes := FScanner.Classes;
+  SetLength(Done, Classes.Count);
+  for var I: Integer := 0 to Classes.Count - 1 do
+    if Classes[I].Properties <> nil then
+    begin
+      Info := Classes[I];
+      Info.Properties := nil;
+      Classes[I] := Info;
+    end;
+  for var U: Integer := 0 to FScanner.SourceFiles.Count - 1 do
+  begin
+    DefCount := FScanner.UnitTypes.TypeDefCount(U);
+    First := FScanner.UnitTypes.TypeDefFirstNumber(U);
+    for var D: Integer := 0 to DefCount - 1 do
+    begin
+      Number := First + UInt32(D);
+      Tag := FScanner.TypeDefTagOf(U, Number);
+      if (Tag <> TRsmTypeDefTag.CLASS_TYPE) and (Tag <> TRsmTypeDefTag.RECORD_TYPE) and
+         (Tag <> TRsmTypeDefTag.OBJECT_TYPE) then Continue;
+      Own := FindStructByTypeNumber(U, Number);
+      if (Own < 0) or Done[Own] then Continue;
+      if not FScanner.ReadTypeDefMembers(U, Number, Def, Members) then Continue;
+      Done[Own] := True;
+      List := nil;
+      for var M: Integer := 0 to High(Members) do
+      begin
+        if (Members[M].Tag <> TRsmTypeDefMemberTag.PROP) or (Members[M].TypeNo = 0) or
+           (Members[M].NameLen = 0) then Continue;
+        Prop := Default(TRsmClassProperty);
+        Prop.Name := FScanner.TypeDefMemberName(Members[M]);
+        Prop.UnitTypeIdx := EncodeTypeIndex(Members[M].TypeNo);
+        Prop.SourceFileIdx := U;
+        Prop.HasIndex := Members[M].PropIndex <> TRsmTypeDefMemberTag.PropertyNoIndex;
+        if Prop.HasIndex then
+          Prop.Index := Integer(Members[M].PropIndex);
+        Prop.IsDefault := (Members[M].Form and TRsmTypeDefMemberTag.FormDefault) <> 0;
+        // A property with parameters has a signature as its type: a
+        // procedural type without a declaration, whose result is the type
+        // of the elements. The type of an event has a declaration.
+        if (FScanner.TypeDefTagOf(U, Members[M].TypeNo) = TRsmTypeDefTag.PROCEDURAL) and
+           FScanner.ReadTypeDef(U, Members[M].TypeNo, Signature) and (Signature.Symbol = 0) then
+        begin
+          Prop.IsArray := True;
+          Prop.UnitTypeIdx := EncodeTypeIndex(Signature.RefNumber);
+        end;
+        Prop.IsClassProperty := (Members[M].Flags and TRsmTypeDefMemberTag.FlagOfClass) <> 0;
+        ResolvePropertyRead(U, Number, Def, Members, Members[M].PropRead, Prop);
+        if List = nil then
+          List := Collections.NewPlainList<TRsmClassProperty>;
+        List.Add(Prop);
+      end;
+      if List <> nil then
+      begin
+        Info := Classes[Own];
+        Info.Properties := List;
+        Classes[Own] := Info;
+      end;
+    end;
+  end;
+end;
+
+/// <summary>
 ///   The parent of the struct <paramref name="AClassIdx"/> as an index
 ///   into <c>Classes</c>, -1 when it has none: the struct
 ///   <c>ParentName</c> names. Following it from struct to struct gives
@@ -1183,6 +1683,25 @@ begin
   Result := -1;
   if (AClassIdx >= 0) and (AClassIdx <= High(FDeclaredParent)) then
     Result := FDeclaredParent[AClassIdx];
+end;
+
+/// <summary>
+///   The type index of a type number as the records carry it: the bytes
+///   of its varint, the first in the low byte (DecodeTypeIndex reads it
+///   back). 0 for a number that takes more than four bytes.
+/// </summary>
+function TRsmReader.EncodeTypeIndex(ANumber: UInt32): UInt32;
+begin
+  if ANumber < $80 then
+    Result := ANumber shl 1
+  else if ANumber < $4000 then
+    Result := (ANumber shl 2) or 1
+  else if ANumber < $200000 then
+    Result := (ANumber shl 3) or 3
+  else if ANumber < $10000000 then
+    Result := (ANumber shl 4) or 7
+  else
+    Result := 0;
 end;
 
 /// <summary>
@@ -1807,6 +2326,10 @@ begin
   FRsmTypeIdToClassIdx.Clear;
   FTypeIdByName.Clear;
   FTypeDefCache.Clear;
+  FGenericOfInstance.Clear;
+  FGenericUnitsDone := nil;
+  FProcFirstOfUnit := nil;
+  FProcLastOfUnit := nil;
   FInstanceStructByName.Clear;
   FFirstSameNameClass.Clear;
   FNextSameNameClass := nil;
@@ -1823,19 +2346,11 @@ begin
   FFieldOwnerUnit := -2;   // FieldRecordOwner: nothing remembered yet
   FFormatALinker.Run(FScanner.Buf, FScanner.Sz);
   Report('LinkMemberTypeIdsFromFormatA');
-  // §4.16: $31 property records. Depends only on the FClasses list having been populated by the
-  // scanner. Bridges field-backed properties to their underlying
-  // $2C field via the body+7..+8 alias-id match.
-  var UnitStarts: TArray<NativeUInt>;
-  SetLength(UnitStarts, FScanner.SourceFiles.Count);
-  for var I: Integer := 0 to High(UnitStarts) do
-    UnitStarts[I] := FScanner.SourceFiles[I].StartOffset;
-  FPropertyLinker.UnitStarts := UnitStarts;
-  FPropertyLinker.Run(FScanner.Buf, FScanner.Sz);
-  Report('LinkPropertiesFromFormatA');
   // Last, when no pass adds a struct any more: the parents are indices.
   ResolveDeclaredParents;
   Report('DeriveClassParents');
+  ResolveDeclaredProperties;
+  Report('ResolveDeclaredProperties');
   Report('done');
 end;
 
@@ -1853,15 +2368,13 @@ procedure TRsmReader.FilterPhantomEnumDefs;
 //   (a) its type name is a real VMT class (skClass) -- a class is not an
 //       enum. This catches class phantoms whose borrowed constants are
 //       NOT in any $03 (named consts / sparse-enum elements), which (b)
-//       can't see. skClass ONLY, never skRecord: a genuine enum can ALSO
-//       be registered skRecord by the record-discovery heuristic, so a
-//       skRecord drop would delete real enums. Concrete TFW
-//       counterexample: TZUGFeRDXMLObjectTyp is a real 131-element enum
-//       (xmlNone, xmlC...) that is also skRecord in FClasses -- dropping
-//       skRecord-named synth defs kills it. (The earlier rationale here
-//       cited TThreadPriority/TUnicodeBreak; that example is refuted --
-//       neither is skRecord on current TFW. The risk is real, the
-//       example was wrong. See §6.25 re-investigation.)
+//       can't see. skClass ONLY. Whether a record of the name would be
+//       as safe a sign has not been examined. The examples once given
+//       against it do not hold: TThreadPriority/TUnicodeBreak are no
+//       records on TFW, and TZUGFeRDXMLObjectTyp, a real 131-element
+//       enum (xmlNone, xmlC...), was listed as an empty record only by
+//       the property pass that ran behind this filter and is gone
+//       (§4.16); no struct has its name. See §6.25.
 //   (b) all its elements map to ONE $03-sourced enum. The $03 ENUM_DEF is
 //       the authoritative enum oracle (RE probe, §6.25: every contiguous
 //       enum has exactly one $03, no class/record has any). A different
@@ -1991,12 +2504,10 @@ begin
     // a class is never an enum. Catches class phantoms that borrowed
     // NON-$03 constants (named consts / sparse-enum elements), which the
     // $03-coverage rule below cannot see (no $03 to map them to) -- e.g.
-    // TIdSchedulerOfThreadDefault. skClass only (never skRecord: a real
-    // enum can ALSO be discovered as skRecord, so a skRecord drop would
-    // delete it -- e.g. TFW's TZUGFeRDXMLObjectTyp, a 131-element enum
-    // also registered skRecord; §6.25). The big non-FClasses phantom
-    // residual (P*/I*/ALL_CAPS Windows-struct names) is handled by (c)
-    // below via a naming-convention drop.
+    // TIdSchedulerOfThreadDefault. skClass only; a record of the name
+    // has not been examined as a sign (§6.25). The big non-FClasses
+    // phantom residual (P*/I*/ALL_CAPS Windows-struct names) is handled
+    // by (c) below via a naming-convention drop.
     Ci := FindClassByName(Defs[I].TypeName);
     if (Ci >= 0) and (FScanner.Classes[Ci].Kind = skClass) then
     begin
@@ -2456,38 +2967,175 @@ end;
 
 function TRsmReader.FindClassProperty(AClassIdx: Integer; const APropertyName: String;
   out AProperty: TRsmClassProperty; out AOwnerClass: String): Boolean;
-// Walks the class chain (own then ancestors) looking for a property
-// of the requested name. Properties live in TRsmClassInfo.Properties,
-// populated by TRsmPropertyLinker during RunPostProcess. AOwnerClass
-// reports the class the match was declared on (needed to qualify a
-// getter-backed property's accessor proc).
+var
+  OwnerIdx: Integer;
+begin
+  AOwnerClass := '';
+  Result := FindClassProperty(AClassIdx, APropertyName, AProperty, OwnerIdx);
+  if Result then
+    AOwnerClass := FScanner.Classes[OwnerIdx].Name;
+end;
+
+/// <summary>
+///   The property <paramref name="APropertyName"/> of the struct
+///   <paramref name="AClassIdx"/> or of the nearest of its ancestors that
+///   declares one of that name (ParentOf). <paramref name="AOwnerIdx"/>
+///   is the struct that declares it.
+/// </summary>
+function TRsmReader.FindClassProperty(AClassIdx: Integer; const APropertyName: String;
+  out AProperty: TRsmClassProperty; out AOwnerIdx: Integer): Boolean;
 const
   MaxChainDepth = 64;
 var
-  ClsIdx, I, Steps: Integer;
-  Info            : TRsmClassInfo;
-  FClasses        : IList<TRsmClassInfo>;
+  ClsIdx: Integer;
+  Steps : Integer;
 begin
   Result := False;
   AProperty := Default(TRsmClassProperty);
-  AOwnerClass := '';
-  FClasses := FScanner.Classes;
+  AOwnerIdx := -1;
   ClsIdx := AClassIdx;
   Steps := 0;
   while (ClsIdx >= 0) and (Steps < MaxChainDepth) do
   begin
-    Info := FClasses[ClsIdx];
-    if Info.Properties <> nil then
-      for I := 0 to Info.Properties.Count - 1 do
-        if SameText(Info.Properties[I].Name, APropertyName) then
-        begin
-          AProperty := Info.Properties[I];
-          AOwnerClass := Info.Name;
-          Exit(True);
-        end;
+    if FindOwnProperty(ClsIdx, APropertyName, AProperty) then
+    begin
+      AOwnerIdx := ClsIdx;
+      Exit(True);
+    end;
     ClsIdx := ParentOf(ClsIdx);
     Inc(Steps);
   end;
+end;
+
+/// <summary>
+///   The property <paramref name="APropertyName"/> that the struct
+///   <paramref name="AClassIdx"/> declares itself; the properties of its
+///   ancestors do not count.
+/// </summary>
+function TRsmReader.FindOwnProperty(AClassIdx: Integer; const APropertyName: String;
+  out AProperty: TRsmClassProperty): Boolean;
+var
+  List: IList<TRsmClassProperty>;
+begin
+  Result := False;
+  AProperty := Default(TRsmClassProperty);
+  if (AClassIdx < 0) or (AClassIdx >= FScanner.Classes.Count) then Exit;
+  List := FScanner.Classes[AClassIdx].Properties;
+  if List = nil then Exit;
+  for var I: Integer := 0 to List.Count - 1 do
+    if SameText(List[I].Name, APropertyName) then
+    begin
+      AProperty := List[I];
+      Exit(True);
+    end;
+end;
+
+/// <summary>
+///   The value of a property as a member: what reads a field of an object
+///   can read it, and what types a field types it. The member has the
+///   name of the property and its declared type -- the type index with
+///   its unit, and the struct of a class or record type as the field
+///   linker gives it to a field (FieldRecordType). For a property
+///   that reads a field, <c>Offset</c> is where the value stands; for
+///   every other it is 0 and says nothing.
+/// </summary>
+function TRsmReader.PropertyAsMember(const AProperty: TRsmClassProperty): TRsmClassMember;
+var
+  DefTag       : Byte;
+  PointerTarget: Integer;
+  StructIdx    : Integer;
+  TypeName     : String;
+begin
+  Result := Default(TRsmClassMember);
+  Result.Name := AProperty.Name;
+  if AProperty.Read = prField then
+    Result.Offset := AProperty.FieldOffset;
+  Result.UnitTypeIdx := AProperty.UnitTypeIdx;
+  Result.SourceFileIdx := AProperty.SourceFileIdx;
+  if (AProperty.UnitTypeIdx = 0) or
+     not FieldRecordType(AProperty.SourceFileIdx, AProperty.UnitTypeIdx, StructIdx, TypeName, DefTag,
+       PointerTarget) then Exit;
+  if StructIdx >= 0 then
+    Result.TypeIdx := FScanner.Classes[StructIdx].TypeIdx;
+end;
+
+/// <summary>
+///   The range of <c>Procs</c> the routines of the unit
+///   <paramref name="ASourceFileIdx"/> stand in: its first and its last
+///   one. A routine of another unit can stand between them, so the unit
+///   of each is still to be asked. An empty range
+///   (<paramref name="ALast"/> below <paramref name="AFirst"/>) for a
+///   unit without a routine. The ranges of all units are taken in one
+///   pass over the routines at the first question.
+/// </summary>
+procedure TRsmReader.ProcRangeOfUnit(ASourceFileIdx: Integer; out AFirst, ALast: Integer);
+var
+  Procs: IList<TRsmProc>;
+  Src  : Integer;
+begin
+  if Length(FProcFirstOfUnit) <> FScanner.SourceFiles.Count then
+  begin
+    SetLength(FProcFirstOfUnit, FScanner.SourceFiles.Count);
+    SetLength(FProcLastOfUnit, FScanner.SourceFiles.Count);
+    for var U: Integer := 0 to High(FProcFirstOfUnit) do
+    begin
+      FProcFirstOfUnit[U] := -1;
+      FProcLastOfUnit[U] := -2;
+    end;
+    Procs := FScanner.Procs;
+    for var I: Integer := 0 to Procs.Count - 1 do
+    begin
+      Src := Procs[I].SourceFileIdx;
+      if (Src < 0) or (Src > High(FProcFirstOfUnit)) then Continue;
+      if FProcFirstOfUnit[Src] < 0 then
+        FProcFirstOfUnit[Src] := I;
+      FProcLastOfUnit[Src] := I;
+    end;
+  end;
+  AFirst := -1;
+  ALast := -2;
+  if (ASourceFileIdx < 0) or (ASourceFileIdx > High(FProcFirstOfUnit)) then Exit;
+  AFirst := FProcFirstOfUnit[ASourceFileIdx];
+  ALast := FProcLastOfUnit[ASourceFileIdx];
+end;
+
+/// <summary>
+///   The routine of the method <paramref name="AMethodName"/> of the type
+///   <paramref name="AClassName"/> that the unit
+///   <paramref name="AUnitName"/> declares, as an index into
+///   <c>Procs</c>; -1 when the file has none. A routine is named
+///   <c>&lt;Type&gt;.&lt;Method&gt;</c>, and two units can each declare a
+///   type of one name: the routine must stand in the named unit. The
+///   method of an instance of a generic type stands in the unit that
+///   uses the instance and has the unit of the generic type in front of
+///   its name (<c>{Unit}Type&lt;Arguments&gt;.Method</c>). Without a unit
+///   name the first routine of the name is taken.
+/// </summary>
+function TRsmReader.FindMethodProc(const AClassName, AUnitName, AMethodName: String): Integer;
+var
+  First : Integer;
+  Last  : Integer;
+  Name  : String;
+  Procs : IList<TRsmProc>;
+  SrcIdx: Integer;
+begin
+  Name := AClassName + '.' + AMethodName;
+  Result := FindProcByName(Name);
+  if AUnitName = '' then Exit;
+  Procs := FScanner.Procs;
+  SrcIdx := FScanner.FindSourceFileByUnitName(AUnitName);
+  if (Result >= 0) and (Procs[Result].SourceFileIdx = SrcIdx) then Exit;
+  if (Result >= 0) and (SrcIdx >= 0) then
+  begin
+    // Only the routines of the unit are looked through: a program has
+    // hundreds of thousands, and the method of an instance of a generic
+    // type, found above under its name in another unit, gets here.
+    ProcRangeOfUnit(SrcIdx, First, Last);
+    for var I: Integer := First to Last do
+      if (Procs[I].SourceFileIdx = SrcIdx) and SameText(Procs[I].Name, Name) then
+        Exit(I);
+  end;
+  Result := FindProcByName('{' + AUnitName + '}' + Name);
 end;
 
 function TRsmReader.FindStructMemberByTypeIdx(ATypeIdx: UInt32;

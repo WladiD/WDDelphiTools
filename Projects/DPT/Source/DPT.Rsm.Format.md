@@ -70,8 +70,8 @@ while P + 2 < Sz do
 After the symbol-stream walk completes, the scanner runs
 `TRsmStructDiscoverer.Run` (class / record discovery, Format-B field
 walks) and the reader's post-process passes
-(`TRsmFormatALinker.Run` → `TRsmPropertyLinker.Run` →
-`TRsmReader.ResolveDeclaredParents`).
+(`TRsmFormatALinker.Run` → `TRsmReader.ResolveDeclaredParents` →
+`TRsmReader.ResolveDeclaredProperties`).
 
 ---
 
@@ -2624,9 +2624,10 @@ classes of several units, and the two `TList<System.Integer>` with
 their parents (`TEnumerable<System.Integer>`,
 `TAbstractArrayList<System.Integer>`).
 
-Not covered: the classes of one name are not told apart where a
-property is taken from a `$31` record (§6.90), and records of one name
-are still one struct (§6.67).
+Not covered: records of one name are still one struct (§6.67). The
+properties of two classes of one name are told apart, because each
+class has them from its own definition (§4.16;
+`Test.DPT.Rsm.Properties.TestTwinsLive…`).
 
 **For classes that declare methods**: the method records sit between
 the first class-name and the trailer, pushing the trailer past the
@@ -3180,141 +3181,229 @@ The pointer-alias rule `F<X>` → `P<X>`
 (`BindPointerAliasMembersByNameConvention`) still exists for members
 without a field record; see §4.9.
 
-### 4.16 `$31` PROPERTY_TAG — property declaration
+### 4.16 `$31` — properties, from the type definitions
 
-The Delphi compiler emits one `$31` record per `property <Name>: <Type>
-read <Field-or-Getter>` clause on a class. Layout:
-
-```
-[$FF]?  $31  <NL: u8>  <Name>
-    $00 $02 $00            ; Format-A anchor (same as $2C field)
-    <prim-type: u8>        ; $02=Integer, $04=string, ...
-    $FE $0F $00 $00 $00 $80
-    <target-lo> <target-hi>
-    ...
-```
-
-The 2-byte target at body+10..+11 identifies the read source:
-
-* **Field-backed property** (`property Foo: Integer read FFoo;`) —
-  target matches the secondary alias id at body+7..+8 of one of the
-  class's `$2C` field records. The bridge resolves the target to the
-  field name so callers can navigate `Obj.Foo` through the field's
-  byte offset exactly like `Obj.FFoo`.
-* **Getter-backed property** (`property Foo: Integer read GetFoo;`)
-  — target points at the getter method record. No `$2C` field
-  carries the target, so the bridge leaves
-  `TRsmClassProperty.UnderlyingField` empty and the caller can
-  detect "getter-only" via that signal.
-
-Owning-class attribution: properties sit in the same Format-A block
-as the class's `$2C` field records. The block-owner pairing for
-WIDE-encoded parent ids (the common case for `$2A`-registered
-classes) is NOT covered by
-`TRsmFormatALinker.BuildBlockOwnerIndex` (which only handles the
-narrow / per-unit-local-id form by design). The property linker
-therefore does its OWN walk, tracking the last `$2C` field record's
-wide parent type-id and resolving it via
-`FRsmTypeIdToClassIdx`.
-
-**Records with methods / properties** (e.g. `TPropRec` in the test
-fixture) get the same `$31` shape as classes — the host's `Kind` is
-`skRecord` instead of `skClass`, otherwise identical. These records
-are typically NOT visible in `Classes` after the StructDiscoverer's
-Format-B walk because the discoverer expects a simpler shape than
-records-with-methods emit. The property linker handles this by
-walking `$2A` registry entries during the same pass to build a
-local `(TypeId → Name)` lookup; when a `$2C` parent type-id misses
-`FRsmTypeIdToClassIdx`, the linker SYNTHESIZES a `skRecord`
-`TRsmClassInfo` (with an empty Members list) from the registry
-name so property attribution can proceed. Dotted field navigation
-through the synthetic record stays unsupported — only
-`Reader.FindClassProperty` works for these types until the
-StructDiscoverer is extended to handle records-with-methods.
-
-A second `$2C` body-anchor variant lives here: `$00 $00 $00` (rather
-than the canonical `$00 $02 $00`) marks field records that are the
-direct read-target of a property. The block-owner index accepts both
-to keep the linker's downstream filters intact while still seeing
-the wider block (the strict `$00 $02 $00` filter stays in place for
-`LinkFieldsFromFormatA`'s actual member-linking pass — variant blocks
-just don't contribute member updates, only block ownership).
-
-Implemented in
-[TRsmPropertyLinker](DPT.Rsm.PropertyLinker.pas) and exposed as
-`TRsmClassInfo.Properties` plus `Reader.FindClassProperty`. Pinned
-against two fixtures in
-[DebugTarget.dpr](../Test/DebugTarget.dpr):
-
-* Class properties on `TPropHost` —
-  [Test.DPT.Rsm.LocalsReader.TestPropertyLinkerSurfacesFieldAndGetterBackedReads32](../Test/Test.DPT.Rsm.LocalsReader.pas):
-    * `PlainProp` (field-backed) → `UnderlyingField = 'FPlainInt'`
-    * `CalcProp` (getter-backed) → `UnderlyingField = ''`,
-      `PrimitiveTypeId = $02` (Integer)
-    * `Greeting` (getter-backed) → `UnderlyingField = ''`,
-      `PrimitiveTypeId = $04` (string)
-* Record properties on `TPropRec` (skRecord, synthesised by the
-  linker) —
-  [Test.DPT.Rsm.LocalsReader.TestPropertyLinkerHandlesRecordProperties32](../Test/Test.DPT.Rsm.LocalsReader.pas):
-    * `RecPlainProp` (field-backed) → `UnderlyingField = 'FRecPlain'`
-    * `RecCalcProp` / `RecLabel` (getter-backed) → empty
-      `UnderlyingField`, `PrimitiveTypeId` distinguishes Integer vs
-      string.
-
-#### Getter method records (`$2E`) — getter-name recovery
-
-A getter-backed property's `$31` TargetId (body+10..+11) does **not**
-match any `$2C` field; it points at the getter's **`$2E` method
-record**, which carries the SAME 2-byte id at `name_end+4..+5` behind
-the fixed body anchor `00 00 00 E8`:
+A property is a member of the definition of its type (§4.21
+"Members"): the definition of a class, record, old-style object,
+helper or interface has one `$31` member for each property the type
+declares.
+[`TRsmReader.ResolveDeclaredProperties`](DPT.Rsm.Reader.pas) (phase
+`ResolveDeclaredProperties`) reads them for every class, record and
+object definition that leads to a struct and stores them as
+`TRsmClassInfo.Properties`; nothing is searched for and nothing is
+attached by position.
 
 ```
-$2E  <NL>  <MethodName>   00 00 00 E8  <id-lo> <id-hi>  01  ...
-                          └─ anchor ─┘  └ = TargetId ┘
+$31  <name>  <form: varint>  <flags: b>  <third: b>
+     <T type>  <v>  <v index>  <v read>  <v write>  <v stored>  <v>  <v>  <v default>
+     [ $9C <items> $FF ]
 ```
 
-Concrete (DebugTarget Win32): `GetCalcInt` → id `$3391` ==
-`CalcProp`'s TargetId; `GetGreeting` → `$339D` == `Greeting`'s
-TargetId. [TRsmPropertyLinker](DPT.Rsm.PropertyLinker.pas) builds a
-`(method id → short name)` map from the `$2E` records during the same
-walk and, for a getter-backed property, sets
-`TRsmClassProperty.GetterName` (e.g. `GetCalcInt`). The owning class
-(reported by `FindClassProperty`'s `AOwnerClass` out-param) qualifies it
-to the getter's proc name `TPropHost.GetCalcInt`, which
-`Reader.FindProcByName` resolves to a `SegmentOffset` →
-`FBaseAddress + $1000 + SegmentOffset` code address. Pinned by
-[Test.DPT.Rsm.LocalsReader.TestPropertyGetterNameRecovered32](../Test/Test.DPT.Rsm.LocalsReader.pas)
-(with a leakage guard that field-backed `PlainProp` keeps an EMPTY
-`GetterName`).
+| Part | Content |
+|---|---|
+| *form* | bit `$20`: the default property of the type (`default;` behind a property with parameters) |
+| *flags* | visibility as for every member (§4.21): `$00` private, `$04` protected, `$02` public, `$0A` published; bit `$20`: a class property |
+| *type* | type number of the unit. 0 for a property declared again without a type (`property Name;`, to change its visibility) |
+| second varint | 127 for a property that is not published |
+| *index* | the index of `index N read GetX`; `$80000000` for none |
+| *read*, *write*, *stored* | declaration numbers of the unit, 0 for a part the property does not have |
+| *default* | `$80000000` for none; 0 for a string property |
 
-**The ids are symbol numbers of one unit.** A `$31` TargetId, the alias
-id of a `$2C` record and the id of a `$2E` record are numbers the unit
-counts for itself (the same numbers the `$9C $01 <symbol>` items of
-§4.9 carry); in the next unit they mean other fields and methods. The
-linker therefore keeps its `(alias id → field)` and `(method id →
-name)` maps for one unit at a time:
-[`TRsmPropertyLinker.UnitStarts`](DPT.Rsm.PropertyLinker.pas), which the
-reader fills with the offsets of the `$70` introducers, tells the walk
-where to drop them. While the maps were file-wide and first-wins, a
-property could take the getter of another unit that happened to have
-the same number: when the fixture gained two units, `CalcProp` resolved
-to `InternalClearByteString` instead of `GetCalcInt`, and with 200 more
-type imports to `InternalNotify`. `TestPropertyGetterNameRecovered32`
-caught both.
+`TPrHost.PrSecond` of the fixture (`property PrSecond: Integer index 1
+read GetPrIndexed`, protected) has form 0, flags `$04` and the numbers
+1 (Integer), 127, 1, 126, 0, 0, 0, 0, `$80000000`; 126 is the routine
+of `GetPrIndexed`.
 
-> **Consumer note — the dotted walk resolves properties two ways.** When
-> a dotted segment (`Obj.Caption`) is neither an own field nor an inherited
-> field on the runtime class chain, the class-hop branch of
-> [DPT.Debugger.pas EvaluateVariable](DPT.Debugger.pas) resolves it as a
-> property. Two sources are tried, **live RTTI first**:
+**A property with parameters** (`property Items[I: Integer]: T`) has a
+signature as its type: a procedural definition (`$48`) without a
+declaration of its own (`Symbol` 0) whose result (`RefNumber`) is the
+type of the elements. That is `IsArray`, and `UnitTypeIdx` is the
+element type. An event (`property OnClick: TNotifyEvent`) has a
+procedural type too, but a declared one. Form bit `$20` is `IsDefault`
+— `TPrHost.PrItems` (`default;`) has it, `TPrHost.PrNamed` with the
+same parameters has not.
+
+#### What the property reads
+
+*read* is a declaration number of the unit that holds the definition.
+[`ResolvePropertyRead`](DPT.Rsm.Reader.pas) finds the declaration, in
+this order:
+
+1. **A member of the same definition** (`FindPropertyTarget`):
+   * a `$2C` field whose trailer symbol (item `$01`, §4.21) is the
+     number — `prField`, with the offset of the field;
+   * a `$2E` method whose *routine* is the number — `prStaticMethod`, a
+     method that is called directly;
+   * a `$2E` method whose trailer symbol is the number —
+     `prVirtualMethod`, called through its *slot*. Only a virtual method
+     (bit `$40` of *form*) is named that way; one that is called
+     directly is always named by its routine;
+   * a `$2D` class variable whose second varint is the number —
+     `prClassVar`.
+
+   The definition has **members without a name** for what a property
+   reads that is not a member of the type itself, placed in front of the
+   property:
+   * a `$2C` with the final offset and the type for a field of a field
+     (`read FPoint.Y`), an element of an array field (`read FArr[2]`)
+     and a field of an ancestor **in another unit**;
+   * a `$2E` with the slot and no routine for a virtual method of an
+     ancestor in another unit that the class does not override. The
+     slot is all it says:
+     [`NameVirtualGetter`](DPT.Rsm.Reader.pas) follows the parents to
+     the nearest definition that has a named virtual method in that
+     slot and takes the name and the declaring class from there.
+     `property AsString: string read ToString` is of this kind, with
+     the slot of `TObject.ToString` (below).
+2. **A member of an ancestor of the same unit.** The number is the one
+   in the ancestor's definition: the symbol of its field, the routine
+   of its method, the symbol of its virtual method. The chain of
+   parents (`RefNumber`) is followed while it stays in the unit.
+3. **A member of an ancestor that is an instance of a generic type of
+   the same unit** (`TChild = class(TBase<Int64>)` with `property P:
+   Integer read FOfBase`). The number is the one the member has in the
+   definition of the **generic type** (``TBase`1``), not in that of
+   the instance, which has numbers of its own.
+   [`GenericTypeOf`](DPT.Rsm.Reader.pas) finds the generic type of an
+   instance through the `$5A` definition that joins the two
+   (`InstanceNumber`, `RefNumber`; §4.21 "Instances of generic types");
+   [`MatchThroughGenericType`](DPT.Rsm.Reader.pas) looks the number up
+   among the members of the generic type and takes the member at the
+   same position of the instance's definition — the two list the same
+   members in the same order, the instance with its own offsets, slots
+   and routines. The position decides, not the name: a class can have
+   two methods of one name (`TPrGenBase<T>.GetPrGbVirt` of the fixture).
+   Tag and name at that position must agree, or the number stays
+   unresolved. The generic type must be one of the unit whose number it
+   is; a generic type of another unit has numbers of its own, and its
+   method arrives as the import below.
+4. **A routine of another unit.** A method of an ancestor in another
+   unit that is called directly is imported: the import block of the
+   unit has a `$67` record named `<Type>.<Method>` under the segment of
+   the declaring unit, and *read* is the number of that record
+   ([`TRsmScanner.ImportedDeclaration`](DPT.Rsm.Scanner.pas); the
+   numbering of the import block is in §6.73). For a method of a
+   generic type the record names the generic type
+   (``TPrGenFar`1.GetPrFarCalc``), which is no struct:
+   [`OwnerOfGenericMethod`](DPT.Rsm.Reader.pas) takes the instance of
+   that generic type — by its name and its unit — among the ancestors
+   of the class. A record of another tag at that number (a type or a
+   unit) leaves the number unresolved.
+
+A number that is none of these would be `prUnresolved`. It does not
+occur: 0 of 960 / 964 properties of the fixture program (Win32 /
+Win64) and 0 of 71,459 / 71,207 of TFW.
+
+#### What the reader lists
+
+[`TRsmClassProperty`](DPT.Rsm.Model.pas): `Name`; `Read`
+(`prNone`, `prField`, `prStaticMethod`, `prVirtualMethod`,
+`prClassVar`, `prUnresolved`); `FieldOffset`, and `UnderlyingField`
+when the field is one the type itself declares; `GetterName`,
+`GetterClass`, `GetterUnit` and, for a virtual method, `GetterSlot`;
+the declared type as `UnitTypeIdx` in the numbering of
+`SourceFileIdx`; `HasIndex` / `Index`, `IsArray`, `IsDefault`,
+`IsClassProperty`.
+
+* The struct of a definition is the one
+  [`FindStructByTypeNumber`](DPT.Rsm.Reader.pas) gives, so a class is
+  told from another class of its name by its unit (§4.11). An instance
+  of a generic type has a definition in every unit that uses it; the
+  first one is taken (on TFW the last one gives the same properties,
+  and reading them all takes a quarter longer).
+* `GetterClass` and `GetterUnit` name the type whose method the getter
+  is ([`MethodOwnerOf`](DPT.Rsm.Reader.pas)), as the routine is named:
+  the struct of the definition says the name, for a class also the
+  unit. The unit's type table is no substitute for the name: a type
+  has an entry for each of its names, and an alias declared in front
+  of the class (`TPrHost = class; TPrHostAlias = TPrHost;`) comes
+  first (§6.94). For a record, which says no unit, it is the unit of
+  the definition — or, for an instance of a generic record, the unit
+  its table name has in braces (`{Unit}TPrGenRecFar<System.Integer>`).
+* A property declared again without a type is not listed for the type
+  that declares it again; the ancestor has it.
+* The properties of an ancestor are not copied to the descendant.
+  [`FindOwnProperty`](DPT.Rsm.Reader.pas) asks one struct,
+  [`FindClassProperty`](DPT.Rsm.Reader.pas) the struct and then its
+  parents (`ParentOf`, §5.2).
+* [`PropertyAsMember`](DPT.Rsm.Reader.pas) gives a property as a
+  `TRsmClassMember` with the declared type — its type index with the
+  unit, and the struct of a class or record type — so that a dotted
+  name can go on behind it as behind a field. A pointer type is
+  followed from the type index, as for a field.
+* [`FindMethodProc`](DPT.Rsm.Reader.pas) finds the routine of a getter
+  by the name of the type, the name of the method and the unit of the
+  type: `Type.Method` in that unit, or `{Unit}Type.Method` for an
+  instance of a generic type, whose routines stand in the unit that
+  instantiates it. Another unit can have a routine of the same name
+  (`TGestureEngine.GetPointCount` of Vcl.Touch.Gestures and of
+  FMX.Gestures in TFW): only the routines of the named unit are looked
+  through ([`ProcRangeOfUnit`](DPT.Rsm.Reader.pas) — the first and the
+  last routine of each unit, taken in one pass; without it every
+  getter of a generic instance went through all 544,000 routines of
+  TFW, and listing the getters took minutes).
+* The slot of a virtual method is a signed number: the code address
+  stands at slot times pointer size from the start of the virtual
+  method table. The virtual methods of `TObject` stand in front of
+  that start (`ToString` −9 on Win32); a method that is not virtual
+  carries −12 (Win32) / −15 (Win64) there.
+
+Definitions that lead to no struct are those of generic types whose
+arguments are type parameters (``TList`1``, `{Unit}TList<T>`): 83
+definitions with 289 properties in the Win32 fixture program when they
+were counted. Nothing is an object of such a type; the instances have
+definitions of their own.
+
+| | Properties | Structs | Field | Method | Virtual method | Class variable | No read part |
+|---|---|---|---|---|---|---|---|
+| Fixture Win32 | 960 | — | 339 | 506 | 95 | 19 | 1 |
+| Fixture Win64 | 964 | — | 339 | 509 | 96 | 19 | 1 |
+| TFW Win32 | 71,459 | 15,652 | 35,005 | 33,357 | 1,677 | 134 | 1,286 |
+| TFW Win64 | 71,207 | 15,653 | 34,784 | 33,326 | 1,676 | 134 | 1,287 |
+
+Every getter of the fixture program that is called directly has its
+routine (506 / 509). On TFW 105 of 33,357 (Win32) and 105 of 33,326
+(Win64) have none: the getters of `TInternetExplorer`,
+`TInternetExplorerMedium`, `TShellNameSpace` and other classes of
+System.Win.InternetExplorer (two thirds of them), of `TGestureManager`
+and `TGestureEngine`, and getters with a letter outside ASCII in their
+name (`GetGrundfläche`). The phase takes about 0.4 s of the load of
+TFW.
+
+#### What this replaced
+
+Until the definitions were read (§4.21), a pass of its own
+(`TRsmPropertyLinker`, removed) searched the bytes of the file for
+`$31 <name> 00 02 00`, took the byte behind as a "primitive type id",
+skipped `FE 0F 00 00 00 80` and read two bytes as a "target id", which
+it compared with two bytes of the `$2C` and `$2E` records it had
+passed. Read as the member above, that pattern is form 0, flags `$02`
+and third 0 — a **public** property that is not the default one —, a
+type whose number takes one byte, the 127, no index, and a *read*
+number of exactly two bytes. A protected or private property never
+matched. A matched one went to the class whose field block the walk
+had passed last, by a 16-bit id looked up in the whole file; in a
+large program those ids collide. `TIsHost.IsHidden` of
+`DebugTarget.ImplicitSelf` (protected) was not found at all (the
+former §6.90). Where the id named a type without a struct, the pass
+added an empty record struct of that name to attach the property to —
+also for a type that is no record at all (the enums `TStatus` of the
+fixture and `TZUGFeRDXMLObjectTyp` of TFW were listed as records that
+way, §6.25). Those structs are gone with the pass.
+
+> **Consumer note — how `evaluate` reads a property.** When a dotted
+> segment (`Obj.Caption`) is neither an own field nor an inherited
+> field on the runtime class chain, the class hop of
+> [DPT.Debugger.Evaluate.pas `EvaluateVariable`](DPT.Debugger.Evaluate.pas)
+> takes it as a property. Two sources, **the runtime type information
+> first**:
 >
-> **1. Live runtime RTTI — primary, collision-proof (the path the Delphi
-> IDE uses).** `TryResolveRttiProperty` reads the running instance's
-> RTTI straight from the VMT: `[Obj] → VMT`, `[VMT − vmtTypeInfo] →`
-> class `TTypeInfo`, then at each level of the `ParentInfo` ancestor chain
-> walks **two** property tables for the name
-> (`vmtTypeInfo = vmtClassName − 4·PtrSize` = −72 Win32 / −168 Win64; see
-> System.TypInfo):
+> **1. Live runtime RTTI.** `TryResolveRttiProperty` reads the running
+> instance's RTTI straight from the VMT: `[Obj] → VMT`, `[VMT −
+> vmtTypeInfo] →` class `TTypeInfo`, then at each level of the
+> `ParentInfo` ancestor chain walks **two** property tables for the
+> name (`vmtTypeInfo = vmtClassName − 4·PtrSize` = −72 Win32 / −168
+> Win64; see System.TypInfo):
 >
 > * the **published `PropData`** table (`PropCount:Word` + that many
 >   `TPropInfo`), which carries `published` properties (`Caption` etc.);
@@ -3325,7 +3414,7 @@ caught both.
 >   property RTTI for `[vcPublic, vcPublished]`. Each `TPropInfoEx.Info`
 >   points at a `TPropInfo` of the **identical shape**, so the same decode
 >   is reused; entries are gated to visibility `Flags and 3 >= 2`
->   (public/published) so a private/protected entry stays unreachable (§6.38).
+>   (public/published).
 >
 > The matched `TPropInfo.GetProc` is decoded by its top
 > byte/qword: `PROPSLOT_FIELD ($FF…)` → a **field offset** (read inline);
@@ -3333,10 +3422,7 @@ caught both.
 > VMT) → call injection; otherwise a **static getter address** → call
 > injection. The property type's RTTI kind (`tkUString`/`tkLString`/
 > `tkWString` → managed string) drives the call's hidden-`@Result` ABI.
-> This is **collision-free** because it reads the actual runtime metadata,
-> so it works on arbitrarily large binaries where the RSM Format-A id
-> cross-references collide (§6.37 history). It covers any **published or
-> public** property. Pinned by
+> Pinned by
 > `Test.DPT.MCP.Server.TestMcpEvaluatePublishedPropertyViaLiveRtti`
 > (`DebugTarget` `{$M+} TRttiPropHost`: published `RttiPlain` field-offset,
 > `RttiCalc` static-getter + call-injection, `RttiText` managed-string
@@ -3350,29 +3436,59 @@ caught both.
 > while the backing field `Result.FText` reads empty (the caption lives in
 > native window state, recovered only by running `GetText`).
 >
-> **2. RSM `$31` property records — fallback (small / clean binaries).**
-> When the property is on neither RTTI table (e.g. a `strict private`
-> getter property the default `{$RTTI}` does not emit), the walk falls back
-> to `FindPropertyViaVmtWalk`
-> (`Reader.FindClassProperty` on the runtime class AND each live-VMT
-> ancestor). Field-backed (`UnderlyingField <> ''`) bridges to the
-> underlying field's offset; getter-backed (`GetterName` via the §4.16
-> `$2E` decode + owning class) call-injects the getter. Pinned by
-> `TestMcpEvaluateFieldBackedPropertyResolvesUnderlyingField` and
-> `TestMcpEvaluateGetterBackedPropertyViaCallInjection`
-> (`GGlobalPropHost.PlainProp`/`CalcProp`/`Greeting`). This path is
-> reliable on small binaries; on large binaries the `$31`/`$2C`/`$2E`
-> 2-byte id cross-references collide (the three-round investigation
-> formerly tracked as §6.37), so this fallback is unreliable at TFW scale.
-> Both **published and public** properties avoid it entirely now — they go
-> through path 1, including via the extended-RTTI `PropDataEx` table (§6.38,
-> closed). The residual is a property emitted on NEITHER RTTI table
-> (a `protected` or `private` one, which the default `{$RTTI}` omits):
-> it is read only where the `$31` record was attached to the right
-> class. That is tracked as §6.90, with the lead that the definition of
-> a class lists its properties (§4.21 "Members").
+> **2. The declared property.** A property that is in neither table —
+> a `protected` or `private` one, and every property of a class
+> compiled with `{$RTTI EXPLICIT PROPERTIES([])}` — is taken from the
+> definitions: `FindPropertyViaVmtWalk` asks the struct of the running
+> object's class (by name and unit, §4.11) and its parents, then the
+> classes of the live VMT chain;
+> [`TryReadDeclaredProperty`](DPT.Debugger.Evaluate.pas) reads it.
 >
-> **Call-injection mechanism (shared by both paths).** Because the
+> * **A field** (`prField`): the value stands in the object at
+>   `FieldOffset`. The property becomes a member with its declared type
+>   (`PropertyAsMember`) and the walk goes on as for a field.
+> * **A method called directly** (`prStaticMethod`): the routine is
+>   found by `FindMethodProc` and called on the paused thread (below).
+> * **A virtual method** (`prVirtualMethod`): the code address is read
+>   from the virtual method table of the object at `GetterSlot`, so the
+>   method of the object's own class runs, an override included.
+> * The value of a getter stands in the scratch slot of the call; the
+>   walk goes on from there — the slot is formatted at the end, or
+>   holds the object the next segment is a member of
+>   (`PrGetNext.PrPrivate`).
+>
+> A record and an old-style object have the same second source at the
+> record hop (`LRec.PrRecCalc`), with the address of the record as
+> `Self`. Where the first segment is a variable of a record type, the
+> walk is primed by the declared type when the next segment is a field
+> **or a property** of it (`DeclaresMember`).
+>
+> Declined, each with a hint that says why:
+>
+> * a property with parameters, a class property, a property without a
+>   read part;
+> * a getter that takes an index;
+> * a getter whose result the call does not read back
+>   ([`GetterResultOf`](DPT.Debugger.Evaluate.pas)): the call returns
+>   the result register and, for a UnicodeString, the slot a hidden
+>   result parameter points to. That covers an ordinal value no wider
+>   than the register, a pointer, an object, a class reference and a
+>   UnicodeString. A floating-point value, a 64-bit integer of a 32-bit
+>   program, a record, an interface and every other kind of string come
+>   back another way;
+> * a getter whose routine is not in the file, or whose call does not
+>   return.
+>
+> What is left is §6.93.
+>
+> **Without `Self`.** In a method, `PrPrivate` stands for
+> `Self.PrPrivate`. `TryRewriteMemberOfSelf` (§4.24, "§6.89") takes a
+> name as a member when a struct of the declared chain of the method's
+> class has a field of that name, then when one of them declares a
+> property of that name (`FindOwnProperty`), then by the runtime type
+> information.
+>
+> **Call-injection mechanism (shared by both sources).** Because the
 > debuggee is frozen between `WaitForDebugEvent` / `ContinueDebugEvent` and
 > only the sole `TDebuggerThread` may pump events, the MCP worker thread
 > cannot run a getter itself: `CallTargetFunction` parks a request
@@ -3389,6 +3505,88 @@ caught both.
 > leaves the target frozen in the original paused state. The result is
 > deposited into the scratch slot so the **normal formatter pipeline**
 > reads it through `FieldAddr` exactly like a field.
+>
+> **The order of the two signals.** The loop waits on one signal
+> (`FContinueEvent`) for a continue, a step and a call request alike, and
+> announces a pause (`FBreakpointHitEvent`, the `OnBreakpoint` /
+> `OnStepped` / `OnException` callbacks) and the return of a call
+> (`FCallReturnEvent`) by others. It clears the continue signal
+> **before** it announces (`ClearContinueSignal`), at all six places:
+> the pause on a breakpoint, the two pauses after a step, the pause on
+> an exception — there in front of the handler, which may itself
+> continue — and the return of a call. It used to clear the signal
+> after the announcement, and whoever was told and asked for the next
+> thing at once had that request wiped out: the target stayed frozen
+> and the caller waited for a pause that could not come. Evaluating a
+> property through a getter and continuing right after made that
+> visible, as about one live test in a hundred that "did not pause";
+> the MCP server sends `notifications/stopped` from the callback, so a
+> client that answered it with a continue at once could lose it the
+> same way. Pinned by `Test.DPT.PauseSignals`, which makes "at once"
+> certain instead of lucky (one processor for the process, the highest
+> priority for the test thread, so the debug loop only runs while the
+> test waits): a continue after a breakpoint, a call after a call and a
+> continue after a call, a step after a step, a continue after an
+> exception; and by `Test.DPT.Debugger.TestIgnoredException…`, whose
+> handler continues from inside the callback and now sees the second
+> exception of the fixture — it had been green with a target frozen at
+> the first.
+
+#### Pins
+
+[Test.DPT.Rsm.Properties.pas](../Test/Test.DPT.Rsm.Properties.pas),
+each for Win32 and Win64, on the fixture units `DebugTarget.Properties`
+and `DebugTarget.Properties.Other`. The private and protected
+properties of the fixture are in no runtime type information.
+
+* `TestPropertiesMatchTheSource` — the test reads the two fixture
+  sources and compares every declared property with the one listed:
+  kind of read part, field and offset, getter with its class, unit and
+  routine, virtual or not, index, parameters, `default`, class
+  property, declared type, and that a type lists no other property.
+  The shapes: a field; a field of a field and an element of an array
+  field; a getter, a virtual getter; a field, a getter and a virtual
+  getter of the parent in the other unit and in the same unit; a
+  virtual getter of the grandparent that a property of the parent reads
+  too (`TPrGrand`); `ToString` of `TObject`; the members of a generic
+  parent of the same unit (`TPrGenChild`, with two virtual getters of
+  one name) and of a generic ancestor of the other unit two steps up
+  (`TPrFarChild`); an event type; a pointer type; class properties; a
+  record, an old-style object; a property declared again; a class with
+  a second name declared in front of it (`TPrHostAlias`), which the
+  getters must not be named after.
+* `TestOffsetsOfAccessors` — the members without a name have the
+  offsets of the fields they stand for.
+* `TestGenericInstances` — each instance of a generic class has the
+  property with the type argument as its type; the instance of a
+  generic record of the other unit (`TPrGenRecFar<System.Integer>`) has
+  a getter that names the record and the unit that declares it.
+* `TestThroughTheParents` — `FindClassProperty` follows the parents;
+  the two classes named `TPrTwin` have their own.
+* `TestEveryPropertyResolves` — over every struct of the fixture
+  program: no number stays unresolved, no property is listed twice,
+  every getter that is called directly has its routine, and the
+  definitions declare as many properties as are listed.
+* `TestHostLive`, `TestTwinsLive`, `TestGenericLive`,
+  `TestGenericParentLive` and their `RsmOnly` twins — the values in a
+  paused program, with and without `Self`, through locals, behind
+  another property; the override of a virtual getter and of `ToString`;
+  the getter of one name in the two `TPrTwin`; a 64-bit getter (read on
+  Win64, declined on Win32); a local declared with the second name of
+  its class; the getter of the generic record; the declined kinds.
+
+[Test.DPT.Rsm.Taifun.pas `TestTfwPropertiesFromDefinitions`](../Test/Test.DPT.Rsm.Taifun.pas)
+asserts on TFW that no number stays unresolved, pins `TList.Count`
+(field `FCount`), `TStrings.Count` (virtual `GetCount`),
+`TStringList.Count` (found on `TStrings`), `TControl.Caption` (`GetText`
+with its routine) and `TComponent.Components` (parameters), and that
+under one in a hundred getters has no routine. The budget of the phase
+is in `TestTfwLoadDiagnostic`.
+`Test.DPT.Rsm.LocalsReader.TestClassPropertiesFieldAndGetterBacked32`,
+`TestRecordProperties32` and `TestPropertyGetterNameRecovered32` are
+the older pins on `TPropHost` / `TPropRec` of `DebugTarget.dpr`;
+`Test.DPT.ImplicitSelf.TestMembersOfTheObject…` reads the protected
+`IsHidden` with and without `Self`.
 
 ### 4.17 `$64` / `$66` / `$67` / `$70` — cross-unit symbol-import table
 
@@ -4449,14 +4647,21 @@ closing `$63`:
 length. The byte `$04` follows when *third* has bit 0. *third* may have
 the bits `$01`, `$02`, `$08` and `$10`, no others.
 
+*flags* holds the visibility — `$00` private, `$04` protected, `$02`
+public, `$0A` published, as seen on the members of the fixture — and
+bit `$20` for a member of the class itself (a class property). The
+reader uses the bit, not the visibility. *form* has bit `$40` for a
+virtual method (`$60` for one that overrides) and, on a property, bit
+`$20` for the default property.
+
 | Tag | Member | Behind the lead |
 |---|---|---|
-| `$2C` | field | `T` type, `v` offset; a trailer always follows. The name may be empty (the accessor of a variant part). |
+| `$2C` | field | `T` type, `v` offset; a trailer always follows. The name may be empty: the accessor of a variant part, or what a property reads that is no field of the type itself — a field of a field, an element of an array field, a field of an ancestor in another unit —, with the final offset (§4.16). |
 | `$2A` | nested type | `T` type |
 | `$2D` | class variable | `T` type, `v` |
 | `$32` | read like `$2D`; what it declares was not looked at | `T` type, `v` |
-| `$2E` `$2F` `$30` | method, constructor, destructor | in a class, record or object: `v` slot, `v` routine, `$01` when *routine* is not 0, `v`. In an interface: `v` slot, `sv` dispatch id (0 for none), `v`. The name may be empty (a slot nothing is declared for). |
-| `$31` | property | nine `v`. In a dispinterface, where *flags* has both bits of `$18`: `T` type, `v` access, `sv` dispatch id. |
+| `$2E` `$2F` `$30` | method, constructor, destructor | in a class, record or object: `sv` slot, `v` routine, `$01` when *routine* is not 0, `v`. In an interface: `v` slot, `sv` dispatch id (0 for none), `v`. *slot* is the index into the virtual method table, counted from its start: 0, 1, … for the virtual methods classes add, negative for those of `TObject` in front of it (`Destroy` −1, `ToString` −9 on Win32); a method that is not virtual has −12 (Win32) / −15 (Win64). *routine* is the declaration number of the routine, 0 for an abstract method and for a member without a name: a virtual method of an ancestor in another unit that a property reads, with the slot alone (§4.16). |
+| `$31` | property | `T` type, `v`, `v` index, `v` read, `v` write, `v` stored, `v`, `v`, `v` default (§4.16). In a dispinterface, where *flags* has both bits of `$18`: `T` type, `v` access, `sv` dispatch id. |
 | `$25` | constant | four raw bytes when *form* has bit `$40`, `T` type, a value |
 
 A **value** is a kind byte and, for kind `$00`, a zero byte and a
@@ -4691,6 +4896,15 @@ it:
   and for `$5A` the instance definition (`InstanceNumber`) and type
   arguments (`ArgCount`, `Args`). Definitions are read on demand from
   their stored position; only the positions are kept.
+* [`TRsmScanner.ReadTypeDefMembers`, `TypeDefMemberName`](DPT.Rsm.Scanner.pas)
+  — the members of a class, record, object, helper or interface
+  definition as `TRsmTypeDefMember`: tag, name, form, flags, the symbol
+  of the trailer, and by tag the type and offset of a field, the slot
+  and routine of a method, the type and the index, read and write
+  numbers of a property.
+* [`TRsmReader.ResolveDeclaredProperties`](DPT.Rsm.Reader.pas) lists
+  the properties of every class, record and old-style object from them
+  (§4.16).
 * [`TRsmReader.TryGetTypeDef`](DPT.Rsm.Reader.pas) — the same for a
   type index of any unit: the index is followed to the unit that
   declares the type first (§4.17 "From an import to the declaration").
@@ -5547,14 +5761,13 @@ another unit, `AdrLoc.Anschrift.Str` — is the record bridges of the
 
 `evaluate Obj.Caption` reads a property: §4.16, consumer note. The
 published and public properties are taken from the RTTI of the running
-program, a getter is called in the paused program, and the `$31`
-records are the fallback. Pinned by
-`TestMcpEvaluatePublishedPropertyViaLiveRtti`,
+program, a getter is called in the paused program, and a property that
+is in neither RTTI table is read as the definition of its type declares
+it. Pinned by `TestMcpEvaluatePublishedPropertyViaLiveRtti`,
 `TestMcpEvaluateGetterBackedPropertyViaCallInjection`,
-`TestMcpEvaluateFieldBackedPropertyResolvesUnderlyingField` and
-`TestPropertyGetterNameRecovered32`. A property that is in neither RTTI
-table is read only where its `$31` record was attached to the right
-class (§4.16, §6.90).
+`TestMcpEvaluateFieldBackedPropertyResolvesUnderlyingField`,
+`TestPropertyGetterNameRecovered32` and
+[Test.DPT.Rsm.Properties.pas](../Test/Test.DPT.Rsm.Properties.pas).
 
 #### §6.39 — the routine of an address, when `.rsm` and `.map` disagree
 
@@ -5808,7 +6021,10 @@ method and for a captured `Self`.
   `TSmallIntHelper`.
 * **Fields.** The name is a member when a struct of the chain declares
   a field of that name itself.
-* **Properties.** Else it is one when the object has a property of the
+* **Properties.** Else it is one when a struct of the chain declares a
+  property of that name ([`TRsmReader.FindOwnProperty`](DPT.Rsm.Reader.pas),
+  §4.16) — the private and protected ones included, as in the source of
+  the method. Else when the object has a property of the
   name in its runtime type information (§6.37 above) at the level of
   the deciding class or above:
   [`TDebugger.TryResolveRttiProperty`](DPT.Debugger.pas) takes the name
@@ -5818,9 +6034,7 @@ method and for a captured `Self`.
   the struct is named, also an instance of a generic class
   (`TIsGen<System.Integer>`) and a class inside a class
   (`TIsOuter.TIsInner`). The unit in braces that the type list of a
-  unit puts in front of an instance's name is not part of either. A
-  property that is not in the runtime type information is not found
-  this way, and the `$31` records are not asked: §6.90.
+  unit puts in front of an instance's name is not part of either.
 * **What has no such names.** A routine without `Self`. A class method:
   its `Self` is declared with a metaclass. A method of a helper for a
   type that is no class and no record: its `Self` is the value. The
@@ -5873,7 +6087,7 @@ each with and without TD32:
   property, a chain through an object field; the local and the captured
   local of the name of a field; the field of the name of a unit
   variable, and that variable by its qualified name; a name nothing
-  has; the protected property, declined with and without `Self`.
+  has; the protected property, read with and without `Self`.
 * `TestInheritedMembers…` — the method of the ancestor called for a
   descendant; methods of `TComponent` descendants with and without a
   field of their own (`FTag`, `FName`, `Tag`, `Name`), and the fields
@@ -6300,16 +6514,18 @@ oracle can see only those few; the rest carry NON-`$03` constants
 entry — exactly the §6.26-refuted case (no per-record byte
 discriminator).
 
-**The `skRecord` kind-oracle is UNSAFE (corrects the stale
-`FilterPhantomEnumDefs` comment).** The code comment claims filter (a)
-must stay `skClass`-only because the record heuristic mis-registers
-`TThreadPriority` / `TUnicodeBreak` as `skRecord`. On current TFW that
-example is **refuted** — both are `<not-in-FClasses>`, not `skRecord`.
-The *real* counterexample is **`TZUGFeRDXMLObjectTyp`**: a genuine
-131-element enum (`xmlNone`, `xmlC…`) that the record discoverer ALSO
-registers as `skRecord` in `FClasses`. Extending filter (a) to
-`skRecord` would delete it. So `skClass`-only is correct, but for a
-different reason than the comment states.
+**The `skRecord` kind-oracle has not been examined.** Filter (a) is
+`skClass`-only. Two examples were given for a record of the name being
+an unsafe sign, and neither holds: `TThreadPriority` / `TUnicodeBreak`
+are not in `FClasses` on TFW, and **`TZUGFeRDXMLObjectTyp`**, a genuine
+131-element enum (`xmlNone`, `xmlC…`), was listed as `skRecord` only by
+the former property pass (`TRsmPropertyLinker`, §4.16). That pass
+added an empty record struct for a type name without a struct that it
+attached properties to — an enum among them, `TStatus` of the fixture
+as well — and it ran behind `FilterPhantomEnumDefs`, so the filter
+never saw those records. They are gone with the pass; no struct has
+the name of either enum now. Whether the records the discoverer does
+list could prune `T<Upper>`-named phantoms is open.
 
 **Closure (c) — naming-convention drop (IMPLEMENTED).**
 `FilterPhantomEnumDefs` now has a third drop condition
@@ -6328,8 +6544,8 @@ is dropped —
 
 Leakage guard — **`T<Upper>` is protected first**, so every genuine
 enum survives, including the dangerous all-caps `TZO`
-(`zoNone`/`zoBilanz`/`zoGuV`) and the dual-registered
-`TZUGFeRDXMLObjectTyp` (enum + `skRecord`). Pinned by
+(`zoNone`/`zoBilanz`/`zoGuV`) and the 131-element
+`TZUGFeRDXMLObjectTyp`. Pinned by
 [Test.DPT.Rsm.Taifun.TestTfwSynthEnumPhantomResidual](../Test/Test.DPT.Rsm.Taifun.pas)
 (asserts the representative phantoms are gone, that NO surviving synth
 def still matches a dropped convention, and the leakage guards above);
@@ -6368,8 +6584,8 @@ leakage/non-vacuity: a cross-unit homonym still survives).
   own) — name is byte- and convention-indistinguishable from a real enum,
   and §6.26 refuted any per-record byte discriminator, so these are the
   **irreducible** remainder. (d) cannot help: there is no same-name `$03`
-  to supersede them. The `skRecord` kind-oracle can't safely prune them
-  either (the `TZUGFeRDXMLObjectTyp` counterexample). The multi-family
+  to supersede them. Whether a record of the name could prune them has
+  not been examined (above). The multi-family
   subset is still caught by the dup-ordinal guard.
 * **`E<Upper>` / `C<Upper>` families** (`EAplError`, `CExcel`, …) —
   droppable by extending the convention list, but **deferred by design**
@@ -6519,9 +6735,11 @@ leakage/non-vacuity: a cross-unit homonym still survives).
 > closed entries §6.36, §6.37, §6.39 and §6.41 – §6.47 stood in this
 > section until 2026-12-18; they are §4.24 now, as are §6.88 and §6.89,
 > and §6.85 is the subsection on `Self` in §4.22. §6.91 — two classes
-> of one name, one struct — is closed and stands in §4.11.) The
-> highest §6 number ever used is **§6.92**; the next
-> gap discovered MUST be numbered **§6.93**. Numbers are never reused or recycled — commit
+> of one name, one struct — is closed and stands in §4.11; §6.90 — a
+> property outside the runtime type information — is closed and stands
+> in §4.16.) The
+> highest §6 number ever used is **§6.94**; the next
+> gap discovered MUST be numbered **§6.95**. Numbers are never reused or recycled — commit
 > messages, code comments, and pin docstrings reference closed §6.N entries
 > by their original number long after the §6 entry itself is gone, and
 > renumbering would silently invalidate those references.
@@ -7286,9 +7504,24 @@ enough for it:
   operator routines now find their routine through `RsmReadRoutineName`
   (§4.1).
 
-Next step: count the declarations of DebugTarget.TypeIndex from its
-source-file record on and find which records take a number, so that a
-proc record can be numbered without a `$9E`.
+**The numbers of the import block** are known: every named record of
+the import block takes the next number, the first one 2 — the segment
+headers (`$64`, `$65`), the type imports (`$66`), `$6E` and the symbol
+imports (`$67`); `$9F` and `$9C` take none
+([`TRsmScanner.WalkImportBlock`](DPT.Rsm.Scanner.pas),
+`ImportedDeclaration`). The `$35` records behind the block go on with
+the count, then the unit's own declarations. That is what the *read*
+number of a property means when it names a method of another unit
+(§4.16); `TPrHost.PrInheritedCalc` of the fixture reads the record
+`TPrBase.GetPrBaseCalc` that way. The count was checked against the
+number that the definition of a unit's first own type carries: named
+import records, then the `$35` records and the constants in front of
+that type, lead to it.
+
+Next step: count the unit's own declarations in the same way, so that
+a proc record can be numbered without a `$9E` — the routine number of a
+`$2E` member would then lead to the routine itself instead of to its
+name (§6.93).
 
 ### 6.75 Type definitions: what is read past and not decoded (`GAP`)
 
@@ -7370,10 +7603,11 @@ number. What remains a guess:
 ### 6.78 What does not use the type definitions yet (`unused`)
 
 [DPT.Rsm.Reader.pas `PointerTargetOfTypeDef`, `TryGetEnumTypeDef`](DPT.Rsm.Reader.pas)
-— four consumers read the definitions: the target of a pointer type,
+— five consumers read the definitions: the target of a pointer type,
 the subrange of an enumeration, the ancestors of the class of a method
-(§4.24, "§6.89") and the parent of every class (§5.2). Everything else
-the run says is there and unused:
+(§4.24, "§6.89"), the parent of every class (§5.2) and the properties
+of every class, record and object (§4.16). Everything else the run
+says is there and unused:
 
 * **Enumerations.** `HandleEnumTypeDefRecord` still collects `$43`
   candidates from the byte stream and `TRsmUnitTypes.Seal` confirms
@@ -7594,51 +7828,6 @@ Win64 run-time library have the register 0 and no `$0211` either —
 `Left` of `Compare_R4` and of `Equals_R4`, `Value` of `GetHashCode_R4`
 (counted with a script, not by a test).
 
-### 6.90 A property outside the runtime type information: seldom read, and never without `Self` (`GAP`)
-
-[DPT.Rsm.PropertyLinker.pas `TRsmPropertyLinker.Run`](DPT.Rsm.PropertyLinker.pas),
-[DPT.Debugger.Evaluate.pas `TryRewriteMemberOfSelf`](DPT.Debugger.Evaluate.pas)
-— `evaluate` has two sources for a property (§4.16, consumer note): the
-runtime type information of the running object, which holds the
-published and the public properties, and the `$31` records. A
-`protected` or `private` property is in the second only, and so is
-every property of a class compiled with `{$RTTI EXPLICIT
-PROPERTIES([])}`.
-
-* **With `Self`.** The property linker attaches a `$31` record to the
-  class whose `$2C` field block it passed last, and takes the class
-  from the wide parent id of that block (§4.16). For `TIsHost` of the
-  fixture unit `DebugTarget.ImplicitSelf` nothing is attached:
-  `FindClassProperty` finds neither the protected `IsHidden` nor the
-  public `IsBase`, where it finds the properties of `TPropHost` of
-  `DebugTarget.dpr`. So `Self.IsHidden` is "Could not navigate", while
-  `Self.IsBase` is read through the runtime type information. Why the
-  block of `TIsHost` is passed over was not looked at; the linker skips
-  a block whose parent id has the narrow form. On TFW the two-byte ids
-  collide as well (§4.16). Of two classes of one name the linker's
-  lookup by name (`ResolveOwningClass`) reaches the one listed first.
-  `FindPropertyViaVmtWalk` asks the class of the running object and
-  its ancestors by name and unit (§4.11); for want of a property that
-  is read through a `$31` record on a class of such a name, no test
-  tells that from the lookup by name.
-* **Without `Self`.** `TryRewriteMemberOfSelf` (§4.24, "§6.89") takes a
-  name as a member by the fields of the declared chain and by the
-  runtime type information, and does not ask the `$31` records: they
-  are attached by position, so a hit does not say that the class of the
-  method has the property — and a wrong hit would take the name from a
-  unit variable. Where `Self.X` is read through a `$31` record
-  only, `X` is "Unknown variable". The fixture has no property of that
-  kind that is read at all, so only the declined pair is pinned:
-  `Test.DPT.ImplicitSelf.TestMembersOfTheObject…` expects `Self.IsHidden`
-  and `IsHidden` declined.
-
-The lead: the definition of a class lists its members, the properties
-among them (§4.21 "Members", tag `$31`, nine varints). Read from there,
-a property belongs to its class without a guess, and the chain of the
-definitions gives the ancestors. What the nine varints are — the type,
-the field or the getter that reads — was not worked out; §4.21 walks
-over them.
-
 ### 6.92 The two bytes in front of a class name (`UNCERTAIN`)
 
 [DPT.Rsm.StructDiscoverer.pas `Run`](DPT.Rsm.StructDiscoverer.pas) —
@@ -7650,6 +7839,86 @@ support it: of the classes the three steps gave a parent, most got a
 wrong one. The capture is removed. What the two bytes are — part of
 the record the name stands in, or of the one in front of it — was not
 looked at.
+
+### 6.93 Declared properties: what is listed and not read, and what is not listed (`GAP`, `unused`)
+
+[DPT.Rsm.Reader.pas `ResolveDeclaredProperties`, `FindMethodProc`](DPT.Rsm.Reader.pas),
+[DPT.Debugger.Evaluate.pas `TryReadDeclaredProperty`, `GetterResultOf`](DPT.Debugger.Evaluate.pas)
+— the properties come from the definitions (§4.16). What `evaluate`
+does not do with them:
+
+* **Properties with parameters and with an index.** `Obj.Items[3]` is
+  no name the evaluator parses, and a getter is called with `Self`
+  alone: a property with parameters, and one that passes an index to
+  its getter (`index 1 read GetX`), are declined. The index is in
+  `TRsmClassProperty.Index`; the call injection takes no second
+  argument.
+* **Class properties** are declined. One that reads a class variable
+  (`prClassVar`) is found, and the `$2D` member of the definition
+  carries a number for the variable; what that number leads to — a
+  record with an address, like a unit variable — was not looked at.
+* **Getter results the call does not read back**: a floating-point
+  value, a 64-bit integer of a 32-bit program, a record, an interface,
+  a variant, and the strings that are no UnicodeString.
+* **Overloaded getters.** A getter that is called directly is found by
+  its name (`FindMethodProc`); of two routines `Type.Method` of one
+  unit the first is taken. The definition has the declaration number of
+  the routine, which would tell them apart, but a routine has no number
+  in `TRsmProc` (§6.73). For a virtual getter the slot decides, and
+  `TPrGenBase<T>.GetPrGbVirt` of the fixture has two of one name.
+* **Getters without a routine.** 105 of 33,357 on TFW Win32 (§4.16).
+  For `TGestureEngine` of Vcl.Touch.Gestures the unit has no routine of
+  the name (FMX.Gestures has one, which is not taken). Whether the
+  others are absent or only not found by name was not looked at; some
+  of the names have letters outside ASCII.
+* **Interfaces and helpers.** Their definitions have `$31` members as
+  well (61 and 19 in the fixture program when counted). They are not
+  listed: an interface has a struct without properties, a helper has
+  none, and `evaluate` reads no property through an interface
+  reference.
+* **Records of one name** are one struct (§6.67), so the properties of
+  the first definition that leads to it are those of both.
+* **Not decoded**: the second, seventh and eighth varint of the
+  member, and what *stored* and *default* say beyond "none"; *write* is
+  read and unused.
+
+### 6.94 A type with several names: the first entry names it (`UNCERTAIN`)
+
+[DPT.Rsm.UnitTypes.pas `FindType`](DPT.Rsm.UnitTypes.pas),
+[DPT.Rsm.Reader.pas `ResolveUnitTypeIndex`](DPT.Rsm.Reader.pas)
+— a unit's type table has one entry for each name of a type, all under
+one number (`TAlias = TType`). `FindType` takes the first entry without
+flags in the stream, and that is the name `ResolveUnitTypeIndex` and
+`DescribeUnitType` report for the number. An alias declared behind the
+type comes second. Declared in front of it, behind a forward
+declaration, it comes first:
+
+```pascal
+TPrHost = class;
+TPrHostAlias = TPrHost;
+...
+TPrHost = class(TPrBase) ... end;
+```
+
+The type of `TPrHost.PrNext: TPrHost` is then reported as
+`TPrHostAlias` (fixture `DebugTarget.Properties`; in TFW
+`COmd105Parser` and `Product` of Tfw.OpenMasterdata.Parser, number 20,
+the entries with *form* `$80` and `$A8`). The struct is found all the
+same — `FindStructByTypeNumber` asks every name of the number, and so
+does `FieldRecordOwner` for the owner of a field record (it asked the
+first name alone until the fixture had this shape: no field of
+`TPrHost` got its type, and `FPrPoint: TPrPoint` was then taken for a
+pointer because a type `PPrPoint` exists) — and the getters of the
+class are named after the struct (§4.16); only the reported name is
+the alias. A member only carries the number, so which
+of the names the source used is not in the file; which entry is the
+declaration of the type itself would be: a class or record has a
+struct of that name, and whether *form* tells an alias from the type
+in every section of a unit was not looked at. Pinned as it is by
+`Test.DPT.Rsm.Properties.TestPropertiesMatchTheSource…`, which accepts
+every name of the number (`TypeIsNamed`); `TestOffsetsOfAccessors…`
+and `Test.DPT.Td32.Reader.RsmFieldStructTypesAgreeWithTd32OnTheFixture`
+pin the typed fields.
 
 ---
 
@@ -7673,9 +7942,10 @@ looked at.
    are already populated by step 4) →
    `TRsmFormatALinker.Run` (type registry, field records incl. members
    from field records, prune, name-set and pointer-alias passes — §4.9) →
-   `TRsmPropertyLinker.Run` →
    `ResolveDeclaredParents` (the parent of every class, from its
-   definition — §5.2).
+   definition — §5.2) →
+   `ResolveDeclaredProperties` (the properties of every class, record
+   and old-style object, from its definition — §4.16).
 6. Reports each phase via `OnPhase: TProc<String>` when assigned.
 
 Failure modes are **silent** by design:
@@ -7695,7 +7965,7 @@ uniformly without nil checks.
 | Field on `TRsmReader` / `TRsmScanner` | Source pass                       | Key                                     | Value                          |
 |--------------------------------------|-----------------------------------|-----------------------------------------|--------------------------------|
 | `Procs: IList<TRsmProc>`             | `HandleProcRecord`; `Locals` by `HandleParamRecord` / `HandleLocalRecord` | (index)       | `TRsmProc { Name, SegmentOffset, Size, Locals }`; a local is `TRsmLocal { Name, Kind, Form, BlockScoped, TypeIdx, BpOffset, RegParamIdx, CpuRegIndex, StreamOffset }` |
-| `Classes: IList<TRsmClassInfo>`      | `TRsmStructDiscoverer.Run`        | (index)                                 | `TRsmClassInfo { Name, UnitName, TypeIdx, Kind, Members, ParentName, Size }`; a member is `TRsmClassMember { Name, Offset, Size, TypeIdx, PointerTargetTypeIdx, PrimitiveTypeId, UnitTypeIdx, SourceFileIdx }` |
+| `Classes: IList<TRsmClassInfo>`      | `TRsmStructDiscoverer.Run`        | (index)                                 | `TRsmClassInfo { Name, UnitName, TypeIdx, Kind, Members, ParentName, Size, Properties }`; a member is `TRsmClassMember { Name, Offset, Size, TypeIdx, PointerTargetTypeIdx, PrimitiveTypeId, UnitTypeIdx, SourceFileIdx }`; a property (`ResolveDeclaredProperties`, §4.16) is `TRsmClassProperty { Name, Read, FieldOffset, UnderlyingField, GetterName, GetterClass, GetterUnit, GetterSlot, UnitTypeIdx, SourceFileIdx, HasIndex, Index, IsArray, IsDefault, IsClassProperty }` |
 | `ProcByName`                         | `HandleProcRecord`                | lower(name) + lower(stripped `@`) + lower(stripped `{Unit}`) | `Procs` index                  |
 | `ClassByName`                        | `TRsmStructDiscoverer.Run`        | lower(name)                             | `Classes` index — of the classes of one name the first, of classes of captured variables the last; by name and unit: `TRsmReader.FindClassByName(AName, AUnitName)` (§4.11) |
 | `UnitVariables: IList<TRsmUnitVariable>` | `$20` + `$27` records with a static address (`PublishUnitVariable`, §4.4); routine of a local constant by `ClaimRoutineConstants` (§4.5) | (index); by name through `LastUnitVariableNamed` + `PrevSameName` | `TRsmUnitVariable { Name, SourceFileIdx, TypeIdx, RecordPos, Address, PrevSameName, OwnerNumber, ScopeProcOffset }` |
@@ -7731,7 +8001,7 @@ uniformly without nil checks.
 | Type definitions of a unit (grammar, finding the run) | [DPT.Rsm.TypeDefs.pas](DPT.Rsm.TypeDefs.pas) |
 | Class / record discovery (Format-B)| [DPT.Rsm.StructDiscoverer.pas](DPT.Rsm.StructDiscoverer.pas) |
 | `$2A` + `$2C` linker (Format-A)    | [DPT.Rsm.FormatALinker.pas](DPT.Rsm.FormatALinker.pas) |
-| Public facade, parents of the classes | [DPT.Rsm.Reader.pas](DPT.Rsm.Reader.pas) |
+| Public facade, parents and properties of the classes | [DPT.Rsm.Reader.pas](DPT.Rsm.Reader.pas) |
 | Scanner-only contract tests        | [Test.DPT.Rsm.Scanner.pas](../Test/Test.DPT.Rsm.Scanner.pas) |
 | Reader facade contract tests       | [Test.DPT.Rsm.Reader.pas](../Test/Test.DPT.Rsm.Reader.pas) |
 | Wider behavioural tests + perf     | [Test.DPT.Rsm.LocalsReader.pas](../Test/Test.DPT.Rsm.LocalsReader.pas) |
@@ -7739,3 +8009,5 @@ uniformly without nil checks.
 | Enums by unit (fixture units `DebugTarget.UnitEnums*`) | [Test.DPT.Rsm.UnitEnums.pas](../Test/Test.DPT.Rsm.UnitEnums.pas) |
 | Type definitions (fixture units `DebugTarget.TypeDefs*`) | [Test.DPT.Rsm.TypeDefs.pas](../Test/Test.DPT.Rsm.TypeDefs.pas) |
 | Generic instances, instance routines and operators (fixture units `DebugTarget.GenericInstances*`) | [Test.DPT.Rsm.GenericInstances.pas](../Test/Test.DPT.Rsm.GenericInstances.pas) |
+| Properties from the definitions (fixture units `DebugTarget.Properties*`) | [Test.DPT.Rsm.Properties.pas](../Test/Test.DPT.Rsm.Properties.pas) |
+| The debug loop's pause and continue signals (same fixture units) | [Test.DPT.PauseSignals.pas](../Test/Test.DPT.PauseSignals.pas) |
