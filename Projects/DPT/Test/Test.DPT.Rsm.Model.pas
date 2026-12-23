@@ -15,6 +15,8 @@ unit Test.DPT.Rsm.Model;
 interface
 
 uses
+  System.SysUtils,
+
   DUnitX.TestFramework,
 
   mormot.core.collections,
@@ -46,6 +48,18 @@ type
     /// confirms the mORMot collection contract still holds.
     [Test]
     procedure TestClassInfoMembersList;
+
+    /// A class is remembered under one string for its name and its unit
+    /// (RsmClassOfUnitKey). The string keys of the collections are
+    /// compared as zero-terminated text, so the two parts must not be
+    /// separated by #0: keys that differ only behind it are then the
+    /// same key whenever their hashes meet in the table, and the class
+    /// of the second unit is not listed. With the hash seeded per
+    /// process that happened in one run and not in the next. One class
+    /// name in 20,000 units makes the meeting certain: every key must
+    /// be kept, and no key may answer for a unit that was not added.
+    [Test]
+    procedure TestClassOfUnitKeysStayApart;
 
   end;
 
@@ -126,6 +140,26 @@ begin
   Assert.AreEqual<Integer>(1, C.Members.Count);
   Assert.AreEqual('FBar', C.Members[0].Name);
   Assert.AreEqual<UInt32>(4, C.Members[0].Offset);
+end;
+
+procedure TTestRsmModel.TestClassOfUnitKeysStayApart;
+const
+  UnitCount = 20000;
+var
+  Seen: IKeyValue<String, Boolean>;
+begin
+  Seen := Collections.NewPlainKeyValue<String, Boolean>;
+  for var I: Integer := 0 to UnitCount - 1 do
+  begin
+    Assert.IsFalse(Seen.ContainsKey(RsmClassOfUnitKey('EOleSysError', 'Unit' + IntToStr(I))),
+      'the class of Unit' + IntToStr(I) + ' was not added yet');
+    Seen[RsmClassOfUnitKey('EOleSysError', 'Unit' + IntToStr(I))] := True;
+  end;
+  Assert.AreEqual<Integer>(UnitCount, Seen.Count, 'one key per unit');
+  Assert.IsTrue(Seen.ContainsKey(RsmClassOfUnitKey('eolesyserror', 'UNIT7')), 'case is ignored');
+  Assert.IsFalse(Seen.ContainsKey(RsmClassOfUnitKey('EOleSysError', 'Other')), 'a unit that was not added');
+  Assert.IsFalse(Seen.ContainsKey(RsmClassOfUnitKey('EOleSysErrorUnit', '7')),
+    'the name does not run into the unit');
 end;
 
 initialization

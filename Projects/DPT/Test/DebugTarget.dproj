@@ -52,6 +52,11 @@
         <DCCReference Include="DebugTarget.CharTypes.pas"/>
         <DCCReference Include="DebugTarget.ClosureSelf.pas"/>
         <DCCReference Include="DebugTarget.ImplicitSelf.pas"/>
+        <DCCReference Include="DebugTarget.Fields.pas"/>
+        <DCCReference Include="DebugTarget.Fields.Other.pas"/>
+        <DCCReference Include="DebugTarget.Fields.Next.pas"/>
+        <DCCReference Include="DebugTarget.Fields.Last.pas"/>
+        <DCCReference Include="DebugTarget.Attributes.pas"/>
         <DCCReference Include="DebugTarget.Parents.pas"/>
         <DCCReference Include="DebugTarget.Parents.Other.pas"/>
         <DCCReference Include="DebugTarget.Properties.pas"/>

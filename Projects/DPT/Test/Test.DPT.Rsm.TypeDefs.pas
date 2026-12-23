@@ -118,6 +118,7 @@ type
     procedure DoTestCompositeDefinitions(AUse64Bit: Boolean);
     procedure DoTestRunEndsAtCodeBlock(AUse64Bit: Boolean);
     procedure DoTestMemberForms(AUse64Bit: Boolean);
+    procedure DoTestAttributesInLargeNumbers(AUse64Bit: Boolean);
     procedure DoTestUnitWithLongFileName(AUse64Bit: Boolean);
     procedure DoTestEnumSubranges(AUse64Bit: Boolean);
     procedure DoTestEnumSubrangesLive(AUse64Bit: Boolean);
@@ -157,6 +158,8 @@ type
     [Test]
     procedure TestMemberForms32;
     [Test]
+    procedure TestAttributesInLargeNumbers32;
+    [Test]
     procedure TestSystemIntrinsicDefinitions32;
     [Test]
     procedure TestUnitWithLongFileName32;
@@ -194,6 +197,8 @@ type
     [Test]
     procedure TestMemberForms64;
     [Test]
+    procedure TestAttributesInLargeNumbers64;
+    [Test]
     procedure TestSystemIntrinsicDefinitions64;
     [Test]
     procedure TestUnitWithLongFileName64;
@@ -213,6 +218,7 @@ const
   FixtureUnitName  = 'DebugTarget.TypeDefs';
   FixtureOtherName = 'DebugTarget.TypeDefs.Other';
   FixtureMembersName = 'DebugTarget.TypeDefs.Members';
+  FixtureAttributesName = 'DebugTarget.Attributes';
   FixtureLongName  = 'DebugTarget.TypeDefs.LongUnitNameBeyondSixtyFourCharactersInTheFileName';
   PauseTimeoutMs   = 10000;
   // The arguments TypeDefsProbe passes.
@@ -1389,6 +1395,75 @@ begin
 end;
 
 /// <summary>
+///   Attributes in the numbers a unit-test framework produces, in
+///   DebugTarget.Attributes: the method TAtCases.Check carries twenty
+///   attributes, the attribute on TAtWide.Run has twenty arguments. The
+///   definition of a class lists the attributes of a member behind it,
+///   with their count in front and per attribute the count of its
+///   arguments. Neither count has a bound the format would give: a reader
+///   that takes one above sixteen for a chance hit ends the walk there
+///   and loses every definition of the unit, as it did for nine units of
+///   Test.Lib whose test methods carry up to 155 cases.
+///   <para>Asserted: both classes and both attribute classes have their
+///   definition, the members of each name its own type, the method stands
+///   among the members with the fields declared beside it, and the run
+///   leads to the code block of the unit.</para>
+/// </summary>
+procedure TRsmTypeDefsTests.DoTestAttributesInLargeNumbers(AUse64Bit: Boolean);
+const
+  Classes: array[0..3] of String = ('AtCaseAttribute', 'AtWideAttribute', 'TAtCases', 'TAtWide');
+var
+  Def    : TRsmTypeDef;
+  Number : UInt32;
+  PtrSize: UInt64;
+
+  procedure ExpectMembers(const AType: String; const ANames: array of String; const ATags: array of Byte);
+  var
+    Found  : Boolean;
+    Members: TArray<TRsmTypeDefMember>;
+    TypeNo : UInt32;
+  begin
+    TypeNo := NumberOf(AType);
+    if TypeNo = 0 then Exit;
+    if not FReader.Scanner.ReadTypeDefMembers(FUnitIdx, TypeNo, Def, Members) then
+    begin
+      FMismatches.Add(AType + ': the members of its definition cannot be read');
+      Exit;
+    end;
+    for var I: Integer := Low(ANames) to High(ANames) do
+    begin
+      Found := False;
+      for var M: Integer := 0 to High(Members) do
+        if (Members[M].Tag = ATags[I]) and (FReader.Scanner.TypeDefMemberName(Members[M]) = ANames[I]) then
+          Found := True;
+      if not Found then
+        FMismatches.Add(Format('%s: no member %s with the tag $%.2x', [AType, ANames[I], ATags[I]]));
+    end;
+  end;
+
+begin
+  LoadFixtureUnit(AUse64Bit, FixtureAttributesName);
+  if AUse64Bit then
+    PtrSize := 8
+  else
+    PtrSize := 4;
+  Assert.IsTrue(FReader.Scanner.UnitTypes.TypeDefCount(FUnitIdx) > 0,
+    FixtureAttributesName + ' has no definitions: the walk over them did not arrive at the code block');
+  for var Name: String in Classes do
+  begin
+    ExpectDef(Name, TRsmTypeDefTag.CLASS_TYPE, PtrSize);
+    if DefOf(Name, Def, Number) and (Def.MemberOwner <> Number) then
+      FMismatches.Add(Format('%s: its members belong to type %d, expected its own number %d',
+        [Name, Def.MemberOwner, Number]));
+  end;
+  ExpectMembers('TAtCases', ['FChecked', 'FLast', 'Check'],
+    [TRsmTypeDefMemberTag.FIELD, TRsmTypeDefMemberTag.FIELD, TRsmTypeDefMemberTag.METHOD]);
+  ExpectMembers('TAtWide', ['FRuns', 'Run'], [TRsmTypeDefMemberTag.FIELD, TRsmTypeDefMemberTag.METHOD]);
+  ExpectNoMismatch('attributes in large numbers');
+  ExpectRunLeadsToCodeBlock;
+end;
+
+/// <summary>
 ///   A unit is a unit whatever the length of its name. The record that
 ///   introduces a unit holds the name of its source file behind one length
 ///   byte; the fixture unit's file name is longer than 64 characters. A
@@ -1671,6 +1746,11 @@ begin
   DoTestMemberForms(False);
 end;
 
+procedure TRsmTypeDefsTests.TestAttributesInLargeNumbers32;
+begin
+  DoTestAttributesInLargeNumbers(False);
+end;
+
 procedure TRsmTypeDefsTests.TestPointerFieldTargets32;
 begin
   DoTestPointerFieldTargets(False);
@@ -1765,6 +1845,11 @@ end;
 procedure TRsmTypeDefsTests.TestMemberForms64;
 begin
   DoTestMemberForms(True);
+end;
+
+procedure TRsmTypeDefsTests.TestAttributesInLargeNumbers64;
+begin
+  DoTestAttributesInLargeNumbers(True);
 end;
 
 procedure TRsmTypeDefsTests.TestSystemIntrinsicDefinitions64;

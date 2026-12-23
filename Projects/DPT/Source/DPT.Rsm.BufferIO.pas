@@ -197,7 +197,11 @@ end;
 ///       number of parameters;</item>
 ///     <item>an ampersand: <c>TPoint.&amp;op_Addition</c>, an operator;</item>
 ///     <item>parentheses: a type argument that is local to a routine is
-///       named with the routine's parameter list.</item>
+///       named with the routine's parameter list. They come in pairs; a
+///       name with a parenthesis that closes nothing, or one that is not
+///       closed, is no routine name (")TypeName" is the length byte $29
+///       of a type-registry entry and its name, read from the byte in
+///       front of the entry).</item>
 ///   </list>
 ///   The length may use the whole range of the one-byte prefix. The reader
 ///   is for the routine record only, which checks the bytes behind the
@@ -207,25 +211,35 @@ end;
 function RsmReadRoutineName(ABuf: PByte; ASz: NativeInt; AOffset: NativeInt;
   out AName: String): Boolean;
 var
-  B   : Byte;
-  Buf2: TBytes;
-  I, L: Integer;
+  B    : Byte;
+  Buf2 : TBytes;
+  Depth: Integer;
+  I, L : Integer;
 begin
   Result := False;
   AName := '';
   if (AOffset < 0) or (AOffset >= ASz) then Exit;
   L := RsmByteAt(ABuf, AOffset);
   if (L < 1) or (AOffset + 1 + L > ASz) then Exit;
+  Depth := 0;
   for I := 0 to L - 1 do
   begin
     B := RsmByteAt(ABuf, AOffset + 1 + I);
     if not RsmIsPrintableAscii(B) then
       case B of
-        Ord('{'), Ord('}'), Ord('`'), Ord('&'), Ord('('), Ord(')'): ;
+        Ord('{'), Ord('}'), Ord('`'), Ord('&'): ;
+        Ord('('):
+          Inc(Depth);
+        Ord(')'):
+          begin
+            if Depth = 0 then Exit;
+            Dec(Depth);
+          end;
       else
         Exit;
       end;
   end;
+  if Depth <> 0 then Exit;
   SetLength(Buf2, L);
   Move((ABuf + AOffset + 1)^, Buf2[0], L);
   AName := TEncoding.ANSI.GetString(Buf2);

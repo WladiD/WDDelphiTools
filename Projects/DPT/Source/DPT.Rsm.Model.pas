@@ -334,7 +334,7 @@ type
     Members   : IList<TRsmClassMember>;
     /// <summary>
     ///   The properties this class or record declares itself, from its
-    ///   type definition (TRsmReader.ResolveDeclaredProperties). Nil for
+    ///   type definition (TRsmReader.ResolveDeclaredMembers). Nil for
     ///   a type that declares none and for one whose definition was not
     ///   read. The properties of an ancestor are in its own list.
     /// </summary>
@@ -725,6 +725,7 @@ type
   end;
 
 function RsmIsClosureClassName(const AName: String): Boolean;
+function RsmClassOfUnitKey(const AClassName, AUnitName: String): String;
 
 implementation
 
@@ -743,6 +744,22 @@ uses
 function RsmIsClosureClassName(const AName: String): Boolean;
 begin
   Result := Pos('$ActRec', AName) > 0;
+end;
+
+/// <summary>
+///   The key under which a class of a unit is remembered: one string for
+///   the name of the class and the name of its unit, case ignored. The
+///   two are separated by the character #1, which stands in no name.
+///   <para>Not by #0: the string keys of the collections in use here are
+///   compared as zero-terminated text, so two keys that differ only
+///   behind a #0 are the same key whenever their hashes meet in the
+///   table. The hash is seeded anew in every process -- a class that
+///   shares its name with one of another unit was then left out in one
+///   run and listed in the next.</para>
+/// </summary>
+function RsmClassOfUnitKey(const AClassName, AUnitName: String): String;
+begin
+  Result := LowerCase(AClassName) + #1 + LowerCase(AUnitName);
 end;
 
 { TRsmEnumDef }

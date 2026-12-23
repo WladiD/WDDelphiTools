@@ -3,7 +3,7 @@ program DebugTarget;
 {$O-}
 {$D+}
 {$STACKFRAMES ON}
-uses System.SysUtils, System.Classes, Winapi.Windows, DebugTarget.EnumAlpha, DebugTarget.EnumBeta, DebugTarget.EnumGamma, DebugTarget.RecTypes, DebugTarget.IfaceProbe, DebugTarget.ComplexRec, DebugTarget.SharedHdr, DebugTarget.Issue21, DebugTarget.SubRecords, DebugTarget.UnitEnums, DebugTarget.TypeIndex, DebugTarget.TypeDefs, DebugTarget.TypeDefs.Members, DebugTarget.TypeDefs.LongUnitNameBeyondSixtyFourCharactersInTheFileName, DebugTarget.GenericInstances, DebugTarget.GenericInstances.Other, DebugTarget.Closures, DebugTarget.Closures.Other, DebugTarget.InlineBlocks, DebugTarget.CharTypes, DebugTarget.ClosureSelf, DebugTarget.ImplicitSelf, DebugTarget.Parents, DebugTarget.Parents.Other, DebugTarget.Properties, DebugTarget.Properties.Other;
+uses System.SysUtils, System.Classes, Winapi.Windows, DebugTarget.EnumAlpha, DebugTarget.EnumBeta, DebugTarget.EnumGamma, DebugTarget.RecTypes, DebugTarget.IfaceProbe, DebugTarget.ComplexRec, DebugTarget.SharedHdr, DebugTarget.Issue21, DebugTarget.SubRecords, DebugTarget.UnitEnums, DebugTarget.TypeIndex, DebugTarget.TypeDefs, DebugTarget.TypeDefs.Members, DebugTarget.TypeDefs.LongUnitNameBeyondSixtyFourCharactersInTheFileName, DebugTarget.GenericInstances, DebugTarget.GenericInstances.Other, DebugTarget.Closures, DebugTarget.Closures.Other, DebugTarget.InlineBlocks, DebugTarget.CharTypes, DebugTarget.ClosureSelf, DebugTarget.ImplicitSelf, DebugTarget.Parents, DebugTarget.Parents.Other, DebugTarget.Properties, DebugTarget.Properties.Other, DebugTarget.Fields.Other, DebugTarget.Fields, DebugTarget.Fields.Next, DebugTarget.Fields.Last, DebugTarget.Attributes;
 var
   GGlobalInt: Integer = Integer($87654321);
   GGlobalString: string = 'Hello Global';
@@ -1385,6 +1385,13 @@ begin
     // DebugTarget.Properties.pas).
     PropertiesProbe(360);
     PropertiesOtherProbe(390);
+    // Fields read from the type definitions (separate units -- see
+    // DebugTarget.Fields.pas).
+    FieldsOtherProbe(420);
+    FieldsProbe(450);
+    FieldsNextProbe(700);
+    FieldsLastProbe(730);
+    AttributesProbe(740);
   finally
     GGlobalOuter.FOuterInner.Free;
     GGlobalOuter.Free;

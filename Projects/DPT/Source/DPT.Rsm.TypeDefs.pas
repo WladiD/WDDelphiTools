@@ -304,8 +304,13 @@ implementation
 const
   // Bounds on the counts the grammar carries; a larger value is no
   // definition but a chance hit.
-  MaxAttributeArgs = 16;
-  MaxAttributes    = 16;
+  // The fewest bytes an attribute takes (three numbers and the count of
+  // its arguments) and one of its arguments ($00, a number, the kind of
+  // the value and a byte of it). Neither count has a bound of its own --
+  // a test method carries its cases as attributes by the hundred --, so
+  // what is left of the buffer bounds them.
+  MinAttributeBytes    = 4;
+  MinAttributeArgBytes = 4;
   MaxGenericArgs   = 64;
   MaxGroupDepth    = 32;
   MaxGroupItems    = 4096;
@@ -650,6 +655,9 @@ end;
 ///   The attributes behind a trailer item $01 whose flags have bit 31: a
 ///   count, and per attribute its type, a number, its constructor and the
 ///   arguments (a count, and per argument $00, a number and a value).
+///   The counts are taken as they stand, bounded by nothing but the
+///   bytes that are left: a walk that began on a chance hit ends at the
+///   first argument that does not begin with $00.
 /// </summary>
 procedure TRsmTypeDefWalker.Attribute;
 var
@@ -657,17 +665,17 @@ var
   Count: UInt64;
 begin
   Count := U;
-  if (Count = 0) or (Count > MaxAttributes) then Fail;
+  if (Count = 0) or (not FOk) or (Count > UInt64(FLimit - FP) div MinAttributeBytes) then Fail;
   if not FOk then Exit;
-  for var A: Integer := 1 to Integer(Count) do
+  for var A: Int64 := 1 to Int64(Count) do
   begin
     U;
     U;
     U;
     Args := U;
-    if Args > MaxAttributeArgs then Fail;
+    if (not FOk) or (Args > UInt64(FLimit - FP) div MinAttributeArgBytes) then Fail;
     if not FOk then Exit;
-    for var I: Integer := 1 to Integer(Args) do
+    for var I: Int64 := 1 to Int64(Args) do
     begin
       if B <> $00 then Fail;
       U;

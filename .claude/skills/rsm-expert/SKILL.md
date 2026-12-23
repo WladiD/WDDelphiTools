@@ -65,21 +65,32 @@ move the coverage forward. Look for:
 - Unused payload fields (the `$27` 4-byte VA, the `$25` cross-unit
   RTL 4-byte RVA — both are present in the byte stream but the decoder
   walks past them).
-- Heuristic windows that "happen to work" (the 16 KB class-trailer scan,
-  the 64 KB backward field window of classes). Each is a stand-in for an
-  un-decoded length field; finding the real length closes a gap. (The
-  4 KB record-header scan is gone: a record's fields are read from the
-  field table of its type information, §4.13.)
+- Heuristic windows that "happen to work" (the 16 KB class-trailer
+  scan). Each is a stand-in for an un-decoded length field; finding the
+  real length closes a gap. (The 4 KB record-header scan is gone: a
+  record's fields are read from the field table of its type
+  information, §4.13. The 64 KB backward field window of classes is
+  gone too: the fields of every class, record and object come from its
+  type definition, §4.14.)
+- Bounds on counts ("a larger value is a chance hit"). They are
+  heuristics as well, and one that is too small is expensive: the walk
+  over a unit's type definitions stops there, the unit has **no**
+  definitions, and every class of it falls back to older routes
+  without a visible error. `MaxAttributes = 16` did that to nine units
+  of Test.Lib (test methods with up to 155 `[TestCase]` attributes,
+  §4.21 "Finding the run"). When structs have no definition, look at
+  `Scanner.UnitTypes.TypeDefCount(<unit>)` first; the remaining bounds
+  are listed in §6.77.
 - Failing cases. When a user reports "evaluate failed on X", that's a
   free shape investigation — chase it.
 
 #### Retiring naming-convention crutches (and the perf trap)
 
 The reader still leans on Delphi naming conventions in a few places —
-the `IsPrintableAscii` identifier charset, the `F<X>` → `P<X>`
-pointer-alias rule for members without a field record (§4.9) and the
-evaluator's `T<X>` fallbacks (§6.41–§6.44) are the survivors; the §4.15
-field-alias enum bridges and the §5.3 scope-local bridge are removed. The user wants these crutches
+the `IsPrintableAscii` identifier charset and the evaluator's `T<X>`
+fallbacks (§6.41–§6.44) are the survivors; the §4.15 field-alias enum
+bridges, the §5.3 scope-local bridge and the `F<X>` → `P<X>`
+pointer-alias rule for members (§4.9 "Removed") are gone. The user wants these crutches
 **retired incrementally** (the `'T'`-prefix class-discovery gate was the
 first to go; §6.31). Two hard-won rules for the next one:
 
@@ -485,12 +496,13 @@ the data back as a normal file.
     corpora. A base class `TRsmHeavyFixtureTests` owns the
     once-per-fixture reader / `.map` / phase-timing load
     (`LoadPrimaryFixture`); two concrete fixtures derive from it:
-    `TRsmTfwTests` (`C:\MSE\TFW\TFW.exe`) and `TRsmTestLibTests`
-    (`C:\MSE\TEST\Test.Lib.exe` — the C-prefixed-class corpus). Add a
-    new heavy-binary probe to whichever fixture matches the binary so it
-    shares that one multi-second load; both respect the
-    skip-when-missing guard. (This unit was `Test.DPT.Rsm.Tfw.pas` before
-    it grew the second corpus.)
+    `TRsmTfwTests` (`TFW.exe`, `TFW.Win64.Debug.exe`) and
+    `TRsmTestLibTests` (`Test.Lib.exe` — the C-prefixed-class corpus),
+    read from the gitignored folder `Projects/DPT/Test/RsmTaifunData/`
+    (`RsmTaifunDataPath`). Add a new heavy-binary probe to whichever
+    fixture matches the binary so it shares that one multi-second load;
+    both respect the skip-when-missing guard. (This unit was
+    `Test.DPT.Rsm.Tfw.pas` before it grew the second corpus.)
   - **Inside production code** (`DPT.Debugger.pas` /
     `DPT.MCP.Server.pas`) — runtime / MCP-only state that no test
     reader can reach. See "Live MCP vs test reader disagree" below.
@@ -861,16 +873,16 @@ Per-tag handlers (all in [DPT.Rsm.Scanner.pas](../../../Projects/DPT/Source/DPT.
 | `$2A`  | `HandleTypeRegistryRecord` (file-wide ids) + `HandleUnitTypeEntry` (per-unit type table, §4.20; third byte `$08` with `{Unit}` brace prefix marks generic-instance entries `IsInstance`) + `ScanTypeRegistry` in [DPT.Rsm.FormatALinker.pas](../../../Projects/DPT/Source/DPT.Rsm.FormatALinker.pas) |
 | `$43`  | `HandleEnumTypeDefRecord` (enumeration definition; candidates validated by `TRsmUnitTypes.Seal` in [DPT.Rsm.UnitTypes.pas](../../../Projects/DPT/Source/DPT.Rsm.UnitTypes.pas)) |
 | `$40` .. `$5B` | the run of type definitions of a unit (§4.21): `TRsmTypeDefWalker` (grammar of one definition) and `TRsmTypeDefScanner` (finds the run of each unit) in [DPT.Rsm.TypeDefs.pas](../../../Projects/DPT/Source/DPT.Rsm.TypeDefs.pas), driven by `ScanTypeDefinitions` (own load phase); read back with `ReadTypeDef` / `TypeDefTagOf`. Not part of the tag dispatch — a definition has no name and no own number, its number is its place in the run |
-| `$2C`  | `LinkFieldsFromFormatA` in [DPT.Rsm.FormatALinker.pas](../../../Projects/DPT/Source/DPT.Rsm.FormatALinker.pas) (plus the §6.19 `BindPointerAliasMembersByNameConvention` post-process pass in the same unit) |
-| `$31`  | no handler in the scanner: a property is a member of the definition of its type (§4.21 "Members", §4.16). `TRsmScanner.ReadTypeDefMembers` reads the members; `ResolveDeclaredProperties` / `ResolvePropertyRead` in [DPT.Rsm.Reader.pas](../../../Projects/DPT/Source/DPT.Rsm.Reader.pas) list them as `TRsmClassInfo.Properties` and find what the *read* number names — a field, a method, a virtual method by its slot, a class variable; in the same definition, in an ancestor of the unit, through the generic type of an ancestor that is an instance (`MatchThroughGenericType`), or as an imported routine of another unit (`TRsmScanner.ImportedDeclaration`). Consumer: `TryReadDeclaredProperty` in [DPT.Debugger.Evaluate.pas](../../../Projects/DPT/Source/DPT.Debugger.Evaluate.pas), behind the runtime type information. Open: §6.93 |
+| `$2C`  | `LinkFieldsFromFormatA` in [DPT.Rsm.FormatALinker.pas](../../../Projects/DPT/Source/DPT.Rsm.FormatALinker.pas) (provisional members; the final member list is that of the type definition, `TRsmReader.ResolveDeclaredMembers` / `ListDeclaredFields`, §4.14) |
+| `$31`  | no handler in the scanner: a property is a member of the definition of its type (§4.21 "Members", §4.16). `TRsmScanner.ReadTypeDefMembers` reads the members; `ResolveDeclaredMembers` / `ResolvePropertyRead` in [DPT.Rsm.Reader.pas](../../../Projects/DPT/Source/DPT.Rsm.Reader.pas) list them as `TRsmClassInfo.Properties` and find what the *read* number names — a field, a method, a virtual method by its slot, a class variable; in the same definition, in an ancestor of the unit, through the generic type of an ancestor that is an instance (`MatchThroughGenericType`), or as an imported routine of another unit (`TRsmScanner.ImportedDeclaration`). Consumer: `TryReadDeclaredProperty` in [DPT.Debugger.Evaluate.pas](../../../Projects/DPT/Source/DPT.Debugger.Evaluate.pas), behind the runtime type information. Open: §6.93 |
 | `…$ActRec` | no tag of its own: the class of the variables an anonymous method captures (§4.22). `TryReadFieldRecord` reads the field leads `04 00 00` / `04 00 01 04`; such a class takes its members from its field records alone, by name and offset; classes of one name are told apart by `ResolveStructInUnit` / `SameNameTypeOrdinal` in [DPT.Rsm.Reader.pas](../../../Projects/DPT/Source/DPT.Rsm.Reader.pas); its parent is `TInterfacedObject`, from its definition like every parent (§5.2); `TryRewriteCapturedVariable` in [DPT.Debugger.Evaluate.pas](../../../Projects/DPT/Source/DPT.Debugger.Evaluate.pas) reads a captured variable by its plain name, and `TryRewriteBodySelf` there reads `Self` in the body of an anonymous method as the captured object, the way the source means it; `TryRewriteMemberOfSelf` there reads a member written without `Self` (`FCount` for `Self.FCount`), in a method and in such a body, by the class the routine's `Self` is declared with and its ancestors — `TRsmReader.DeclaredClassChain`, which takes the parents from the type definitions (§4.21) and not from `ParentName`; `WithCapturedVariables` there adds the captured variables to the list `get_locals` answers with (`TDebugger.GetLocalsAndCaptured`), and `IsClosureInstance` tells a real instance from what `__frame` holds on a routine's first line |
 | inline variables | no tag of their own: a `$20` local with `n = 1` (`TRsmLocal.BlockScoped`, set by `HandleLocalRecord`). Several blocks of a routine can declare one name (§4.23); the `.rsm` has no block for them, the TD32 `BLOCK32` record has: `TTd32Reader.WalkAlignSymbols` in [DPT.Td32.Reader.pas](../../../Projects/DPT/Source/DPT.Td32.Reader.pas) (frame and `REGISTER` locals with their block), `TDebugger.Td32LocalOf` / `Td32ScopeEnd` (the block of a loop variable mostly ends in front of the code that steps the loop; the scope takes that code from the `.map` line table) / `Td32LocalInScope` / `LocalBlockScope` / `LocalGivesWay` (so `GetLocals`, `GetLocalAddress` and `TryGetTd32FrameLocalTypeIdx` pick one variable), `TVariableEvaluator.NamesSeveralLocals` (declines where no namesake is in scope or the blocks are not known) and `OutOfScopeNote` (the only variable of a name read outside its scope). Open: §6.84 (residue), §6.86 (exception variables of several handlers), §6.87 (TD32 `$0211`, the live range of a register variable), §6.88 (`Char` locals not auto-typed) |
 
 Class trailer / record sentinel discovery:
-[DPT.Rsm.StructDiscoverer.pas](../../../Projects/DPT/Source/DPT.Rsm.StructDiscoverer.pas) — `ScanFieldsBackwardFromClassName` (classes) and `ScanFieldsForwardFromRecordName` (records), driven by `Run`. The class trailer is the class's run-time type information and names the declaring unit (`TRsmClassInfo.UnitName`, §4.11): **a class is its name and its unit**, two units can each have a class of one name. Ask `TRsmReader.FindClassByName(AName, AUnitName)` when the unit is known (the evaluator reads it from the live VMT, `ClassIdxOfVMT`); `FindClassByName(AName)` gives the class listed first. Records are still one struct per name (§6.67).
+[DPT.Rsm.StructDiscoverer.pas](../../../Projects/DPT/Source/DPT.Rsm.StructDiscoverer.pas) — `AddClass` (a class, found by its trailer, registered without members) and `ScanFieldsForwardFromRecordName` (a record with the field table of its type information), driven by `Run`. The fields of a class are not read here: `TRsmReader.ResolveDeclaredMembers` lists the fields of every class, record and object from its type definition (§4.14). The class trailer is the class's run-time type information and names the declaring unit (`TRsmClassInfo.UnitName`, §4.11): **a class is its name and its unit**, two units can each have a class of one name. Ask `TRsmReader.FindClassByName(AName, AUnitName)` when the unit is known (the evaluator reads it from the live VMT, `ClassIdxOfVMT`); `FindClassByName(AName)` gives the class listed first. Records are still one struct per name (§6.67).
 
 Post-process pipeline (reader-orchestrated):
-[DPT.Rsm.Reader.pas](../../../Projects/DPT/Source/DPT.Rsm.Reader.pas) — `RunPostProcess` enumerates the passes in the exact order they fire (`FormatALinker.Run`, then `ResolveDeclaredParents`, which takes the parent of every class from its type definition — §5.2 —, and last `ResolveDeclaredProperties`, which takes the properties of every class, record and old-style object from the `$31` members of its definition — §4.16).
+[DPT.Rsm.Reader.pas](../../../Projects/DPT/Source/DPT.Rsm.Reader.pas) — `RunPostProcess` enumerates the passes in the exact order they fire (`FormatALinker.Run`, then `ResolveDeclaredParents`, which takes the parent of every class from its type definition — §5.2 —, and last `ResolveDeclaredMembers`, which takes the fields and the properties of every class, record and old-style object from the `$2C` and `$31` members of its definition — §4.14, §4.16).
 
 Tag constants:
 [DPT.Rsm.Model.pas](../../../Projects/DPT/Source/DPT.Rsm.Model.pas) — `TRsmTag` record (`PROC_TAG`, `PARAM_TAG`, `TYPE_REGISTRY_TAG`, `SCOPE_END`, …).
@@ -933,15 +945,25 @@ Test fixtures:
   need a new shape exposed.
 - `Projects/DPT/Test/Win32/DebugTarget.exe` + `.rsm` — Win32 build.
 - `Projects/DPT/Test/Win64/DebugTarget.exe` + `.rsm` — Win64 build.
-- `C:\MSE\TFW\TFW.exe` + `.rsm` (dev-machine only) — large real-world
-  corpus, all `T`-prefixed types. Driven by `TRsmTfwTests` in
-  `Test.DPT.Rsm.Taifun.pas`.
-- `C:\MSE\TEST\Test.Lib.exe` + `.rsm` (dev-machine only) — second large
+- `Projects/DPT/Test/RsmTaifunData/TFW.exe` + `.map` + `.rsm` and
+  `TFW.Win64.Debug.*` (dev-machine only, gitignored; copies of builds
+  from `C:\MSE\TFW`) — large real-world corpus, all `T`-prefixed
+  types. Driven by `TRsmTfwTests` in `Test.DPT.Rsm.Taifun.pas`.
+- `Projects/DPT/Test/RsmTaifunData/Test.Lib.exe` + `.map` + `.rsm`
+  (dev-machine only, gitignored; from `C:\MSE\TEST`) — second large
   corpus whose classes follow the codebase's `C`-prefix convention
   (`CJwksValidator` …); the binary that surfaced §6.30/§6.31/§6.32.
   Driven by `TRsmTestLibTests` in `Test.DPT.Rsm.Taifun.pas`.
   Both heavy fixtures share the `TRsmHeavyFixtureTests` base (one
   `LoadPrimaryFixture` per fixture) and `Assert.Pass` when missing.
+- **A skipped heavy fixture is a green test that proves nothing.** The
+  skip gate looks for the `.exe` (the reader reads the bitness from
+  it), so a folder with the `.rsm` and `.map` but without the `.exe`
+  skips every test of that fixture. That hid a red Test.Lib test until
+  2026-12-23. Before concluding anything from a green run, look for the
+  fixture's load line in the output (`[Test.Lib-diag] total=…`,
+  `[TFW-diag] total=…`); if it is missing, the tests did not run — say
+  so instead of reporting them as passed.
 
 ---
 
