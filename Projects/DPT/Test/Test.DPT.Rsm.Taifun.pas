@@ -3721,6 +3721,25 @@ procedure TRsmTfwTests.TestTfwTypeDefinitions;
       Writeln(Format('  [%s] the name suggests another record: %s', [ATag, Audit.FirstRuleDiffers]));
     if Audit.FirstOverreach <> '' then
       Writeln(Format('  [%s] named after a record it does not point to: %s', [ATag, Audit.FirstOverreach]));
+    if Audit.FirstSetOffRule <> '' then
+      Writeln(Format('  [%s] sets off the rule:%s', [ATag, Audit.FirstSetOffRule]));
+    // A set declared under a name has the bytes from that of the lowest
+    // to that of the highest value of its element type, filled up to four
+    // or eight; no set has a byte outside those that filling up does not
+    // explain; and the definition says which byte the first one is --
+    // of the type of a set constant, which has only the bytes its
+    // elements need, nothing else says it.
+    Assert.AreEqual(Audit.Sets, Audit.SetsFollowed + Audit.SetsNoElement,
+      ATag + ': every set that names an element type is followed to the definition of an ordinal type');
+    Assert.AreEqual(0, Audit.SetsNoElementOdd,
+      ATag + ': a set without an element type has 32 bytes from the first one on and no symbol');
+    Assert.IsTrue(Audit.SetsNamed > 500, Format('%s: only %d sets with a symbol whose element type was followed',
+      [ATag, Audit.SetsNamed]));
+    Assert.IsTrue(Audit.SetsShort > 300, Format('%s: only %d sets with fewer bytes than their element type spans',
+      [ATag, Audit.SetsShort]));
+    Assert.AreEqual(0, Audit.SetsNamedOffRule + Audit.SetsOutside, Format('%s: sets with a symbol that do not ' +
+      'have the bytes from their lowest to their highest element (%d), sets with a byte outside (%d):%s',
+      [ATag, Audit.SetsNamedOffRule, Audit.SetsOutside, Audit.FirstSetOffRule]));
     Assert.IsTrue(Audit.UnitsComplete > 3000, Format('%s: only %d units with complete imports', [ATag, Audit.UnitsComplete]));
     Assert.AreEqual(Int64(0), Audit.Unreadable, ATag + ': definitions that cannot be read again');
     // A unit without a run is one that declares no type -- the program
@@ -4387,6 +4406,16 @@ begin
     Format('%d units without a run of definitions:%s', [Audit.UnitsComplete - Audit.UnitsWithRun, Audit.MissingUnits]));
   Assert.AreEqual(0, FReader.Scanner.TypeDefScanner.UnitsByNames,
     'runs no member confirms -- they only fit the names the unit registers');
+  // The bytes of the sets, as in TestTfwTypeDefinitions.
+  Assert.AreEqual(Audit.Sets, Audit.SetsFollowed + Audit.SetsNoElement,
+    'every set that names an element type is followed to the definition of an ordinal type');
+  Assert.AreEqual(0, Audit.SetsNoElementOdd,
+    'a set without an element type has 32 bytes from the first one on and no symbol');
+  Assert.IsTrue(Audit.SetsNamed > 500, Format('only %d sets with a symbol whose element type was followed',
+    [Audit.SetsNamed]));
+  Assert.AreEqual(0, Audit.SetsNamedOffRule + Audit.SetsOutside, Format('sets with a symbol that do not have ' +
+    'the bytes from their lowest to their highest element (%d), sets with a byte outside (%d):%s',
+    [Audit.SetsNamedOffRule, Audit.SetsOutside, Audit.FirstSetOffRule]));
 
   U := FReader.Scanner.FindSourceFileByUnitName('Test.Base.Utils');
   Assert.IsTrue(U >= 0, 'unit Test.Base.Utils');

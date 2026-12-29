@@ -835,7 +835,10 @@ begin
     'the code alone when it does not print), "ansichar" (one byte), ' +
     '"object" (returns "ClassName @ HexAddr" or "nil"), "guid" ' +
     '(16-byte TGUID, reads the full 16 bytes at the resolved address and ' +
-    'formats the canonical {XXXXXXXX-XXXX-...} brace form). FIELD ' +
+    'formats the canonical {XXXXXXXX-XXXX-...} brace form). A variable of a set ' +
+    'type is auto-detected as "set" and shown by its elements as in source ' +
+    '("[scRed, scBlue..scBlack]"); the elements come from the declared type, so ' +
+    '"set" cannot be asked for on a variable of another type. FIELD ' +
     'NAVIGATION: dotted names like "MyObj.FField" or "MyObj.FInner.FNested" are ' +
     'followed by dereferencing each intermediate object pointer, looking up the ' +
     'field offset via RSM class info, and reading the final field with the ' +
@@ -857,7 +860,7 @@ begin
   SchemaEvaluate.AddPair('type', 'object');
   var PropEvaluate := TJSONObject.Create;
   PropEvaluate.AddPair('name', TJSONObject.Create.AddPair('type', 'string'));
-  PropEvaluate.AddPair('type', TJSONObject.Create.AddPair('type', 'string').AddPair('description', 'Optional. Output type: "int", "uint", "int64", "uint64", "string", "ansistring", "widestring", "shortstring", "char", "ansichar", "bool", "single", "double", "extended", "extended80", "real48", "currency", "object", or "guid". Omit (or pass empty) to let the server auto-detect from the field''s RSM type id.'));
+  PropEvaluate.AddPair('type', TJSONObject.Create.AddPair('type', 'string').AddPair('description', 'Optional. Output type: "int", "uint", "int64", "uint64", "string", "ansistring", "widestring", "shortstring", "char", "ansichar", "bool", "single", "double", "extended", "extended80", "real48", "currency", "object", or "guid"; "set" on a variable of a set type. Omit (or pass empty) to let the server auto-detect from the field''s RSM type id.'));
   SchemaEvaluate.AddPair('properties', PropEvaluate);
   var ReqEvaluate := TJSONArray.Create;
   ReqEvaluate.Add('name');

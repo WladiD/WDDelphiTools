@@ -26,6 +26,7 @@ uses
   Test.DPT.Rsm.Fields,
   Test.DPT.Rsm.FieldTypes,
   Test.DPT.Numbers,
+  Test.DPT.Sets,
   Test.DPT.InlineBlocks,
   Test.DPT.CharTypes,
   Test.DPT.ClosureSelf,

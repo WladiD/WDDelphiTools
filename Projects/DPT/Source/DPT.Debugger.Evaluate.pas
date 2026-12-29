@@ -91,6 +91,8 @@ type
       AUnitVarKnown: Boolean; const AUnitVar: TRsmUnitVariable;
       const AMember: TRsmClassMember): String;
     function FormatterForTypeDef(const ADef: TRsmTypeDef; out AWidth: Integer; out ASigned: Boolean): String;
+    function TryFormatSet(ASourceFileIdx: Integer; ATypeIdx: UInt32; const ARawBytes: TBytes; AAddr: Pointer;
+      out ASetSize: Integer; out AValue: String): Boolean;
     function FormatterForUnitType(ASourceFileIdx: Integer; ATypeIdx: UInt32; out AWidth: Integer;
       out ASigned: Boolean): String;
     function ClosureClassOf(ASourceFileIdx: Integer; ATypeIdx: UInt32): Integer;
@@ -1236,7 +1238,9 @@ begin
         var TdTermFmt: String := '';
         if AType = '' then
           TdTermFmt := Td32TerminalFormatterName(TdTermType);
-        if (AType <> '') or (TdTermFmt <> '') then
+        // "set" asked for by name: the elements of a set are in the
+        // definition of its type, which the walk below has at its end.
+        if ((AType <> '') and not SameText(AType, 'set')) or (TdTermFmt <> '') then
         begin
           Td32Resolved   := True;
           Addr           := TdFieldAddr;
@@ -2069,6 +2073,26 @@ begin
   if IsLocal and (Addr = nil) then
     GetLocalAddress(LastThreadHit, AName, Addr);
 
+  // The declared type of the value: that of the terminal field, of the
+  // unit-level variable or of the local the whole name is.
+  var ValueTypeUnit: Integer := -1;
+  var ValueTypeIdx : UInt32 := 0;
+  if Member.Name <> '' then
+  begin
+    ValueTypeUnit := Member.SourceFileIdx;
+    ValueTypeIdx := Member.UnitTypeIdx;
+  end
+  else if UnitVarKnown then
+  begin
+    ValueTypeUnit := UnitVar.SourceFileIdx;
+    ValueTypeIdx := UnitVar.TypeIdx;
+  end
+  else if MatchedLocalTypeOrigin <> tioUnknown then
+  begin
+    ValueTypeUnit := MatchedLocalSourceFileIdx;
+    ValueTypeIdx := MatchedLocalTypeIdx;
+  end;
+
   // Auto-detection: empty AType means the caller wants the server
   // to pick a formatter based on the RSM-derived type information.
   // The actual lookup is delegated to AutoDetectFormatterName --
@@ -2108,25 +2132,7 @@ begin
     // the slot reach into the neighbouring variable for a Byte / Word /
     // Boolean, so clamp the read -- and sign-extend a ShortInt /
     // SmallInt, which the integer formatter would otherwise show as 251 /
-    // 65531 for -5. The type is that of the terminal field, of the
-    // unit-level variable or of the local the whole name is.
-    var ValueTypeUnit: Integer := -1;
-    var ValueTypeIdx : UInt32 := 0;
-    if Member.Name <> '' then
-    begin
-      ValueTypeUnit := Member.SourceFileIdx;
-      ValueTypeIdx := Member.UnitTypeIdx;
-    end
-    else if UnitVarKnown then
-    begin
-      ValueTypeUnit := UnitVar.SourceFileIdx;
-      ValueTypeIdx := UnitVar.TypeIdx;
-    end
-    else if MatchedLocalTypeOrigin <> tioUnknown then
-    begin
-      ValueTypeUnit := MatchedLocalSourceFileIdx;
-      ValueTypeIdx := MatchedLocalTypeIdx;
-    end;
+    // 65531 for -5.
     if (ValueTypeIdx <> 0) and (Length(RawBytes) > 0) then
     begin
       var TypeWidth : Integer;
@@ -2148,6 +2154,26 @@ begin
           FieldKnownSize := TypeWidth;
       end;
     end;
+  end;
+
+  // A set is shown by its elements, and those are in the definition of
+  // its type: there is no reading a set from its bytes alone, so "set"
+  // is no formatter of the table and goes by the declared type of the
+  // value, picked above or asked for by name.
+  if SameText(AType, 'set') then
+  begin
+    var SetSize: Integer;
+    Result := TryFormatSet(ValueTypeUnit, ValueTypeIdx, RawBytes, Addr, SetSize, AValue);
+    if Result then
+      Exit;
+    if SetSize > 0 then
+      AHint := Format('%s is a set of %d bytes that could not be read. A set wider than its slot needs an ' +
+        'address, and it has none when it is in a register or is a parameter passed by reference: the ' +
+        'reference is not followed.', [AName, SetSize])
+    else
+      AHint := Format('%s is not of a set type, as far as its declared type is known. "set" shows a value by ' +
+        'the elements its type declares; give another type= to read its bytes.', [AName]);
+    Exit;
   end;
 
   if Formatters.TryGetValue(LowerCase(AType), Formatter) then
@@ -2348,7 +2374,7 @@ begin
       AHint := Format(
         'Unsupported type "%s". Allowed: int, uint, int64, uint64, string, ansistring, ' +
         'widestring, shortstring, char, ansichar, bool, single, double, extended, extended80, ' +
-        'real48, currency, object, guid.', [AType]);
+        'real48, currency, object, guid; set on a variable of a set type.', [AType]);
   end;
 end;
 
@@ -3256,9 +3282,10 @@ end;
 ///   formatter needs none), <paramref name="ASigned"/> tells whether an
 ///   integer type has negative values: one of one or two bytes is then
 ///   sign-extended, one of four or eight has the unsigned formatter
-///   otherwise. Empty for a type no formatter reads by its definition
-///   alone: an enumeration, a pointer, a class, a record, a set and an
-///   array.
+///   otherwise. "set" for a set, which EvaluateVariable shows by the
+///   elements of its type (TryFormatSet). Empty for a type no formatter
+///   reads by its definition alone: an enumeration, a pointer, a class,
+///   a record and an array.
 /// </summary>
 function TVariableEvaluator.FormatterForTypeDef(const ADef: TRsmTypeDef; out AWidth: Integer;
   out ASigned: Boolean): String;
@@ -3315,6 +3342,8 @@ begin
         TRsmFloatKind.COMP:     Result := 'int64';
         TRsmFloatKind.CURRENCY: Result := 'currency';
       end;
+    TRsmTypeDefTag.SET_TYPE:
+      Result := 'set';
     TRsmTypeDefTag.SHORT_STRING:
       Result := 'shortstring';
     TRsmTypeDefTag.ANSI_STRING:
@@ -3324,6 +3353,59 @@ begin
     TRsmTypeDefTag.UNICODE_STRING:
       Result := 'string';
   end;
+end;
+
+/// <summary>
+///   The value of the set type <paramref name="ATypeIdx"/> of the unit
+///   <paramref name="ASourceFileIdx"/> as it is written in source:
+///   <c>[scRed, scBlue..scBlack]</c>. The definition of the set type says
+///   how many bytes the value has, which element its first bit stands for
+///   and what its element type is (TRsmReader.TryGetSetType); the bytes
+///   are those of <paramref name="ARawBytes"/> when the set fits in them
+///   and are read at <paramref name="AAddr"/> otherwise. An element is
+///   written as its type has it: by its name for an enumeration,
+///   <c>False</c> / <c>True</c>, a character quoted or by its code, a
+///   number. A value the element type has no name for -- one between the
+///   elements of an enumeration with given values -- is written as its
+///   number. <paramref name="ASetSize"/> is the size of the set, 0 when
+///   the type is no set.
+/// </summary>
+function TVariableEvaluator.TryFormatSet(ASourceFileIdx: Integer; ATypeIdx: UInt32; const ARawBytes: TBytes;
+  AAddr: Pointer; out ASetSize: Integer; out AValue: String): Boolean;
+var
+  Bytes: TBytes;
+  Info : TRsmSetTypeInfo;
+begin
+  Result := False;
+  AValue := '';
+  ASetSize := 0;
+  if not Assigned(LocalsReader) or not LocalsReader.TryGetSetType(ASourceFileIdx, ATypeIdx, Info) then Exit;
+  ASetSize := Info.Size;
+  if Info.Size <= Length(ARawBytes) then
+    Bytes := Copy(ARawBytes, 0, Info.Size)
+  else if AAddr <> nil then
+    Bytes := ReadProcessMemory(AAddr, Info.Size);
+  if Length(Bytes) < Info.Size then Exit;
+  AValue := FormatSetElements(Bytes, Info.FirstOrdinal,
+    function(AOrdinal: Integer): String
+    var
+      Name: String;
+    begin
+      Result := IntToStr(AOrdinal);
+      case Info.ElementTag of
+        TRsmTypeDefTag.ENUMERATION:
+          if LocalsReader.TryGetEnumElementName(Info.ElementSourceFileIdx, Info.ElementTypeIdx, AOrdinal, Name) then
+            Result := Name;
+        TRsmTypeDefTag.BOOLEAN_RANGE:
+          if AOrdinal = 0 then
+            Result := 'False'
+          else if AOrdinal = 1 then
+            Result := 'True';
+        TRsmTypeDefTag.CHAR_RANGE:
+          Result := CharCodeLiteral(Word(AOrdinal), True);
+      end;
+    end);
+  Result := True;
 end;
 
 /// <summary>

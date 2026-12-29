@@ -126,6 +126,12 @@ type
     /// Format of a floating-point type (<c>TRsmFloatKind</c>); 0 for
     /// every other tag.
     FloatKind   : Byte;
+    /// Of a set: which byte its first one is when the bits are counted
+    /// from the element with the ordinal value 0, eight to a byte. A set
+    /// type has no bytes in front of that of its lowest element (12 for
+    /// a <c>set of 100..200</c>), and the type of a set constant none in
+    /// front of the first its elements need; 0 for every other tag.
+    FirstByte   : Byte;
     /// The type number the members of a class, record or interface name
     /// as the type they belong to; 0 when no member names one.
     MemberOwner : UInt32;
@@ -1251,7 +1257,7 @@ begin
     end;
     TRsmTypeDefTag.SET_TYPE:
     begin
-      B;
+      FDef.FirstByte := B;
       FDef.RefNumber := TypeNo;
     end;
     TRsmTypeDefTag.ARRAY_TYPE:

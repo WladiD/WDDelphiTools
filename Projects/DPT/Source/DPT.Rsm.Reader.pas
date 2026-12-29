@@ -321,6 +321,7 @@ type
       out ADefSourceFileIdx: Integer; out ADef: TRsmTypeDef): Boolean;
     function  TryGetEnumTypeDef(ASourceFileIdx: Integer; ATypeIdx: UInt32;
       out ADef: TRsmUnitEnumDef): Boolean;
+    function  TryGetSetType(ASourceFileIdx: Integer; ATypeIdx: UInt32; out AInfo: TRsmSetTypeInfo): Boolean;
     /// <summary>
     ///   Convenience overload of <see cref="DeclaringUnitOfProc"/> that
     ///   resolves a proc by (case-insensitive) name first. Returns the
@@ -2215,6 +2216,35 @@ begin
   ADef := Default(TRsmUnitEnumDef);
   ADef.SourceFileIdx := DefUnit;
   ADef.Number := DefNumber;
+end;
+
+/// <summary>
+///   The set type the type index <paramref name="ATypeIdx"/> of the unit
+///   <paramref name="ASourceFileIdx"/> is: how many bytes a value has,
+///   which element its first bit stands for, and its element type. The
+///   definition of a set names its element type by a type number of the
+///   unit that declares the set, so the element type is handed out as a
+///   type index of that unit -- the names of an enumeration's elements
+///   are asked for with it (TryGetEnumElementName). False for a type that
+///   is no set.
+/// </summary>
+function TRsmReader.TryGetSetType(ASourceFileIdx: Integer; ATypeIdx: UInt32; out AInfo: TRsmSetTypeInfo): Boolean;
+var
+  Def        : TRsmTypeDef;
+  DefUnit    : Integer;
+  ElementDef : TRsmTypeDef;
+  ElementUnit: Integer;
+begin
+  AInfo := Default(TRsmSetTypeInfo);
+  AInfo.ElementSourceFileIdx := -1;
+  Result := TryGetTypeDef(ASourceFileIdx, ATypeIdx, DefUnit, Def) and (Def.Tag = TRsmTypeDefTag.SET_TYPE);
+  if not Result then Exit;
+  AInfo.Size := Integer(Def.Size);
+  AInfo.FirstOrdinal := Integer(Def.FirstByte) * 8;
+  AInfo.ElementSourceFileIdx := DefUnit;
+  AInfo.ElementTypeIdx := EncodeTypeIndex(Def.RefNumber);
+  if TryGetTypeDef(DefUnit, AInfo.ElementTypeIdx, ElementUnit, ElementDef) then
+    AInfo.ElementTag := ElementDef.Tag;
 end;
 
 /// <summary>

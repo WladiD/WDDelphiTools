@@ -539,6 +539,27 @@ type
   TRsmUnitVariableMatch = (uvmNone, uvmFound, uvmAmbiguous);
 
   /// <summary>
+  ///   A set type, as its definition gives it
+  ///   (<c>TRsmReader.TryGetSetType</c>).
+  /// </summary>
+  TRsmSetTypeInfo = record
+    /// Bytes a value of the set type takes.
+    Size                : Integer;
+    /// Ordinal value of the element the lowest bit of the first byte
+    /// stands for; the bits follow in ascending order, eight to a byte.
+    FirstOrdinal        : Integer;
+    /// The element type: a type index, and the unit in whose numbering it
+    /// counts (the unit that declares the set type).
+    ElementSourceFileIdx: Integer;
+    ElementTypeIdx      : UInt32;
+    /// Tag of the element type's definition (<c>TRsmTypeDefTag</c>): an
+    /// enumeration or a subrange of one, or an ordinal range of numbers,
+    /// characters or Booleans. 0 when the element type was not followed
+    /// to a definition.
+    ElementTag          : Byte;
+  end;
+
+  /// <summary>
   ///   What a type index of a unit stands for, as far as the tables of the
   ///   file say (<c>TRsmReader.DescribeUnitType</c>).
   /// </summary>
