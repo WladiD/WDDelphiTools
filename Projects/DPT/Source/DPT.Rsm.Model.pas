@@ -130,6 +130,16 @@ type
     /// </summary>
     BlockScoped: Boolean;
     /// <summary>
+    ///   The caller passes a reference: the register or the slot of the
+    ///   parameter holds the address of the value, not the value. The
+    ///   record has the tag <c>$22</c> -- a <c>var</c> or <c>out</c>
+    ///   parameter, one without a type, a <c>const [Ref]</c> one, an open
+    ///   array, and the <c>Self</c> of a method of a record. A value or
+    ///   <c>const</c> parameter that the calling convention passes by
+    ///   reference has the tag <c>$21</c> and is not marked.
+    /// </summary>
+    ByReference: Boolean;
+    /// <summary>
     ///   File offset of the sub-record's tag byte (<c>$20</c> ..
     ///   <c>$22</c>) in the RSM symbol stream, so a reader of the model can
     ///   go back to the bytes the entry was decoded from.

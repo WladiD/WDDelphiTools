@@ -1480,7 +1480,9 @@ end;
 ///   for every parameter and local of TFW is what its record says when it
 ///   is read as "form 00 n [04] type location" with two prefix varints
 ///   (Test.DPT.Rsm.SubRecords.AuditSubRecords, a reader of its own). About
-///   a million records per file.
+///   a million records per file. And which of them hold a reference: the
+///   ones with the tag $22, which the Self of a method has when its type
+///   is no class, metaclass, interface or pointer.
 /// </summary>
 procedure TRsmTfwTests.TestTfwEveryLocalMatchesItsRecord;
 
@@ -1491,6 +1493,7 @@ procedure TRsmTfwTests.TestTfwEveryLocalMatchesItsRecord;
     Audit := AuditSubRecords(AReader);
     Writeln(Format('  %s: %d records audited, %d not readable by the grammar, %d mismatches',
       [ATag, Audit.Checked, Audit.Unreadable, Audit.Mismatches]));
+    Writeln(Format('  %s: %s', [ATag, Audit.ReferenceSummary]));
     Assert.IsTrue(Audit.Checked > 500000,
       Format('%s: only %d records audited', [ATag, Audit.Checked]));
     Assert.AreEqual(0, Audit.Unreadable,
@@ -1499,6 +1502,15 @@ procedure TRsmTfwTests.TestTfwEveryLocalMatchesItsRecord;
     Assert.AreEqual(0, Audit.Mismatches,
       Format('%s: %d of %d parameters and locals differ from their record, e.g.%s',
         [ATag, Audit.Mismatches, Audit.Checked, Audit.Examples]));
+    // The Self of a method is a reference by what its type is: never for
+    // a class, always for a record.
+    Assert.IsTrue(Audit.SelfByDef[TRsmTypeDefTag.CLASS_TYPE] > 100000,
+      Format('%s: only %d Self parameters of a class', [ATag, Audit.SelfByDef[TRsmTypeDefTag.CLASS_TYPE]]));
+    Assert.IsTrue(Audit.SelfByDef[TRsmTypeDefTag.RECORD_TYPE] > 10000,
+      Format('%s: only %d Self parameters of a record', [ATag, Audit.SelfByDef[TRsmTypeDefTag.RECORD_TYPE]]));
+    Assert.AreEqual(0, Audit.SelfAgainstRule,
+      Format('%s: %d Self parameters are passed against the rule, e.g.%s',
+        [ATag, Audit.SelfAgainstRule, Audit.SelfExamples]));
   end;
 
 begin

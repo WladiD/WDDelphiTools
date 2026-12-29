@@ -40,7 +40,8 @@ uses
   DPT.MapFileParser,
   DPT.Rsm.Model,
   DPT.Rsm.Reader,
-  DPT.Rsm.Scanner;
+  DPT.Rsm.Scanner,
+  DPT.Rsm.TypeDefs;
 
 type
 
@@ -76,6 +77,24 @@ type
     /// One unreadable record per form byte, one per line, and behind them
     /// how often each form byte occurs.
     UnreadableExamples: String;
+    /// Parameters whose record has the tag $22: the place it names holds
+    /// a reference to the value.
+    ByReference: Integer;
+    /// Parameters with the out bit in their form, and those of them with
+    /// another tag than $22.
+    OutParams        : Integer;
+    OutNotByReference: Integer;
+    /// Parameters named Self by the tag of their type's definition
+    /// (TRsmTypeDefTag; 0 where the definition was not read), and those
+    /// of each tag whose record has the tag $22.
+    SelfByDef           : array[Byte] of Integer;
+    SelfByReferenceByDef: array[Byte] of Integer;
+    /// Self parameters whose tag is not the one their type calls for (the
+    /// rule is SelfIsReference in AuditSubRecords), and the first of them,
+    /// one per line.
+    SelfAgainstRule: Integer;
+    SelfExamples   : String;
+    function ReferenceSummary: String;
   end;
 
   [TestFixture]
@@ -308,12 +327,39 @@ end;
 ///   memory form ($2x / $6x) carries the record's frame offset (a 4- or
 ///   5-byte location is the address of a unit-level variable and is left
 ///   out); a register form ($1x) carries the record's register number; a
-///   local without storage ($0x / $4x) is lkNoLocation.
+///   local without storage ($0x / $4x) is lkNoLocation; a parameter is by
+///   reference when its record has the tag $22, and no other.
+///   Counted on the way: the by-reference and the out parameters, and the
+///   parameters named Self by the definition tag of their type, with
+///   those that are passed against the rule of SelfIsReference.
 /// </summary>
+function TSubRecordAudit.ReferenceSummary: String;
+begin
+  Result := Format('%d parameters by reference, %d of them out (%d out bits without the tag); Self by ' +
+    'definition tag, count (by reference):', [ByReference, OutParams - OutNotByReference, OutNotByReference]);
+  for var T := 0 to 255 do
+    if SelfByDef[T] > 0 then
+      Result := Result + Format(' $%.2x %d (%d)', [T, SelfByDef[T], SelfByReferenceByDef[T]]);
+end;
+
 function AuditSubRecords(AReader: TRsmReader; AMaxExamples: Integer): TSubRecordAudit;
 var
-  Scanner: TRsmScanner;
-  Shown  : Integer;
+  Scanner  : TRsmScanner;
+  DefTags  : IKeyValue<UInt64, Integer>;
+  Shown    : Integer;
+  ShownSelf: Integer;
+
+  /// The tag of the definition of a parameter's type, 0 where it was not
+  /// read.
+  function DefTagOf(const AProc: TRsmProc; const ALocal: TRsmLocal): Integer;
+  var
+    Key: UInt64;
+  begin
+    Key := (UInt64(Cardinal(AProc.SourceFileIdx)) shl 32) or ALocal.TypeIdx;
+    if DefTags.TryGetValue(Key, Result) then Exit;
+    Result := AReader.DescribeUnitType(AProc.SourceFileIdx, ALocal.TypeIdx).DefTag;
+    DefTags.Add(Key, Result);
+  end;
 
   procedure Mismatch(var AAudit: TSubRecordAudit; const AProc: TRsmProc; const ALocal: TRsmLocal;
     const AWhat: String);
@@ -325,6 +371,26 @@ var
       Format('  %s.%s: %s  [%s]', [AProc.Name, ALocal.Name, AWhat, BytesBehindName(Scanner, ALocal)]);
   end;
 
+  /// Whether a Self of a type with this definition tag is a reference:
+  /// not for a class, a metaclass, an interface and a pointer -- there
+  /// Self is the object, the class, the interface or the pointer --, and
+  /// always for the others, the types a value of which a method of a
+  /// record, an object or a helper works on. No rule for a generic
+  /// instance, which is a class or a record, and for a type whose
+  /// definition was not read: there the answer is what the record says.
+  function SelfIsReference(ADefTag: Integer; AAsRecorded: Boolean): Boolean;
+  begin
+    case ADefTag of
+      TRsmTypeDefTag.CLASS_TYPE, TRsmTypeDefTag.METACLASS, TRsmTypeDefTag.INTERFACE_TYPE,
+      TRsmTypeDefTag.POINTER:
+        Result := False;
+      0, TRsmTypeDefTag.GENERIC_INSTANCE:
+        Result := AAsRecorded;
+    else
+      Result := True;
+    end;
+  end;
+
 var
   Form       : Byte;
   FormCount  : array[Byte] of Integer;
@@ -333,11 +399,14 @@ var
   Local      : TRsmLocal;
   Proc       : TRsmProc;
   Reading    : TSubRecordReading;
+  SelfDef    : Integer;
   ShownUnread: Integer;
 begin
   Result := Default(TSubRecordAudit);
   Scanner := AReader.Scanner;
+  DefTags := Collections.NewKeyValue<UInt64, Integer>;
   Shown := 0;
+  ShownSelf := 0;
   ShownUnread := 0;
   FillChar(FormCount, SizeOf(FormCount), 0);
   for var P := 0 to AReader.Procs.Count - 1 do
@@ -366,6 +435,40 @@ begin
       end;
       Inc(Result.Checked);
       IsParam := Reading.Tag <> $20;
+
+      // The tag $22 is what says that the place holds a reference.
+      if Local.ByReference <> (Reading.Tag = $22) then
+      begin
+        Mismatch(Result, Proc, Local, Format('by reference %s, the record has the tag $%.2x',
+          [BoolToStr(Local.ByReference, True), Reading.Tag]));
+        Continue;
+      end;
+      if Local.ByReference then
+        Inc(Result.ByReference);
+      if (Reading.Form and TRsmLocalForm.OUT_PARAM) <> 0 then
+      begin
+        Inc(Result.OutParams);
+        if Reading.Tag <> $22 then
+          Inc(Result.OutNotByReference);
+      end;
+      if IsParam and SameText(Local.Name, 'Self') then
+      begin
+        SelfDef := DefTagOf(Proc, Local);
+        Inc(Result.SelfByDef[SelfDef]);
+        if Local.ByReference then
+          Inc(Result.SelfByReferenceByDef[SelfDef]);
+        if SelfIsReference(SelfDef, Local.ByReference) <> Local.ByReference then
+        begin
+          Inc(Result.SelfAgainstRule);
+          if ShownSelf < AMaxExamples then
+          begin
+            Inc(ShownSelf);
+            Result.SelfExamples := Result.SelfExamples + sLineBreak +
+              Format('  %s: Self of a type with the definition tag $%.2x, by reference: %s',
+                [Proc.Name, SelfDef, BoolToStr(Local.ByReference, True)]);
+          end;
+        end;
+      end;
 
       if Local.TypeIdx <> Reading.TypeIdx then
       begin
@@ -574,6 +677,7 @@ begin
   try
     Reader.LoadFromFile(ResolveExePath(AUse64Bit));
     Audit := AuditSubRecords(Reader);
+    Writeln('  ' + Audit.ReferenceSummary);
     Assert.IsTrue(Audit.Checked > 20000,
       Format('only %d records audited (%d not readable)', [Audit.Checked, Audit.Unreadable]));
     // The grammar covers every form: a local that does not go back to
@@ -584,6 +688,17 @@ begin
     Assert.AreEqual(0, Audit.Mismatches,
       Format('%d of %d parameters and locals differ from their record, e.g.%s',
         [Audit.Mismatches, Audit.Checked, Audit.Examples]));
+    // By reference: the tag $22, which every out parameter has, and which
+    // the Self of a method has by what its type is.
+    Assert.IsTrue(Audit.ByReference > 1000, Format('only %d parameters by reference', [Audit.ByReference]));
+    Assert.IsTrue(Audit.OutParams > 100, Format('only %d out parameters', [Audit.OutParams]));
+    Assert.AreEqual(0, Audit.OutNotByReference, 'out parameters whose record has another tag than $22');
+    Assert.IsTrue(Audit.SelfByDef[TRsmTypeDefTag.CLASS_TYPE] > 1000, 'Self parameters of a class');
+    Assert.IsTrue(Audit.SelfByDef[TRsmTypeDefTag.RECORD_TYPE] > 100, 'Self parameters of a record');
+    Assert.IsTrue(Audit.SelfByDef[TRsmTypeDefTag.INTEGER_RANGE] > 10, 'Self parameters of a helper for a number');
+    Assert.AreEqual(0, Audit.SelfAgainstRule,
+      Format('%d Self parameters are passed against the rule, e.g.%s',
+        [Audit.SelfAgainstRule, Audit.SelfExamples]));
   finally
     Reader.Free;
   end;

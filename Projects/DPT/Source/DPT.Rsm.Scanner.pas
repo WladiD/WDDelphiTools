@@ -1281,8 +1281,9 @@ end;
 
 /// <summary>
 ///   Parameter record: $21 (value parameter) or $22 (by-reference
-///   parameter) with the common body. The record says where the parameter
-///   is once the prologue has run:
+///   parameter) with the common body. With the tag $22 the place the
+///   record names holds the address of the value (ByReference). The
+///   record says where the parameter is once the prologue has run:
 ///
 ///     * register form -- in the register named by the location
 ///       (CpuRegIndex);
@@ -1317,6 +1318,7 @@ begin
   Loc.Form         := Rec.Form;
   Loc.TypeIdx      := Rec.TypeIdx;
   Loc.CpuRegIndex  := $FF;
+  Loc.ByReference  := ByteAt(P) = TRsmTag.PARAM_TAG;
   if FIs64Bit then
   begin
     // A home slot is exact. A register only moves the count forward: the

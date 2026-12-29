@@ -239,7 +239,7 @@ Tag constants live in [`TRsmTag`](DPT.Rsm.Model.pas).
 | `$0E`  | `RECORD_SENTINEL`   | Marker preceding every record-type name in the type stream (no sentinel for classes)                    |
 | `$20`  | `LOCAL_TAG`         | Local of a routine (inside a proc scope) **or** uninitialised unit-level variable — told apart by the record's location, §4.4 |
 | `$21`  | `REGVAR_TAG`        | Value parameter, wherever it is passed (register, home slot, stack); the constant's name is historical — §4.2 |
-| `$22`  | `PARAM_TAG`         | `var` / `out` / open-array parameter — same body, same handler as `$21` (§4.2)                           |
+| `$22`  | `PARAM_TAG`         | parameter whose place holds a reference to the value (`var`, `out`, open array, …) — same body, same handler as `$21` (§4.2 "By-reference parameters") |
 | `$25`  | `ENUM_CONST_TAG`    | One true constant of a unit; an enum element is an ordinal constant whose type is an enumeration. Forms `$0A` and `$8A` (with link token) — §4.6 |
 | `$27`  | `GLOBAL_PRIM_TAG`   | Initialised unit-level variable or typed constant, of any type — same body as `$20` (§4.5)              |
 | `$28`  | `PROC_TAG`          | Procedure / method: definition (address, code size, signature) or reference; validated by its payload header |
@@ -635,7 +635,8 @@ record is known without looking at what stands behind it:
 * **tag** — `$20` a local of a routine or an uninitialised unit-level
   variable (§4.4); `$21` a value parameter, `const` ones included even
   where the ABI passes a reference (`ADelta: TSrPoint` below); `$22` a
-  `var` / `out` / open-array parameter; `$23` the hidden result
+  parameter whose place holds a reference to the value — `var`, `out`,
+  open array and more ("By-reference parameters" below); `$23` the hidden result
   parameter of a function that returns through a pointer (`23 06
   'Result' 66 00 00 35 03 E8`; no handler, §6.54); `$27` an initialised
   unit-level variable or typed constant (§4.5).
@@ -650,7 +651,7 @@ record is known without looking at what stands behind it:
   | `$004`         | Assignable. Clear on `const` parameters and typed constants: `$062` / `$022` / `$012` where a `var`-list item has `$066` / `$026` / `$016`. |
   | `$010`         | The variable lives in a **register**; *location* is the register number ("Register numbers" below). |
   | `$020`         | The variable lives in **memory**; *location* is a frame offset, or a static address when it is written with four bytes or more. |
-  | `$080`         | A four-byte link token stands in front of the type. |
+  | `$080`         | Four bytes stand in front of the type: on a unit-level variable its link token, on a `const [Ref]` parameter something else (§6.102). |
   | `$100`         | `out` parameter (tag `$22` only). The bit makes the field two bytes long: `AText CD 02 00 00 35 03 E8`. |
   | `$002`, `$040` | Not decoded (§6.60). `$040` is set on the locals and the spilled register parameters of a routine and clear on a Win32 parameter the caller pushed; that difference is all the scanner uses of it. |
 
@@ -661,14 +662,17 @@ record is known without looking at what stands behind it:
   list or at unit level; `01` followed by `$04` for a variable declared
   in a nested block (inline `var`) and for the compiler's own
   temporaries, which are named `.` (§4.4).
-* **token** — the link token of an exported unit-level variable: the
+* **token** — on a unit-level variable the link token of an exported
+  one: the
   four bytes other units name it by in the `$67` entry of their import
   segments (§4.17). Of the variables in DebugTarget.rsm (Win32) that
   carry the field and are imported by some unit, 57 have the token of
   that entry and one is imported by an entry without a token. Pinned by
   `Test.DPT.Rsm.SubRecords.TestExtraBytesAreTheLinkToken32/64`. The
   scanner skips the field. `$2A` type-registry entries have the same
-  field, with the token of the type's `$66` entry (§6.63).
+  field, with the token of the type's `$66` entry (§6.63). A parameter
+  declared `const [Ref]` has the bit and four bytes as well; they are no
+  token (§6.102).
 * **type** — the per-unit type index (§2, §4.17 "Type index"): an
   unsigned prefix varint of at most four bytes, always in its shortest
   form.
@@ -704,8 +708,8 @@ back to the dispatcher's single-byte advance.
 The grammar is checked against every record, not only the fixture's:
 `Test.DPT.Rsm.SubRecords.TestEveryLocalMatchesItsRecord32/64` re-reads
 each parameter and local of DebugTarget.rsm (the RTL included, more than
-20,000 records) with a varint reader of its own and compares form, type
-and location with what the scanner stored;
+20,000 records) with a varint reader of its own and compares form, type,
+location and whether the tag is `$22` with what the scanner stored;
 `Test.DPT.Rsm.Taifun.TRsmTfwTests.TestTfwEveryLocalMatchesItsRecord`
 does the same for TFW — 972,981 records in the Win32 file, 958,350 in
 the Win64 file, no difference.
@@ -814,12 +818,19 @@ RBX, `Result` `0C` = RSI.
 
 The scanner records the number in `TRsmLocal.CpuRegIndex` and numbers
 the parameter by position (`RegParamIdx`).
-[`TDebugger.GetLocals`](DPT.Debugger.pas) looks for a spill slot or a
-register-to-register spill first, then reads a declared **callee-saved**
-register — EBX / ESI / EDI, or RBX / RSI / RDI / R12..R15
-([`TryReadDeclaredParamRegister`](DPT.Debugger.pas)) — which is the only
-way to `AFour` and `AFive` above, and falls back to the inbound register
-of the position. Pinned by
+[`TDebugger.GetLocals`](DPT.Debugger.pas) reads a declared
+**callee-saved** register first — EBX / ESI / EDI, or RBX / RSI / RDI /
+R12..R15 ([`TryReadDeclaredParamRegister`](DPT.Debugger.pas)) — which is
+the only way to `AFour` and `AFive` above. For every other register
+parameter it looks for a spill slot or a register-to-register spill and
+falls back to the inbound register of the position. The declared
+register comes first because such a parameter has no home slot, and the
+scan for one finds stores that are something else: in `RpOptimized(var
+ACount: Integer; var APoint: TRpPoint)` of DebugTarget.RefParams
+(Win32, `ACount` in ESI, `APoint` in EDI) it took `mov [ebp-4], eax` of
+the body, which stores the result, for the spill of the first parameter
+and a store of the routine behind it for the second (§6.61). Pinned by
+`Test.DPT.RefParams.TestOtherForms…` and by
 `Test.DPT.Issue21.TestStackParamsOfOptimizedRoutineLive32/64` (Win64
 covers the three-push anchor of the stack parameter) and
 `Test.DPT.Rsm.SubRecords.TestOptimizedRoutineLive32/64` (`ASeed` in EBX
@@ -879,6 +890,113 @@ Pinned by `Test.DPT.Rsm.SubRecords.TestParamsBehindHiddenParameterLive32/64`
 hidden one has the `RegParamIdx` of its register) and
 `…TestConstAndVarParamsLive32/64` (the `Double`).
 
+#### By-reference parameters (tag `$22`)
+
+The tag says what the place holds that the record names: with `$22` the
+address of the value, with `$21` the value. Everything else is as in
+any parameter record — the form, the type (the declared type, not a
+pointer to it) and the location, which is where the reference is: a
+frame slot, a pushed argument, or a register.
+[`HandleParamRecord`](DPT.Rsm.Scanner.pas) keeps the fact as
+`TRsmLocal.ByReference`.
+
+Records of the fixture unit DebugTarget.RefParams (Win32 unless stated;
+type numbers of the build at the time of writing):
+
+| Parameter | Tag and bytes behind the name | Reading |
+|---|---|---|
+| `var AText: string` | `$22`  `66 00 00 06 F8` | the slot at −4 holds the reference |
+| `out AOut: string`, pushed by the caller | `$22`  `4D 02 00 00 06 10` | form `$126`, +8 (Win64: `CD 02 00 00 06 70`) |
+| `var AAny` — no type | `$22`  `66 00 00 3E F8` | one type number of the unit for the three parameters without a type |
+| `out AAnyOut` | `$22`  `CD 02 00 00 3E F0` | |
+| `const AAnyConst` | `$22`  `62 00 00 3E E8` | not assignable |
+| `const [Ref] ACount: Integer` | `$22`  `E2 00 00 84 04 00 00 02 F8` | form `$0E2`: four bytes in front of the type (§6.102) |
+| `var AItems: array of Integer` | `$22`  `66 00 00 44 F8`, then `21 01 '.' 62 00 00 46 F0` | open array: the reference is to the first element, the hidden high index follows as a value parameter |
+| `const AFixed: array of Integer` | `$22`  `62 00 00 48 E8`, then `21 01 '.' 22 00 00 4A 18` | the same, not assignable |
+| `var AShort: ShortString` | `$22`  `66 00 00 40 E8`, then `21 01 '.' 22 00 00 42 20` | a hidden value parameter follows here too; on Win64 its record names no location (`02 00 00 44 00`) and it still takes an argument slot |
+| `var ACount: Integer` of `RpOptimized` (`{$O+}`) | `$22`  `16 00 00 02 08` | the reference is in ESI (Win64: `06`, RBX) |
+| `Self` of `TRpCounter.Advance`, the method of a record | `$22`  `66 00 00 36 F8` | reference to the record |
+| `Self` of `TRpHost.Take`, the method of a class | `$21`  `66 00 00 3A F8` | the object |
+
+Every `out` parameter has the tag: none of the 724 (Win32) / 808
+(Win64) parameters with the form bit `$100` in DebugTarget.rsm has
+another one. A value or `const` parameter that the calling convention
+passes by reference has the tag `$21` and is not told apart from one
+passed by value (§6.101).
+
+**`Self`.** Whether the `Self` of a method is a reference follows from
+the definition of its type (§4.21). It is the value — tag `$21` — for a
+class (`$46`), a metaclass (`$47`, class methods), an interface (`$54`)
+and a pointer (`$45`: `Self: Pointer` of `TEqualityComparer<T>` and of
+`@ObjSetup`); it is a reference — tag `$22` — for every other type, the
+ones a method of a record, of an old-style object or of a helper works
+on a value of: record `$4D`, object `$4E`, the ordinal ranges `$41` /
+`$44` / `$51` / `$56`, enumeration `$43`, float `$49`, set `$4A`,
+ShortString `$4B`, dynamic array `$58`, UnicodeString `$5B`. Counted on
+the Win32 files: 4,903 `Self` of a class and 850 of a record in
+DebugTarget.rsm, 382,797 and 32,429 in TFW.rsm, none against the rule
+in either file or in the Win64 ones. A generic instance (`$5A`) is a
+class or a record, and its `Self` has the tag of either (818 of 19,496
+in TFW by reference); the audit takes those as the record has them.
+
+> **Consumer note — the debugger follows the reference.**
+> [`TDebugger.ReadLocals`](DPT.Debugger.pas) reads the register or the
+> slot as for any parameter and then, for a `ByReference` one, reads
+> behind it ([`FollowReference`](DPT.Debugger.pas)):
+> `TLocalVar.ValueAddress` is the address the reference names and
+> `RawBytes` are the first 8 bytes of the value there — none when
+> nothing can be read at it. `BpOffset` stays the place of the
+> reference. `get_locals` marks such a parameter with
+> `"by_reference": true`; its `hex` is the value.
+> `GetLocalAddress` answers with `ValueAddress`, so everything
+> `evaluate` reads through an address — a string, a wide value, a set
+> wider than a slot, the fields of a record — reads the value. In a
+> field chain a by-reference parameter is a variable in memory and not
+> an instance pointer in a register: `APoint.RpX` is read at the
+> record, `ABox.FRpWidth` (`var ABox: TRpBox`, a class) through the
+> object reference stored there. TD32 types such a parameter as a
+> pointer to its declared type; `TryTd32DottedWalk` starts at
+> `ValueAddress` for it, and for a whole name TD32 offers no formatter
+> (`Td32TerminalFormatterName`), so the type is taken from the RSM as
+> without TD32. A reference that leads nowhere has no value: `evaluate`
+> says that the reference is nil, or names the address nothing can be
+> read at. At a routine's first instruction the prologue has not stored
+> the reference yet (§6.53) and the slot holds what was there before;
+> the hint names that case.
+>
+> A parameter without a type has nothing to read its value as:
+> `evaluate AAny` gives the bytes in its hint, and `type=int` reads
+> them. An open array is read as its first elements in the same way
+> (arrays have no formatter, §6.99); its high index is the parameter
+> `.` behind it.
+
+Pinned by [Test.DPT.RefParams.pas](../Test/Test.DPT.RefParams.pas) on
+`DebugTarget.RefParams`, each for Win32 and Win64 and the live ones
+with and without TD32; the expected values follow from the argument of
+`RefParamsProbe`:
+
+* `TestRecords…` — which parameters of the fixture routines are by
+  reference, the hidden ones and those of `RpValues` (by value, among
+  them a pointer and an object) not; in the whole file no local that is
+  by reference without being a parameter.
+* `TestSimpleTypes…` — `var` parameters of eight scalar types, of
+  strings and a character, of a record, an object, a pointer, a set of
+  one byte and a wide one, `out` parameters; the by-value parameters of
+  `RpValues` as the leakage guard.
+* `TestOtherForms…` — no type, `const [Ref]`, open arrays, references
+  in registers.
+* `TestRoutineKinds…` — next to the hidden result of a string function,
+  in a nested routine, in the method of a record (its fields with and
+  without `Self`) and of a class.
+* `TestReferenceToNowhere…` — a nil reference and one to an address
+  that cannot be read.
+* `Test.DPT.Rsm.SubRecords.TestEveryLocalMatchesItsRecord32/64` and
+  `Test.DPT.Rsm.Taifun.TRsmTfwTests.TestTfwEveryLocalMatchesItsRecord`
+  — the tag of every record, and the rule for `Self`, on the whole
+  files.
+* `Test.DPT.MCP.Server.TestMcpGetLocalsByReference` — `by_reference`
+  in the answer of `get_locals`.
+
 #### `$9A` items — default parameter values
 
 Behind a routine's last sub-record and before its `$63` there is one
@@ -897,7 +1015,7 @@ instead (§4.4 inline-variable form).
 
 [`TRsmScanner.HandleParamRecord`](DPT.Rsm.Scanner.pas) reads `$21` and
 `$22` alike and stores a `TRsmLocal` with the record's `Form` and
-`TypeIdx`:
+`TypeIdx`, and with `ByReference` for the tag `$22`:
 
 * stack-passed ("Stack-passed parameters" above) — `Kind =
   lkStackParam`, the offset in `BpOffset`;
@@ -910,7 +1028,8 @@ instead (§4.4 inline-variable form).
 An open array takes two positions. Its hidden high index is a parameter
 record of its own, named `.` (`AItems 62 00 00 59 03 F8`, then `21 01
 '.' 62 00 00 5D 03 F0` in `SrSum`), so it takes its position like any
-other record.
+other record. A `var` parameter of the type `ShortString` has such a
+record behind it as well ("By-reference parameters" above).
 
 > **What the earlier handlers did.** Until the grammar was read as
 > written, `$22` records were recognised by the anchor `62 00 00` and
@@ -6786,10 +6905,11 @@ Not read:
 
 * a **property whose getter returns a set** — declined with the hint
   of the getter (`GetterResultOf` has no `set`);
-* a **set parameter the caller passes by reference** (§6.101). One too
-  wide for a register, by value or `const`, is declined with a hint
-  that says how many bytes it has; a `var` parameter whose set fits
-  the slot shows bits of the reference.
+* a **set passed by value or `const` that the calling convention
+  passes by reference** (§6.101): one too wide for a register is
+  declined with a hint that says how many bytes it has. A `var` or
+  `out` set is read where its reference points (§4.2 "By-reference
+  parameters").
 
 Pinned by [Test.DPT.Sets.pas](../Test/Test.DPT.Sets.pas) on
 `DebugTarget.Sets` and `DebugTarget.Sets.Other`, each for Win32 and
@@ -6810,8 +6930,8 @@ Win64; which elements a set has follows from the argument of
   field; `set` asked for by name on a field of a record local, which
   TD32 walks. Leakage guards: the other unit's `TSeColors`, the bytes
   around the sets, `int` on a set, `set` on a `Byte`.
-* `TestParameters…` — a set passed in a register, and the two passed
-  by reference that are declined.
+* `TestParameters…` — a set passed in a register, a `var` one, and
+  the two the convention passes by reference that are declined.
 
 ---
 
@@ -7442,8 +7562,8 @@ leakage/non-vacuity: a cross-unit homonym still survives).
 > that ran for the primitive type id alone — is closed and stands in
 > §4.9 and §4.24; §6.96 — the size of a field — is closed and stands in
 > §4.14.) The
-> highest §6 number ever used is **§6.101**; the next
-> gap discovered MUST be numbered **§6.102**. Numbers are never reused or recycled — commit
+> highest §6 number ever used is **§6.103**; the next
+> gap discovered MUST be numbered **§6.104**. Numbers are never reused or recycled — commit
 > messages, code comments, and pin docstrings reference closed §6.N entries
 > by their original number long after the §6 entry itself is gone, and
 > renumbering would silently invalidate those references.
@@ -7922,6 +8042,16 @@ location they give is not, or not correctly, turned into a value:
   (§4.2 consumer note). The prologue scan stays the primary source
   because it also yields the store width; using the record would remove
   the dependence on recognised prologue shapes.
+* **The spill scan takes other stores for a spill.**
+  [`TryFindRegParamSpillDisp`](DPT.Debugger.pas) looks through the
+  first 96 bytes of a routine for a store of the inbound register, not
+  through its prologue only. In `RpOptimized` of DebugTarget.RefParams
+  (Win32, `{$O+}`) it found `mov [ebp-4], eax` of the body for the
+  first parameter and a store of the next routine for the second.
+  `GetLocals` avoids it only where the record names a callee-saved
+  register (§4.2 "Register-declared parameters"); a parameter the
+  optimiser left without a home and without such a register is still
+  exposed to it.
 * **A parameter declared in a scratch register that is not its inbound
   one** (the RTL has routines with `Dest` in RCX, `Source` in RDX and
   `MaxLen` moved to RAX) is read from the inbound register of its
@@ -8702,38 +8832,67 @@ without locals leaves its scope open is the rule this rests on (§4.4;
 §6.50 on the trailer behind a routine); what closes it is the next proc
 record alone.
 
-### 6.101 A parameter whose slot holds a reference is read as if it held the value (`GAP`)
+### 6.101 A value or `const` parameter the convention passes by reference is read as if its slot held the value (`GAP`)
 
-[DPT.Debugger.pas `GetLocals`](DPT.Debugger.pas),
+[DPT.Debugger.pas `ReadLocals`](DPT.Debugger.pas),
 [DPT.Debugger.Evaluate.pas `EvaluateVariable`](DPT.Debugger.Evaluate.pas)
-— the bytes of a parameter are those of its register or slot. Where
-the caller passes a reference, those are the address of the value:
+— a parameter with the tag `$22` is read where its reference points
+(§4.2 "By-reference parameters"). A parameter passed by value or
+`const` has the tag `$21` whatever the calling convention does with it
+(§4.2: "`const` ones included even where the ABI passes a reference"),
+so the record does not say whether its place holds the value or a
+reference, and the bytes of the place are shown.
 
-* **`var` and `out` parameters** have the tag `$22` (§4.2: "the slot
-  holds the reference"), and their bytes are shown as the value. `var
-  AVar: TSeColors` of the fixture routine `SeParams`, a set of one byte
-  that holds `[scRed..scYellow]`, read differently in each of four
-  sessions — `[scBlue, 6, 7]`, `[scRed, scGreen, 5..7]` and two more.
-  The live test of `SrVarParams` (`var ACount:
-  Integer`, `var APoint: TSrPoint`, `out AText: string`) asserts the
-  type names of its parameters and no value.
-* **Value and `const` parameters the calling convention passes by
-  reference** have the tag `$21` like every other value parameter
-  (§4.2: "`const` ones included even where the ABI passes a
-  reference"). Seen on sets: `AFar: TSeFar`, 14 bytes and passed by
-  value, and `const AChars: TSeChars`, 32 bytes, are not read, on
-  Win32 and on Win64. `evaluate` declines both ("is a set of 14 bytes
-  that could not be read", `Test.DPT.Sets.TestParameters…`): a set
-  says how many bytes it needs, and the slot does not have them.
+Seen on sets, in the fixture routine `SeParams`: `AFar: TSeFar`, 14
+bytes and passed by value, and `const AChars: TSeChars`, 32 bytes, are
+not read, on Win32 and on Win64. `evaluate` declines both ("is a set of
+14 bytes that could not be read", `Test.DPT.Sets.TestParameters…`): a
+set says how many bytes it needs, and the slot does not have them. The
+records of the two differ: `AChars` names the slot the prologue stores
+the reference in (Win32 −28, Win64 the home slot +32), `AFar` a
+negative frame offset (Win32 −22, Win64 −14) that is no argument slot —
+by its place the copy the routine makes of a by-value argument. That
+the bytes there are the set was not checked in a session.
 
 Not looked at: records, arrays and `Variant` passed by value or
 `const`; which sizes of which kinds go by reference under each
-convention; where the record of a by-value parameter points when the
-callee makes its own copy; open-array parameters, which share the tag
-`$22`. A fix needs the tag of the parameter, which `TRsmLocal` does not
-keep (the record is at its `StreamOffset`), and for the `$21` ones the
-rule of the convention applied to the definition of the parameter's
-type (§4.21).
+convention; whether the record of every by-value parameter with a copy
+names the copy. A fix needs the rule of the convention applied to the
+definition of the parameter's type (§4.21), or a mark in the record
+that was not found yet (the undecoded form bits, §6.60).
+
+### 6.102 The four bytes in a `const [Ref]` parameter record (`GAP`)
+
+[DPT.Rsm.Scanner.pas `ReadSubRecord`](DPT.Rsm.Scanner.pas) skips the
+four bytes that stand in front of the type when the form has bit
+`$080`. On a unit-level variable they are its link token (§4.2
+"Sub-record grammar"). A parameter declared `const [Ref]` has the bit
+too — form `$0E2` — and four bytes that are no token: in `RpConstRef`
+of DebugTarget.RefParams the three parameters have `84 04 00 00`, `98
+04 00 00` and `AC 04 00 00`, 20 apart, the same in the Win32 and the
+Win64 file, and an earlier build of the unit had each 20 lower. What
+they count is not known; `[Ref]` is written as an attribute, and the
+attributes of a unit are one candidate (§4.21 reads those of types,
+not of parameters). Not looked at: parameters with other attributes,
+and whether the bit occurs on parameters without one.
+
+### 6.103 Bytes that are no record are read as a parameter or local (`UNCERTAIN`)
+
+[DPT.Rsm.Scanner.pas `ReadNamedSubRecord`](DPT.Rsm.Scanner.pas) accepts
+every byte run that follows the grammar of §4.2. In TFW a few runs do
+that are not records of a variable: 6 locals of the Win32 file and 18
+of the Win64 file have the form bit `$100` of an `out` parameter with
+the tag `$20` or `$21`. All have a name of one character (`A`, `u`,
+`5`, `Q`, …), forms `$382` .. `$3B4` — the bits `$100` and `$080` and
+a bit `$200` that the table of §4.2 does not have — and belong to
+routines that carry the name of a unit (`iexDCIM`, `iemio`,
+`uecOpenWeather`, `Tfw.Gs.Typ`, `Tpm.Shared.TimeModel.Typ`). An example:
+`21 01 'A' 05 07 00 00 08 4A FF 2E 07 41`. What the bytes belong to
+was not examined; DebugTarget.rsm has no such local. They are counted
+by `AuditSubRecords` (`OutNotByReference`) and printed by
+`TestTfwEveryLocalMatchesItsRecord`, not asserted. A form with bit
+`$200` could be rejected by the reader, once it is known that no
+record has it.
 
 ---
 
@@ -8779,7 +8938,7 @@ uniformly without nil checks.
 
 | Field on `TRsmReader` / `TRsmScanner` | Source pass                       | Key                                     | Value                          |
 |--------------------------------------|-----------------------------------|-----------------------------------------|--------------------------------|
-| `Procs: IList<TRsmProc>`             | `HandleProcRecord`; `Locals` by `HandleParamRecord` / `HandleLocalRecord` | (index)       | `TRsmProc { Name, SegmentOffset, Size, Locals }`; a local is `TRsmLocal { Name, Kind, Form, BlockScoped, TypeIdx, BpOffset, RegParamIdx, CpuRegIndex, StreamOffset }` |
+| `Procs: IList<TRsmProc>`             | `HandleProcRecord`; `Locals` by `HandleParamRecord` / `HandleLocalRecord` | (index)       | `TRsmProc { Name, SegmentOffset, Size, Locals }`; a local is `TRsmLocal { Name, Kind, Form, BlockScoped, ByReference, TypeIdx, BpOffset, RegParamIdx, CpuRegIndex, StreamOffset }` |
 | `Classes: IList<TRsmClassInfo>`      | `TRsmStructDiscoverer.Run`; `Members` and `Properties` by `TRsmReader.ResolveDeclaredMembers` | (index)                                 | `TRsmClassInfo { Name, UnitName, TypeIdx, Kind, Members, ParentName, Size, Properties }`; a member is `TRsmClassMember { Name, Offset, Size, TypeIdx, PointerTargetTypeIdx, PrimitiveTypeId, UnitTypeIdx, SourceFileIdx }`; a property (`ResolveDeclaredProperties`, §4.16) is `TRsmClassProperty { Name, Read, FieldOffset, UnderlyingField, GetterName, GetterClass, GetterUnit, GetterSlot, UnitTypeIdx, SourceFileIdx, HasIndex, Index, IsArray, IsDefault, IsClassProperty }` |
 | `ProcByName`                         | `HandleProcRecord`                | lower(name) + lower(stripped `@`) + lower(stripped `{Unit}`) | `Procs` index                  |
 | `ClassByName`                        | `TRsmStructDiscoverer.Run`        | lower(name)                             | `Classes` index — of the classes of one name the first, of classes of captured variables the last; by name and unit: `TRsmReader.FindClassByName(AName, AUnitName)` (§4.11) |
@@ -8829,4 +8988,5 @@ uniformly without nil checks.
 | Fields from the definitions (fixture units `DebugTarget.Fields*`) | [Test.DPT.Rsm.Fields.pas](../Test/Test.DPT.Rsm.Fields.pas) |
 | Unsigned integers, `Real48`, `Extended` by name, the type of a property with run-time type information (fixture units `DebugTarget.Numbers*`) | [Test.DPT.Numbers.pas](../Test/Test.DPT.Numbers.pas) |
 | Sets: the bytes of a set type and a value shown by its elements (fixture units `DebugTarget.Sets*`) | [Test.DPT.Sets.pas](../Test/Test.DPT.Sets.pas) |
+| Parameters passed by reference: the tag, and the value read behind the reference (fixture unit `DebugTarget.RefParams`) | [Test.DPT.RefParams.pas](../Test/Test.DPT.RefParams.pas) |
 | Size and reading of a value from the definition of its type, the first definition of a unit (fixture units `DebugTarget.FieldTypes*`, `DebugTarget.UnitConsts`) | [Test.DPT.Rsm.FieldTypes.pas](../Test/Test.DPT.Rsm.FieldTypes.pas) |
