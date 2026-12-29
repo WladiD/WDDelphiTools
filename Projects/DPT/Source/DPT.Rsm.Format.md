@@ -4798,6 +4798,52 @@ the format: 0 `Real48` (6 bytes), 1 `Single`, 2 `Double`, 3 `Extended`
 `83 02` stands on 493 definitions of 10 bytes without a name in TFW
 Win32 — not decoded (§6.98).
 
+The byte of a **set** (`TRsmTypeDef.FirstByte`) says which byte of the
+set is its first. A set has one bit for each value of its element
+type, eight to a byte, counted from the value 0 — and it stores only
+some of those bytes. `set of 100..200` has the 14 bytes from byte 12,
+the one of the values 96 to 103, to byte 25: its definition has the
+byte `0C` and the size 14, and the lowest bit of its first byte is the
+value 96. `set of 8..15` has `01` and one byte.
+
+* A set **type declared in source** has the bytes from that of the
+  lowest to that of the highest value of its element type, filled up
+  to a size the processor has a register for: three bytes are stored
+  in four (the set of an enumeration of 20 elements, and that of one
+  with the values 2, 9 and 17), and in a 64-bit program five to seven
+  in eight (`set of 0..39`: 5 bytes on Win32, 8 on Win64). Every set
+  definition with a symbol is like that — 69 in the fixture, 818 / 817
+  in TFW (Win32 / Win64), 681 in Test.Lib.
+* A **set constant** has a set type of its own, without a symbol, that
+  has only the bytes its elements need: `const SeStepPicks = [st09,
+  st11, st13]`, of the enumeration of 20 elements, is one byte from
+  byte 1, and its `T` is the enumeration. Nothing but the byte of the
+  definition says where such a set starts. A set written in place
+  (`X in [st16, st18]`) has no definition. 70 definitions of the
+  fixture, 552 of TFW and 442 of Test.Lib have fewer bytes than their
+  element type spans, none of them with a symbol; that each of them is
+  the type of a constant was checked for the one above only. TFW and
+  Test.Lib have three sets of three bytes each, likewise without a
+  symbol.
+* A definition can name **no element type** (`T` is 0): 32 bytes from
+  byte 0, without a symbol — 1 in the fixture, 68 in TFW, 41 in
+  Test.Lib.
+* `set of 'a'..'z'` is no set of 26 elements but the whole `set of
+  AnsiChar`: 32 bytes, the element type a `$42` range 0..255 (the
+  literals are `Char`, and a set has no `Char` elements). With bounds
+  that are `AnsiChar` constants it is the four bytes 12 to 15.
+
+No set of the fixture, of TFW or of Test.Lib has a byte outside those
+of its element type that the filling does not explain, and every
+element type that is named leads to the definition of an ordinal type.
+Pinned by `Test.DPT.Sets.TestDefinitions32/64` — the set types of
+`DebugTarget.Sets`, the type of the constant, and every set of the
+fixture — and counted for the corpora by
+`Test.DPT.Rsm.Taifun.TestTfwTypeDefinitions` and
+`TRsmTestLibTests.TestTypeDefinitions`
+([`AuditTypeDefinitions`](../Test/Test.DPT.Rsm.TypeDefs.pas), the
+`Sets…` counts).
+
 #### What each tag adds
 
 `v` is an unsigned prefix varint (§2), `sv` a signed one, `b` a raw
@@ -4813,7 +4859,7 @@ a description is read and not used.
 | `$47` | metaclass (`class of`) | `T` class, `v` |
 | `$58` | dynamic array | `T` the array type it stands for, `v` |
 | `$49` | floating point | `b` format ("The size a type of each tag has"), and a second `b` when the first has bit 7 |
-| `$4A` | set | `b`, `T` element type |
+| `$4A` | set | `b` first byte ("The size a type of each tag has"), `T` element type (0 for none) |
 | `$4C` | array | `b`, `T` index type, `T` element type |
 | `$4B` `$55` `$5B` | ShortString, WideString, UnicodeString | `b`, `T` index type, `T` element type, `v` |
 | `$52` | AnsiString | `b`, `T` index type, `T` element type, `v` code page (0 for `AnsiString` itself) |
@@ -6495,6 +6541,7 @@ reads the answer from it:
 | `$51` WideChar range | `char` | — |
 | `$44`, `$56` integer range | `int`; `uint` for 4 bytes without a negative value; `int64` / `uint64` for 8 bytes | the width, and the sign: a lower bound below 0. A signed type of 1 or 2 bytes is sign-extended (`-100..100` is one byte); an unsigned one of 1 or 2 bytes reads the same either way and stays `int` ("§6.99 — numbers" below) |
 | `$49` floating point | `single`, `double`, `extended`, `real48`, `currency`; `int64` for `Comp` | the format byte (§4.21). `Extended` of a 64-bit program has format 2 and is read as the `Double` it is |
+| `$4A` set | `set` | the size, the first byte and the element type ("§6.99 — sets" below) |
 | `$4B` ShortString | `shortstring` | — |
 | `$52` / `$55` / `$5B` | `ansistring` / `widestring` / `string` | — |
 | `$4D` record of 16 bytes named `TGUID` | `guid` | the one type still told by its name: a record definition has nothing but its size and its fields |
@@ -6502,7 +6549,8 @@ reads the answer from it:
 Everything else is typed as before: an enumeration by the enum tables
 of the unit (§4.20), which are asked first; a class by the declaration
 the index leads to; a record or pointer by the walk. The kinds without
-a formatter stay untyped (§6.99).
+a formatter — arrays, procedural types, metaclasses — stay untyped
+(§6.99).
 
 [`FormatterForUnitType`](DPT.Debugger.Evaluate.pas) wraps the two steps
 and is the one place the four paths of `AutoDetectFormatterName` ask —
@@ -6687,6 +6735,83 @@ has its highest bit set:
 `Test.DPT.Issue21.TestInlineVarsTypedByImportNameLive…` expects `uint`
 for its `Cardinal` local, and `Test.DPT.Rsm.FieldTypes` reads its
 `Real48` field instead of expecting it declined.
+
+#### §6.99 — sets
+
+A value of a set type is shown as it is written in source —
+`[scRed, scBlue..scBlack]`, `[]` for the empty set — where it was
+declined before ("could not be auto-typed"). `FormatterForTypeDef`
+answers `set` for a `$4A` definition. `set` is no formatter of the
+table: the bytes of a set say nothing without its type, so
+[`TVariableEvaluator.TryFormatSet`](DPT.Debugger.Evaluate.pas) asks
+[`TRsmReader.TryGetSetType`](DPT.Rsm.Reader.pas) for the declared type
+of the value — that of the terminal field, of the unit-level variable
+or of the local the whole name is — and writes the text from that:
+
+* **The bytes.** As many as the definition says (§4.21): the first of
+  the bytes read from the slot when the set fits in them — a set
+  parameter in a register has no address —, and read at the address of
+  the value otherwise.
+* **Which element a bit is.** Bit *n* of the value is the element with
+  the ordinal value *first byte* × 8 + *n* (§4.21). The one byte `$AE`
+  of a `set of 8..15` is `[9..11, 13, 15]`.
+* **How an element is written** goes by the definition of the element
+  type. The definition of a set names that type by a type number of
+  the unit that declares the *set*; `TryGetSetType` hands it out as a
+  type index of that unit, and the name of an enumeration's element is
+  asked for with it (`TryGetEnumElementName`, §4.20 — a subrange of an
+  enumeration answers through its base). So a set type of another unit
+  and a set declared here of another unit's enumeration both name
+  their elements, and a `TSeColors` of another unit shows its own.
+  Boolean: `False` / `True`. `$42`: the character as in source —
+  `'a'`, `''''`, `#9` (`CharCodeLiteral`; only ASCII prints, as for
+  `ansichar`). An integer range: the number. A value the type has no
+  name for is written as its number: between the elements of an
+  enumeration with given values (`[sgLow, 6, sgHigh]`), and for a bit
+  no value of the type stands for (`[True, 2]` for a `set of Boolean`
+  whose byte is `$06`).
+* **Runs.** Three or more elements in a row are written `first..last`,
+  two are listed ([`FormatSetElements`](DPT.Debugger.Types.pas)).
+
+`type=set` is accepted for a value whose declared type is a set, and
+declined for any other ("… is not of a set type …"): unlike the other
+type names it cannot be put on arbitrary bytes. Another `type=` on a
+set still reads the bytes as asked. The walk of a record chain through
+TD32 (`TryTd32DottedWalk`) does not take a name that is asked for as
+`set`, and offers no formatter for a set by itself
+(`Td32TerminalFormatterName`), so such a name is formatted by the walk
+through the definitions.
+
+Not read:
+
+* a **property whose getter returns a set** — declined with the hint
+  of the getter (`GetterResultOf` has no `set`);
+* a **set parameter the caller passes by reference** (§6.101). One too
+  wide for a register, by value or `const`, is declined with a hint
+  that says how many bytes it has; a `var` parameter whose set fits
+  the slot shows bits of the reference.
+
+Pinned by [Test.DPT.Sets.pas](../Test/Test.DPT.Sets.pas) on
+`DebugTarget.Sets` and `DebugTarget.Sets.Other`, each for Win32 and
+Win64; which elements a set has follows from the argument of
+`SetsProbe`, and some values are written out as well:
+
+* `TestSetElementsText` — the text from bytes: single elements, pairs,
+  runs, a run across two bytes, a first byte that is not that of the
+  value 0, no bit, no byte.
+* `TestDefinitions…` — size, first element and element type of 17 set
+  types (§4.21).
+* `TestFields…`, `TestUnitVariables…`, `TestLocals…` (with and without
+  TD32) — sets of an enumeration, of a subrange of it, of a scoped
+  one, of one with given values, of three and of five bytes of bits,
+  of numbers and characters that do not start at 0, of 256 elements,
+  of Boolean, of a type without a name, of another unit; the sets of a
+  record field and of a record local; a property that reads a set
+  field; `set` asked for by name on a field of a record local, which
+  TD32 walks. Leakage guards: the other unit's `TSeColors`, the bytes
+  around the sets, `int` on a set, `set` on a `Byte`.
+* `TestParameters…` — a set passed in a register, and the two passed
+  by reference that are declined.
 
 ---
 
@@ -7317,8 +7442,8 @@ leakage/non-vacuity: a cross-unit homonym still survives).
 > that ran for the primitive type id alone — is closed and stands in
 > §4.9 and §4.24; §6.96 — the size of a field — is closed and stands in
 > §4.14.) The
-> highest §6 number ever used is **§6.100**; the next
-> gap discovered MUST be numbered **§6.101**. Numbers are never reused or recycled — commit
+> highest §6 number ever used is **§6.101**; the next
+> gap discovered MUST be numbered **§6.102**. Numbers are never reused or recycled — commit
 > messages, code comments, and pin docstrings reference closed §6.N entries
 > by their original number long after the §6 entry itself is gone, and
 > renumbering would silently invalidate those references.
@@ -8186,9 +8311,10 @@ size of a field (§4.14) and the reading of a value of a built-in type
   object is taken from its definition (§5.2). The definition of an
   interface names its parent as well; an interface struct has no
   `ParentName`, and nothing asks for one.
-* **Kinds.** Set, array, dynamic array, metaclass, procedural type,
+* **Kinds.** Array, dynamic array, metaclass, procedural type,
   interface: the evaluator has no formatter that asks for the element
-  type or the index range of a variable's type (§6.99).
+  type or the index range of a variable's type (§6.99). A set is read
+  by its definition (§4.24 "§6.99 — sets").
 * **Old routes behind the new ones.** The `PX` → `TX` rule in
   `DescribeUnitType` remains for a type whose unit has no run (`DefTag`
   0); every unit of the fixture, of TFW and of Test.Lib that registers
@@ -8522,10 +8648,11 @@ such a type gets no formatter.
 [DPT.Debugger.Evaluate.pas `FormatterForTypeDef`, `FormatterForUnitType`](DPT.Debugger.Evaluate.pas)
 — the definition of a type says more than the evaluator uses (§4.24,
 "§6.95"). Unsigned integers, `Real48` and `Extended` asked for by name
-are read by their type since (§4.24 "§6.99 — numbers"); left are:
+are read by their type since (§4.24 "§6.99 — numbers"), and so are
+sets ("§6.99 — sets"); left are:
 
-* **Sets, arrays, dynamic arrays, procedural types, metaclasses** have
-  no formatter, although the definition names the element type and the
+* **Arrays, dynamic arrays, procedural types, metaclasses** have no
+  formatter, although the definition names the element type and the
   index range (§6.78). An array field that starts with as many zero
   bytes as a pointer is wide is declined with the hint for a nil
   pointer ("holds 0 (nil pointer or zero-valued primitive)"), which it
@@ -8538,6 +8665,9 @@ are read by their type since (§4.24 "§6.99 — numbers"); left are:
   the checks of the declared path when the type definitions do not
   declare the property: whatever the result register holds is shown as
   an `int`.
+* **A getter that returns a set** is not called (§4.24 "§6.99 —
+  sets"). Whether a set comes back in the result register or through
+  a hidden pointer was not looked at.
 
 ### 6.100 A variable without an address becomes a local of the routine in front of it (`UNCERTAIN`)
 
@@ -8571,6 +8701,39 @@ unit, and at the first record that cannot belong to it. That a routine
 without locals leaves its scope open is the rule this rests on (§4.4;
 §6.50 on the trailer behind a routine); what closes it is the next proc
 record alone.
+
+### 6.101 A parameter whose slot holds a reference is read as if it held the value (`GAP`)
+
+[DPT.Debugger.pas `GetLocals`](DPT.Debugger.pas),
+[DPT.Debugger.Evaluate.pas `EvaluateVariable`](DPT.Debugger.Evaluate.pas)
+— the bytes of a parameter are those of its register or slot. Where
+the caller passes a reference, those are the address of the value:
+
+* **`var` and `out` parameters** have the tag `$22` (§4.2: "the slot
+  holds the reference"), and their bytes are shown as the value. `var
+  AVar: TSeColors` of the fixture routine `SeParams`, a set of one byte
+  that holds `[scRed..scYellow]`, read differently in each of four
+  sessions — `[scBlue, 6, 7]`, `[scRed, scGreen, 5..7]` and two more.
+  The live test of `SrVarParams` (`var ACount:
+  Integer`, `var APoint: TSrPoint`, `out AText: string`) asserts the
+  type names of its parameters and no value.
+* **Value and `const` parameters the calling convention passes by
+  reference** have the tag `$21` like every other value parameter
+  (§4.2: "`const` ones included even where the ABI passes a
+  reference"). Seen on sets: `AFar: TSeFar`, 14 bytes and passed by
+  value, and `const AChars: TSeChars`, 32 bytes, are not read, on
+  Win32 and on Win64. `evaluate` declines both ("is a set of 14 bytes
+  that could not be read", `Test.DPT.Sets.TestParameters…`): a set
+  says how many bytes it needs, and the slot does not have them.
+
+Not looked at: records, arrays and `Variant` passed by value or
+`const`; which sizes of which kinds go by reference under each
+convention; where the record of a by-value parameter points when the
+callee makes its own copy; open-array parameters, which share the tag
+`$22`. A fix needs the tag of the parameter, which `TRsmLocal` does not
+keep (the record is at its `StreamOffset`), and for the `$21` ones the
+rule of the convention applied to the definition of the parameter's
+type (§4.21).
 
 ---
 
@@ -8635,7 +8798,7 @@ uniformly without nil checks.
 | `UnitTypes` (scanner) — type entries | `HandleUnitTypeEntry` (§4.20)     | (source file, type number); also by link token and by name | `TRsmUnitTypeEntry { Number, Token, RecordPos, Form, Flags, HasToken, IsInstance }` |
 | `UnitTypes` — ordinal constants      | `HandleEnumConstantRecord` (§4.6.1) | (source file, type number, value)     | position of the `$25` record (the name is read from there) |
 | `UnitTypes` — enumeration definitions| `HandleEnumTypeDefRecord`, kept by `TRsmUnitTypes.Seal` (§4.20) | (source file, type number) | `TRsmUnitEnumDef { OwnerNumber, MinValue, MaxValue, Size, Scoped }` |
-| `UnitTypes` — type definitions       | `TRsmTypeDefScanner.ScanUnit` (phase `ScanTypeDefinitions`, §4.21) | (source file, own type number) | position of the definition; read on demand into `TRsmTypeDef { Tag, Size, Symbol, OwnerNumber, RefNumber, IndexNumber, FirstElement, MinValue, MaxValue, CodePage, FloatKind, MemberOwner, InstanceNumber, ArgCount, Args }` (`TRsmScanner.ReadTypeDef`) |
+| `UnitTypes` — type definitions       | `TRsmTypeDefScanner.ScanUnit` (phase `ScanTypeDefinitions`, §4.21) | (source file, own type number) | position of the definition; read on demand into `TRsmTypeDef { Tag, Size, Symbol, OwnerNumber, RefNumber, IndexNumber, FirstElement, MinValue, MaxValue, CodePage, FloatKind, FirstByte, MemberOwner, InstanceNumber, ArgCount, Args }` (`TRsmScanner.ReadTypeDef`) |
 | `UnitUseSegments`                    | `HandleUnitUseIntroRecord` (§4.17)| (index)                                 | `TRsmUnitUseSegment { UnitName, StartOffset, SourceFileIdx, Refs }` |
 | `SourceFiles`                        | `HandleSourceFileIntroRecord` (§4.17)| (index, deduped by unit name)        | `TRsmSourceFile { SourceFile, UnitName, StartOffset, LinkToken, ImportBlockOffset, TypeImportOffsets, TypeImportsComplete }` — the importing unit a segment's `SourceFileIdx` points at; the type-import offsets are the unit's type-index space (`CollectTypeImports`, §4.17 "Type index") |
 
@@ -8665,4 +8828,5 @@ uniformly without nil checks.
 | The debug loop's pause and continue signals (same fixture units) | [Test.DPT.PauseSignals.pas](../Test/Test.DPT.PauseSignals.pas) |
 | Fields from the definitions (fixture units `DebugTarget.Fields*`) | [Test.DPT.Rsm.Fields.pas](../Test/Test.DPT.Rsm.Fields.pas) |
 | Unsigned integers, `Real48`, `Extended` by name, the type of a property with run-time type information (fixture units `DebugTarget.Numbers*`) | [Test.DPT.Numbers.pas](../Test/Test.DPT.Numbers.pas) |
+| Sets: the bytes of a set type and a value shown by its elements (fixture units `DebugTarget.Sets*`) | [Test.DPT.Sets.pas](../Test/Test.DPT.Sets.pas) |
 | Size and reading of a value from the definition of its type, the first definition of a unit (fixture units `DebugTarget.FieldTypes*`, `DebugTarget.UnitConsts`) | [Test.DPT.Rsm.FieldTypes.pas](../Test/Test.DPT.Rsm.FieldTypes.pas) |

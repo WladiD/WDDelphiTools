@@ -209,10 +209,59 @@ type
       out ARecTypeName: String; out AClsIdx: Integer; out AConfirmed: Boolean): Boolean;
   end;
 
+function CharCodeLiteral(ACode: Word; AAnsi: Boolean): String;
 function FormatCharCode(ACode: Word; AAnsi: Boolean): String;
 function Real48ToDouble(const ABytes: TBytes): Double;
+function FormatSetElements(const ABytes: TBytes; AFirstOrdinal: Integer;
+  const AElementName: TFunc<Integer, String>): String;
 
 implementation
+
+/// <summary>
+///   A set as it is written in source, from the bytes of its value: every
+///   bit that is set is an element, the lowest bit of the first byte the
+///   one with the ordinal value <paramref name="AFirstOrdinal"/>, the
+///   others in ascending order. <paramref name="AElementName"/> gives the
+///   text of an element. Three or more elements in a row are written as
+///   <c>first..last</c>, two as the two of them; no bit gives <c>[]</c>.
+/// </summary>
+function FormatSetElements(const ABytes: TBytes; AFirstOrdinal: Integer;
+  const AElementName: TFunc<Integer, String>): String;
+var
+  BitCount: Integer;
+  I       : Integer;
+  Last    : Integer;
+
+  function Has(ABit: Integer): Boolean;
+  begin
+    Result := (ABit < BitCount) and (((ABytes[ABit shr 3] shr (ABit and 7)) and 1) <> 0);
+  end;
+
+begin
+  Result := '';
+  BitCount := Length(ABytes) * 8;
+  I := 0;
+  while I < BitCount do
+  begin
+    if not Has(I) then
+    begin
+      Inc(I);
+      Continue;
+    end;
+    Last := I;
+    while Has(Last + 1) do
+      Inc(Last);
+    if Result <> '' then
+      Result := Result + ', ';
+    Result := Result + AElementName(AFirstOrdinal + I);
+    if Last - I >= 2 then
+      Result := Result + '..' + AElementName(AFirstOrdinal + Last)
+    else if Last > I then
+      Result := Result + ', ' + AElementName(AFirstOrdinal + Last);
+    I := Last + 1;
+  end;
+  Result := '[' + Result + ']';
+end;
 
 /// <summary>
 ///   The value of a Real48, the six-byte floating-point type of Turbo
@@ -239,16 +288,15 @@ begin
 end;
 
 /// <summary>
-///   How evaluate shows a character: quoted and followed by its code in
-///   parentheses when it prints -- <c>'A' (#65)</c>, an apostrophe doubled
-///   as in source -- and the code alone otherwise (<c>#9</c>). Control
-///   characters (below 32 and 127 to 159), the surrogates and the two
-///   noncharacters at the end of the plane do not print. Of an AnsiChar
-///   (<paramref name="AAnsi"/>) only the ASCII range prints: what a code
-///   beyond 126 stands for depends on a code page the value does not
-///   carry.
+///   A character as it is written in source: quoted when it prints
+///   (<c>'A'</c>, an apostrophe doubled) and by its code otherwise
+///   (<c>#9</c>). Control characters (below 32 and 127 to 159), the
+///   surrogates and the two noncharacters at the end of the plane do not
+///   print. Of an AnsiChar (<paramref name="AAnsi"/>) only the ASCII range
+///   prints: what a code beyond 126 stands for depends on a code page the
+///   value does not carry.
 /// </summary>
-function FormatCharCode(ACode: Word; AAnsi: Boolean): String;
+function CharCodeLiteral(ACode: Word; AAnsi: Boolean): String;
 var
   Prints: Boolean;
 begin
@@ -257,13 +305,24 @@ begin
   else
     Prints := ((ACode >= 32) and (ACode <= 126)) or
       ((ACode >= 160) and ((ACode < $D800) or (ACode > $DFFF)) and (ACode < $FFFE));
-  Result := '#' + IntToStr(ACode);
   if not Prints then
-    Exit;
-  if ACode = Ord('''') then
-    Result := ''''''''' (' + Result + ')'
+    Result := '#' + IntToStr(ACode)
+  else if ACode = Ord('''') then
+    Result := ''''''''''
   else
-    Result := '''' + Char(ACode) + ''' (' + Result + ')';
+    Result := '''' + Char(ACode) + '''';
+end;
+
+/// <summary>
+///   How evaluate shows a character: as it is written in source
+///   (CharCodeLiteral), a character that prints followed by its code in
+///   parentheses -- <c>'A' (#65)</c>, and <c>#9</c> for one that does not.
+/// </summary>
+function FormatCharCode(ACode: Word; AAnsi: Boolean): String;
+begin
+  Result := CharCodeLiteral(ACode, AAnsi);
+  if not Result.StartsWith('#') then
+    Result := Result + ' (#' + IntToStr(ACode) + ')';
 end;
 
 end.

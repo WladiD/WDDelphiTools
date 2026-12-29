@@ -940,6 +940,21 @@ auto-resolve in `evaluate`" work, e.g. §6.24):
   formatter for a kind of type goes into `FormatterForTypeDef` and
   `Td32TerminalFormatterName` together, and into `GetterResultOf` when
   a getter can hand such a value back.
+- Sets: `FormatterForTypeDef` answers `set` for a `$4A` definition, and
+  `set` is **no formatter of the table** — the bytes say nothing
+  without the type. `TryFormatSet` asks `TRsmReader.TryGetSetType` for
+  the declared type of the value (`ValueTypeUnit` / `ValueTypeIdx` in
+  `EvaluateVariable`) and writes the elements (§4.24 "§6.99 — sets").
+  The definition gives the size, the first byte
+  (`TRsmTypeDef.FirstByte`, §4.21 — a set does not start at the value
+  0, and the type of a set constant has only the bytes its elements
+  need) and the element type as a type number of the unit that
+  declares the *set*. A formatter that needs more than the bytes of the
+  value goes this way, not through a stash like `LastEnumTypeId`.
+- A parameter the caller passes by reference — `var`, `out`, a `const`
+  or value parameter too wide for a register — is read as its slot,
+  which holds the address (§6.101). A wrong value of such a parameter
+  is that gap and no defect of the formatter.
 - `Member.Size` is the size of the field's type, not the distance to
   the next field (§4.14 "The size of a field"); 0 is a real size (an
   empty record, `array[0..-1]`).

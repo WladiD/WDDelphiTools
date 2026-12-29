@@ -80,10 +80,35 @@ type
     /// exists: the rule would have bound them.
     RuleOverreaches  : Integer;
     FirstOverreach   : String;
+    /// Set types: all; those that name no element type, and how many of
+    /// them are not 32 bytes from the first one on and without a symbol;
+    /// and those whose element type was followed to an ordinal
+    /// definition. Of these: the ones with a symbol of their own
+    /// (declared under a name), and how many of them do not have exactly
+    /// the bytes from that of the lowest to that of the highest value of
+    /// their element type, filled up to a size the processor has a
+    /// register for (three bytes are stored in four, and in a 64-bit
+    /// program five to seven in eight); the ones with fewer bytes than
+    /// their element type spans -- a set constant has a type of its own
+    /// with only the bytes its elements need (Test.DPT.Sets) --; the
+    /// ones of three bytes, which a set with a symbol never is; and the
+    /// ones with a byte outside those of their element type that filling
+    /// up does not explain.
+    Sets             : Integer;
+    SetsNoElement    : Integer;
+    SetsNoElementOdd : Integer;
+    SetsFollowed     : Integer;
+    SetsNamed        : Integer;
+    SetsNamedOffRule : Integer;
+    SetsShort        : Integer;
+    SetsOfThreeBytes : Integer;
+    SetsOutside      : Integer;
+    FirstSetOffRule  : String;
     function Summary: String;
   end;
 
 function AuditTypeDefinitions(AReader: TRsmReader): TTypeDefAudit;
+function EncodeTypeIndex(ANumber: UInt32): UInt32;
 
 type
 
@@ -279,9 +304,15 @@ begin
       Tags := Tags + Format(' %.2x:%d', [$40 + I, TagCounts[I]]);
   Result := Format('type definitions: runs found for %d of %d units, %d definitions (%d unreadable), ' +
     '%d named types behind their run; by tag%s; pointer types with a name: %d, to a record: %d ' +
-    '(naming rule: same record %d, another %d, none %d), %d named after a record they do not point to',
+    '(naming rule: same record %d, another %d, none %d), %d named after a record they do not point to; ' +
+    'sets: %d, %d without an element type, element type followed for %d: %d with a symbol (%d of them not ' +
+    'from the byte of the lowest to ' +
+    'that of the highest element), %d with fewer bytes than their element type spans, %d of three bytes, ' +
+    '%d with a byte outside',
     [UnitsWithRun, UnitsComplete, Definitions, Unreadable, NamedBehindRun, Tags, NamedPointers, PointToRecord,
-     RuleAgrees, RuleDiffers, RuleSilent, RuleOverreaches]);
+     RuleAgrees, RuleDiffers, RuleSilent, RuleOverreaches, Sets, SetsNoElement, SetsFollowed, SetsNamed,
+     SetsNamedOffRule,
+     SetsShort, SetsOfThreeBytes, SetsOutside]);
 end;
 
 /// <summary>
@@ -289,18 +320,27 @@ end;
 ///   definitions was found and what the definitions hold, and compares the
 ///   record each named pointer type leads to (its definition names the
 ///   target) with what the name of the pointer type alone would suggest.
+///   Of every set type it checks the bytes the definition gives it
+///   against the value range of its element type.
 /// </summary>
 function AuditTypeDefinitions(AReader: TRsmReader): TTypeDefAudit;
 var
   Def     : TRsmTypeDef;
   Desc    : TRsmTypeDescription;
+  Element : TRsmTypeDef;
+  ElemUnit: Integer;
   Entry   : TRsmUnitTypeEntry;
   First   : Integer;
   FirstNo : UInt32;
+  HighByte: Int64;
+  Is64Bit : Boolean;
   Last    : Integer;
+  LowByte : Int64;
   Missing : Integer;
   Name    : String;
+  OffRule : Boolean;
   OwnTypes: Integer;
+  Padded  : Int64;
   RuleIdx : Integer;
   Scanner : TRsmScanner;
   SrcFiles: IList<TRsmSourceFile>;
@@ -310,6 +350,7 @@ begin
   Scanner := AReader.Scanner;
   SrcFiles := Scanner.SourceFiles;
   Types := Scanner.UnitTypes;
+  Is64Bit := Scanner.Is64Bit;
   Missing := 0;
   for var U: Integer := 0 to SrcFiles.Count - 1 do
   begin
@@ -338,7 +379,54 @@ begin
     Inc(Result.Definitions, Types.TypeDefCount(U));
     for var N: Integer := 0 to Types.TypeDefCount(U) - 1 do
       if Scanner.ReadTypeDef(U, FirstNo + UInt32(N), Def) and (Def.Tag >= $40) and (Def.Tag < $60) then
-        Inc(Result.TagCounts[Def.Tag - $40])
+      begin
+        Inc(Result.TagCounts[Def.Tag - $40]);
+        if Def.Tag <> TRsmTypeDefTag.SET_TYPE then Continue;
+        Inc(Result.Sets);
+        if Def.RefNumber = 0 then
+        begin
+          Inc(Result.SetsNoElement);
+          if (Def.Size <> 32) or (Def.FirstByte <> 0) or (Def.Symbol <> 0) then
+            Inc(Result.SetsNoElementOdd);
+          Continue;
+        end;
+        if not AReader.TryGetTypeDef(U, EncodeTypeIndex(Def.RefNumber), ElemUnit, Element) or
+           not (Element.IsOrdinalRange or (Element.Tag = TRsmTypeDefTag.ENUMERATION)) then Continue;
+        Inc(Result.SetsFollowed);
+        // The bytes the values of the element type span, counted from the
+        // value 0; the set's own are FirstByte .. FirstByte + Size - 1.
+        LowByte := Element.MinValue div 8;
+        HighByte := Element.MaxValue div 8;
+        // A set filled up to four or eight bytes reaches further than its
+        // elements: by one byte, or by up to three.
+        OffRule := (Def.FirstByte < LowByte) or
+          ((Def.FirstByte + Int64(Def.Size) - 1 > HighByte) and
+           not ((Def.Size = 4) and (Def.FirstByte + 2 <= HighByte)) and
+           not (Is64Bit and (Def.Size = 8) and (Def.FirstByte + 4 <= HighByte)));
+        if OffRule then
+          Inc(Result.SetsOutside);
+        if Int64(Def.Size) < HighByte - LowByte + 1 then
+          Inc(Result.SetsShort);
+        if Def.Size = 3 then
+          Inc(Result.SetsOfThreeBytes);
+        if Def.Symbol <> 0 then
+        begin
+          Inc(Result.SetsNamed);
+          Padded := HighByte - LowByte + 1;
+          if Padded = 3 then
+            Padded := 4
+          else if Is64Bit and (Padded >= 5) and (Padded <= 7) then
+            Padded := 8;
+          if (Def.FirstByte <> LowByte) or (Int64(Def.Size) <> Padded) then
+            OffRule := True;
+          if OffRule then
+            Inc(Result.SetsNamedOffRule);
+        end;
+        if OffRule and (Length(Result.FirstSetOffRule) < 1500) then
+          Result.FirstSetOffRule := Result.FirstSetOffRule + Format(' %s number %u (%d bytes from byte %d, ' +
+            'elements %d..%d of the tag $%.2x, symbol %u);', [SrcFiles[U].UnitName, FirstNo + UInt32(N), Def.Size,
+            Def.FirstByte, Element.MinValue, Element.MaxValue, Element.Tag, Def.Symbol]);
+      end
       else
         Inc(Result.Unreadable);
     if not Types.TypeRange(U, First, Last) then Continue;
