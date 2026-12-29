@@ -1620,11 +1620,12 @@ end;
 
 /// <summary>
 ///   Reads a parameter from the register its record declares (register
-///   form, TRsmLocal.CpuRegIndex) -- for the callee-saved registers only:
-///   EBX, ESI and EDI on a 32-bit target, RBX, RSI, RDI and R12..R15 on a
-///   64-bit one. They hold the parameter for the whole body once the
-///   optimiser moved it there. The scratch registers are left to the
-///   caller's inbound-register logic.
+///   form, TRsmLocal.CpuRegIndex). That is where the parameter is in the
+///   body of the routine: the register it arrived in, or the one the
+///   routine moved it to -- a callee-saved one when it calls others, a
+///   scratch register in a routine that calls nothing. False for a record
+///   without a register and for a register this debugger does not read (a
+///   floating-point one).
 /// </summary>
 function TDebugger.TryReadDeclaredParamRegister(const ARegs: TRegisters;
   ACpuRegIndex: Byte; out ABytes: TBytes): Boolean;
@@ -1632,13 +1633,6 @@ var
   Val: UIntPtr;
 begin
   ABytes := nil;
-  if FTargetIs32Bit then
-  begin
-    if not (ACpuRegIndex in [3, 4, 5]) then
-      Exit(False);
-  end
-  else if not (ACpuRegIndex in [3, 6, 7, 12, 13, 14, 15]) then
-    Exit(False);
   if not TryGetRecordRegister(ARegs, ACpuRegIndex, Val) then
     Exit(False);
   SetLength(ABytes, 8);
@@ -2941,6 +2935,20 @@ begin
 end;
 
 /// <summary>
+///   Clears what stands behind a value of one, two or four bytes in the
+///   bytes read from the register or slot it is in: the place is as wide
+///   as a register, the value as its type, and the bytes beside it there
+///   are something else -- the rest of the register the caller loaded, or
+///   the neighbouring slot. Other sizes are left as read: no pointer and
+///   no value passed through one has these.
+/// </summary>
+procedure ClearBehindNarrowValue(var ABytes: TBytes; ATypeSize: UInt32);
+begin
+  if ((ATypeSize = 1) or (ATypeSize = 2) or (ATypeSize = 4)) and (Length(ABytes) > Integer(ATypeSize)) then
+    FillChar(ABytes[ATypeSize], Length(ABytes) - Integer(ATypeSize), 0);
+end;
+
+/// <summary>
 ///   Turns a parameter whose register or slot holds a reference -- the
 ///   bytes just read from there -- into its value: <c>ValueAddress</c>
 ///   becomes the address the reference names and <c>RawBytes</c> the
@@ -3088,11 +3096,22 @@ begin
       // BaseAddr, so apply it to Regs.Ebp directly. Fall back to the live
       // register when no spill was emitted (leaf / unspilled parameter).
       if TryReadDeclaredParamRegister(Regs, Proc.Locals[I].CpuRegIndex, RegBytes) then
-        // The record names a callee-saved register the optimiser keeps the
-        // parameter in. It has no home slot then, and a store that looks
-        // like its spill is something else: the inbound register is free
-        // for other use from the move on.
+        // The record names the register the parameter is in. It has no
+        // home slot then, and a store that looks like its spill is
+        // something else; where the routine moved it, the register it
+        // arrived in is free for other use.
         Loc.RawBytes := RegBytes
+      else if (not FTargetIs32Bit) and (Proc.Locals[I].BpOffset < 0) then
+      begin
+        // Win64: a negative offset names a slot of the routine itself,
+        // counted like the offset of a local -- where the routine put the
+        // parameter instead of its home slot. The record says it; the
+        // parameter's position among the registers is not needed, and is
+        // not known either where a hidden parameter stands in front.
+        SlotAddr := UIntPtr(BaseAddr + Proc.Locals[I].BpOffset);
+        Loc.RawBytes := ReadProcessMemory(Pointer(SlotAddr), ReadSize);
+        Loc.BpOffset := Int32(NativeInt(SlotAddr) - NativeInt(Regs.Ebp));
+      end
       else if TryFindRegParamSpillDisp(ProcStart, Proc.Locals[I].RegParamIdx,
            SpillDisp, SpillWidth) then
       begin
@@ -3140,6 +3159,10 @@ begin
         Loc.RawBytes := RegBytes
       else
         Loc.RawBytes := RegisterParamBytes(Regs, Proc.Locals[I].RegParamIdx);
+      // A value is as wide as its type, wherever it was read from.
+      if not Proc.Locals[I].ByReference then
+        ClearBehindNarrowValue(Loc.RawBytes,
+          FLocalsReader.TypeSizeOf(Proc.SourceFileIdx, Proc.Locals[I].TypeIdx));
     end
     else if Proc.Locals[I].Kind = lkStackParam then
     begin

@@ -71,6 +71,7 @@ begin
   Assert.AreEqual<Byte>($20, TRsmTag.LOCAL_TAG,        'LOCAL_TAG');
   Assert.AreEqual<Byte>($22, TRsmTag.PARAM_TAG,        'PARAM_TAG');
   Assert.AreEqual<Byte>($21, TRsmTag.REGVAR_TAG,       'REGVAR_TAG');
+  Assert.AreEqual<Byte>($23, TRsmTag.RESULT_TAG,       'RESULT_TAG');
   Assert.AreEqual<Byte>($27, TRsmTag.GLOBAL_PRIM_TAG,  'GLOBAL_PRIM_TAG');
   Assert.AreEqual<Byte>($25, TRsmTag.ENUM_CONST_TAG,   'ENUM_CONST_TAG');
   Assert.AreEqual<Byte>($2A, TRsmTag.TYPE_REGISTRY_TAG,'TYPE_REGISTRY_TAG');

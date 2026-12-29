@@ -109,7 +109,6 @@ type
       const AName: String; AMinOff, AMaxOff: NativeUInt): Integer;
     function  SameNameTypeOrdinal(ASourceFileIdx: Integer; ANumber: UInt32;
       const AName: String): Integer;
-    function  TypeSizeOf(ASourceFileIdx: Integer; ATypeIdx: UInt32): UInt32;
     procedure GetSourceFileRange(ASourceFileIdx: Integer;
       out AStartOff, AEndOff: NativeUInt);
     function  FollowTypeNumber(ASourceFileIdx: Integer; ANumber: UInt32;
@@ -309,6 +308,7 @@ type
     function  SplitUnitVariablePrefix(const AName: String; AFromSourceFileIdx: Integer;
       out AVariablePart, ARest: String): Boolean;
     function  DescribeUnitType(ASourceFileIdx: Integer; ATypeIdx: UInt32): TRsmTypeDescription;
+    function  TypeSizeOf(ASourceFileIdx: Integer; ATypeIdx: UInt32): UInt32;
     function  DeclaredClassChain(ASourceFileIdx: Integer; ATypeIdx: UInt32): TArray<Integer>;
     function  ParentOf(AClassIdx: Integer): Integer;
     function  ResolveTypeDefinition(ASourceFileIdx: Integer; ATypeIdx: UInt32;

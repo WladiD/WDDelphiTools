@@ -240,6 +240,7 @@ Tag constants live in [`TRsmTag`](DPT.Rsm.Model.pas).
 | `$20`  | `LOCAL_TAG`         | Local of a routine (inside a proc scope) **or** uninitialised unit-level variable — told apart by the record's location, §4.4 |
 | `$21`  | `REGVAR_TAG`        | Value parameter, wherever it is passed (register, home slot, stack); the constant's name is historical — §4.2 |
 | `$22`  | `PARAM_TAG`         | parameter whose place holds a reference to the value (`var`, `out`, open array, …) — same body, same handler as `$21` (§4.2 "By-reference parameters") |
+| `$23`  | `RESULT_TAG`        | the hidden parameter a function returns through when its result does not come back in a register, named `Result` — same body, same handler (§4.2 "The hidden result parameter") |
 | `$25`  | `ENUM_CONST_TAG`    | One true constant of a unit; an enum element is an ordinal constant whose type is an enumeration. Forms `$0A` and `$8A` (with link token) — §4.6 |
 | `$27`  | `GLOBAL_PRIM_TAG`   | Initialised unit-level variable or typed constant, of any type — same body as `$20` (§4.5)              |
 | `$28`  | `PROC_TAG`          | Procedure / method: definition (address, code size, signature) or reference; validated by its payload header |
@@ -258,11 +259,10 @@ Tag constants live in [`TRsmTag`](DPT.Rsm.Model.pas).
 `$28 PROC_TAG`, `$25`, `$03`, `$2A`, `$2C`, `$31`, `$43` and the `$64`
 unit-use family are valid both inside and outside a proc scope —
 the structural anchors on each handler are tight enough that the
-scope state isn't needed to disambiguate. `$21` and `$22` are only read
-inside a proc scope (`FScanInProc`); `$20` goes to `HandleLocalRecord`
-inside one and to `HandleModuleGlobalLocalTagRecord` outside; `$27` is
-read in either state. A fourth sub-record tag, `$23` (the hidden result
-parameter), has no constant and no handler (§6.54).
+scope state isn't needed to disambiguate. `$21`, `$22` and `$23` are
+only read inside a proc scope (`FScanInProc`); `$20` goes to
+`HandleLocalRecord` inside one and to `HandleModuleGlobalLocalTagRecord`
+outside; `$27` is read in either state.
 
 The dispatcher uses **single-byte fallback advance** on shape mismatch:
 when a handler rejects a candidate record (`Result := False`), the
@@ -620,7 +620,7 @@ to `FProcs[FScanProcIdx]` and drops the record when the index is `-1`.
   `Test.DPT.Issue21.TestProcMissingFromRsmYieldsNoForeignLocals32/64` on
   a copy of the fixture whose `.rsm` has one proc tag blanked.
 
-### 4.2 `$21` / `$22` — parameter records, and the body every variable record shares
+### 4.2 `$21` / `$22` / `$23` — parameter records, and the body every variable record shares
 
 #### Sub-record grammar (`$20` .. `$23`, `$27`)
 
@@ -630,6 +630,7 @@ record is known without looking at what stands behind it:
 
 ```
 <tag>  <NL: u8>  <Name>  <form: varint>  $00  <n: u8>  [$04 when n = 1]  [<token: 4 bytes> when form has $080]  <type: varint>  <location: varint>
+[ $9C  <item> ...  $FF ]
 ```
 
 * **tag** — `$20` a local of a routine or an uninitialised unit-level
@@ -638,8 +639,8 @@ record is known without looking at what stands behind it:
   parameter whose place holds a reference to the value — `var`, `out`,
   open array and more ("By-reference parameters" below); `$23` the hidden result
   parameter of a function that returns through a pointer (`23 06
-  'Result' 66 00 00 35 03 E8`; no handler, §6.54); `$27` an initialised
-  unit-level variable or typed constant (§4.5).
+  'Result' 66 00 00 35 03 E8`; "The hidden result parameter" below);
+  `$27` an initialised unit-level variable or typed constant (§4.5).
 * **form** — an unsigned prefix varint (§2) of one or two bytes that
   holds flags. `TRsmLocal.Form` and `TRsmSubRecord.Form` keep its value
   **doubled**, so that a one-byte field reads as its raw byte (`66` is
@@ -652,7 +653,7 @@ record is known without looking at what stands behind it:
   | `$010`         | The variable lives in a **register**; *location* is the register number ("Register numbers" below). |
   | `$020`         | The variable lives in **memory**; *location* is a frame offset, or a static address when it is written with four bytes or more. |
   | `$080`         | Four bytes stand in front of the type: on a unit-level variable its link token, on a `const [Ref]` parameter something else (§6.102). |
-  | `$100`         | `out` parameter (tag `$22` only). The bit makes the field two bytes long: `AText CD 02 00 00 35 03 E8`. |
+  | `$100`         | `out` parameter (tag `$22`), and the result of a `safecall` function (tag `$23`). The bit makes the field two bytes long: `AText CD 02 00 00 35 03 E8`. |
   | `$002`, `$040` | Not decoded (§6.60). `$040` is set on the locals and the spilled register parameters of a routine and clear on a Win32 parameter the caller pushed; that difference is all the scanner uses of it. |
 
   With neither `$010` nor `$020` the record declares no storage:
@@ -677,6 +678,8 @@ record is known without looking at what stands behind it:
   unsigned prefix varint of at most four bytes, always in its shortest
   form.
 * **location** — a signed prefix varint.
+* **attribute record** — `$9C`, items, `$FF` may follow the record of a
+  parameter or local ("The attribute record behind a record" below).
 
 Records of the fixture unit DebugTarget.SubRecords (Win32 unless
 stated; the type numbers are those of the build at the time of writing):
@@ -709,10 +712,76 @@ The grammar is checked against every record, not only the fixture's:
 `Test.DPT.Rsm.SubRecords.TestEveryLocalMatchesItsRecord32/64` re-reads
 each parameter and local of DebugTarget.rsm (the RTL included, more than
 20,000 records) with a varint reader of its own and compares form, type,
-location and whether the tag is `$22` with what the scanner stored;
+location and whether the tag is `$22` or `$23` with what the scanner stored;
 `Test.DPT.Rsm.Taifun.TRsmTfwTests.TestTfwEveryLocalMatchesItsRecord`
-does the same for TFW — 972,981 records in the Win32 file, 958,350 in
-the Win64 file, no difference.
+does the same for TFW — 2,093,340 records in the Win32 file, 2,086,074
+in the Win64 file, no difference.
+
+#### The attribute record behind a record
+
+The record of a parameter or local may be followed by an attribute
+record: `$9C`, items, `$FF` (the items are in §4.21 "The trailer of a
+member"). What follows it is the next record of the routine. The item
+seen there is `$17 <symbol: varint> <type description> <type
+description>`, the one a field record has (§4.9): the declared type
+where the variable is declared under another name of the type its
+record names. `AChars: MarshaledAString` of `RsChars` in
+DebugTarget.Results (Win32):
+
+```
+21 06 'AChars'  66 00 00 16 F8   9C 17 D8 02 52 00 FF   21 05 'ASeed' ...
+```
+
+— the record names type 11 (`PAnsiChar`), the item the symbol 108 and
+type 41 (`MarshaledAString`). In the unit System the
+description is text for the C++ header generator instead of a number:
+`ResBuffer` of `ConvertResToUILanguages` has `9C 17 E9 50 14 0E 'char
+*' 10 00 FF`.
+
+The bytes of an attribute record are no records of their own.
+[`TRsmScanner.SkipAttributeRecord`](DPT.Rsm.Scanner.pas) passes over it
+as a whole, behind a parameter and behind a local, with the reader of
+the type definitions
+([`TRsmTypeDefWalker.ReadTrailer`](DPT.Rsm.TypeDefs.pas)); for an
+attribute record with an item that reader does not know it answers with
+the position of the `$9C`, and the bytes are walked one by one as
+before. Until then every one was walked that way, and a byte `$63`
+among them — the `c` of `char *`, the second byte of a symbol number
+from 6336 to 6399 (`C5 63` is 6385) — was taken for the end of the
+routine's scope: the records behind it were lost, the result record and
+the locals of `ConvertResToUILanguages` among them. In DebugTarget.rsm
+that were 146 (Win32) / 153 (Win64) parameter records directly behind
+an attribute record, and 13 / 11 local records. Of TFW.rsm (Win32) the
+reader keeps 107,315 records of parameters and locals more than
+without the two changes — the result records (99,529, "The hidden
+result parameter" below) and the records behind an attribute record.
+Counted by `AuditSubRecords` on the records the reader keeps:
+
+| File | Attribute records behind a record | of them with a byte `$63` | not read by the grammar |
+|---|---|---|---|
+| DebugTarget.rsm Win32 | 11,332 | 268 | 0 |
+| DebugTarget.rsm Win64 | 11,533 | 276 | 0 |
+| TFW.rsm Win32 | 139,738 | 4,565 | 2 |
+| TFW.rsm Win64 | 140,319 | 4,710 | 3 |
+
+The ones not read have an item `$13` (`9C 13 4D 02 08 08 00 00 00 FF`
+behind `_errno` in `Winapi.Dwmapi`, §6.73). The item `$17` itself — the
+name a variable's type was declared under — is read past and not used.
+
+Pinned by `Test.DPT.Rsm.SubRecords.TestAttributeRecordBehindAParameter32/64`
+(the record of `AChars`: the attribute record ends where the record of
+`ASeed` begins, and none is read at a parameter record),
+`…TestAttributeRecordWithUnknownItem` (the bytes with the item `$13`:
+not read, the position stays),
+`…TestEveryLocalMatchesItsRecord32/64` (in the whole file no record of
+a parameter or local directly behind a record and its attribute record
+is missing from the routine's locals, and the file does
+hold attribute records with the byte `$63`), the same check on TFW in
+`Test.DPT.Rsm.Taifun.TRsmTfwTests.TestTfwEveryLocalMatchesItsRecord`
+(none missing but the ones of §6.104),
+and live by `Test.DPT.RefParams.TResultTests.TestBehindText…`
+(`ASeed`, `Result` and `LCount` of `RsChars` behind the attribute
+record).
 
 #### Register numbers
 
@@ -818,12 +887,19 @@ RBX, `Result` `0C` = RSI.
 
 The scanner records the number in `TRsmLocal.CpuRegIndex` and numbers
 the parameter by position (`RegParamIdx`).
-[`TDebugger.GetLocals`](DPT.Debugger.pas) reads a declared
-**callee-saved** register first — EBX / ESI / EDI, or RBX / RSI / RDI /
-R12..R15 ([`TryReadDeclaredParamRegister`](DPT.Debugger.pas)) — which is
-the only way to `AFour` and `AFive` above. For every other register
-parameter it looks for a spill slot or a register-to-register spill and
-falls back to the inbound register of the position. The declared
+[`TDebugger.GetLocals`](DPT.Debugger.pas) reads the declared register
+first ([`TryReadDeclaredParamRegister`](DPT.Debugger.pas)), whichever
+it is: a callee-saved one the prologue moved the parameter to — the
+only way to `AFour` and `AFive` above —, or a scratch register in a
+routine that calls nothing. That need not be the register of the
+parameter's position: `RsLeaf(ASeed: Integer): TRsTriple` of
+DebugTarget.Results (Win64) receives the result pointer in RCX and
+`ASeed` in RDX, and its records name RAX for `Result` (`16 00 00 28
+00`; `mov rax, rcx` is the first instruction behind `push rbp; mov
+rbp, rsp`) and RDX for `ASeed`. Only a parameter whose record names no
+register, or one the debugger does not read (a floating-point
+register), goes on to the spill slot, the register-to-register spill
+and the inbound register of the position. The declared
 register comes first because such a parameter has no home slot, and the
 scan for one finds stores that are something else: in `RpOptimized(var
 ACount: Integer; var APoint: TRpPoint)` of DebugTarget.RefParams
@@ -832,10 +908,12 @@ the body, which stores the result, for the spill of the first parameter
 and a store of the routine behind it for the second (§6.61). Pinned by
 `Test.DPT.RefParams.TestOtherForms…` and by
 `Test.DPT.Issue21.TestStackParamsOfOptimizedRoutineLive32/64` (Win64
-covers the three-push anchor of the stack parameter) and
+covers the three-push anchor of the stack parameter),
 `Test.DPT.Rsm.SubRecords.TestOptimizedRoutineLive32/64` (`ASeed` in EBX
-/ RBX). A parameter declared in a scratch register that is not the one
-it arrived in is still read from the inbound register (§6.61).
+/ RBX) and `Test.DPT.RefParams.TResultTests.TestRegisters…` (`RsLeaf`
+and the method `TRsHost.Corner`: scratch registers). At a routine's
+first instruction a parameter the routine moves is not in its declared
+register yet (§6.53).
 
 #### Win64: the record names the argument slot
 
@@ -877,6 +955,62 @@ On Win32 nothing shifts: the result pointer is passed behind the
 declared parameters (`Result 66 00 00 35 03 E8` of `SrLabel`, spilled
 from ECX to −12) and the parent frame on the stack.
 
+**A slot of the routine.** A memory form with a **negative** offset is
+no argument slot: the routine stored the parameter among its own
+locals, and the offset counts as that of a local does (§4.4).
+`RsOptimized(ASeed: Integer): string` of DebugTarget.Results, compiled
+with `{$O+}`, has `ASeed 26 00 00 02 E8` (−12) and `Result 26 00 00 08
+D0` (−24); its prologue is `push rbp; push rbx; sub rsp, $48; mov rbp,
+rsp; mov [rbp+$28], rcx; mov [rbp+$34], edx`. Such a record says
+nothing about the position — here the order of the records (`ASeed`,
+`Result`) is the reverse of the registers — and `GetLocals` needs none:
+it reads the slot at the anchor of the locals plus the offset, in front
+of the search for a spill, and reports the displacement from RBP
+(`$34`, `$28`) in `bp_offset`. Before, it searched for the spill of the
+counted position and showed the result pointer as `ASeed`. The Win64
+DebugTarget.rsm has 1,653 parameter records in memory with a negative
+offset.
+
+On Win32 a negative offset is the home slot the prologue spills the
+register to, and `GetLocals` goes on finding it by the store in the
+prologue (§6.61).
+
+#### A value parameter is as wide as its type
+
+The place of a register parameter is as wide as a register; a `Byte`,
+a `Word` or, in a 64-bit program, an `Integer` fills a part of it, and
+the bytes beside the value are something else. `RsNarrow(AByte: Byte;
+AWord: Word; var ACount: Integer): string` of DebugTarget.Results,
+compiled with `{$O+}`:
+
+| | Win32 | Win64 |
+|---|---|---|
+| `AByte` | `16 00 00 1C 06` — EBX | `26 00 00 20 DA` — slot −19 |
+| `AWord` | `66 00 00 1E FC` — home slot −2 | `26 00 00 22 DC` — slot −18 |
+| `ACount` | `66 00 00 02 F0` — home slot −8 | `26 00 00 02 E0` — slot −16 |
+| `Result` | `16 00 00 08 08` — ESI | `26 00 00 08 C0` — slot −32 |
+
+With the arguments 112 (`$70`) and 5268 (`$1494`) the eight bytes read
+for `AByte` were `70 F8 FD 00 …` on Win32 — the rest of EBX, as the
+caller left EAX — and `70 94 14 …` on Win64: `AWord` and the address in
+`ACount`, the neighbouring slots. `evaluate AByte` showed 112 all the
+same, because it reads one byte of them; the bytes of `get_locals` were
+wrong. `GetLocals` therefore clears what stands behind a value
+parameter whose type has one, two or four bytes
+([`ClearBehindNarrowValue`](DPT.Debugger.pas), the size from
+[`TRsmReader.TypeSizeOf`](DPT.Rsm.Reader.pas)), wherever it read the
+bytes from. A parameter passed by reference is left as read: its place
+holds an address. Other sizes are left as well — no address and no
+value passed through one has one, two or four bytes in a 64-bit
+program, and in a 32-bit one four bytes are the whole register.
+
+Pinned by `Test.DPT.RefParams.TResultTests.TestRegisters…` (`AByte`,
+`AWord` and the `Integer` `ASeed` of `RsOptimized` with all eight
+bytes; `ACount`, by reference, with its value and, on Win64, its slot)
+and `…TestOddSize…` (a `const` record of three bytes, whose place holds
+an address in a 64-bit program: all of it is kept; the `Integer` behind
+it with all eight bytes on Win32 too).
+
 A **floating-point** parameter among the first four arrives in an XMM
 register and is stored to its home with `movss` / `movsd`, which the
 spill search for the integer register of the position does not find.
@@ -887,8 +1021,12 @@ of the stack-passed parameters (`ARatio 62 00 00 3D 03 30` of
 Pinned by `Test.DPT.Rsm.SubRecords.TestParamsBehindHiddenParameterLive32/64`
 (the three routines above and an optimised string function),
 `…TestDeclaredRegisterFollowsPosition64` (every parameter behind a
-hidden one has the `RegParamIdx` of its register) and
-`…TestConstAndVarParamsLive32/64` (the `Double`).
+hidden one has the `RegParamIdx` of its register),
+`…TestConstAndVarParamsLive32/64` (the `Double`),
+`Test.DPT.RefParams.TResultTests.TestRegisters64` (`ASeed` and `Result`
+of `RsOptimized` in slots of the routine, and that the reported offset
+leads to the slot) and `…TestEveryLocalMatchesItsRecord64` (the offsets
+of the whole file).
 
 #### By-reference parameters (tag `$22`)
 
@@ -918,9 +1056,10 @@ type numbers of the build at the time of writing):
 | `Self` of `TRpCounter.Advance`, the method of a record | `$22`  `66 00 00 36 F8` | reference to the record |
 | `Self` of `TRpHost.Take`, the method of a class | `$21`  `66 00 00 3A F8` | the object |
 
-Every `out` parameter has the tag: none of the 724 (Win32) / 808
-(Win64) parameters with the form bit `$100` in DebugTarget.rsm has
-another one. A value or `const` parameter that the calling convention
+Every `out` parameter has the tag: none of the parameters with the
+form bit `$100` in DebugTarget.rsm has `$21` (the bit also stands on
+the `$23` record of a `safecall` function, below). A value or `const`
+parameter that the calling convention
 passes by reference has the tag `$21` and is not told apart from one
 passed by value (§6.101).
 
@@ -997,6 +1136,100 @@ with and without TD32; the expected values follow from the argument of
 * `Test.DPT.MCP.Server.TestMcpGetLocalsByReference` — `by_reference`
   in the answer of `get_locals`.
 
+#### The hidden result parameter (tag `$23`)
+
+A function whose result does not come back in a register writes it
+through a pointer its caller passes: a hidden parameter. Its record has
+the tag `$23`, the name `Result`, the declared type of the result and,
+as its location, the place of the pointer — as a `$22` record names the
+place of a reference. It stands behind the declared parameters.
+[`HandleParamRecord`](DPT.Rsm.Scanner.pas) reads it like them and sets
+`ByReference`, so the consumer note of "By-reference parameters" holds
+for it: `get_locals` has `Result` with `"by_reference": true` and the
+bytes of the value, and `evaluate Result` and `evaluate Result.Field`
+read the value. Until the tag was dispatched the bytes were walked
+singly and such a function had no `Result` among its locals.
+
+In the fixture unit DebugTarget.Results the result has the tag for the
+types `string`, `AnsiString`, `ShortString`, `WideString`, a record of
+12 bytes, a set of 14 bytes, a dynamic and a static array, an
+interface, a `Variant` and a method pointer. An `Integer` result is a
+local of the routine (`$20 Result`), and so is a record of 8 bytes in
+the Win64 file, where it comes back in RAX; the Win32 file has `$23`
+for that record.
+
+Where the pointer is (bytes behind the name):
+
+| Function | Win32 | Win64 |
+|---|---|---|
+| `RsText(ASeed): string` | `ASeed 66 00 00 02 F8`, `Result 66 00 00 08 F0` — behind the parameter: arrives in EDX, spilled to −8 | `ASeed 66 00 00 02 30`, `Result 66 00 00 08 20` — in front of it: slot +16, `ASeed` +24 |
+| `RsThree(AFirst, ASecond, AThird): string` | `Result 26 00 00 08 10` — the three registers are taken, the caller pushed it (+8) | `Result … 20` (+16), the parameters +24 .. +40 |
+| `TRsHost.Name: string` | `Self … F8`, `Result … F0` | `Self … 20`, `Result … 30`: behind `Self` |
+| nested `Inner(AAdd): string` | `AAdd … F8`, `Result … F0`; the parent frame is pushed | `AAdd … 40`, `Result … 30`: behind the parent frame, which has +16 and no record |
+| `RsOptimized(ASeed): string`, `{$O+}` | `ASeed 16 00 00 02 0A` (EDI), `Result 16 00 00 08 08` (ESI) | `ASeed 26 00 00 02 E8`, `Result 26 00 00 08 D0`: slots of the routine ("Win64: the record names the argument slot") |
+| `RsLeaf(ASeed): TRsTriple`, `{$O+}`, calls nothing | `ASeed … 00` (EAX), `Result 16 00 00 24 02` (EDX): where they arrived | `ASeed … 04` (RDX), `Result 16 00 00 28 00` (RAX): moved there from RCX |
+| `RsSafe(ASeed): Integer; safecall` | `ASeed 26 00 00 02 10`, `Result 4D 02 00 00 02 18` | `ASeed 66 00 00 02 20`, `Result CD 02 00 00 02 30` |
+
+So the pointer follows the declared parameters on Win32 — its position
+among the register parameters is the one the scanner counts — and
+stands in front of them on Win64, behind `Self` and the parent frame of
+a nested routine. The scanner does not need the position there: the
+record names the argument slot, a slot of the routine or a register.
+
+A **`safecall`** function hands its caller the code of an error, and
+every result, an `Integer` too, goes through the hidden parameter. Its
+record has the form bit `$100` of an `out` parameter (`$126` / `$166`),
+and on Win64 the pointer is behind the declared parameters as well
+(+24, `ASeed` +16). TFW.rsm has 771 such records in either file.
+
+A function without a declared parameter has the result record as the
+first of its scope (`RsNone`); it opens the scope for the closing `$63`
+like any parameter record (`FScanSeenLocalSinceProc`).
+
+**Where the records are.** The bytes `23 06 'Result'` occur 1,387 times
+in DebugTarget.rsm (Win32; 1,311 in the Win64 file). 1,157 (1,092) are
+locals of a routine. 208 (197) stand behind a repeated record of a
+routine that is already known, whose sub-records the scanner discards
+(§4.1 "Duplicate-name handling"), 20 behind a reference record that the
+definition of the routine replaced later, and 2 between `$6A` and `$6B`
+where no routine scope is open (§6.73). Every record with the tag that
+the reader keeps is named `Result`. TFW.rsm has 99,529 result records
+in the Win32 file and 98,468 in the Win64 file; there 2 and 1 byte runs
+with the tag and another name follow the grammar by chance (§6.103).
+
+At a function's first instruction the pointer is not in the place the
+record names yet (§6.53); `evaluate` says so when the address it finds
+cannot be read.
+
+Pinned by `TResultTests` in
+[Test.DPT.RefParams.pas](../Test/Test.DPT.RefParams.pas) on
+`DebugTarget.Results`, each for Win32 and Win64 and the live ones with
+and without TD32; the expected values follow from the argument of
+`ResultsProbe`:
+
+* `TestRecords…` — which functions of the fixture have a result record
+  and which a local; over the whole file every record with the tag is a
+  parameter by reference named `Result`.
+* `TestTexts…` — the four string types. `TestStructs…` — a record with
+  its fields, a wide set, a dynamic and a static array (their first
+  elements in the hint; arrays have no formatter, §6.99).
+* `TestPlaces…` — pushed by the caller, behind `Self`, in a method with
+  parameters, in a nested function.
+* `TestOddSize…` — behind a `const` record of three bytes.
+* `TestOthers…` — a record of 8 bytes, a class method, an `Integer`
+  result as the leakage guard (a local, not by reference), a `safecall`
+  function.
+* `TestRegisters…` — compiled with optimisation: in a callee-saved
+  register, in a slot of the routine, in the scratch register of a
+  function and of a method that call nothing, and behind a `Byte`, a
+  `Word` and a `var` parameter.
+* `Test.DPT.Rsm.SubRecords.TestEveryLocalMatchesItsRecord32/64` and
+  `Test.DPT.Rsm.Taifun.TRsmTfwTests.TestTfwEveryLocalMatchesItsRecord`
+  — the tag, the name and the `out` bit of every result record of the
+  whole files.
+* `Test.DPT.MCP.Server.TestMcpGetLocalsResult` — `Result` in the answer
+  of `get_locals`, and `evaluate Result.RsB`.
+
 #### `$9A` items — default parameter values
 
 Behind a routine's last sub-record and before its `$63` there is one
@@ -1013,17 +1246,21 @@ instead (§4.4 inline-variable form).
 
 #### Parameter handler
 
-[`TRsmScanner.HandleParamRecord`](DPT.Rsm.Scanner.pas) reads `$21` and
-`$22` alike and stores a `TRsmLocal` with the record's `Form` and
-`TypeIdx`, and with `ByReference` for the tag `$22`:
+[`TRsmScanner.HandleParamRecord`](DPT.Rsm.Scanner.pas) reads `$21`,
+`$22` and `$23` alike and stores a `TRsmLocal` with the record's `Form`
+and `TypeIdx`, and with `ByReference` for the tags `$22` and `$23`:
 
 * stack-passed ("Stack-passed parameters" above) — `Kind =
   lkStackParam`, the offset in `BpOffset`;
 * otherwise — `Kind = lkRegister`, `RegParamIdx` = its position among
   the routine's register parameters (on Win64: its argument slot); a
-  register form adds the number in `CpuRegIndex`, a memory form the home
-  slot the prologue spills it to in `BpOffset`; a record without a
-  location (imported and assembler routines) adds neither.
+  register form adds the number in `CpuRegIndex`, a memory form its
+  offset in `BpOffset` — the home slot the prologue spills it to or, on
+  Win64 with a negative offset, a slot of the routine; a record without
+  a location (imported and assembler routines) adds neither.
+
+Behind the record it passes over an attribute record ("The attribute
+record behind a record" above), as `HandleLocalRecord` does.
 
 An open array takes two positions. Its hidden high index is a parameter
 record of its own, named `.` (`AItems 62 00 00 59 03 F8`, then `21 01
@@ -1064,6 +1301,7 @@ record behind it as well ("By-reference parameters" above).
 > the prologue.** The record of a spilled register parameter names its
 > home (`Self 66 00 00 51 03 F8`: −4), and the scanner keeps it in
 > `TRsmLocal.BpOffset`; `GetLocals` does not use it except on Win64 for
+> a slot of the routine (a negative offset) and for
 > a parameter without an integer-register store (above), because the
 > prologue also tells it the width of the store (below) and the code
 > predates the decoded offset (§6.61). Delphi receives `Self` and the
@@ -7548,7 +7786,7 @@ leakage/non-vacuity: a cross-unit homonym still survives).
 > that is now a *confident negative* (four rounds: the Athens `-VR` linker
 > appears not to emit the table at all; lines live only in the `.map`), with
 > its residual closure items explicitly parked as cost/payoff-unfavourable.
-> (That status line predates the later entries: §6.25, §6.49 – §6.54 and
+> (That status line predates the later entries: §6.25, §6.49 – §6.53 and
 > §6.56 – §6.67 are open as well. §6.48 — the width heuristics of the
 > classic parameter / local forms — and §6.55 — register forms — are
 > closed and removed; their content is in §4.2, §4.4 and §4.5. The
@@ -7561,9 +7799,10 @@ leakage/non-vacuity: a cross-unit homonym still survives).
 > its name — is closed and stands in §4.14; §6.95 — the field linker
 > that ran for the primitive type id alone — is closed and stands in
 > §4.9 and §4.24; §6.96 — the size of a field — is closed and stands in
-> §4.14.) The
-> highest §6 number ever used is **§6.103**; the next
-> gap discovered MUST be numbered **§6.104**. Numbers are never reused or recycled — commit
+> §4.14; §6.54 — the `$23` record of the hidden result parameter — is
+> closed and stands in §4.2.) The
+> highest §6 number ever used is **§6.104**; the next
+> gap discovered MUST be numbered **§6.105**. Numbers are never reused or recycled — commit
 > messages, code comments, and pin docstrings reference closed §6.N entries
 > by their original number long after the §6 entry itself is gone, and
 > renumbering would silently invalidate those references.
@@ -7870,25 +8109,6 @@ affected on both platforms. Fix sketch: when the PC is inside the
 decoded prologue, take the return address from `[SP + 8 * pushes done
 (+ N)]` and the parameters from the live registers.
 
-### 6.54 `$23` result records have no handler (`GAP`)
-
-[DPT.Rsm.Scanner.pas `ScanSymbolStream`](DPT.Rsm.Scanner.pas) dispatches
-`$20`, `$21` and `$22`; a function that returns its result through a
-hidden pointer (records, strings, …) describes it with a fourth
-sub-record tag, `$23`, with the common body (§4.2 "Sub-record grammar")
-and standing behind the declared parameters. Its location is where the
-hidden pointer is: on Win64 its argument slot (`Result 66 00 00 35 03
-20`, +16 in `SrLabel`; +24 behind `Self` in `TSrShape.LabelOf`) or the
-register the optimiser keeps it in (`Result 16 00 00 35 03 06`, RBX, in
-`SrOptLabel`), on Win32 the slot the prologue spills it to (−12 in
-`SrLabel`). The bytes are walked singly, so `Result` is missing from
-`get_locals` for such a function, and a `$23` record is also not what
-the `FScanSeenLocalSinceProc` guard waits for. The positions of the
-declared parameters no longer depend on it (§4.2 "Win64: the record
-names the argument slot"). A handler is one call of `ReadSubRecord`;
-what it needs is the consumer side: the slot holds a pointer to the
-result, not the value.
-
 ### 6.56 Undecoded items around parameter records and in import blocks (`GAP`)
 
 Walked or skipped, never interpreted:
@@ -8038,27 +8258,22 @@ location they give is not, or not correctly, turned into a value:
   on the stack. The calling convention is not read from the proc record
   (§6.50).
 * **The declared home of a spilled register parameter is not used on
-  Win32**, and on Win64 only when the prologue scan finds no store
-  (§4.2 consumer note). The prologue scan stays the primary source
-  because it also yields the store width; using the record would remove
-  the dependence on recognised prologue shapes.
+  Win32**, and on Win64 only for a slot of the routine (a negative
+  offset) and when the prologue scan finds no store (§4.2 "Win64: the
+  record names the argument slot" and consumer note). Elsewhere the
+  prologue scan stays the primary source because it also yields the
+  store width; using the record would remove the dependence on
+  recognised prologue shapes.
 * **The spill scan takes other stores for a spill.**
   [`TryFindRegParamSpillDisp`](DPT.Debugger.pas) looks through the
   first 96 bytes of a routine for a store of the inbound register, not
   through its prologue only. In `RpOptimized` of DebugTarget.RefParams
   (Win32, `{$O+}`) it found `mov [ebp-4], eax` of the body for the
   first parameter and a store of the next routine for the second.
-  `GetLocals` avoids it only where the record names a callee-saved
-  register (§4.2 "Register-declared parameters"); a parameter the
-  optimiser left without a home and without such a register is still
+  `GetLocals` avoids it where the record names a register (§4.2
+  "Register-declared parameters") or, on Win64, a slot of the routine;
+  a parameter whose record names its home slot or no location is still
   exposed to it.
-* **A parameter declared in a scratch register that is not its inbound
-  one** (the RTL has routines with `Dest` in RCX, `Source` in RDX and
-  `MaxLen` moved to RAX) is read from the inbound register of its
-  position. Only callee-saved registers are read from the declaration
-  (`TryReadDeclaredParamRegister`), because at the routine's first
-  instructions the parameter is not there yet (§6.53). No fixture
-  routine could be made to produce the shape.
 * **Registers without a mapping.** Win32 numbers 6 and 16 .. 21 occur
   and are not identified (the floating-point stack and EBP are the
   candidates); Win64 16 and above are XMM registers, which `TRegisters`
@@ -8280,9 +8495,12 @@ enough for it:
   <number> <varint> [<varint>]` — `9C 01 6D 44 07 00 00 08 2D 05 11 6D 44
   71 44 FF` behind `Sizes` of `TRttiFloatType.GetTypeSize`; the first
   varint is `07 00 00 08` or `07 00 00 80` in every sample, the second
-  is absent behind the latter. Seen and not read: items `$04`, `$17`
-  (behind locals, §4.2), `$20`; the same record in import blocks (§6.56)
-  and behind `$25` constants (§6.65).
+  is absent behind the latter. Behind the record of a parameter or
+  local the whole attribute record is passed over (§4.2 "The attribute
+  record behind a record"); what its item `$17` says is not used, and
+  an item `$13` (TFW, behind `_errno` of `Winapi.Dwmapi`) is not in the
+  grammar. Seen and not read: items `$04`, `$20`; the same record in
+  import blocks (§6.56) and behind `$25` constants (§6.65).
 * A **nested routine** has the `$11` item too, behind its scope (`63 9C
   11 9D 32 35 32 FF` — a routine numbered 3239 inside 3213, which `$9E 35
   32` then announces as `InternalFloatToText`). The parent of a nested
@@ -8291,7 +8509,11 @@ enough for it:
 * **`$6A` / `$6B`** bracket the declarations made inside a routine;
   they are not read (the items alone decide). The same pair brackets
   the arguments of a procedural type among the type definitions
-  (§4.21 "Procedural types").
+  (§4.21 "Procedural types"). Parameter records stand between them
+  outside any routine scope as well — `6A 21 04 'Self' 06 00 00 65 0A
+  00 6A 6A 23 06 'Result' 06 00 00 5D 0A 00 6B 6B 6B`, twice in each
+  DebugTarget.rsm — and are not read there; what declares them was not
+  looked at.
 * One constant of TFW stays without a routine: `providers` in
   `iexVirtualBitmaps` (1 of 824 on Win32, 1 of 874 on Win64), whose
   routine (`TIESlippyMap.Create`) has only address-less records (the
@@ -8854,7 +9076,15 @@ negative frame offset (Win32 −22, Win64 −14) that is no argument slot —
 by its place the copy the routine makes of a by-value argument. That
 the bytes there are the set was not checked in a session.
 
-Not looked at: records, arrays and `Variant` passed by value or
+Seen on a record of three bytes, `const AOdd: TRsOdd` of `RsOdd` in
+DebugTarget.Results: the Win32 file has `22 00 00 28 10` — the caller
+pushes the three bytes themselves, at +8 — and the Win64 file `62 00 00
+2C 30`, the home slot +24, which holds the address of the caller's
+record. `get_locals` shows the bytes of the place in both, so the
+address in the 64-bit program
+(`Test.DPT.RefParams.TResultTests.TestOddSize…`).
+
+Not looked at: larger records, arrays and `Variant` passed by value or
 `const`; which sizes of which kinds go by reference under each
 convention; whether the record of every by-value parameter with a copy
 names the copy. A fix needs the rule of the convention applied to the
@@ -8893,6 +9123,38 @@ by `AuditSubRecords` (`OutNotByReference`) and printed by
 `TestTfwEveryLocalMatchesItsRecord`, not asserted. A form with bit
 `$200` could be rejected by the reader, once it is known that no
 record has it.
+
+Since the tag `$23` is read, two byte runs of the Win32 file and one of
+the Win64 file are result records by the grammar and not named
+`Result`: `]` in a routine named `Base.Word.Match` (`00 00 00 B0 04 02
+00`) and `T` in `RSConstants`, both with the form 0. Counted
+(`ResultsNamedOtherwise`) and printed like the others. In
+DebugTarget.rsm every record with the tag is named `Result`, which the
+fixture test asserts.
+
+### 6.104 A parameter or local whose name has a letter outside ASCII is not read (`GAP`)
+
+[DPT.Rsm.Scanner.pas `ReadNamedSubRecord`](DPT.Rsm.Scanner.pas) reads
+the name of a sub-record with `RsmReadIdentifier`, which takes ASCII
+letters, digits and some punctuation. The compiler writes a name with a
+letter beyond ASCII as UTF-8 (§4.6, `ueuGrün`): `AAufmaßbeleg` of TFW's
+`CVBhAmUtl.SynchronizePositions` is `21 0D 41 41 75 66 6D 61 C3 9F 62
+65 6C 65 67 66 00 00 0A E0`. Such a record is rejected and walked byte
+by byte: the variable is missing from `get_locals` and `evaluate` does
+not know it; the records behind it are read. `AuditSubRecords` counts
+the records of parameters and locals that stand directly behind a
+record the reader kept and are left out for their name
+(`ParamsLeftOutNonAscii`, `LocalsLeftOutNonAscii`): 2 parameters in
+either TFW file, the one above and `ARaumbücher` of
+`TVBhAmRaBuRmSelectForm.Create`, and 2 locals, in `AddRoomsRecursive`
+and in `TVBhAmRaBuRmSelectForm.SelectRaBuRaum`. A record that follows
+one of these, or bytes the reader walks singly, is not in that count,
+so how many variables are affected is not known. No routine of
+DebugTarget has such a name. Next
+step: a parameter and a local with such a name in a fixture unit; a
+name reader for sub-records that takes the bytes from `$80` on and
+decodes UTF-8 (`RsmReadIdentifier` decodes as ANSI); and a count of the
+byte runs the wider alphabet lets in by chance (§6.103).
 
 ---
 
@@ -8988,5 +9250,5 @@ uniformly without nil checks.
 | Fields from the definitions (fixture units `DebugTarget.Fields*`) | [Test.DPT.Rsm.Fields.pas](../Test/Test.DPT.Rsm.Fields.pas) |
 | Unsigned integers, `Real48`, `Extended` by name, the type of a property with run-time type information (fixture units `DebugTarget.Numbers*`) | [Test.DPT.Numbers.pas](../Test/Test.DPT.Numbers.pas) |
 | Sets: the bytes of a set type and a value shown by its elements (fixture units `DebugTarget.Sets*`) | [Test.DPT.Sets.pas](../Test/Test.DPT.Sets.pas) |
-| Parameters passed by reference: the tag, and the value read behind the reference (fixture unit `DebugTarget.RefParams`) | [Test.DPT.RefParams.pas](../Test/Test.DPT.RefParams.pas) |
+| Parameters passed by reference: the tag, and the value read behind the reference (fixture unit `DebugTarget.RefParams`); the hidden result parameter of a function (fixture unit `DebugTarget.Results`) | [Test.DPT.RefParams.pas](../Test/Test.DPT.RefParams.pas) |
 | Size and reading of a value from the definition of its type, the first definition of a unit (fixture units `DebugTarget.FieldTypes*`, `DebugTarget.UnitConsts`) | [Test.DPT.Rsm.FieldTypes.pas](../Test/Test.DPT.Rsm.FieldTypes.pas) |

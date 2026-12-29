@@ -110,10 +110,10 @@ type
     ///   For <c>Kind = lkRegister</c> it is the register the parameter's
     ///   record itself declares (register form <c>$16</c> / <c>$12</c>, the
     ///   same numbering), or <c>$FF</c> when the record declares a memory
-    ///   location or none. The reader still locates such a parameter by its
-    ///   position (<c>RegParamIdx</c>) first; the declared register is the
-    ///   fallback for a parameter the optimiser moved into a callee-saved
-    ///   register. Meaningless for the other kinds.
+    ///   location or none. The debugger reads a parameter from the
+    ///   register its record declares; the position (<c>RegParamIdx</c>)
+    ///   is for a record that declares none. Meaningless for the other
+    ///   kinds.
     /// </summary>
     CpuRegIndex: Byte;
     /// <summary>
@@ -134,9 +134,11 @@ type
     ///   parameter holds the address of the value, not the value. The
     ///   record has the tag <c>$22</c> -- a <c>var</c> or <c>out</c>
     ///   parameter, one without a type, a <c>const [Ref]</c> one, an open
-    ///   array, and the <c>Self</c> of a method of a record. A value or
-    ///   <c>const</c> parameter that the calling convention passes by
-    ///   reference has the tag <c>$21</c> and is not marked.
+    ///   array, and the <c>Self</c> of a method of a record -- or the tag
+    ///   <c>$23</c>: the hidden parameter a function returns its
+    ///   <c>Result</c> through. A value or <c>const</c> parameter that the
+    ///   calling convention passes by reference has the tag <c>$21</c> and
+    ///   is not marked.
     /// </summary>
     ByReference: Boolean;
     /// <summary>
@@ -621,6 +623,11 @@ type
     /// Register-passed parameter record tag (Self, AOwner, ... in
     /// methods whose params ride EAX/EDX/ECX or RCX/RDX/R8/R9).
     REGVAR_TAG       = $21;
+    /// Record of the hidden parameter a function returns through that
+    /// does not return in a register (a string, a record, ...): the
+    /// address the result is written to. Named Result, behind the
+    /// declared parameters.
+    RESULT_TAG       = $23;
     /// Top-level primitive global tag (Integer / string / Int64 /
     /// ShortString / object-typed nil). Distinct from LOCAL_TAG so
     /// the global-name -> primitive-id map can be populated.

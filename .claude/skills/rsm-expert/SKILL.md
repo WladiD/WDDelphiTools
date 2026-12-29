@@ -866,7 +866,7 @@ Per-tag handlers (all in [DPT.Rsm.Scanner.pas](../../../Projects/DPT/Source/DPT.
 | Tag    | Handler                                                                       |
 |--------|-------------------------------------------------------------------------------|
 | `$28`  | `HandleProcRecord` (`RsmReadRoutineName` in [DPT.Rsm.BufferIO.pas](../../../Projects/DPT/Source/DPT.Rsm.BufferIO.pas) accepts `{Unit}Type<Args>.Method`, `` ` ``, `&op_...` and `(...)` names) + `DecodeProcAddrPayload`; `ClaimRoutineConstants` hands the routine its typed constants (number from `$9E` in front of the record, §4.5) |
-| `$21` / `$22` | `HandleParamRecord` (body via `ReadSubRecord`)                         |
+| `$21` / `$22` / `$23` | `HandleParamRecord` (body via `ReadSubRecord`); `$23` is the hidden result parameter, named `Result` (§4.2). Behind the record of a parameter or local `SkipAttributeRecord` passes over a `$9C … $FF` attribute record |
 | `$20`  | `HandleLocalRecord` / `HandleModuleGlobalLocalTagRecord`                      |
 | `$27`  | `HandleGlobalPrimRecord`; `PublishUnitVariable` lists every record with a static address (`UnitVariables`, §4.4); `ReadDeclaredInsideTrailer` reads the `$9C` record behind a routine-local constant |
 | `$25`  | `HandleEnumConstantRecord`                                                    |
@@ -961,6 +961,30 @@ auto-resolve in `evaluate`" work, e.g. §6.24):
   value or `const` parameter the convention passes by reference has the
   tag `$21` and is still read as its slot (§6.101); a wrong value of
   such a parameter is that gap and no defect of the formatter.
+- The `Result` of a function that returns through a hidden pointer (a
+  string, a record, an interface, every `safecall` result) is such a
+  parameter too: tag `$23`, `ByReference`, read where the pointer
+  points (§4.2 "The hidden result parameter"). An `Integer` result is a
+  plain local.
+- **Where a parameter is, the record says** — read it before reasoning
+  about calling conventions: a register form names the register the
+  value is in, whichever it is (`TryReadDeclaredParamRegister`), and a
+  Win64 memory form with a negative offset a slot among the routine's
+  locals. The position among the register parameters (`RegParamIdx`)
+  and the prologue scan are only for a record that names the home slot
+  or nothing (§4.2 "Register-declared parameters", §6.61).
+- **The bytes of a local are asserted in full.** A register or slot is
+  wider than a `Byte`, `Word` or (Win64) `Integer`, and `evaluate`
+  reads only as many bytes as the type has — so a test that compares
+  the evaluated value, or the first bytes of `RawBytes`, stays green
+  while `get_locals` shows the neighbouring slot. Compare all eight
+  bytes (§4.2 "A value parameter is as wide as its type").
+- **Bytes behind a record that are no record** must be passed over as a
+  whole, not walked: a `$63` among them ends the routine's scope and
+  silently drops every record behind it. That was the case for the
+  attribute record behind a parameter or local (§4.2); when records of
+  a routine are missing behind a certain variable, look at the bytes
+  between the two records first.
 - `Member.Size` is the size of the field's type, not the distance to
   the next field (§4.14 "The size of a field"); 0 is a real size (an
   empty record, `array[0..-1]`).
