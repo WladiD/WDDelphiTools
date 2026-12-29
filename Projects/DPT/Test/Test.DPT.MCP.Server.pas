@@ -3560,8 +3560,8 @@ end;
 ///   (<c>ASelector</c> → EBX); the fixture then clobbers EAX/EDX
 ///   (<c>GGlobalInt * 7 + 3</c>) before the BP, so the inbound register
 ///   the debugger historically falls back to is provably stale.
-///   <c>TryFindRegParamSpillDisp</c> matches only MEMORY spills
-///   (<c>mov [ebp-NN],reg</c>), misses the reg→reg move, and reads the
+///   The spill scan of that time matched only MEMORY spills
+///   (<c>mov [ebp-NN],reg</c>), missed the reg→reg move, and read the
 ///   clobbered live register -- so <c>evaluate Self</c> returned
 ///   "Object @ &lt;garbage&gt;" (the stale EAX), NOT a real instance.
 ///   This pin goes red→green once the consumer recognises the reg→reg
@@ -3598,8 +3598,8 @@ end;
 ///   §6.35 GAP isolation pin: a sub-4-byte register parameter spilled to
 ///   its frame home with a NARROW store. `TByteParamHost.Probe`'s
 ///   <c>AByteParam: Byte</c> ($C7 = 199) is spilled `mov [ebp-5],dl` =
-///   `88 55 FB` (8-bit store) -- which TryFindRegParamSpillDisp's
-///   32-bit-only `89 55 NN` match missed, so it fell back to the live EDX
+///   `88 55 FB` (8-bit store) -- which the 32-bit-only `89 55 NN` match
+///   of the spill scan of that time missed, so it fell back to the live EDX
 ///   and `evaluate AByteParam` as int returned 0x00B9FDC7 (the low byte
 ///   is the param, the high three are the caller's stale EDX = a stack
 ///   address leak). The fix matched the byte/word store forms, returned

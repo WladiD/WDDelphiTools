@@ -40,7 +40,8 @@ uses
   Test.DPT.Rsm.UnitEnums,
   Test.DPT.Rsm.Reader,
   Test.DPT.Rsm.Taifun,
-  Test.DPT.Td32.Reader;
+  Test.DPT.Td32.Reader,
+  Test.DPT.Win64.Unwind;
 
 var
   runner: ITestRunner;

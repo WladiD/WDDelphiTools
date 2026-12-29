@@ -25,7 +25,8 @@ uses
   DPT.Rsm.UnitTypes,
   DPT.Td32.Reader,
   DPT.Debugger.Types,
-  DPT.Debugger.Evaluate;
+  DPT.Debugger.Evaluate,
+  DPT.Win64.Unwind;
 
 function OpenThread(dwDesiredAccess: Cardinal; bInheritHandle: BOOL; dwThreadId: Cardinal): THandle; stdcall; external kernel32;
 
@@ -96,10 +97,25 @@ type
   TStackFrameInfo = record
     LocalSize    : Integer;
     ProcedureName: String;
-    /// Win64 only: number of register pushes the prologue starts with
-    /// (<c>push rbp</c> and any further callee-saved register).
-    PushCount    : Integer;
     StartAddress : Pointer;
+  end;
+
+  /// <summary>
+  ///   The addresses the offsets in the records of a routine count from,
+  ///   for the frame a thread is paused in.
+  /// </summary>
+  TFrameAnchors = record
+    /// For a local, and for a parameter the routine keeps in a slot of
+    /// its own.
+    Locals        : NativeInt;
+    /// For a parameter the caller put on the stack and, on a 64-bit
+    /// target, for the home slot of one passed in a register: the slot
+    /// below the return address. Valid when HasCallerSlots.
+    CallerSlots   : NativeInt;
+    HasCallerSlots: Boolean;
+    /// 64-bit target: where the frame pointer of the routine points, or
+    /// would point if it set one -- RSP once the prologue is through.
+    FramePointer  : NativeInt;
   end;
 
   /// Re-exported from DPT.Debugger.Types (hoisted there to break the
@@ -263,22 +279,22 @@ type
     FTerminated              : Boolean;
     FThreadHandle            : THandle;
     FThreadId                : Cardinal;
+    FWin64Unwind             : TWin64UnwindTable;
     procedure ApplyBreakpointsToThread(AThreadHandle: THandle);
     procedure BeginStep(AStepType: TStepType);
     procedure CancelPendingStep;
     procedure ClearContinueSignal;
     function  HasFreeBreakpointSlot: Boolean;
     function  IsCallInstructionAt(AAddress: UIntPtr): Boolean;
+    function  FrameAnchors(const ARegs: TRegisters; AProcStart: Pointer): TFrameAnchors;
     function  Win64LocalsAnchorOffset(ALocalSize: Integer): Integer;
-    function  TryGetStackParamBase(AThreadHandle: THandle; const ARegs: TRegisters;
-      AProcStart: Pointer; out ABase: NativeInt): Boolean;
+    function  TryGetWin32TopFrame(const ARegs: TRegisters; ARoutineStart: Pointer;
+      out AReturnSlot, ASavedEbpSlot: Pointer): Boolean;
+    function  TryGetWin64Frame(const ARegs: TRegisters; out AFrame: TWin64Frame): Boolean;
     function  TryGetRecordRegister(const ARegs: TRegisters; ACpuRegIndex: Byte;
       out AValue: UIntPtr): Boolean;
     function  TryReadDeclaredParamRegister(const ARegs: TRegisters; ACpuRegIndex: Byte;
       out ABytes: TBytes): Boolean;
-    function  TryFindRegParamSpillInX64Prologue(const ACode: TBytes;
-      ARegParamIdx: Byte; out ADispFromFramePtr: Integer;
-      out AStoreWidth: Integer): Boolean;
     /// Lazily reserves the target-side scratch page used by getter
     /// call-injection: byte 0 is an INT3 ($CC) return trampoline; offset
     /// 16 is the slot a managed-result getter writes its string pointer
@@ -456,8 +472,9 @@ type
     ///   caller will see an empty byte slice for them.
     /// </summary>
     function  RegisterParamBytes(const ARegs: TRegisters; ARegParamIdx: Byte): TBytes;
-    function  TryFindRegParamSpillDisp(AProcStart: Pointer; ARegParamIdx: Byte;
-      out ADispFromFramePtr: Integer; out AStoreWidth: Integer): Boolean;
+    function  ArrivesInXmmRegister(const AProc: TRsmProc; AIndex: Integer): Boolean;
+    function  IsPushedByCaller(const ALocal: TRsmLocal; AHasFrame: Boolean): Boolean;
+    function  Win32EntryRegisterPosition(const AProc: TRsmProc; AIndex: Integer; AHasFrame: Boolean): Byte;
     function  ProcUsesEbpFrame(AProcStart: Pointer): Boolean;
     function  SetTargetContext(AThreadHandle: THandle; var AContext: TContext{$IFDEF CPUX64}; var AWow64Context: TWow64Context{$ENDIF}): Boolean;
     procedure SetHardwareBreakpointInContext(var AContext: TContext; {$IFDEF CPUX64}var AWow64Context: TWow64Context;{$ENDIF} AAddress: Pointer; ASlot: Integer);
@@ -600,7 +617,8 @@ implementation
 
 uses
 
-  DPT.Logger;
+  DPT.Logger,
+  DPT.Rsm.TypeDefs;
 
 { TDebuggerThread }
 
@@ -915,6 +933,7 @@ begin
   FLocalsReader.Free;
   FTd32Reader.Free;
   FMapScanner.Free;
+  FWin64Unwind.Free;
   if FProcessHandle <> 0 then
     CloseHandle(FProcessHandle);
   if FThreadHandle <> 0 then
@@ -1375,9 +1394,17 @@ begin
   Result := ResultList.AsArray;
 end;
 
+/// <summary>
+///   Name and first address of the routine the thread is paused in, from
+///   the .map file, and the size of the allocation its prologue makes for
+///   its locals. On a 64-bit target the size is the one the unwind
+///   information of the image gives; on a 32-bit one it is read from the
+///   prologue of a routine with an EBP frame.
+/// </summary>
 function TDebugger.GetStackFrameInfo(AThreadHandle: THandle): TStackFrameInfo;
 var
   Buf       : TBytes;
+  Frame     : TWin64Frame;
   IdxOffset : Integer;
   P         : Integer;
   Regs      : TRegisters;
@@ -1396,71 +1423,40 @@ begin
 
   Result.StartAddress := Pointer(Regs.Eip - UIntPtr(IdxOffset));
 
+  if not FTargetIs32Bit then
+  begin
+    if TryGetWin64Frame(Regs, Frame) then
+      Result.LocalSize := Frame.AllocSize;
+    Exit;
+  end;
+
   // Analyze prologue
   Buf := ReadProcessMemory(Result.StartAddress, 64);
   if Length(Buf) < 3 then
     Exit;
 
+  // x86 (32-bit) prologue analysis
+  // Skip push ebp (55) and mov ebp, esp (8B EC)
   P := 0;
-  if not FTargetIs32Bit then
+  if (Buf[P] = $55) then Inc(P);
+  if (P < Length(Buf) - 1) and (Buf[P] = $8B) and (Buf[P+1] = $EC) then Inc(P, 2);
+  if P < Length(Buf) then
   begin
-    // Delphi x64 prologue: callee-saved register pushes, then
-    // sub rsp, N, then mov rbp, rsp. The register-push set is variable
-    // (push rbp is always there; push rdi / push rsi / push rbx / etc.
-    // appear when the function uses those registers). Each non-extended
-    // register push is one byte ($50..$57); each R8..R15 push is two
-    // bytes ($41 $50..$57). Skip all of them before looking for sub rsp.
-    while P < Length(Buf) do
-    begin
-      if Buf[P] in [$50..$57] then
-        Inc(P)
-      else if (Buf[P] = $41) and (P + 1 < Length(Buf)) and (Buf[P + 1] in [$50..$57]) then
-        Inc(P, 2)
-      else
-        Break;
-      Inc(Result.PushCount);
-    end;
-    // sub rsp, imm8 (48 83 EC XX)
-    if (P + 3 < Length(Buf)) and (Buf[P] = $48) and (Buf[P+1] = $83) and (Buf[P+2] = $EC) then
-      Result.LocalSize := Buf[P+3]
-    // sub rsp, imm32 (48 81 EC XX XX XX XX)
-    else if (P + 6 < Length(Buf)) and (Buf[P] = $48) and (Buf[P+1] = $81) and (Buf[P+2] = $EC) then
-      Result.LocalSize := PLongWord(@Buf[P+3])^
-    // add rsp, -imm8 (48 83 C4 XX; dcc64 emits 48 83 C4 80 for a 128-byte frame)
-    else if (P + 3 < Length(Buf)) and (Buf[P] = $48) and (Buf[P+1] = $83) and (Buf[P+2] = $C4) and
-            (ShortInt(Buf[P+3]) < 0) then
-      Result.LocalSize := -Integer(ShortInt(Buf[P+3]))
-    // add rsp, -imm32 (48 81 C4 XX XX XX XX)
-    else if (P + 6 < Length(Buf)) and (Buf[P] = $48) and (Buf[P+1] = $81) and (Buf[P+2] = $C4) and
-            (LongInt(PLongInt(@Buf[P+3])^) < 0) then
-      Result.LocalSize := -LongInt(PLongInt(@Buf[P+3])^);
-    // After sub rsp, the compiler emits mov rbp, rsp (48 8B EC or 48 89 E5)
-    // We don't need to advance P further since LocalSize is already determined.
-  end
-  else
-  begin
-    // x86 (32-bit) prologue analysis
-    // Skip push ebp (55) and mov ebp, esp (8B EC)
-    if (Buf[P] = $55) then Inc(P);
-    if (P < Length(Buf) - 1) and (Buf[P] = $8B) and (Buf[P+1] = $EC) then Inc(P, 2);
-    if P < Length(Buf) then
-    begin
-      // push ecx (51) - common optimization for 4-byte local
-      if (Buf[P] = $51) then
-        Result.LocalSize := 4
-      // sub esp, imm8 (83 EC XX)
-      else if (Buf[P] = $83) and (Buf[P+1] = $EC) then
-        Result.LocalSize := Buf[P+2]
-      // sub esp, imm32 (81 EC XX XX XX XX)
-      else if (Buf[P] = $81) and (Buf[P+1] = $EC) then
-        Result.LocalSize := PLongWord(@Buf[P+2])^
-      // add esp, -imm8 (83 C4 XX)
-      else if (Buf[P] = $83) and (Buf[P+1] = $C4) and (ShortInt(Buf[P+2]) < 0) then
-        Result.LocalSize := -ShortInt(Buf[P+2])
-      // add esp, -imm32 (81 C4 XX XX XX XX)
-      else if (Buf[P] = $81) and (Buf[P+1] = $C4) and (LongInt(PLongInt(@Buf[P+2])^) < 0) then
-        Result.LocalSize := -LongInt(PLongInt(@Buf[P+2])^);
-    end;
+    // push ecx (51) - common optimization for 4-byte local
+    if (Buf[P] = $51) then
+      Result.LocalSize := 4
+    // sub esp, imm8 (83 EC XX)
+    else if (Buf[P] = $83) and (Buf[P+1] = $EC) then
+      Result.LocalSize := Buf[P+2]
+    // sub esp, imm32 (81 EC XX XX XX XX)
+    else if (Buf[P] = $81) and (Buf[P+1] = $EC) then
+      Result.LocalSize := PLongWord(@Buf[P+2])^
+    // add esp, -imm8 (83 C4 XX)
+    else if (Buf[P] = $83) and (Buf[P+1] = $C4) and (ShortInt(Buf[P+2]) < 0) then
+      Result.LocalSize := -ShortInt(Buf[P+2])
+    // add esp, -imm32 (81 C4 XX XX XX XX)
+    else if (Buf[P] = $81) and (Buf[P+1] = $C4) and (LongInt(PLongInt(@Buf[P+2])^) < 0) then
+      Result.LocalSize := -LongInt(PLongInt(@Buf[P+2])^);
   end;
 end;
 
@@ -1485,40 +1481,217 @@ begin
   Result := ALocalSize and not 15;
 end;
 
+{$IFDEF CPUX64}
 /// <summary>
-///   Address the offsets of stack-passed parameters (lkStackParam) count
-///   from: the slot the caller's frame pointer is saved in.
-///   <para>Win32: that is where EBP points in a routine with a stack frame
-///   (<c>push ebp; mov ebp,esp</c>). A routine without one is declined --
-///   the slot would have to be reconstructed from the prologue's pushes and
-///   allocation, and no compiled Pascal routine with stack parameters has
-///   been seen without a frame.</para>
-///   <para>Win64: RBP is loaded after the allocation and points to the
-///   BOTTOM of the frame (<c>push rbp; [push reg]...; sub rsp,N; mov
-///   rbp,rsp</c>), so the slot of the first push lies N bytes plus one
-///   pointer per further push above it. Seen in the fixture: the fifth
-///   parameter (offset +48) of TI21Derived.SetBounds is read from
-///   [rbp+N+48] with one push, that of I21FramelessSum (three pushes,
-///   N = $40) from [rbp+$80]. This is NOT the anchor of the routine's
-///   locals (Win64LocalsAnchorOffset) once a second register is saved.</para>
+///   The registers of a paused 64-bit thread in the numbering of the
+///   processor, as an unwind step takes them.
 /// </summary>
-function TDebugger.TryGetStackParamBase(AThreadHandle: THandle; const ARegs: TRegisters;
-  AProcStart: Pointer; out ABase: NativeInt): Boolean;
-var
-  FrameInfo: TStackFrameInfo;
+function Win64UnwindRegisters(const ARegs: TRegisters): TWin64Registers;
 begin
-  ABase := 0;
+  Result.Rip := ARegs.Eip;
+  Result.Gpr[0] := ARegs.Eax;
+  Result.Gpr[1] := ARegs.Ecx;
+  Result.Gpr[2] := ARegs.Edx;
+  Result.Gpr[3] := ARegs.Ebx;
+  Result.Gpr[4] := ARegs.Esp;
+  Result.Gpr[5] := ARegs.Ebp;
+  Result.Gpr[6] := ARegs.Esi;
+  Result.Gpr[7] := ARegs.Edi;
+  Result.Gpr[8] := ARegs.R8;
+  Result.Gpr[9] := ARegs.R9;
+  Result.Gpr[10] := ARegs.R10;
+  Result.Gpr[11] := ARegs.R11;
+  Result.Gpr[12] := ARegs.R12;
+  Result.Gpr[13] := ARegs.R13;
+  Result.Gpr[14] := ARegs.R14;
+  Result.Gpr[15] := ARegs.R15;
+end;
+{$ENDIF}
+
+/// <summary>
+///   The frame of the 64-bit routine the registers are in, from the
+///   unwind information of the image (DPT.Win64.Unwind). False for an
+///   address outside the routines of the image.
+/// </summary>
+function TDebugger.TryGetWin64Frame(const ARegs: TRegisters; out AFrame: TWin64Frame): Boolean;
+{$IFDEF CPUX64}
+var
+  Regs: TWin64Registers;
+begin
+  Regs := Win64UnwindRegisters(ARegs);
+  Result := FWin64Unwind.Unwind(Regs, AFrame);
+end;
+{$ELSE}
+begin
+  AFrame := Default(TWin64Frame);
+  Result := False;
+end;
+{$ENDIF}
+
+/// <summary>
+///   Where the offsets in the records of the routine at AProcStart count
+///   from, for the frame the registers ARegs are in.
+///   <para>Win32: EBP in a routine with a frame (<c>push ebp; mov
+///   ebp,esp</c>), for its locals and for the parameters its caller
+///   pushed alike. A routine without one counts its locals and stored
+///   parameters from ESP (§6.35); the slots of its caller are not worked
+///   out. Before the first instruction of a routine with a frame the
+///   anchor is where EBP will point: the slot below the return address.</para>
+///   <para>Win64: the unwind information of the image says what the
+///   prologue pushes and allocates and whether it sets RBP, so the
+///   anchors do not depend on RBP being set. The offsets of the locals
+///   count from the highest 16-byte boundary inside the allocation
+///   (Win64LocalsAnchorOffset); those of the stack-passed parameters and
+///   of the home slots from the slot below the return address, which is
+///   where a routine that begins with <c>push rbp</c> saves RBP. Seen in
+///   the fixture: the fifth parameter (offset +48) of
+///   TI21Derived.SetBounds with one push, that of I21OptimizedSum behind
+///   three, and the parameters and the local of routines that do not set
+///   RBP (DebugTarget.ParamSlots).</para>
+/// </summary>
+function TDebugger.FrameAnchors(const ARegs: TRegisters; AProcStart: Pointer): TFrameAnchors;
+var
+  Frame: TWin64Frame;
+begin
+  Result := Default(TFrameAnchors);
   if FTargetIs32Bit then
   begin
-    if not ProcUsesEbpFrame(AProcStart) then
-      Exit(False);
-    ABase := NativeInt(ARegs.Ebp);
+    if ProcUsesEbpFrame(AProcStart) then
+    begin
+      if Pointer(ARegs.Eip) = AProcStart then
+        // Before `push ebp`: ESP points to the return address, and EBP
+        // will point to the slot below it.
+        Result.Locals := NativeInt(ARegs.Esp) - SizeOf(UInt32)
+      else
+        Result.Locals := NativeInt(ARegs.Ebp);
+      Result.CallerSlots := Result.Locals;
+      Result.HasCallerSlots := True;
+    end
+    else
+      Result.Locals := NativeInt(ARegs.Esp);
+  end
+  else if TryGetWin64Frame(ARegs, Frame) then
+  begin
+    Result.FramePointer := NativeInt(Frame.Bottom);
+    Result.Locals := NativeInt(Frame.Bottom) + Win64LocalsAnchorOffset(Frame.AllocSize);
+    Result.CallerSlots := NativeInt(Frame.ReturnSlot) - 8;
+    Result.HasCallerSlots := True;
+  end;
+end;
+
+/// <summary>
+///   Win32: whether the parameter record ALocal is that of a parameter
+///   the caller pushed: an offset of the caller's slots, +8 and above,
+///   in a routine with a frame. That is the classic stack parameter and
+///   the one with the form of a parameter the routine stored alike (only
+///   a record with a place in memory has an offset). In a routine without
+///   a frame such an offset counts from ESP and names a slot of the
+///   routine.
+/// </summary>
+function TDebugger.IsPushedByCaller(const ALocal: TRsmLocal; AHasFrame: Boolean): Boolean;
+const
+  // The slot a caller pushes its last argument to, counted from the slot
+  // below the return address.
+  FirstPushedOffset = 8;
+begin
+  Result := AHasFrame and (ALocal.BpOffset >= FirstPushedOffset);
+end;
+
+/// <summary>
+///   Win32: the position among the parameter registers (0 = EAX, 1 = EDX,
+///   2 = ECX) of the parameter AIndex of AProc, counted over the records
+///   in front of it. A parameter the caller pushed takes no register
+///   (IsPushedByCaller), and neither does a record without
+///   fields. TRsmLocal.RegParamIdx counts the pushed parameter with the
+///   stored form and the empty record (DPT.Rsm.Format.md §6.61).
+/// </summary>
+function TDebugger.Win32EntryRegisterPosition(const AProc: TRsmProc; AIndex: Integer; AHasFrame: Boolean): Byte;
+var
+  Def    : TRsmTypeDef;
+  DefUnit: Integer;
+  L      : TRsmLocal;
+begin
+  Result := 0;
+  for var K: Integer := 0 to AIndex - 1 do
+  begin
+    L := AProc.Locals[K];
+    if IsPushedByCaller(L, AHasFrame) then Continue;
+    if FLocalsReader.TryGetTypeDef(AProc.SourceFileIdx, L.TypeIdx, DefUnit, Def) and
+       (Def.Tag = TRsmTypeDefTag.RECORD_TYPE) and (Def.Size = 0) then Continue;
+    Inc(Result);
+  end;
+end;
+
+/// <summary>
+///   Win64: whether the caller passes the parameter AIndex of AProc in an
+///   XMM register -- a value of a floating-point type the processor
+///   computes in one (Single and Double, which Extended is as well on
+///   this platform; Comp and Currency are integers).
+/// </summary>
+function TDebugger.ArrivesInXmmRegister(const AProc: TRsmProc; AIndex: Integer): Boolean;
+var
+  Def    : TRsmTypeDef;
+  DefUnit: Integer;
+begin
+  Result := (not AProc.Locals[AIndex].ByReference) and
+    FLocalsReader.TryGetTypeDef(AProc.SourceFileIdx, AProc.Locals[AIndex].TypeIdx, DefUnit, Def) and
+    (Def.Tag = TRsmTypeDefTag.FLOAT) and
+    (Def.FloatKind in [TRsmFloatKind.SINGLE, TRsmFloatKind.DOUBLE]);
+end;
+
+/// <summary>
+///   Win32: the slot of the return address of the routine a thread is
+///   paused in, where EBP does not lead to it -- at the first instruction
+///   of a routine, which has pushed nothing yet, and in a routine without
+///   an EBP frame, where the slot lies above what the prologue pushed and
+///   allocated (<c>push reg...; add esp,-N</c>). ASavedEbpSlot is the slot
+///   such a routine saved EBP in when it uses EBP as a register like the
+///   others, nil when EBP is still that of the caller. False for a
+///   routine with a frame behind its first instruction: [EBP+4] is the
+///   return address there.
+///   <para>ESP is taken as the prologue left it, which holds between the
+///   statements of a compiled routine.</para>
+/// </summary>
+function TDebugger.TryGetWin32TopFrame(const ARegs: TRegisters; ARoutineStart: Pointer;
+  out AReturnSlot, ASavedEbpSlot: Pointer): Boolean;
+const
+  PushEbp = $55;
+var
+  Buf    : TBytes;
+  Depth  : Integer;
+  EbpPush: Integer;
+  P      : Integer;
+begin
+  AReturnSlot := nil;
+  ASavedEbpSlot := nil;
+  if Pointer(ARegs.Eip) = ARoutineStart then
+  begin
+    AReturnSlot := Pointer(ARegs.Esp);
     Exit(True);
   end;
-  FrameInfo := GetStackFrameInfo(AThreadHandle);
-  if FrameInfo.PushCount < 1 then
+  Buf := ReadProcessMemory(ARoutineStart, 16);
+  if Length(Buf) < 16 then
     Exit(False);
-  ABase := NativeInt(ARegs.Ebp) + FrameInfo.LocalSize + (FrameInfo.PushCount - 1) * 8;
+  P := 0;
+  EbpPush := -1;
+  while Buf[P] in [$50..$57] do
+  begin
+    if Buf[P] = PushEbp then
+      EbpPush := P;
+    Inc(P);
+  end;
+  // mov ebp,esp == 8B EC (or 89 E5): a frame.
+  if ((Buf[P] = $8B) and (Buf[P + 1] = $EC)) or ((Buf[P] = $89) and (Buf[P + 1] = $E5)) then
+    Exit(False);
+  Depth := P * 4;
+  // add esp, -imm8 (83 C4 XX) / add esp, -imm32 (81 C4 XX XX XX XX)
+  if (Buf[P] = $83) and (Buf[P + 1] = $C4) and (ShortInt(Buf[P + 2]) < 0) then
+    Inc(Depth, -ShortInt(Buf[P + 2]))
+  else if (Buf[P] = $81) and (Buf[P + 1] = $C4) and (PInteger(@Buf[P + 2])^ < 0) then
+    Inc(Depth, -PInteger(@Buf[P + 2])^);
+  AReturnSlot := PByte(ARegs.Esp) + Depth;
+  if EbpPush >= 0 then
+    ASavedEbpSlot := PByte(AReturnSlot) - (EbpPush + 1) * 4;
   Result := True;
 end;
 
@@ -1527,9 +1700,10 @@ end;
 ///   its register form (TRsmLocal.CpuRegIndex). The numbers are the
 ///   compiler's: on a 32-bit target 0 = EAX, 1 = EDX, 2 = ECX (the order
 ///   the register convention passes parameters in), 3 = EBX, 4 = ESI,
-///   5 = EDI; on a 64-bit target the processor's own encoding, 0 = RAX,
-///   1 = RCX, 2 = RDX, 3 = RBX, 6 = RSI, 7 = RDI, 8..15 = R8..R15. False
-///   for every other number (the stack and frame pointers, the
+///   5 = EDI, 6 = EBP (a general register in a routine without a frame);
+///   on a 64-bit target the processor's own encoding, 0 = RAX, 1 = RCX,
+///   2 = RDX, 3 = RBX, 6 = RSI, 7 = RDI, 8..15 = R8..R15. False for every
+///   other number (the stack pointer, the 64-bit frame pointer, the
 ///   floating-point registers from 16 on). See DPT.Rsm.Format.md §4.2
 ///   "Register numbers".
 /// </summary>
@@ -1546,6 +1720,7 @@ begin
       3: AValue := ARegs.Ebx;
       4: AValue := ARegs.Esi;
       5: AValue := ARegs.Edi;
+      6: AValue := ARegs.Ebp;
     else
       Result := False;
     end
@@ -1599,243 +1774,6 @@ begin
 end;
 
 /// <summary>
-///   Finds the home slot of a register parameter by decoding a Win64
-///   prologue instruction by instruction:
-///   <c>push rbp; [push reg]...; sub rsp,N; mov rbp,rsp</c>, then the run
-///   of spill stores <c>mov [rbp+disp], reg</c>. Skipped in that run are
-///   <c>movss / movsd</c> for floating-point parameters and
-///   <c>mov [rbp+disp], imm32</c>, with which a routine that creates an
-///   anonymous method clears its managed locals in front of the parameter
-///   stores. ACode holds the routine's first bytes. The store's operand
-///   size is returned in AStoreWidth: 8 with REX.W, 2 with the <c>66</c>
-///   prefix, 1 for the byte opcode, else 4 -- an Integer parameter in RCX
-///   is spilled as <c>89 4D disp</c>, without any REX prefix. The walk ends
-///   at the first instruction that is none of these, so nothing in the
-///   body can match.
-/// </summary>
-function TDebugger.TryFindRegParamSpillInX64Prologue(const ACode: TBytes;
-  ARegParamIdx: Byte; out ADispFromFramePtr: Integer;
-  out AStoreWidth: Integer): Boolean;
-var
-  Disp   : Integer;
-  HasOp66: Boolean;
-  Len    : Integer;
-  ModRM  : Byte;
-  P      : Integer;
-  Q      : Integer;
-  Reg    : Integer;
-  Rex    : Byte;
-  Wanted : Integer;
-begin
-  Result := False;
-  ADispFromFramePtr := 0;
-  AStoreWidth := 4;
-  case ARegParamIdx of
-    0: Wanted := 1;   // RCX
-    1: Wanted := 2;   // RDX
-    2: Wanted := 8;   // R8
-    3: Wanted := 9;   // R9
-  else
-    Exit;
-  end;
-  Len := Length(ACode);
-
-  // Register pushes.
-  P := 0;
-  while P + 1 < Len do
-    if ACode[P] in [$50..$57] then
-      Inc(P)
-    else if (ACode[P] = $41) and (ACode[P + 1] in [$50..$57]) then
-      Inc(P, 2)
-    else
-      Break;
-  // sub rsp, imm8 / imm32 (or add rsp, -imm8 / -imm32)
-  if (P + 3 < Len) and (ACode[P] = $48) and (ACode[P + 1] = $83) and
-     ((ACode[P + 2] = $EC) or ((ACode[P + 2] = $C4) and (ShortInt(ACode[P + 3]) < 0))) then
-    Inc(P, 4)
-  else if (P + 6 < Len) and (ACode[P] = $48) and (ACode[P + 1] = $81) and
-          ((ACode[P + 2] = $EC) or ((ACode[P + 2] = $C4) and (LongInt(PLongInt(@ACode[P + 3])^) < 0))) then
-    Inc(P, 7);
-  // mov rbp, rsp -- without it the stores are not RBP-relative.
-  if (P + 2 < Len) and (ACode[P] = $48) and
-     (((ACode[P + 1] = $8B) and (ACode[P + 2] = $EC)) or
-      ((ACode[P + 1] = $89) and (ACode[P + 2] = $E5))) then
-    Inc(P, 3)
-  else
-    Exit;
-
-  while P + 3 < Len do
-  begin
-    Q := P;
-    HasOp66 := False;
-    Rex := 0;
-    if ACode[Q] in [$F2, $F3] then
-    begin
-      // movsd / movss [rbp+disp], xmmN:  F2|F3 [REX] 0F 11 /r
-      Inc(Q);
-      if (ACode[Q] and $F0) = $40 then
-        Inc(Q);
-      if (Q + 2 >= Len) or (ACode[Q] <> $0F) or (ACode[Q + 1] <> $11) then
-        Exit;
-      Inc(Q, 2);
-      ModRM := ACode[Q];
-      if (ModRM and $07) <> 5 then Exit;
-      case ModRM shr 6 of
-        1: P := Q + 2;
-        2: P := Q + 5;
-      else
-        Exit;
-      end;
-      Continue;
-    end;
-    if ACode[Q] = $66 then
-    begin
-      HasOp66 := True;
-      Inc(Q);
-    end;
-    if (ACode[Q] and $F0) = $40 then
-    begin
-      Rex := ACode[Q];
-      Inc(Q);
-    end;
-    if (Q + 2 < Len) and (ACode[Q] = $C7) and ((ACode[Q + 1] and $3F) = 5) and
-       ((Rex and $01) = 0) and (not HasOp66) and ((ACode[Q + 1] shr 6) in [1, 2]) then
-    begin
-      // mov [rbp+disp], imm32:  [REX.W] C7 /0 disp imm32. A routine that
-      // creates an anonymous method clears its managed locals in front of
-      // the parameter stores.
-      if (ACode[Q + 1] shr 6) = 1 then
-        P := Q + 2 + 1 + 4
-      else
-        P := Q + 2 + 4 + 4;
-      Continue;
-    end;
-    if (Q + 2 >= Len) or not (ACode[Q] in [$88, $89]) then
-      Exit;
-    ModRM := ACode[Q + 1];
-    // Base must be RBP: rm = 101 without REX.B, mod = disp8 / disp32.
-    if ((ModRM and $07) <> 5) or ((Rex and $01) <> 0) then
-      Exit;
-    case ModRM shr 6 of
-      1:
-        begin
-          Disp := ShortInt(ACode[Q + 2]);
-          P := Q + 3;
-        end;
-      2:
-        begin
-          if Q + 5 >= Len then Exit;
-          Disp := PInteger(@ACode[Q + 2])^;
-          P := Q + 6;
-        end;
-    else
-      Exit;
-    end;
-    Reg := (ModRM shr 3) and $07;
-    if (Rex and $04) <> 0 then
-      Inc(Reg, 8);
-    if Reg = Wanted then
-    begin
-      ADispFromFramePtr := Disp;
-      if ACode[Q] = $88 then
-        AStoreWidth := 1
-      else if (Rex and $08) <> 0 then
-        AStoreWidth := 8
-      else if HasOp66 then
-        AStoreWidth := 2
-      else
-        AStoreWidth := 4;
-      Exit(True);
-    end;
-  end;
-end;
-
-/// <summary>
-///   Win64: the home slot a register parameter is stored to, found in the
-///   first bytes of the routine. A 64-bit routine with a frame stores
-///   each parameter that arrives in RCX / RDX / R8 / R9 to its home slot
-///   and reads it from there afterwards, so the register is stale in the
-///   body. On a match ADispFromFramePtr is the displacement of the store
-///   from RBP and AStoreWidth its width in bytes: an Integer or narrower
-///   parameter is stored without REX.W, so only that many bytes of the
-///   slot are the value. False when no store of the register of
-///   ARegParamIdx is found, or the index is beyond the four registers.
-///   <para>Not for a 32-bit target: its records name the slot a parameter
-///   is in (DPT.Rsm.Format.md §4.2 "Win32: the record names the
-///   slot").</para>
-/// </summary>
-function TDebugger.TryFindRegParamSpillDisp(AProcStart: Pointer;
-  ARegParamIdx: Byte; out ADispFromFramePtr: Integer;
-  out AStoreWidth: Integer): Boolean;
-const
-  // How far into the routine to look for the store. Delphi emits the
-  // stores immediately after the frame setup (Self at proc+8), so a
-  // small window suffices.
-  ScanWindow = 96;
-  // MOV r/m, r
-  Op = $89;
-var
-  Buf: TBytes;
-  P  : Integer;
-  Rex: Byte;   // REX prefix of the store
-  M8 : Byte;   // ModRM for the [rbp + disp8]  form (mod=01, rm=RBP)
-  M32: Byte;   // ModRM for the [rbp + disp32] form (mod=10, rm=RBP)
-begin
-  Result := False;
-  ADispFromFramePtr := 0;
-  AStoreWidth := 4;
-
-  // The store is `mov [rbp + disp], <reg>`; the ModRM reg field selects
-  // the source register. RCX/RDX use REX.W ($48); R8/R9 add REX.R ($4C),
-  // which extends the reg field, so R8 reuses RAX's encoding and R9
-  // RCX's.
-  case ARegParamIdx of
-    0: begin Rex := $48; M8 := $4D; M32 := $8D; end;  // RCX (Self)
-    1: begin Rex := $48; M8 := $55; M32 := $95; end;  // RDX
-    2: begin Rex := $4C; M8 := $45; M32 := $85; end;  // R8
-    3: begin Rex := $4C; M8 := $4D; M32 := $8D; end;  // R9
-  else
-    Exit;  // from the fifth on the caller put the argument on the stack
-  end;
-
-  Buf := ReadProcessMemory(AProcStart, ScanWindow);
-  if Length(Buf) < 4 then
-    Exit;
-
-  // Read the run of stores as instructions first. It finds the stores
-  // the byte scan below cannot express -- a 32-bit or narrower parameter
-  // is stored WITHOUT the REX.W prefix (mov [rbp+40h],ecx = 89 4D 40) --
-  // and cannot take the tail of another instruction for a store.
-  if TryFindRegParamSpillInX64Prologue(Buf, ARegParamIdx, ADispFromFramePtr, AStoreWidth) then
-    Exit(True);
-
-  // Take the FIRST matching store: the one of the prologue precedes any
-  // reload in the body (which uses the MOV-load opcode $8B, not $89) and
-  // any later store. The prefix asked for carries REX.W: a store of all
-  // eight bytes.
-  P := 0;
-  while P < Length(Buf) - 3 do
-  begin
-    if (Buf[P] = Rex) and (Buf[P + 1] = Op) then
-    begin
-      if Buf[P + 2] = M8 then
-      begin
-        ADispFromFramePtr := ShortInt(Buf[P + 3]);
-        AStoreWidth := 8;
-        Exit(True);
-      end;
-      if (Buf[P + 2] = M32) and (P + 7 <= Length(Buf)) then
-      begin
-        ADispFromFramePtr := PInteger(@Buf[P + 3])^;
-        AStoreWidth := 8;
-        Exit(True);
-      end;
-    end;
-    Inc(P);
-  end;
-end;
-
-/// <summary>
 ///   Whether a 32-bit routine addresses its frame through EBP. One that
 ///   does begins with <c>push ebp; mov ebp,esp</c>; every other routine
 ///   has no frame of that kind and counts the offsets of its locals and
@@ -1867,20 +1805,37 @@ begin
             ((Buf[P] = $89) and (Buf[P + 1] = $E5));
 end;
 
+/// <summary>
+///   The call stack of a paused thread, the routine it is in first.
+///   <para>Win64: each routine of the image is taken off the stack as its
+///   unwind information says (DPT.Win64.Unwind), from RSP and the
+///   registers the routine saved; RBP need not be a frame pointer, and
+///   the thread may be inside a prologue. The first frame outside the
+///   image (a system library) is the last one listed: its unwind
+///   information is not read.</para>
+///   <para>Win32: the chain of saved EBP values -- [EBP] is the caller's
+///   EBP, [EBP+4] the return address --, through frames outside the
+///   image as well. The routine the thread is in is taken off first
+///   where it has no EBP frame, or has not built it yet
+///   (TryGetWin32TopFrame); a routine without a frame further down the
+///   stack is not in the chain, so its caller is left out.</para>
+/// </summary>
 function TDebugger.GetStackTrace(AThreadHandle: THandle): TArray<TStackFrame>;
 var
-  Buf        : TBytes;
-  Regs       : TRegisters;
-  Frame      : TStackFrame;
-  FramePtr   : UIntPtr;
-  FrameSize  : Integer;
-  Frames     : IList<TStackFrame>;
-  IdxOffset  : Integer;
-  P          : Integer;
-  ProcStartVA: UInt64;
-  Pushes     : Integer;
-  RelativeVA : UInt64;
-  ReturnAddr : UIntPtr;
+  Regs        : TRegisters;
+  Frame       : TStackFrame;
+  FramePtr    : UIntPtr;
+  Frames      : IList<TStackFrame>;
+  IdxOffset   : Integer;
+  RelativeVA  : UInt64;
+  ReturnAddr  : UIntPtr;
+  ReturnSlot  : Pointer;
+  RoutineStart: Pointer;
+  SavedEbpSlot: Pointer;
+  {$IFDEF CPUX64}
+  Unwound     : TWin64Registers;
+  Win64Frame  : TWin64Frame;
+  {$ENDIF}
 begin
   try
 
@@ -1893,6 +1848,9 @@ begin
   RelativeVA := 0;
   IdxOffset := 0;
   Frames := Collections.NewPlainList<TStackFrame>;
+  {$IFDEF CPUX64}
+  Unwound := Win64UnwindRegisters(Regs);
+  {$ENDIF}
 
   while (Frames.Count < 50) and (ReturnAddr > FBaseAddress) do
   begin
@@ -1900,6 +1858,7 @@ begin
     Frame.UnitName := '';
     Frame.ProcedureName := '';
     Frame.LineNumber := 0;
+    RoutineStart := nil;
 
     if Assigned(FMapScanner) and (ReturnAddr >= FBaseAddress + $1000) and
        (ReturnAddr < FBaseAddress + $10000000) then
@@ -1908,65 +1867,36 @@ begin
       Frame.UnitName := FMapScanner.ModuleNameFromAddr(RelativeVA);
       Frame.ProcedureName := FMapScanner.ProcNameFromAddr(RelativeVA, IdxOffset);
       Frame.LineNumber := FMapScanner.LineNumberFromAddr(RelativeVA);
+      if Frame.ProcedureName <> '' then
+        RoutineStart := Pointer(ReturnAddr - UIntPtr(IdxOffset));
     end;
 
     Frames.Add(Frame);
 
-    if FramePtr = 0 then Break;
-
-    if (not FTargetIs32Bit) and Assigned(FMapScanner) and (Frame.ProcedureName <> '') then
+    if not FTargetIs32Bit then
     begin
-      // x64: Delphi prologue is
-      //   push rbp; [push <callee-saved reg>]...; sub rsp, N; mov rbp, rsp
-      // so with K pushes the saved RBP is at [RBP + N + 8*(K-1)] and the
-      // return address right above it. Counting only "push rbp" walked
-      // into the locals of every routine that saves a second register
-      // (about half of all framed routines) and ended the trace -- or
-      // continued it with garbage -- one frame in.
-      ProcStartVA := RelativeVA - UInt64(IdxOffset);
-      FrameSize := 0;
-      Buf := ReadProcessMemory(Pointer(FBaseAddress + $1000 + ProcStartVA), 32);
-      if Length(Buf) >= 5 then
-      begin
-        P := 0;
-        Pushes := 0;
-        if Buf[P] = $55 then // push rbp
-        begin
-          Inc(P);
-          Inc(Pushes);
-          while P + 1 < Length(Buf) do
-            if Buf[P] in [$50..$57] then
-            begin
-              Inc(P);
-              Inc(Pushes);
-            end
-            else if (Buf[P] = $41) and (Buf[P + 1] in [$50..$57]) then
-            begin
-              Inc(P, 2);
-              Inc(Pushes);
-            end
-            else
-              Break;
-        end;
-        if (P + 3 < Length(Buf)) and (Buf[P] = $48) and (Buf[P+1] = $83) and (Buf[P+2] = $EC) then
-          FrameSize := Buf[P+3]
-        else if (P + 6 < Length(Buf)) and (Buf[P] = $48) and (Buf[P+1] = $81) and (Buf[P+2] = $EC) then
-          FrameSize := PLongWord(@Buf[P+3])^
-        else if (P + 3 < Length(Buf)) and (Buf[P] = $48) and (Buf[P+1] = $83) and (Buf[P+2] = $C4) and
-                (ShortInt(Buf[P+3]) < 0) then
-          FrameSize := Cardinal(-Integer(ShortInt(Buf[P+3])))
-        else if (P + 6 < Length(Buf)) and (Buf[P] = $48) and (Buf[P+1] = $81) and (Buf[P+2] = $C4) and
-                (LongInt(PLongInt(@Buf[P+3])^) < 0) then
-          FrameSize := Cardinal(-Int64(LongInt(PLongInt(@Buf[P+3])^)));
-        if Pushes > 1 then
-          Inc(FrameSize, (Pushes - 1) * 8);
-      end;
-      ReturnAddr := ReadTargetPointer(PByte(FramePtr) + FrameSize + 8);
-      FramePtr := ReadTargetPointer(PByte(FramePtr) + FrameSize);
+      {$IFDEF CPUX64}
+      // A frame outside the routines of the image ends the walk: its
+      // unwind information is in another module, and RBP is no frame
+      // chain on this platform.
+      Unwound.Rip := ReturnAddr;
+      if not FWin64Unwind.Unwind(Unwound, Win64Frame) then Break;
+      ReturnAddr := Unwound.Rip;
+      {$ELSE}
+      Break;
+      {$ENDIF}
+    end
+    else if (Frames.Count = 1) and (RoutineStart <> nil) and
+       TryGetWin32TopFrame(Regs, RoutineStart, ReturnSlot, SavedEbpSlot) then
+    begin
+      ReturnAddr := ReadTargetPointer(ReturnSlot);
+      if SavedEbpSlot <> nil then
+        FramePtr := ReadTargetPointer(SavedEbpSlot);
     end
     else
     begin
-      // x86: classic EBP chain - [EBP] = saved EBP, [EBP+4] = return address
+      if FramePtr = 0 then Break;
+      // The classic chain: [EBP] = saved EBP, [EBP+4] = return address.
       ReturnAddr := ReadTargetPointer(PByte(FramePtr) + FTargetPointerSize);
       FramePtr := ReadTargetPointer(Pointer(FramePtr));
     end;
@@ -2658,8 +2588,8 @@ function TDebugger.GetLocalAddress(AThreadHandle: THandle; const AName: String;
 const
   CodeSectionRVA = $1000;
 var
+  Anchors     : TFrameAnchors;
   BaseAddr    : NativeInt;
-  FrameInfo   : TStackFrameInfo;
   ProcIdx     : Integer;
   Proc        : TRsmProc;
   Regs        : TRegisters;
@@ -2685,24 +2615,11 @@ begin
   if ProcIdx < 0 then
     Exit;
 
-  // Same Win64 frame-base correction as GetLocals: Delphi-x64's
-  //   push rbp; sub rsp, N; mov rbp, rsp
-  // leaves RBP at the bottom of the locals area, while TD32 emits
-  // BPREL offsets relative to the logical top, requiring +LocalSize.
+  // The same anchors as GetLocals reads from (§6.39: the .map-corrected
+  // start of the routine).
   Proc := FLocalsReader.Procs[ProcIdx];
-
-  BaseAddr := NativeInt(Regs.Ebp);
-  if not FTargetIs32Bit then
-  begin
-    FrameInfo := GetStackFrameInfo(AThreadHandle);
-    if FrameInfo.LocalSize > 0 then
-      BaseAddr := BaseAddr + Win64LocalsAnchorOffset(FrameInfo.LocalSize);
-  end
-  else if not ProcUsesEbpFrame(Pointer(NativeUInt(FBaseAddress) +
-            CodeSectionRVA + ProcStartOff)) then  // §6.39: .map-corrected proc start
-    // §6.35: frameless x86 proc reuses EBP as scratch and addresses its
-    // locals off ESP (the frame bottom the TD32 offsets are anchored to).
-    BaseAddr := NativeInt(Regs.Esp);
+  Anchors := FrameAnchors(Regs, Pointer(NativeUInt(FBaseAddress) + CodeSectionRVA + ProcStartOff));
+  BaseAddr := Anchors.Locals;
 
   // Of several inline variables of the name, the one GetLocals keeps.
   Td32ProcIdx := Td32ProcAt(SegmentOff);
@@ -2734,13 +2651,13 @@ begin
       end;
       if Proc.Locals[I].Kind in [lkRegister, lkRegisterResident, lkNoLocation] then
         Exit(False);
-      // A stack-passed parameter counts from the saved-frame-pointer
-      // slot, not from the anchor of the routine's own locals.
+      // A stack-passed parameter counts from the slot below the return
+      // address, not from the anchor of the routine's own locals.
       if Proc.Locals[I].Kind = lkStackParam then
       begin
-        if not TryGetStackParamBase(AThreadHandle, Regs,
-             Pointer(NativeUInt(FBaseAddress) + CodeSectionRVA + ProcStartOff), BaseAddr) then
+        if not Anchors.HasCallerSlots then
           Exit(False);
+        BaseAddr := Anchors.CallerSlots;
       end;
       AAddress := Pointer(BaseAddr + Proc.Locals[I].BpOffset);
       Exit(True);
@@ -2808,12 +2725,13 @@ const
   // a TD32 lookup we subtract image base + $1000.
   CodeSectionRVA = $1000;
   ReadSize       = 8;
-  // Return address and saved RBP: the home slot of the first register
-  // parameter of a Win64 routine, counted from the saved-RBP slot.
-  Win64FirstHomeSlotOffset = 16;
 var
+  Anchors   : TFrameAnchors;
+  AtEntry   : Boolean;
   BaseAddr  : NativeInt;
-  FrameInfo : TStackFrameInfo;
+  InMemory  : Boolean;
+  PushedByCaller: Boolean;
+  Win32Frame: Boolean;
   Loc       : TLocalVar;
   ProcIdx   : Integer;
   Proc      : TRsmProc;
@@ -2824,9 +2742,6 @@ var
   SegmentOff: NativeUInt;
   ProcStartOff: NativeUInt;
   SlotAddr  : UIntPtr;
-  SpillDisp : Integer;
-  SpillWidth: Integer;
-  StackParamBase: NativeInt;
   Td32ProcIdx: Integer;
   I         : Integer;
 begin
@@ -2847,33 +2762,27 @@ begin
     Exit;
   Td32ProcIdx := Td32ProcAt(SegmentOff);
 
-  // Compute the base for BPREL resolution. On x86 Delphi the prologue is
+  // The addresses the offsets of the records count from. On x86 the
+  // prologue of a routine with a frame is
   //   push ebp; mov ebp, esp; sub esp, N
-  // so EBP points one slot above the locals and TD32 BPREL offsets are
-  // negative offsets directly applicable to EBP.
-  // On x64 Delphi the prologue is
+  // so EBP points one slot above the locals and their negative offsets
+  // apply to it directly. On x64 it is
   //   push rbp; sub rsp, N; mov rbp, rsp
-  // so RBP points to the BOTTOM of the local area while TD32 still
-  // emits BPREL offsets relative to the LOGICAL frame top. To recover
-  // that anchor on x64 we add the prologue's allocation to RBP, less the
-  // alignment padding it may contain (Win64LocalsAnchorOffset).
+  // so RBP points to the BOTTOM of the local area, while the offsets
+  // count from the logical frame top (FrameAnchors).
   Proc := FLocalsReader.Procs[ProcIdx];
   // §6.39: ProcStartOff is the .map-corrected proc start (the .rsm
-  // Proc.SegmentOffset can be the mis-decoded address); the prologue reads
-  // below (ProcUsesEbpFrame / TryFindRegParamSpillDisp) must hit real code.
+  // Proc.SegmentOffset can be the mis-decoded address); the prologue read
+  // (ProcUsesEbpFrame) must hit real code.
   ProcStart := Pointer(NativeUInt(FBaseAddress) + CodeSectionRVA + ProcStartOff);
 
-  BaseAddr := NativeInt(Regs.Ebp);
-  if not FTargetIs32Bit then
-  begin
-    FrameInfo := GetStackFrameInfo(AThreadHandle);
-    if FrameInfo.LocalSize > 0 then
-      BaseAddr := BaseAddr + Win64LocalsAnchorOffset(FrameInfo.LocalSize);
-  end
-  else if not ProcUsesEbpFrame(ProcStart) then
-    // §6.35: an x86 routine without a frame uses EBP like any register
-    // and addresses its locals and stored parameters off ESP.
-    BaseAddr := NativeInt(Regs.Esp);
+  Anchors := FrameAnchors(Regs, ProcStart);
+  BaseAddr := Anchors.Locals;
+  // Before the first instruction of the routine -- where a breakpoint on
+  // its `begin` and a step into it stop -- no parameter is stored or
+  // moved yet.
+  AtEntry := Pointer(Regs.Eip) = ProcStart;
+  Win32Frame := FTargetIs32Bit and ProcUsesEbpFrame(ProcStart);
   ResultList := Collections.NewPlainList<TLocalVar>;
   for I := 0 to Proc.Locals.Count - 1 do
   begin
@@ -2897,84 +2806,68 @@ begin
       // is not what bp_offset reports: that is the slot the value was
       // actually read from, or 0.
       Loc.BpOffset := 0;
-      if TryReadDeclaredParamRegister(Regs, Proc.Locals[I].CpuRegIndex, RegBytes) then
+      InMemory := (Proc.Locals[I].Form and TRsmLocalForm.IN_MEMORY) <> 0;
+      // Win32: a parameter the caller pushed is in its slot from the
+      // start.
+      PushedByCaller := IsPushedByCaller(Proc.Locals[I], Win32Frame);
+      if AtEntry and not PushedByCaller then
+      begin
+        // The parameter is in the register the caller passed it in,
+        // whatever place of the body the record names.
+        if FTargetIs32Bit then
+          Loc.RawBytes := RegisterParamBytes(Regs, Win32EntryRegisterPosition(Proc, I, Win32Frame))
+        else if ArrivesInXmmRegister(Proc, I) then
+          // Win64: in an XMM register, which this debugger does not read.
+          Loc.RawBytes := nil
+        else
+          Loc.RawBytes := RegisterParamBytes(Regs, Proc.Locals[I].RegParamIdx);
+      end
+      else if TryReadDeclaredParamRegister(Regs, Proc.Locals[I].CpuRegIndex, RegBytes) then
         // The record names the register the parameter is in. It has no
         // home slot then, and a store that looks like its spill is
         // something else; where the routine moved it, the register it
         // arrived in is free for other use.
         Loc.RawBytes := RegBytes
-      else if FTargetIs32Bit then
+      else if InMemory then
       begin
-        if (Proc.Locals[I].Form and TRsmLocalForm.IN_MEMORY) <> 0 then
+        // The record names the slot the parameter is in. The parameter's
+        // position among the registers is not needed, and the count of
+        // the records in front of it is not that position where one of
+        // them takes no register.
+        if FTargetIs32Bit then
         begin
-          // Win32: the record names the slot the parameter is in, with an
-          // offset that counts like that of a local -- from EBP in a
+          // Win32: the offset counts like that of a local -- from EBP in a
           // routine with a frame, from ESP in one without. Below EBP it
           // is the slot the prologue stores the register to, or the copy
           // the routine makes of a record passed by value; above it a
           // slot the caller pushed, which a record of this form can name
           // as well (seen where the routine takes the parameter's
-          // address). The parameter's position among the registers is not
-          // needed, and the count of the records in front of it is not
-          // that position where one of them takes no register.
+          // address).
+          SlotAddr := UIntPtr(BaseAddr + Proc.Locals[I].BpOffset);
           Loc.BpOffset := Proc.Locals[I].BpOffset;
-          Loc.RawBytes := ReadProcessMemory(Pointer(UIntPtr(BaseAddr + Proc.Locals[I].BpOffset)), ReadSize);
         end
         else
-          // The record names no place (the declaration of an imported
-          // routine): the register of the parameter's position.
-          Loc.RawBytes := RegisterParamBytes(Regs, Proc.Locals[I].RegParamIdx);
-      end
-      else if Proc.Locals[I].BpOffset < 0 then
-      begin
-        // Win64: a negative offset names a slot of the routine itself,
-        // counted like the offset of a local -- where the routine put the
-        // parameter instead of its home slot. The record says it; the
-        // parameter's position among the registers is not needed, and is
-        // not known either where a hidden parameter stands in front.
-        SlotAddr := UIntPtr(BaseAddr + Proc.Locals[I].BpOffset);
-        Loc.RawBytes := ReadProcessMemory(Pointer(SlotAddr), ReadSize);
-        Loc.BpOffset := Int32(NativeInt(SlotAddr) - NativeInt(Regs.Ebp));
-      end
-      else if TryFindRegParamSpillDisp(ProcStart, Proc.Locals[I].RegParamIdx,
-           SpillDisp, SpillWidth) then
-      begin
-        // Win64: the home slot the prologue stores the register to, which
-        // is read in place of the register -- that goes stale once the
-        // body reuses it. The displacement is relative to RBP itself, not
-        // to the anchor of the locals.
-        Loc.BpOffset := SpillDisp;
-        SlotAddr := UIntPtr(NativeInt(Regs.Ebp) + SpillDisp);
-        if SpillWidth < ReadSize then
         begin
-          // A parameter of four bytes or less is stored with a store of
-          // its width into the 8-byte home slot: read only that width and
-          // zero-extend, so the bytes beside it do not leak into the
-          // value.
-          SetLength(RegBytes, ReadSize);
-          FillChar(RegBytes[0], ReadSize, 0);
-          var NarrowBytes := ReadProcessMemory(Pointer(SlotAddr), SpillWidth);
-          if Length(NarrowBytes) > 0 then
-            Move(NarrowBytes[0], RegBytes[0], Length(NarrowBytes));
-          Loc.RawBytes := RegBytes;
-        end
-        else
-          Loc.RawBytes := ReadProcessMemory(Pointer(SlotAddr), ReadSize);
-      end
-      else if ((Proc.Locals[I].Form and TRsmLocalForm.IN_MEMORY) <> 0) and
-              (Proc.Locals[I].BpOffset >= Win64FirstHomeSlotOffset) and
-              TryGetStackParamBase(AThreadHandle, Regs, ProcStart, StackParamBase) then
-      begin
-        // Win64: no integer-register spill was found, but the record
-        // names the home slot. That is the case of a floating-point
-        // parameter, which arrives in XMM0..XMM3 and is stored with
-        // movss / movsd. The home slots count from the same anchor as the
-        // stack-passed parameters behind them.
-        SlotAddr := UIntPtr(StackParamBase + Proc.Locals[I].BpOffset);
+          // Win64: a negative offset names a slot of the routine itself,
+          // counted like the offset of a local -- where the routine put
+          // the parameter instead of its home slot. Every other offset
+          // names the home slot, which the caller reserved above the
+          // return address: the prologue stores the register there (an
+          // XMM register with movss / movsd), and the offsets count from
+          // the same anchor as those of the stack-passed parameters behind
+          // them. bp_offset reports the displacement from the frame
+          // pointer.
+          if Proc.Locals[I].BpOffset < 0 then
+            SlotAddr := UIntPtr(BaseAddr + Proc.Locals[I].BpOffset)
+          else
+            SlotAddr := UIntPtr(Anchors.CallerSlots + Proc.Locals[I].BpOffset);
+          Loc.BpOffset := Int32(NativeInt(SlotAddr) - Anchors.FramePointer);
+        end;
         Loc.RawBytes := ReadProcessMemory(Pointer(SlotAddr), ReadSize);
-        Loc.BpOffset := Int32(NativeInt(SlotAddr) - NativeInt(Regs.Ebp));
       end
       else
+        // The record names no place (the declaration of an imported
+        // routine): the register of the parameter's position.
         Loc.RawBytes := RegisterParamBytes(Regs, Proc.Locals[I].RegParamIdx);
       // A value is as wide as its type, wherever it was read from.
       if not Proc.Locals[I].ByReference then
@@ -2984,14 +2877,17 @@ begin
     else if Proc.Locals[I].Kind = lkStackParam then
     begin
       // Passed on the stack by the caller: the record's offset counts from
-      // the saved-frame-pointer slot. No value when that slot is unknown.
-      if TryGetStackParamBase(AThreadHandle, Regs, ProcStart, StackParamBase) then
+      // the slot below the return address. No value when that slot is
+      // unknown.
+      if Anchors.HasCallerSlots then
       begin
-        SlotAddr := UIntPtr(StackParamBase + Loc.BpOffset);
+        SlotAddr := UIntPtr(Anchors.CallerSlots + Loc.BpOffset);
         Loc.RawBytes := ReadProcessMemory(Pointer(SlotAddr), ReadSize);
-        // Report the displacement from the frame pointer itself, as for a
-        // spilled register parameter (the same number on Win32).
-        Loc.BpOffset := Int32(NativeInt(SlotAddr) - NativeInt(Regs.Ebp));
+        // Win64: report the displacement from the frame pointer itself, as
+        // for a register parameter in its home slot. (Win32: the record's
+        // offset is that displacement.)
+        if not FTargetIs32Bit then
+          Loc.BpOffset := Int32(NativeInt(SlotAddr) - Anchors.FramePointer);
       end
       else
         Loc.RawBytes := nil;
@@ -3684,6 +3580,14 @@ begin
   FTargetIs32Bit := True;
   FTargetPointerSize := 4;
   {$ENDIF}
+
+  FreeAndNil(FWin64Unwind);
+  if not FTargetIs32Bit then
+    FWin64Unwind := TWin64UnwindTable.Create(FBaseAddress,
+      function(AAddress: UInt64; ASize: Cardinal): TBytes
+      begin
+        Result := ReadProcessMemory(Pointer(AAddress), ASize);
+      end);
 
   if ADebugEvent.CreateProcessInfo.hFile <> 0 then
     CloseHandle(ADebugEvent.CreateProcessInfo.hFile);

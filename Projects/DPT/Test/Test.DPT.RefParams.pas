@@ -222,8 +222,16 @@ type
     procedure DoTestRecords(AUse64Bit: Boolean);
     procedure DoTestSlots(AUse64Bit, AUseTd32: Boolean);
     procedure DoTestOptimized(AUse64Bit, AUseTd32: Boolean);
-    procedure DoTestFrameless(AUseTd32: Boolean);
+    procedure DoTestFrameless(AUse64Bit, AUseTd32: Boolean);
+    procedure DoTestFramelessLocals(AUse64Bit, AUseTd32: Boolean);
+    procedure DoTestAtBegin(AUse64Bit, AUseTd32: Boolean);
+    procedure DoTestCallees(AUse64Bit, AUseTd32: Boolean);
+    procedure ExpectCallers(ADebugger: TDebugger; const ACallers: array of String);
+    procedure ExpectNoValue(const ALocals: TArray<TLocalVar>; const AName: String);
+    procedure ExpectCaller(ADebugger: TDebugger; const ACaller: String);
     procedure ExpectOffset(const ALocals: TArray<TLocalVar>; const AName: String; AOffset: Integer);
+    procedure ExpectAtReportedOffset(ADebugger: TDebugger; const ALocals: TArray<TLocalVar>; const AName: String;
+      AFromStackPointer: Boolean; const AValue: TBytes);
     procedure NoteRoutine(const ARoutine: String);
   public
     [SetupFixture]
@@ -244,6 +252,18 @@ type
     procedure TestFrameless32;
     [Test]
     procedure TestFramelessRsmOnly32;
+    [Test]
+    procedure TestFramelessLocals32;
+    [Test]
+    procedure TestFramelessLocalsRsmOnly32;
+    [Test]
+    procedure TestAtBegin32;
+    [Test]
+    procedure TestAtBeginRsmOnly32;
+    [Test]
+    procedure TestCallees32;
+    [Test]
+    procedure TestCalleesRsmOnly32;
 {$IFDEF CPUX64}
     [Test]
     procedure TestRecords64;
@@ -255,6 +275,22 @@ type
     procedure TestOptimized64;
     [Test]
     procedure TestOptimizedRsmOnly64;
+    [Test]
+    procedure TestFrameless64;
+    [Test]
+    procedure TestFramelessRsmOnly64;
+    [Test]
+    procedure TestFramelessLocals64;
+    [Test]
+    procedure TestFramelessLocalsRsmOnly64;
+    [Test]
+    procedure TestAtBegin64;
+    [Test]
+    procedure TestAtBeginRsmOnly64;
+    [Test]
+    procedure TestCallees64;
+    [Test]
+    procedure TestCalleesRsmOnly64;
 {$ENDIF}
   end;
 
@@ -1855,6 +1891,97 @@ begin
 end;
 
 /// <summary>
+///   Notes a mismatch unless the stack trace of the paused thread names
+///   the routine ACaller as the caller of the paused one.
+/// </summary>
+procedure TParamSlotTests.ExpectCaller(ADebugger: TDebugger; const ACaller: String);
+begin
+  ExpectCallers(ADebugger, [ACaller]);
+end;
+
+/// <summary>
+///   Notes a mismatch unless the stack trace names, behind the routine
+///   the thread is paused in, the routines ACallers in this order and
+///   behind them, with nothing but routines by name in between, the main
+///   block of the program, which calls the probe. The 64-bit trace ends
+///   with the one frame outside the image that called the program.
+/// </summary>
+procedure TParamSlotTests.ExpectCallers(ADebugger: TDebugger; const ACallers: array of String);
+const
+  ProgramUnit = 'DebugTarget';
+var
+  Listed: String;
+  Stack : TArray<TStackFrame>;
+begin
+  Stack := ADebugger.GetStackTrace(ADebugger.LastThreadHit);
+  Listed := '';
+  for var F: TStackFrame in Stack do
+    Listed := Listed + ' <' + F.UnitName + '|' + F.ProcedureName + '>';
+  for var I: Integer := 0 to High(ACallers) do
+    if (Length(Stack) < I + 2) or not Stack[I + 1].ProcedureName.EndsWith(ACallers[I], True) then
+    begin
+      FMismatches.Add(Format('caller %d expected %s, stack trace:%s', [I + 1, ACallers[I], Listed]));
+      Exit;
+    end;
+  for var I: Integer := Length(ACallers) + 1 to High(Stack) do
+    if Stack[I].ProcedureName = '' then
+      Break
+    else if SameText(Stack[I].UnitName, ProgramUnit) then
+    begin
+      if FUse64Bit and ((I <> High(Stack) - 1) or (Stack[I + 1].UnitName <> '')) then
+        FMismatches.Add(Format('expected one frame outside the image behind the program, stack trace:%s',
+          [Listed]));
+      Exit;
+    end;
+  FMismatches.Add(Format('no frame of the program behind the callers, stack trace:%s', [Listed]));
+end;
+
+/// <summary>
+///   Win64: notes a mismatch unless the offset reported for the local
+///   AName leads to AValue when it is added to the bottom of the frame --
+///   RBP in a routine that sets it, RSP in one that does not
+///   (AFromStackPointer).
+/// </summary>
+procedure TParamSlotTests.ExpectAtReportedOffset(ADebugger: TDebugger; const ALocals: TArray<TLocalVar>;
+  const AName: String; AFromStackPointer: Boolean; const AValue: TBytes);
+var
+  Bottom: UIntPtr;
+  Bytes : TBytes;
+  Regs  : TRegisters;
+begin
+  Regs := ADebugger.GetRegisters(ADebugger.LastThreadHit);
+  if AFromStackPointer then
+    Bottom := Regs.Esp
+  else
+    Bottom := Regs.Ebp;
+  for var L: TLocalVar in ALocals do
+    if SameText(L.Name, AName) then
+    begin
+      Bytes := ADebugger.ReadProcessMemory(Pointer(Bottom + UIntPtr(NativeInt(L.BpOffset))), Length(AValue));
+      if (Length(Bytes) <> Length(AValue)) or not CompareMem(@Bytes[0], @AValue[0], Length(AValue)) then
+        FMismatches.Add(Format('%s: the reported offset %d does not lead to the value', [AName, L.BpOffset]));
+      Exit;
+    end;
+  FMismatches.Add(Format('%s: not among the locals', [AName]));
+end;
+
+/// <summary>
+///   Notes a mismatch unless the local AName of ALocals is listed
+///   without a value.
+/// </summary>
+procedure TParamSlotTests.ExpectNoValue(const ALocals: TArray<TLocalVar>; const AName: String);
+begin
+  for var L: TLocalVar in ALocals do
+    if SameText(L.Name, AName) then
+    begin
+      if Length(L.RawBytes) > 0 then
+        FMismatches.Add(Format('%s: expected no value, has %d bytes', [AName, Length(L.RawBytes)]));
+      Exit;
+    end;
+  FMismatches.Add(Format('%s: not among the locals', [AName]));
+end;
+
+/// <summary>
 ///   Puts the routine in front of the mismatches noted since the last
 ///   call, so that one session reports those of all its routines.
 /// </summary>
@@ -1876,9 +2003,13 @@ end;
 ///   recorded as the copy: not by reference, as large as the record, in
 ///   a slot of the routine. In the routine without a frame the two
 ///   stored parameters have the offsets 0 and 4, counted from ESP, and
-///   the third a register.</para>
+///   the third a register. Where such a routine keeps more values than
+///   the other registers hold, one of them is in register 6, EBP.</para>
 ///   <para>Win64: the home slots in the order of the declaration, +16
-///   and +24, and the copies of the records in slots of the routine.</para>
+///   and +24, and the copies of the records in slots of the routine. A
+///   routine without a frame pointer names the home slots by the same
+///   offsets; where it keeps a parameter in a slot of its own instead,
+///   the record has a negative offset and not the bit $040.</para>
 /// </summary>
 procedure TParamSlotTests.DoTestRecords(AUse64Bit: Boolean);
 const
@@ -1941,10 +2072,22 @@ var
       FMismatches.Add(Format('%s.%s: form $%.3x, kind %d', [ARoutine, AName, L.Form, Ord(L.Kind)]));
   end;
 
+  procedure ExpectRegisterNumber(const ARoutine, AName: String; ANumber: Byte);
+  var
+    L: TRsmLocal;
+  begin
+    if not Param(ARoutine, AName, L) then Exit;
+    if ((L.Form and TRsmLocalForm.IN_REGISTER) = 0) or (L.CpuRegIndex <> ANumber) then
+      FMismatches.Add(Format('%s.%s: form $%.3x, register %d (expected %d)',
+        [ARoutine, AName, L.Form, L.CpuRegIndex, ANumber]));
+  end;
+
 const
   // The slot a 32-bit caller pushes its last argument to: behind the
   // saved EBP and the return address.
   Win32LastPushed = 8;
+  // The number the 32-bit records have for EBP.
+  Win32Ebp        = 6;
   // The home slots of the first two arguments of a 64-bit routine.
   Win64FirstHome  = 16;
   Win64SecondHome = 24;
@@ -1963,6 +2106,10 @@ begin
       ExpectSlot('PsAddressedOpt', 'AValue', Win64FirstHome);
       ExpectSlot('PsEmptyFirst', 'ATwin', Win64FirstHome);
       ExpectSlot('PsCopied', 'ASeed', Win64SecondHome);
+      ExpectSlot('PsFrameless', 'ASeed', Win64SecondHome);
+      ExpectSlot('PsFrameless', 'AStep', Win64SecondHome + SizeOf(Int64));
+      ExpectOwnSlot('PsFramelessMany', 'AOne', SizeOf(Integer));
+      ExpectOwnSlot('PsFramelessMany', 'ATwo', SizeOf(Integer));
     end
     else
     begin
@@ -1974,6 +2121,10 @@ begin
       ExpectRegister('PsFrameless', 'ASkip');
       ExpectSlot('PsFrameless', 'ASeed', 0);
       ExpectSlot('PsFrameless', 'AStep', SizeOf(Integer));
+      ExpectRegisterNumber('PsFramelessMany', 'LFour', Win32Ebp);
+      ExpectSlot('PsFramelessThree', 'AOne', 0);
+      ExpectSlot('PsFramelessThree', 'ATwo', SizeOf(Integer));
+      ExpectSlot('PsFramelessThree', 'AThree', Win32LastPushed);
     end;
     ExpectRegister('PsAddressedOpt', 'ASeed');
     ExpectOwnSlot('PsCopied', 'ASpan', SizeOf(Int64));
@@ -2012,9 +2163,13 @@ begin
     // The offset reported is the one of the record: the slot the 32-bit
     // caller pushed its last argument to.
     if not AUse64Bit then
-      ExpectOffset(Locals, 'AValue', 8);
+      ExpectOffset(Locals, 'AValue', 8)
+    else
+      // Win64: the displacement of the home slot from the frame pointer.
+      ExpectAtReportedOffset(Debugger, Locals, 'ASeed', False, IntBytes(SlotSeed, 4));
     Expect(Debugger, 'AValue', DoubleText(SlotSeed + 21));
     Expect(Debugger, 'ASeed', IntToStr(SlotSeed), 'int');
+    ExpectCaller(Debugger, 'ParamSlotsProbe');
     NoteRoutine('PsAddressed');
 
     Debugger.ResumeExecution;
@@ -2096,34 +2251,48 @@ begin
 end;
 
 /// <summary>
-///   Live, Win32: routines without a frame, whose parameters are in
-///   slots of their own because the routine takes their address. The
-///   offsets of the records count from ESP there. The first routine makes
-///   room for two slots by moving ESP, the second for one slot with a
-///   push -- a routine has a frame only when it sets EBP. (The 64-bit
-///   routines have no frame pointer either, and their parameters are not
-///   read: §6.57.)
+///   Live: routines without a frame pointer, whose parameters are in
+///   slots because the routine takes their address. Win32: the offsets of
+///   the records count from ESP there. The first routine makes room for
+///   two slots by moving ESP, the second for one slot with a push -- a
+///   routine has a frame only when it sets EBP. Win64: the routines save
+///   two registers and allocate, and do not set RBP; the home slots of
+///   the parameters, a local and a parameter the caller passes on the
+///   stack are found from RSP, and the caller in the stack trace as well.
+///   The routine with five parameters has a frame on Win32, where two of
+///   them are pushed.
 /// </summary>
-procedure TParamSlotTests.DoTestFrameless(AUseTd32: Boolean);
+procedure TParamSlotTests.DoTestFrameless(AUse64Bit, AUseTd32: Boolean);
 var
   Debugger: TDebugger;
   Locals  : TArray<TLocalVar>;
 begin
-  FUse64Bit := False;
+  FUse64Bit := AUse64Bit;
   FNoted := 0;
-  Debugger := StartSession(AUseTd32, ['Frameless', 'FramelessOne']);
+  Debugger := StartSession(AUseTd32, ['Frameless', 'FramelessOne', 'FramelessLocal', 'FramelessFive']);
   try
     WaitForMarker(Debugger, 'Frameless');
     Locals := Debugger.GetLocals(Debugger.LastThreadHit);
     ExpectLocal(Locals, 'ASkip', False, IntBytes(SlotSeed + 60, 8));
     ExpectLocal(Locals, 'ASeed', False, IntBytes(SlotSeed + 1, 8));
     ExpectLocal(Locals, 'AStep', False, IntBytes(SlotSeed + 71, 8));
-    // Counted from ESP, like the locals of a routine without a frame.
-    ExpectOffset(Locals, 'ASeed', 0);
-    ExpectOffset(Locals, 'AStep', SizeOf(Integer));
+    if not AUse64Bit then
+    begin
+      // Counted from ESP, like the locals of a routine without a frame.
+      ExpectOffset(Locals, 'ASeed', 0);
+      ExpectOffset(Locals, 'AStep', SizeOf(Integer));
+    end
+    else
+    begin
+      // Win64: the displacement from RSP, which is the bottom of the
+      // frame of a routine that sets no frame pointer.
+      ExpectAtReportedOffset(Debugger, Locals, 'ASeed', True, IntBytes(SlotSeed + 1, 4));
+      ExpectAtReportedOffset(Debugger, Locals, 'AStep', True, IntBytes(SlotSeed + 71, 4));
+    end;
     Expect(Debugger, 'ASkip', IntToStr(SlotSeed + 60), 'int');
     Expect(Debugger, 'ASeed', IntToStr(SlotSeed + 1), 'int');
     Expect(Debugger, 'AStep', IntToStr(SlotSeed + 71), 'int');
+    ExpectCaller(Debugger, 'ParamSlotsProbe');
     NoteRoutine('PsFrameless');
 
     Debugger.ResumeExecution;
@@ -2133,7 +2302,237 @@ begin
     ExpectLocal(Locals, 'ASeed', False, IntBytes(SlotSeed + 1, 8));
     Expect(Debugger, 'ASkip', IntToStr(SlotSeed + 90), 'int');
     Expect(Debugger, 'ASeed', IntToStr(SlotSeed + 1), 'int');
+    ExpectCaller(Debugger, 'ParamSlotsProbe');
     NoteRoutine('PsFramelessOne');
+
+    Debugger.ResumeExecution;
+    WaitForMarker(Debugger, 'FramelessLocal');
+    Locals := Debugger.GetLocals(Debugger.LastThreadHit);
+    ExpectLocal(Locals, 'ASkip', False, IntBytes(SlotSeed + 100, 8));
+    ExpectLocal(Locals, 'LMid', False, IntBytes(SlotSeed + 6, 4));
+    Expect(Debugger, 'ASkip', IntToStr(SlotSeed + 100), 'int');
+    Expect(Debugger, 'LMid', IntToStr(SlotSeed + 6), 'int');
+    ExpectCaller(Debugger, 'ParamSlotsProbe');
+    NoteRoutine('PsFramelessLocal');
+
+    Debugger.ResumeExecution;
+    WaitForMarker(Debugger, 'FramelessFive');
+    Locals := Debugger.GetLocals(Debugger.LastThreadHit);
+    ExpectLocal(Locals, 'AOne', False, IntBytes(SlotSeed + 110, 8));
+    ExpectLocal(Locals, 'ATwo', False, IntBytes(SlotSeed + 121, 8));
+    ExpectLocal(Locals, 'AThree', False, IntBytes(SlotSeed + 130, 8));
+    ExpectLocal(Locals, 'AFour', False, IntBytes(SlotSeed + 140, 4));
+    ExpectLocal(Locals, 'AFive', False, IntBytes(SlotSeed + 150, 4));
+    if AUse64Bit then
+      // The same for a parameter the caller put on the stack.
+      ExpectAtReportedOffset(Debugger, Locals, 'AFive', True, IntBytes(SlotSeed + 150, 4));
+    Expect(Debugger, 'AOne', IntToStr(SlotSeed + 110), 'int');
+    Expect(Debugger, 'ATwo', IntToStr(SlotSeed + 121), 'int');
+    Expect(Debugger, 'AThree', IntToStr(SlotSeed + 130), 'int');
+    Expect(Debugger, 'AFour', IntToStr(SlotSeed + 140), 'int');
+    Expect(Debugger, 'AFive', IntToStr(SlotSeed + 150), 'int');
+    ExpectCaller(Debugger, 'ParamSlotsProbe');
+    NoteRoutine('PsFramelessFive');
+  finally
+    Debugger.Free;
+  end;
+  ExpectNoMismatch('ParamSlotsProbe');
+end;
+
+/// <summary>
+///   Live: locals of routines without a frame pointer -- the variables
+///   of a routine that keeps more values across a call than registers
+///   survive one (the 32-bit compiler uses EBP for one of them), a
+///   record, and an array of 256 bytes, for which the prologue allocates
+///   with the long form of its instruction. Behind them the parameters
+///   of such a routine on its <c>begin</c>.
+/// </summary>
+procedure TParamSlotTests.DoTestFramelessLocals(AUse64Bit, AUseTd32: Boolean);
+var
+  Debugger: TDebugger;
+  Locals  : TArray<TLocalVar>;
+begin
+  FUse64Bit := AUse64Bit;
+  FNoted := 0;
+  Debugger := StartSession(AUseTd32, ['FramelessMany', 'FramelessNoParam', 'FramelessWide', 'ThreeBegin']);
+  try
+    WaitForMarker(Debugger, 'FramelessMany');
+    Locals := Debugger.GetLocals(Debugger.LastThreadHit);
+    ExpectLocal(Locals, 'AOne', False, IntBytes(SlotSeed + 160, 4));
+    ExpectLocal(Locals, 'ATwo', False, IntBytes(SlotSeed + 170, 4));
+    ExpectLocal(Locals, 'AThree', False, IntBytes(SlotSeed + 180, 4));
+    ExpectLocal(Locals, 'LFour', False, IntBytes((SlotSeed + 160) xor (SlotSeed + 170), 4));
+    ExpectLocal(Locals, 'LFive', False, IntBytes((SlotSeed + 170) xor (SlotSeed + 180), 4));
+    ExpectLocal(Locals, 'LSix', False, IntBytes((SlotSeed + 160) xor (SlotSeed + 180), 4));
+    Expect(Debugger, 'AThree', IntToStr(SlotSeed + 180), 'int');
+    Expect(Debugger, 'LFour', IntToStr((SlotSeed + 160) xor (SlotSeed + 170)), 'int');
+    Expect(Debugger, 'LSix', IntToStr((SlotSeed + 160) xor (SlotSeed + 180)), 'int');
+    ExpectCaller(Debugger, 'ParamSlotsProbe');
+    NoteRoutine('PsFramelessMany');
+
+    Debugger.ResumeExecution;
+    WaitForMarker(Debugger, 'FramelessNoParam');
+    Locals := Debugger.GetLocals(Debugger.LastThreadHit);
+    ExpectLocal(Locals, 'LSpan', False, IntBytes(SlotSeed + 10, 8));
+    Expect(Debugger, 'LSpan.PsTicks', IntToStr(SlotSeed + 10));
+    ExpectCaller(Debugger, 'ParamSlotsProbe');
+    NoteRoutine('PsFramelessNoParam');
+
+    Debugger.ResumeExecution;
+    WaitForMarker(Debugger, 'FramelessWide');
+    Locals := Debugger.GetLocals(Debugger.LastThreadHit);
+    ExpectLocal(Locals, 'LPad', False, IntBytes(SlotSeed + 11, 4));
+    ExpectCaller(Debugger, 'ParamSlotsProbe');
+    NoteRoutine('PsFramelessWide');
+
+    // On the `begin` of a routine without a frame that stores its three
+    // parameters: they are in the registers of their positions, not yet
+    // in the slots their records name -- the third of which has, on
+    // Win32, an offset a pushed parameter of a routine with a frame has
+    // as well.
+    Debugger.ResumeExecution;
+    WaitForMarker(Debugger, 'ThreeBegin');
+    Locals := Debugger.GetLocals(Debugger.LastThreadHit);
+    ExpectLocal(Locals, 'AOne', False, IntBytes(SlotSeed + 210, 8));
+    ExpectLocal(Locals, 'ATwo', False, IntBytes(SlotSeed + 220, 8));
+    ExpectLocal(Locals, 'AThree', False, IntBytes(SlotSeed + 230, 8));
+    Expect(Debugger, 'AOne', IntToStr(SlotSeed + 210), 'int');
+    Expect(Debugger, 'AThree', IntToStr(SlotSeed + 230), 'int');
+    ExpectCaller(Debugger, 'ParamSlotsProbe');
+    NoteRoutine('PsFramelessThree');
+  finally
+    Debugger.Free;
+  end;
+  ExpectNoMismatch('ParamSlotsProbe');
+end;
+
+/// <summary>
+///   Live: routines paused on their <c>begin</c>, which is before their
+///   first instruction -- where a step into a routine stops as well. The
+///   frame is not built and no parameter is stored or moved yet, so a
+///   parameter is where the caller passed it, whatever place its record
+///   names: in the register of its position, or in the slot the caller
+///   pushed. The position counts the parameters that take a register: a
+///   Double a 32-bit caller pushes and a record without fields take
+///   none. A Single, Double or Extended of a 64-bit routine arrives in
+///   an XMM register and has no value here; a Currency is an integer.
+///   The caller in the stack trace is the routine that called.
+/// </summary>
+procedure TParamSlotTests.DoTestAtBegin(AUse64Bit, AUseTd32: Boolean);
+var
+  Debugger: TDebugger;
+  Locals  : TArray<TLocalVar>;
+  Ratio   : Single;
+begin
+  FUse64Bit := AUse64Bit;
+  FNoted := 0;
+  Debugger := StartSession(AUseTd32, ['AddressedBegin', 'EmptyFirstBegin', 'FiveBegin', 'AtBegin']);
+  try
+    WaitForMarker(Debugger, 'AddressedBegin');
+    Locals := Debugger.GetLocals(Debugger.LastThreadHit);
+    if AUse64Bit then
+      ExpectNoValue(Locals, 'AValue')
+    else
+      ExpectLocal(Locals, 'AValue', False, DoubleBytes(SlotSeed + 20));
+    ExpectLocal(Locals, 'ASeed', False, IntBytes(SlotSeed, 8));
+    Expect(Debugger, 'ASeed', IntToStr(SlotSeed), 'int');
+    ExpectCaller(Debugger, 'ParamSlotsProbe');
+    NoteRoutine('PsAddressed');
+
+    Debugger.ResumeExecution;
+    WaitForMarker(Debugger, 'EmptyFirstBegin');
+    Locals := Debugger.GetLocals(Debugger.LastThreadHit);
+    ExpectLocal(Locals, 'ATwin', False, IntBytes(SlotSeed + 30, 8));
+    Expect(Debugger, 'ATwin', IntToStr(SlotSeed + 30), 'int');
+    ExpectCaller(Debugger, 'ParamSlotsProbe');
+    NoteRoutine('PsEmptyFirst');
+
+    Debugger.ResumeExecution;
+    WaitForMarker(Debugger, 'FiveBegin');
+    Locals := Debugger.GetLocals(Debugger.LastThreadHit);
+    ExpectLocal(Locals, 'AOne', False, IntBytes(SlotSeed + 110, 8));
+    ExpectLocal(Locals, 'ATwo', False, IntBytes(SlotSeed + 120, 8));
+    ExpectLocal(Locals, 'AThree', False, IntBytes(SlotSeed + 130, 8));
+    ExpectLocal(Locals, 'AFour', False, IntBytes(SlotSeed + 140, 4));
+    ExpectLocal(Locals, 'AFive', False, IntBytes(SlotSeed + 150, 4));
+    Expect(Debugger, 'ATwo', IntToStr(SlotSeed + 120), 'int');
+    Expect(Debugger, 'AFive', IntToStr(SlotSeed + 150), 'int');
+    ExpectCaller(Debugger, 'ParamSlotsProbe');
+    NoteRoutine('PsFramelessFive');
+
+    Debugger.ResumeExecution;
+    WaitForMarker(Debugger, 'AtBegin');
+    Locals := Debugger.GetLocals(Debugger.LastThreadHit);
+    ExpectLocal(Locals, 'ASeed', False, IntBytes(SlotSeed, 8));
+    ExpectLocal(Locals, 'AMoney', False, IntBytes(Int64(SlotSeed + 200) * 10000, 8));
+    if AUse64Bit then
+    begin
+      ExpectNoValue(Locals, 'ARatio');
+      ExpectNoValue(Locals, 'AWide');
+    end
+    else
+    begin
+      Ratio := SlotSeed + 300;
+      ExpectLocal(Locals, 'ARatio', False, IntBytes(PInteger(@Ratio)^, 4));
+    end;
+    Expect(Debugger, 'ASeed', IntToStr(SlotSeed), 'int');
+    ExpectCaller(Debugger, 'ParamSlotsProbe');
+    NoteRoutine('PsAtBegin');
+  finally
+    Debugger.Free;
+  end;
+  ExpectNoMismatch('ParamSlotsProbe');
+end;
+
+/// <summary>
+///   Live: on its <c>begin</c>, a Double passed by reference is a
+///   pointer in the register of its position, on a 64-bit target as
+///   well; a record passed by value takes a register, so the Integer
+///   behind it is in the second; an Int64 a 32-bit caller pushes takes
+///   none, so the Boolean behind it is in the first.
+///   And a routine without a frame that is called by one without a
+///   frame: the 64-bit stack trace names both callers; the 32-bit one the
+///   routine that called, and not the caller of that (the open point
+///   6.57 of the format reference).
+/// </summary>
+procedure TParamSlotTests.DoTestCallees(AUse64Bit, AUseTd32: Boolean);
+var
+  Debugger: TDebugger;
+  Locals  : TArray<TLocalVar>;
+begin
+  FUse64Bit := AUse64Bit;
+  FNoted := 0;
+  Debugger := StartSession(AUseTd32, ['TouchBegin', 'CopiedBegin', 'ModifiedBegin', 'TouchSpan']);
+  try
+    WaitForMarker(Debugger, 'TouchBegin');
+    Locals := Debugger.GetLocals(Debugger.LastThreadHit);
+    ExpectLocal(Locals, 'AValue', True, DoubleBytes(SlotSeed + 20));
+    ExpectCallers(Debugger, ['PsAddressed', 'ParamSlotsProbe']);
+    NoteRoutine('PsTouch');
+
+    Debugger.RemoveBreakpoint(FixtureFile, MarkerLine('TouchBegin'));
+    Debugger.ResumeExecution;
+    WaitForMarker(Debugger, 'CopiedBegin');
+    Locals := Debugger.GetLocals(Debugger.LastThreadHit);
+    ExpectLocal(Locals, 'ASeed', False, IntBytes(SlotSeed, 8));
+    ExpectCaller(Debugger, 'ParamSlotsProbe');
+    NoteRoutine('PsCopied');
+
+    Debugger.ResumeExecution;
+    WaitForMarker(Debugger, 'ModifiedBegin');
+    Locals := Debugger.GetLocals(Debugger.LastThreadHit);
+    ExpectLocal(Locals, 'AValue', False, IntBytes(SlotSeed + 10, 8));
+    ExpectLocal(Locals, 'AFlag', False, IntBytes(1, 8));
+    ExpectCaller(Debugger, 'ParamSlotsProbe');
+    NoteRoutine('PsModified');
+
+    Debugger.ResumeExecution;
+    WaitForMarker(Debugger, 'TouchSpan');
+    if AUse64Bit then
+      ExpectCallers(Debugger, ['PsFramelessNoParam', 'ParamSlotsProbe'])
+    else
+      ExpectCallers(Debugger, ['PsFramelessNoParam']);
+    NoteRoutine('PsTouchSpan');
   finally
     Debugger.Free;
   end;
@@ -2167,12 +2566,42 @@ end;
 
 procedure TParamSlotTests.TestFrameless32;
 begin
-  DoTestFrameless(True);
+  DoTestFrameless(False, True);
 end;
 
 procedure TParamSlotTests.TestFramelessRsmOnly32;
 begin
-  DoTestFrameless(False);
+  DoTestFrameless(False, False);
+end;
+
+procedure TParamSlotTests.TestFramelessLocals32;
+begin
+  DoTestFramelessLocals(False, True);
+end;
+
+procedure TParamSlotTests.TestFramelessLocalsRsmOnly32;
+begin
+  DoTestFramelessLocals(False, False);
+end;
+
+procedure TParamSlotTests.TestAtBegin32;
+begin
+  DoTestAtBegin(False, True);
+end;
+
+procedure TParamSlotTests.TestAtBeginRsmOnly32;
+begin
+  DoTestAtBegin(False, False);
+end;
+
+procedure TParamSlotTests.TestCallees32;
+begin
+  DoTestCallees(False, True);
+end;
+
+procedure TParamSlotTests.TestCalleesRsmOnly32;
+begin
+  DoTestCallees(False, False);
 end;
 
 {$IFDEF CPUX64}
@@ -2199,6 +2628,46 @@ end;
 procedure TParamSlotTests.TestOptimizedRsmOnly64;
 begin
   DoTestOptimized(True, False);
+end;
+
+procedure TParamSlotTests.TestFrameless64;
+begin
+  DoTestFrameless(True, True);
+end;
+
+procedure TParamSlotTests.TestFramelessRsmOnly64;
+begin
+  DoTestFrameless(True, False);
+end;
+
+procedure TParamSlotTests.TestFramelessLocals64;
+begin
+  DoTestFramelessLocals(True, True);
+end;
+
+procedure TParamSlotTests.TestFramelessLocalsRsmOnly64;
+begin
+  DoTestFramelessLocals(True, False);
+end;
+
+procedure TParamSlotTests.TestAtBegin64;
+begin
+  DoTestAtBegin(True, True);
+end;
+
+procedure TParamSlotTests.TestAtBeginRsmOnly64;
+begin
+  DoTestAtBegin(True, False);
+end;
+
+procedure TParamSlotTests.TestCallees64;
+begin
+  DoTestCallees(True, True);
+end;
+
+procedure TParamSlotTests.TestCalleesRsmOnly64;
+begin
+  DoTestCallees(True, False);
 end;
 {$ENDIF}
 

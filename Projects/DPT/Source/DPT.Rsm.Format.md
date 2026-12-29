@@ -795,7 +795,7 @@ The location of a register form:
 | 3       | EBX   | RBX   |
 | 4       | ESI   | (RSP — not seen) |
 | 5       | EDI   | (RBP — not seen) |
-| 6       | seen, not identified (§6.61) | RSI |
+| 6       | EBP   | RSI   |
 | 7       |       | RDI   |
 | 8 .. 15 |       | R8 .. R15 |
 | 16 ..   | 16 .. 21 seen, not identified (§6.61) | XMM0 .. (16 + n) |
@@ -814,6 +814,14 @@ of the leaf `SrLeaf` in EDX / EBX, RDX / R8) and
 earlier table (§6.35) had 1 = ECX and 2 = EDX; nothing read those two
 numbers then. [`TDebugger.TryGetRecordRegister`](DPT.Debugger.pas) maps
 the integer registers; a variable in any other register has no value.
+
+Win32 number 6 is EBP: a routine without a frame has it as one more
+register for a value that must survive a call. `PsFramelessMany` of
+DebugTarget.ParamSlots begins `push ebx; push esi; push edi; push ebp;
+add esp, -$0C`, computes `LFour` with `mov ebp, ebx; xor ebp, esi`, and
+its record is `LFour 16 00 00 04 0C`. Pinned by
+`Test.DPT.RefParams.TParamSlotTests.TestRecords32` (the number) and
+`…TestFramelessLocals32` (the value, live).
 
 #### Stack-passed parameters (`lkStackParam`)
 
@@ -841,7 +849,9 @@ variable" in `evaluate`).
   `26 00 00 10 10` (+8) and `ACount` is the first register parameter
   (EAX).
 * **Win64** — no form of its own. All memory offsets ≥ 0 count from the
-  slot of the routine's first `push` (the saved RBP): the four register
+  slot below the return address (the saved RBP of a routine that begins
+  with `push rbp`, the first pushed register or the top of the
+  allocation of any other): the four register
   parameters own the home slots `+16` .. `+40`, the fifth parameter
   onwards sits at `+48` and above. `SetBounds` again: `Self 66 00 00
   <T> 20` (+16), `ALeft` +24, `ATop` +32, `AWidth` +40, `AHeight 66 00 00 04
@@ -855,19 +865,24 @@ variable" in `evaluate`).
 Stored as `TRsmLocal` with `Kind = lkStackParam`, the offset in
 `BpOffset` and the type index in `TypeIdx`.
 
-> **Consumer note — the anchor is the saved-frame-pointer slot.**
-> [`TDebugger.TryGetStackParamBase`](DPT.Debugger.pas): on Win32 that is
-> where EBP points in a routine with a stack frame. On Win64 RBP is
-> loaded **after** the allocation (`push rbp; [push reg]…; sub rsp,N;
-> mov rbp,rsp`), so the slot lies `N + 8 * (pushes − 1)` above RBP —
-> `AHeight` of `SetBounds` is read from `[rbp + N + 48]` (one push), the
-> fifth parameter of `I21OptimizedSum` from `[rbp + $80]` (three pushes,
-> `N = $40`). This is **not** the anchor of the routine's negative
-> offsets (`Win64LocalsAnchorOffset`, §4.4) once a second register is
-> saved, which is why the kind is kept apart from `lkBpRel`.
-> `get_locals` reports the displacement from the frame pointer itself
-> in `bp_offset`, as for a spilled register parameter. A Win32 routine
-> without an EBP frame is declined (§6.57).
+> **Consumer note — the anchor is the slot below the return address.**
+> [`TDebugger.FrameAnchors`](DPT.Debugger.pas) (`CallerSlots`): on Win32
+> that is where EBP points in a routine with a stack frame. On Win64 the
+> unwind information of the image gives the slot of the return address
+> ("Frames: where the offsets count from" below) — `AHeight` of
+> `SetBounds` (one push, allocation N) is read from `[rbp + N + 48]`,
+> the fifth parameter of `I21OptimizedSum` (three pushes, `N = $40`)
+> from `[rbp + $80]`, that of `PsFramelessFive`, which does not set RBP
+> (four pushes, `N = $28`), from `[rsp + $70]`. This is **not** the
+> anchor of the routine's negative offsets (`Win64LocalsAnchorOffset`,
+> §4.4) once a second register is saved, which is why the kind is kept
+> apart from `lkBpRel`.
+> `get_locals` reports the displacement from the bottom of the frame —
+> the frame pointer, where the routine sets one, else RSP — in
+> `bp_offset`, as for a register parameter in its home slot
+> (`Test.DPT.RefParams.TParamSlotTests.TestSlots64` and
+> `TestFrameless64` read the value at that displacement). A Win32
+> routine without an EBP frame is declined (§6.57).
 > Pinned by `Test.DPT.Issue21.TestStackParamRecordsDecoded32/64`
 > (offsets derived from the calling convention),
 > `…TestStackParamAndBlockScopedInlineVarsDecode` (captured record),
@@ -900,9 +915,8 @@ DebugTarget.Results (Win64) receives the result pointer in RCX and
 00`; `mov rax, rcx` is the first instruction behind `push rbp; mov
 rbp, rsp`) and RDX for `ASeed`. Only a parameter whose record names no
 register, or one the debugger does not read (a floating-point
-register), goes on: to the slot its record names, on Win64 else to the
-store in the prologue and the home slot, and last to the inbound
-register of the position. The declared
+register), goes on: to the slot its record names, and — a record that
+names no place — to the inbound register of the position. The declared
 register comes first because such a parameter has no home slot, and a
 scan for one finds stores that are something else: in `RpOptimized(var
 ACount: Integer; var APoint: TRpPoint)` of DebugTarget.RefParams
@@ -917,7 +931,8 @@ covers the three-push anchor of the stack parameter),
 / RBX) and `Test.DPT.RefParams.TResultTests.TestRegisters…` (`RsLeaf`
 and the method `TRsHost.Corner`: scratch registers). At a routine's
 first instruction a parameter the routine moves is not in its declared
-register yet (§6.53).
+register yet; there it is read from the register of its position
+("Frames: where the offsets count from" below).
 
 #### Win64: the record names the argument slot
 
@@ -1057,6 +1072,205 @@ kept in a register; `PsModified` as the shape that was read before),
 offsets 0 and 4). Without the rule 30 of the 114 tests on the
 reference-parameter and issue-21 fixtures fail.
 
+#### Win64: the home slot is read from the record
+
+A Win64 parameter record with a memory form names the slot the
+parameter is in while the body runs, like a Win32 one. An offset of 0
+or more is the home slot — the slot of the parameter's position above
+the return address, which the prologue stores the register to —, a
+negative one a slot among the routine's locals, where the routine put
+the parameter instead (`AOne 26 00 00 04 F0`, `ATwo 26 00 00 04 F8` of
+`PsFramelessMany`, `{$O+}`: −8 and −4, without bit `$040`). Fixture
+DebugTarget.ParamSlots, Win64, routines that do not set RBP:
+
+| Routine | Prologue | Records | Where |
+|---|---|---|---|
+| `PsFrameless(ASkip, ASeed, AStep: Integer)` | `push rsi; push rbx; sub rsp, $28` | `ASkip 16 00 00 04 06`, `ASeed 66 00 00 04 30`, `AStep 66 00 00 04 40` | `ASkip` in RBX; `ASeed` +24 = `[rsp+$48]`, `AStep` +32 = `[rsp+$50]` |
+| `PsFramelessFive(AOne .. AFive: Integer)` | four pushes, `sub rsp, $28` | `ATwo 66 00 00 04 30`, `AFive 26 00 00 04 60` | `ATwo` +24; `AFive` +48, pushed by the caller |
+| `PsFramelessMany(AOne, ATwo, AThree: Integer)` | five pushes, `sub rsp, $30` | `AOne 26 00 00 04 F0`, `ATwo 26 00 00 04 F8` | slots of the routine: `[rsp+$28]`, `[rsp+$2C]` |
+| `PsFramelessNoParam` | `push rbx; sub rsp, $30` | `LSpan 66 00 00 0E F0` | the local at −8 = `[rsp+$28]` |
+
+`GetLocals` reads the slot from the anchors of the next section; the
+position of the parameter among the registers is not used. Pinned by
+`Test.DPT.RefParams.TParamSlotTests.TestRecords64` (the forms and
+offsets), `TestFrameless64` / `TestFramelessRsmOnly64` and
+`TestFramelessLocals64` / `…RsmOnly64` (the values, live). Before, the
+first three routines showed other values for the parameters in memory
+and the stack trace ended in them.
+
+#### Frames: where the offsets count from
+
+[`TDebugger.FrameAnchors`](DPT.Debugger.pas) gives, for the routine a
+thread is paused in, the addresses the offsets of its records count
+from: `Locals` for its locals and the parameters it stores in slots of
+its own, `CallerSlots` for the slots its caller made — the stack-passed
+parameters and, on Win64, the home slots.
+
+* **Win32, routine with a frame** (`push ebp; mov ebp, esp` behind any
+  leading pushes, [`ProcUsesEbpFrame`](DPT.Debugger.pas)): both are EBP.
+* **Win32, routine without a frame**: the locals and stored parameters
+  count from ESP; the slots of the caller are not worked out (§6.57).
+* **Win64**: from the unwind information of the image, with or without
+  RBP. `Locals` is the bottom of the frame plus `N and not 15` (N = the
+  allocation of the prologue; consumer note "Win64 frame anchor"),
+  `CallerSlots` the slot below the return address.
+
+**The unwind information of a Win64 image.** This is not in the `.rsm`
+but in the program file, and documented by Microsoft (x64 exception
+handling). The exception directory — the fourth data directory of the
+PE32+ optional header — is a table of 12-byte entries, one per routine,
+sorted by address: first address, end, and the
+offset of the routine's unwind information. That has four bytes
+(version and flags, size of the prologue, number of slots, frame
+register and its distance in units of 16) and then 2-byte slots, one
+per step of the prologue with the code offset behind which the step is
+done, listed from the last step to the first: a pushed register, an
+allocation (the size in the slot, or in one or two slots behind it), the
+frame pointer being set, a register stored to a slot instead of pushed.
+[`TWin64UnwindTable.Unwind`](DPT.Win64.Unwind.pas) undoes the steps the
+thread has passed and so finds the slot of the return address at every
+address of the routine, inside the prologue too; it also restores the
+registers the routine pushed or stored, which the frames above need.
+Counted in the Win64 fixture image (8,093 entries): 10,212 pushes,
+6,974 small and 207 large allocations, 3,940 routines that set a frame
+pointer — always RBP, and with distance 0 in compiled Pascal; four C
+routines of the delay-load helper have 32 to 128 —, 24 stores of an
+XMM register. Nothing else occurs there: no register stored instead
+of pushed, no allocation above 512 KB, no information that continues in
+that of another routine, version 1 only. Information of another
+version, or one that continues elsewhere, is declined: the routine has
+no frame for the debugger then. So about half of the routines
+do not set RBP, the runtime library's above all. RBP is pushed first
+wherever it is set, and never pushed as a plain register.
+
+Every routine has an entry, whether it changes RSP or not: 788 of the
+fixture's entries list no step at all, and of the 7,266 symbols the
+`.map` has in the code, the 873 without an entry are no routines — 662
+class and type records, 175 jumps to imported routines (`FF 25`), and
+36 helpers of delay-loaded imports and single jumps (`E9`) under the
+names of abstract methods. The unwind information is what Windows
+needs to handle exceptions, so the compiler writes it whatever the
+options for optimisation, stack frames and debug information are; the
+fixture mixes them as it is (its units with `{$O-}` and stack frames,
+single routines with `{$O+}` and `{$STACKFRAMES OFF}`, the runtime
+library as delivered). The same count over eight other 64-bit Delphi
+images built in other ways — `DPT.exe`, `RsmDesk.exe`, the test
+program, and `rtl370.bpl`, `vcl370.bpl`, `fmx370.bpl`, `coreide370.bpl`
+and `bds.exe` of the IDE, 267,190 entries together — found version 1
+only, no information that continues elsewhere, and besides the steps
+of the fixture only one more: an XMM register stored with a short
+offset (75 times). Between 4 and 175 routines per image set RBP with a
+distance of 16 to 128; which routines these are was not looked up.
+
+The system's unwinder does not go by this information everywhere: where
+the code at the address is the routine's epilogue — it tells from the
+bytes: pops, and a return or a jump away — it takes off what the
+epilogue has left, counted from RSP. `TWin64UnwindTable` does not know
+epilogues (§6.57). At an epilogue's first instruction the two agree,
+RSP being where the frame pointer left it. Seen in two routines of the
+test program's image that only jump to an imported routine, `push rbp;
+mov rbp, rsp; pop rbp; jmp [rip+x]` (`55 48 89 E5 5D 48 FF 25 …`),
+whose epilogue begins right behind the prologue: given another RSP
+than the frame pointer says, the system counts from RSP there.
+
+A routine with parameters and a local in memory got a frame pointer in
+the fixture (`PsFramelessLocal`); one without parameters did not
+(`PsFramelessNoParam`, and `PsFramelessWide` with an array of 256
+bytes).
+
+Pinned by `Test.DPT.Win64.Unwind`:
+`TestEveryPrologueStepAgainstTheSystemUnwinder` maps the fixture image
+into a buffer (nothing of it is run) and compares, for every entry,
+before the first instruction and behind each step, the return address
+and all sixteen registers with `RtlVirtualUnwind`;
+`TestStepsNotInTheFixtureAgainstTheSystemUnwinder` does the same for a
+made-up image of six routines with the steps the fixture lacks (the
+large allocation, a register stored with a short and a long offset,
+before and behind the frame pointer is set, a stored XMM register);
+`TestUnknownUnwindInformationIsDeclined` for information this reader
+does not follow (another version, a continuation, an unknown step),
+where the registers must stay untouched;
+`TestTheImageOfThisProgramAgainstTheSystemUnwinder` makes the
+comparison over the image of the test program itself, which is built
+with stack frames throughout and the runtime library with debug
+information, is five times the fixture's size and has the stored XMM
+register and the frame pointers with a distance;
+`TestAnEpilogueRightBehindThePrologue` has the jump routine above in a
+made-up image: the system counts from RSP there, and with RSP where the
+frame pointer left it the reader agrees.
+
+**Before the first instruction.** A breakpoint on the `begin` of a
+routine and `step_into` stop there. No frame is built and no parameter
+stored or moved, so:
+
+* The return address is at `[ESP]` / `[RSP]`. The Win64 unwind
+  information says so by itself (no step is passed); on Win32
+  [`TryGetWin32TopFrame`](DPT.Debugger.pas) takes it from there. The
+  stack trace used to skip the caller: it followed the frame pointer,
+  which is still the caller's.
+* The anchors are where they will be: on Win32 the slot below the
+  return address for a routine with a frame, on Win64 the bottom of
+  the frame the prologue will build. A parameter the caller pushed is
+  in its slot already and is read as in the body.
+* A register parameter is read from the register of its position,
+  whatever place of the body its record names — a slot not written
+  yet, or the register the body keeps it in (`AOne` of
+  `PsFramelessFive` is recorded in ESI / RBX and arrives in EAX / RCX).
+  On Win64 the
+  position is `TRsmLocal.RegParamIdx`. On Win32 that count is off
+  behind a record that takes no register (§6.61), so
+  [`Win32EntryRegisterPosition`](DPT.Debugger.pas) counts again and
+  leaves out every parameter the caller pushed
+  ([`IsPushedByCaller`](DPT.Debugger.pas): an offset of +8 or above in
+  a routine with a frame, whether the record is the classic one of a
+  stack parameter or has the stored form — in a routine without a
+  frame such an offset is a slot of the routine, as `AThree 66 00 00 04
+  10` of `PsFramelessThree`) and the record without fields. A record
+  with fields that is passed by value takes a register, for its
+  address (`ASpan` of `PsCopied`).
+* On Win64 a `Single` or a `Double` passed by value — `Extended` is a
+  `Double` there, in its type definition too — arrives in an XMM
+  register, which the debugger does not read: no value
+  ([`ArrivesInXmmRegister`](DPT.Debugger.pas), from the definition of
+  the type). A `Currency` is an integer and arrives in an integer
+  register; so does the address of a `var` parameter of any type.
+
+Pinned by `Test.DPT.RefParams.TParamSlotTests.TestAtBegin…` (four
+routines on their `begin`: a pushed `Double` in front of an `Integer`,
+a record without fields in front of one, five parameters, and an
+`Integer`, a `Currency`, a `Single` and an `Extended`),
+`TestFramelessLocals…` (`PsFramelessThree`), `TestCallees…` (a `Double`
+by reference; an `Integer` behind a record passed by value, which takes
+a register; a `Boolean` behind an `Int64` a 32-bit caller pushes, which
+takes none) and `Test.DPT.ClosureSelf.TestObjectOfBody…` (`Self` on
+the first line of a method). What is still wrong there: §6.57.
+
+**The stack trace.** [`TDebugger.GetStackTrace`](DPT.Debugger.pas), Win64:
+every frame of the image is taken off with the unwind information, the
+registers carried from frame to frame, so a routine without RBP is a
+frame like any other. The first frame outside the image is the last
+one listed (§6.57): under the program's main block that is the one
+frame of the system that started it. Win32: the EBP chain, except for
+the frame the thread is in. At a routine's first instruction see above;
+in a routine
+without a frame the return address is at ESP plus what the prologue
+put on the stack — 4 bytes per leading push and the `add esp, -N` behind
+them (`83 C4 <N>` or `81 C4 <N as 32 bits>`: `PsFramelessWide` begins
+`53 81 C4 00 FF FF FF`) —, and where EBP is among the pushed registers,
+the chain goes on from the saved value (`PsFramelessMany`). That rests
+on ESP not moving between the prologue and the pause, which holds at
+the start of a statement. Checked over the Win32 fixture image without
+running it: the depth of the prologue is that of the epilogue (pops
+and `add esp, N` in front of `ret`) for 1,803 routines without a frame
+and differs for 51 — assembler routines, constructors, and routines
+with data behind their code; 104 of the agreeing routines push EBP as a
+plain register. Before, the caller of such a routine was missing from
+the trace, or the trace ended there. Pinned by the `ExpectCaller` /
+`ExpectCallers` checks of `Test.DPT.RefParams.TParamSlotTests`
+(`TestFrameless…`, `TestFramelessLocals…`, `TestAtBegin…`,
+`TestCallees…`: the caller, the program's main block behind it, and on
+Win64 exactly one frame behind that).
+
 #### A value parameter is as wide as its type
 
 The place of a register parameter is as wide as a register; a `Byte`,
@@ -1094,11 +1308,10 @@ an address in a 64-bit program: all of it is kept; the `Integer` behind
 it with all eight bytes on Win32 too).
 
 A **floating-point** parameter among the first four arrives in an XMM
-register and is stored to its home with `movss` / `movsd`, which the
-spill search for the integer register of the position does not find.
-`GetLocals` then reads the home slot the record names, from the anchor
-of the stack-passed parameters (`ARatio 62 00 00 3D 03 30` of
-`SrConstParams`: +24).
+register and is stored to its home with `movss` / `movsd`. `GetLocals`
+reads the home slot the record names, like that of every other
+parameter, from the anchor of the stack-passed parameters (`ARatio 62
+00 00 3D 03 30` of `SrConstParams`: +24).
 
 Pinned by `Test.DPT.Rsm.SubRecords.TestParamsBehindHiddenParameterLive32/64`
 (the three routines above and an optimised string function),
@@ -1182,8 +1395,8 @@ in TFW by reference); the audit takes those as the record has them.
 > without TD32. A reference that leads nowhere has no value: `evaluate`
 > says that the reference is nil, or names the address nothing can be
 > read at. At a routine's first instruction the prologue has not stored
-> the reference yet (§6.53) and the slot holds what was there before;
-> the hint names that case.
+> the reference yet; it is read from the register of its position
+> there (§4.2 "Frames: where the offsets count from").
 >
 > A parameter without a type has nothing to read its value as:
 > `evaluate AAny` gives the bytes in its hint, and `type=int` reads
@@ -1280,8 +1493,10 @@ in the Win32 file and 98,468 in the Win64 file; there 2 and 1 byte runs
 with the tag and another name follow the grammar by chance (§6.103).
 
 At a function's first instruction the pointer is not in the place the
-record names yet (§6.53); `evaluate` says so when the address it finds
-cannot be read.
+record names yet. `GetLocals` reads a register parameter from the
+register of its position there (§4.2 "Frames: where the offsets count
+from"); no test stops on the `begin` of a function with a result
+pointer.
 
 Pinned by `TResultTests` in
 [Test.DPT.RefParams.pas](../Test/Test.DPT.RefParams.pas) on
@@ -1388,14 +1603,10 @@ record behind it as well ("By-reference parameters" above).
 > whatever the body last computed (the original `evaluate Self.FAd` →
 > wrong pointer on TFW's `TFormAd`). The record names the home (`Self 66
 > 00 00 51 03 F8`: −4) and the scanner keeps it in `TRsmLocal.BpOffset`.
-> On Win32 `GetLocals` reads the parameter there (§4.2 "Win32: the
-> record names the slot"). On Win64 it still finds the home by the
-> store in the prologue (`mov [rbp+NN], rcx` = `48 89 4D NN`,
-> [DPT.Debugger.pas TryFindRegParamSpillDisp](DPT.Debugger.pas)), except
-> for a slot of the routine (a negative offset) and for a parameter
-> without an integer-register store (above); the code predates the
-> decoded offset (§6.61). A record that names no place falls back to
-> the register of the position. Pinned by
+> `GetLocals` reads the parameter there on both platforms (§4.2 "Win32:
+> the record names the slot", "Win64: the home slot is read from the
+> record"). A record that names no place falls back to the register of
+> the position. Pinned by
 > `Test.DPT.MCP.Server.TestMcpEvaluateSelfFromSpillHomeAfterRegisterClobber`.
 >
 > **This covers value-typed register params too, not just `Self`.** A
@@ -1497,39 +1708,42 @@ record behind it as well ("By-reference parameters" above).
 > (`0x00B9FDC7`). Pinned by
 > `Test.DPT.MCP.Server.TestMcpEvaluateByteParamFromMemorySpill`.
 >
-> **Win64: a parameter of 4 bytes or less is spilled WITHOUT the REX.W
-> prefix** — `mov [rbp+40h],ecx` = `89 4D 40`, where a pointer-sized one
-> is `48 89 4D 40`. The byte scan only knew the REX.W forms, so every
-> `Integer` / `Boolean` / enum register parameter of a Win64 routine fell
-> back to the live register, which is stale as soon as the body reuses
-> it. [DPT.Debugger.pas `TryFindRegParamSpillInX64Prologue`](DPT.Debugger.pas)
-> now decodes the prologue **instruction by instruction** (`push rbp`,
-> further pushes, `sub rsp,N`, `mov rbp,rsp`, then the run of
-> `mov [rbp+disp],reg` stores, skipping `movss` / `movsd` spills) and
-> returns the store's operand size; it ends at the first instruction
-> that is not such a store, so no body code and no tail of another
-> instruction can match. The byte scan remains the fallback. A 4-byte
-> store is read as 4 bytes, zero-extended (the upper half of the 8-byte
-> home slot is not written). Pinned by
-> `Test.DPT.Issue21.TestStepOverRecursiveCallStaysInActivation64`, which
-> reads `ALevel` / `ATopLevel` of `I21Depth` (`89 4D 40 89 55 48`).
->
-> **Win64: stores of a constant stand in front of the parameter
-> stores.** A routine that creates an anonymous method clears its managed
-> locals first — `mov qword ptr [rbp+disp],0` = `48 C7 45 <disp> 00 00 00
-> 00`, one per local (`__frame`, `$life`, an interface variable) — and
-> only then spills its register parameters. The prologue decoder ended at
-> the first of them; the byte scan took over and found the store, but
-> the width stayed at four bytes, so `Self` of such a method was read as
-> half a pointer and every `Self.<field>` failed. The decoder now steps over
-> `[REX.W] C7 /0` with an RBP base (disp8 or disp32), and a hit of the
-> byte scan, whose patterns all carry REX.W, is read as 8 bytes. Pinned
-> by `Test.DPT.Rsm.Closures.TestMethodAndGenericLive64` (`Self.FClBase`
-> in `TClHost.ClMake`) and `TestNestedLive64`.
+> **Win64: the home slot is read from the record.** The home slot of a
+> register parameter used to be searched in the code: a decoder of the
+> prologue (`push rbp`, further pushes, `sub rsp,N`, `mov rbp,rsp`, then
+> the run of `mov [rbp+disp],reg` stores) and, where it found nothing, a
+> search of the routine's first 96 bytes for a store of the inbound
+> register. Both are gone. The record names the slot (`ALevel 66 00 00
+> 04 20`: +16), and `GetLocals` reads it from the anchor of the caller's
+> slots, or — a negative offset — from that of the locals. Compared
+> over every home-slot record of the Win64 fixture file, once, with the
+> debugger attached: the search named the slot of the record for 3,168
+> parameters, another slot for 27 and none for 605. The 27 and 570 of
+> the 605 are in routines that do not set RBP, where the search had
+> nothing to go by and the record names the slot the code stores to
+> (`Right` of `TGUID.&op_Equality`, +24: the routine begins `mov
+> [rsp+8], rcx; mov [rsp+$10], rdx`, and the slot below the return
+> address is `[rsp-8]` there; `TargetIp` of `NotifyTerminate`, +16:
+> `sub rsp, $28; mov [rsp+$30], rcx`). The other 35 are in routines with RBP; the
+> ones looked at are floating-point parameters, stored with `movsd`.
+> What the search had to be taught one case at a time holds by itself
+> now: a parameter of 4 bytes or less is stored without REX.W (`89 4D
+> 40`) and only its type says how much of the slot is the value (§4.2
+> "A value parameter is as wide as its type"); a routine that creates an
+> anonymous method clears its managed locals in front of the parameter
+> stores (`48 C7 45 <disp> 00 00 00 00`). Pinned by
+> `Test.DPT.Issue21.TestStepOverRecursiveCallStaysInActivation64`
+> (`ALevel` / `ATopLevel` of `I21Depth`),
+> `Test.DPT.Rsm.Closures.TestMethodAndGenericLive64` (`Self.FClBase` in
+> `TClHost.ClMake`), `TestNestedLive64`, and
+> `Test.DPT.RefParams.TParamSlotTests.TestFrameless64` (`PsFrameless`,
+> `PsFramelessFive`: no RBP).
 >
 > **Win64 frame anchor: RBP + (N and not 15), not RBP + N.** The frame
 > offsets of a Win64 routine are relative to the highest 16-byte
-> boundary inside the `sub rsp,N` allocation. With only `push rbp` in
+> boundary inside the `sub rsp,N` allocation, counted from the bottom of
+> the frame — RBP in a routine that sets it, RSP in one that does not
+> ("Frames: where the offsets count from"). With only `push rbp` in
 > front, N is a multiple of 16 and that is its top. With a second pushed
 > register the compiler allocates 8 bytes more to keep the stack
 > aligned, and the padding lies above the locals: `I21PlaceNextTo`
@@ -1544,11 +1758,12 @@ record behind it as well ("By-reference parameters" above).
 >
 > **Win64 stack walk through such a routine.** For the same prologue the
 > saved RBP is at `[RBP + N + 8*(K-1)]` (K = number of pushes) and the
-> return address right above it. `GetStackTrace` skipped only `push rbp`,
-> found no `sub rsp` behind it, and continued from `[RBP]` — inside the
-> locals — so the trace ended, or went on with garbage, one frame in.
-> The step-over stop test compares frame depths, so stepping in those
-> routines was affected too. Pinned by
+> return address right above it. `GetStackTrace` once skipped only `push
+> rbp`, found no `sub rsp` behind it, and continued from `[RBP]` —
+> inside the locals. It takes the slot of the return address from the
+> unwind information of the image now ("Frames: where the offsets count
+> from"). The step-over stop test compares frame depths, so stepping in
+> those routines was affected too. Pinned by
 > `Test.DPT.Issue21.TestStackTraceThroughRoutineSavingSecondRegister64`.
 >
 > **A LOCAL the optimiser keeps wholly in a register** (no stack home at
@@ -6082,8 +6297,9 @@ In the source `Self` is the object, and
 makes `evaluate` read it that way. It applies when the paused routine's
 local `Self` is typed with a class of captured variables and holds an
 instance of one, and it runs before `TryRewriteCapturedVariable`. (On
-the first line of a body the parameter is not in its home yet, §6.53:
-the local holds no instance there, and no name is rewritten.)
+the first line of a body the parameter is not in its home yet; it is
+read from the register it arrives in, §4.2 "Frames: where the offsets
+count from", so the names are rewritten there as well.)
 
 * `Self` alone becomes the chain to the captured object (`Self.Self`,
   `Self.___Parent.Self`), and `Self.X` the member `X` behind it — a
@@ -6897,8 +7113,7 @@ method and for a captured `Self`.
 * **What has no such names.** A routine without `Self`. A class method:
   its `Self` is declared with a metaclass. A method of a helper for a
   type that is no class and no record: its `Self` is the value. The
-  body of an anonymous method that captured no object. The first line
-  of a body, where the local `Self` holds no instance yet (§6.53). A
+  body of an anonymous method that captured no object. A
   method of a record or of an old-style object has them: the fields,
   for an object also those of its parent.
 * **Order.** A local, a parameter or a captured variable of the name
@@ -8194,21 +8409,6 @@ developer's machines antivirus software blocks such breakpoints
 another case: it stands on a page the debugger allocates itself. The
 debugger stays with the four debug registers.
 
-### 6.53 Stack walk and parameter homes inside a prologue (`GAP`)
-
-[DPT.Debugger.pas `GetStackTrace`, `GetLocals`](DPT.Debugger.pas) —
-both assume the frame is set up. At a routine's first instruction (where
-`step_into` stops) the frame pointer is still the caller's: the EBP /
-RBP chain then skips the calling frame, so the trace is one frame short
-and exactly as deep as in the caller, and the parameter home slots have
-not been written yet, so register parameters read garbage until the
-prologue has run. The step-over fix does not depend on the depth at
-that point any more (it recognises the CALL instruction), but
-`get_stack_trace` and `get_locals` directly after a `step_into` are
-affected on both platforms. Fix sketch: when the PC is inside the
-decoded prologue, take the return address from `[SP + 8 * pushes done
-(+ N)]` and the parameters from the live registers.
-
 ### 6.56 Undecoded items around parameter records and in import blocks (`GAP`)
 
 Walked or skipped, never interpreted:
@@ -8226,36 +8426,80 @@ Walked or skipped, never interpreted:
   only the entries in front of them. The type-index walk
   (`CollectTypeImports`) is complete; the two could share one walker.
 
-### 6.57 Stack parameters and parameter homes the frame logic does not reach (`GAP`)
+### 6.57 Frames, stack parameters and parameter homes the frame logic does not reach (`GAP`)
 
-[DPT.Debugger.pas `TryGetStackParamBase`, `GetLocals`](DPT.Debugger.pas):
+[DPT.Debugger.pas `FrameAnchors`, `GetStackTrace`, `GetLocals`](DPT.Debugger.pas),
+[DPT.Win64.Unwind.pas `TWin64UnwindTable.Unwind`](DPT.Win64.Unwind.pas)
+— §4.2 "Frames: where the offsets count from" says what is covered.
+Not covered:
 
 * **Win32 routine without an EBP frame** that has stack-passed
-  parameters: declined (no value). The saved-frame-pointer slot would
-  have to be derived from the prologue's pushes and allocation. No
-  compiled Pascal routine of that kind was found in the fixture units —
-  `{$STACKFRAMES OFF} {$OPTIMIZATION ON}` still produced a frame for
-  `I21OptimizedSum` —, but the Win32 DebugTarget.rsm has 8 records of
-  that kind in routines that do not set EBP (counted once, with the
+  parameters: declined (no value). No compiled Pascal routine of that
+  kind was found in the fixture units — every routine of
+  DebugTarget.ParamSlots and DebugTarget.Issue21 with a pushed
+  parameter has a frame, also under `{$STACKFRAMES OFF}
+  {$OPTIMIZATION ON}` —, but the Win32 DebugTarget.rsm has 8 records
+  of that kind in routines that do not set EBP (counted once, with the
   frame rule of the §4.2 consumer note "frameless (ESP-addressed)
-  procedures"; which routines was not looked at).
-* **Win64 routine without `push rbp`**: no anchor, so neither a
-  stack-passed parameter nor a parameter's home slot is read, and RBP
-  is that of the caller. `PsFrameless(ASkip, ASeed, AStep: Integer)` of
-  DebugTarget.ParamSlots, `{$O+} {$STACKFRAMES OFF}`, begins `push rsi;
-  push rbx; sub rsp, $28; mov ebx, ecx; mov [rsp+$48], edx; mov
-  [rsp+$50], r8d`; its records name the home slots (`ASeed 66 00 00 04
-  30`, `AStep 66 00 00 04 40`: +24 and +32), which lie where the rule
-  for a routine with a frame puts them — counted from the slot of the
-  first push, here RSP + $28 + 8. `get_locals` shows another value for
-  `ASeed` (not pinned; the tests of the routine are 32-bit only).
-  RSP does not move in the body of a 64-bit routine, so the anchor
-  could be taken from RSP and the allocation.
+  procedures"; which routines was not looked at). The slot of the
+  return address of such a routine is known where the thread is paused
+  in it (`TryGetWin32TopFrame`); what the offsets of these records count
+  from is not.
+* **Win32: a routine without a frame further down the stack.** Only the
+  frame the thread is paused in is worked out from its prologue; below
+  it the trace follows EBP, which such a routine does not set, so its
+  caller is missing. `PsTouchSpan` of DebugTarget.ParamSlots is called
+  by `PsFramelessNoParam`, which `ParamSlotsProbe` calls: the 32-bit
+  trace names `PsFramelessNoParam` and then the program, the 64-bit one
+  all three (`Test.DPT.RefParams.TParamSlotTests.TestCallees…` asserts
+  the first caller on Win32 and both on Win64). ESP of that frame is
+  known — the slot above the return address of the frame on top —, but
+  not how much the routine had on the stack at the call: its prologue
+  and what it pushed as arguments.
+* **Inside a prologue behind its first instruction, and inside an
+  epilogue.** Win32: between `push ebp` and `mov ebp, esp`, and between
+  the pushes of a routine without a frame, the rules for the body are
+  applied. Win64: the unwind information covers every step of the
+  prologue for the stack trace and the anchors, but not the epilogue,
+  which the system recognises by its instructions (§4.2 "Frames: where
+  the offsets count from"; `RtlVirtualUnwind` is the reference to check
+  a reader of epilogues against, as
+  `Test.DPT.Win64.Unwind.TestAnEpilogueRightBehindThePrologue` does for
+  its first instruction). On both platforms a
+  parameter is taken as not stored yet only at the first instruction
+  itself. A breakpoint and a step end at the start of a statement, so
+  only a pause from outside (`pause`) gets a thread there.
+* **Before the first instruction** two things are shown as the body
+  would have them, although they are not there yet: a record passed by
+  value that the routine copies into its frame (`ASpan` of `PsCopied`,
+  §4.2 "Win32: the record names the slot") — the register holds the
+  address of the caller's record, and its eight bytes are shown as the
+  record —, and every local in memory, which shows what the stack
+  holds. Not pinned.
+* **Win64: frames outside the image.** The unwind information of the
+  program is read, not that of the DLLs it has loaded, so the stack
+  trace ends with the first frame outside the image: a thread paused
+  inside a system call shows that one frame, and a routine the system
+  calls back (a window procedure) nothing below the system's frame.
+  Until now such a frame was followed as if `[RBP+8]` were its return
+  address, which holds for no frame layout of this platform except a
+  routine that pushes RBP and allocates nothing; what that showed was
+  not looked at. Each DLL has an exception directory of its own in
+  memory, which `TWin64UnwindTable` could read the same way — there
+  with information of version 2 and continued information, which it
+  declines today. An address inside the image that no entry covers
+  ends the trace as well — the import thunks (`jmp [rip+…]`, `FF 25`),
+  401 routines of the Win64 DebugTarget.rsm —, although the return
+  address is at `[RSP]` there. No test pauses in either.
 
-(Closed here: the Win64 floating-point parameter is read from the home
-slot its record names, and a hidden result pointer or parent frame no
-longer shifts the positions of the declared parameters — §4.2 "Win64:
-the record names the argument slot".)
+(Closed here: a Win64 routine that does not set RBP — its home slots,
+stack-passed parameters and locals are read from the anchors the unwind
+information gives, and it is a frame of the stack trace; the Win64
+floating-point parameter is read from the home slot its record names,
+and a hidden result pointer or parent frame no longer shifts the
+positions of the declared parameters — §4.2 "Win64: the record names
+the argument slot". The former §6.53, stack walk and parameters at a
+routine's first instruction, is closed as well.)
 
 ### 6.58 Type index: what the consumers do not use yet (`UNCERTAIN`)
 
@@ -8364,10 +8608,12 @@ location they give is not, or not correctly, turned into a value:
   register parameters (`lkRegister`, position 0) and every parameter
   behind is one position late. The value does not depend on it any
   more — `GetLocals` reads the slot the record names (§4.2 "Win32: the
-  record names the slot") — but kind and position are wrong for
-  whoever uses them, and for a parameter behind it whose record names
-  no place. A record without fields is counted the same way
-  (`PsEmptyFirst`). Telling the pushed parameter from a stored one in
+  record names the slot"), and counts the position itself where it
+  reads the register of the position, before a routine's first
+  instruction (`Win32EntryRegisterPosition`) — but kind and position
+  are wrong for whoever else uses them, and for a parameter behind it
+  whose record names no place. A record without fields is counted the
+  same way (`PsEmptyFirst`). Telling the pushed parameter from a stored one in
   the scanner needs the frame kind of the routine — the offset is +8
   and above with a frame, 0 and above without (`Left` / `Right` of
   `TGUID.&op_Inequality`: `62 00 00 6C 00`, `62 00 00 6C 08`) —, which
@@ -8386,29 +8632,14 @@ location they give is not, or not correctly, turned into a value:
   (§6.50). No test stops in such a routine; that the Win32 reading of
   the slot leaves these records alone (the memory form is asked for)
   is not pinned for that reason.
-* **Win64: the declared home slot of a register parameter is used only
-  for a slot of the routine** (a negative offset) and when the scan of
-  the prologue finds no store (§4.2 "Win64: the record names the
-  argument slot" and consumer note). Elsewhere the scan
-  ([`TryFindRegParamSpillDisp`](DPT.Debugger.pas)) is the source,
-  though the record names the same slot; Win32 reads the record. The
-  width of the store that the scan also yields is not needed any more:
-  with the narrow read of the home slot switched off all tests stay
-  green, because the bytes behind a value are cleared by the size of
-  its type (§4.2 "A value parameter is as wide as its type"). Next
-  step: read the home slot of the record from the anchor of the
-  argument slots (`TryGetStackParamBase`) and remove the scan and its
-  width.
-* **The Win64 scan takes other stores for a spill.** Where the reading
-  of the prologue instruction by instruction finds nothing,
-  `TryFindRegParamSpillDisp` looks through the first 96 bytes of the
-  routine for a store of the inbound register with REX.W, not through
-  the prologue only. `GetLocals` avoids it where the record names a
-  register (§4.2 "Register-declared parameters") or a slot of the
-  routine; a parameter whose record names its home slot or no location
-  is still exposed to it. (The 32-bit scan, which had the same fault —
-  it took a store of the body of `RpOptimized` and one of the routine
-  behind it for spills —, is removed.)
+* **Registers without a mapping.** Win32 numbers 16 .. 21 occur and are
+  not identified (the floating-point stack is the candidate); Win64 16
+  and above are XMM registers, which `TRegisters` does not carry. A
+  local or parameter kept there has no value, and neither has a Win64
+  floating-point parameter before the routine's first instruction,
+  where it is still in the XMM register of its position. Counted over
+  the parameter records of the Win64 fixture file, once: 62 name such a
+  register (16: 17 records, 17: 16, 18: 7, 19: 3, 22: 19).
 * **Registers without a mapping.** Win32 numbers 6 and 16 .. 21 occur
   and are not identified (the floating-point stack and EBP are the
   candidates); Win64 16 and above are XMM registers, which `TRegisters`
@@ -9387,6 +9618,7 @@ uniformly without nil checks.
 | Class / record discovery (Format-B)| [DPT.Rsm.StructDiscoverer.pas](DPT.Rsm.StructDiscoverer.pas) |
 | `$2A` type registry of the whole file (what is left of the Format-A linker) | [DPT.Rsm.FormatALinker.pas](DPT.Rsm.FormatALinker.pas) |
 | Public facade, parents and properties of the classes | [DPT.Rsm.Reader.pas](DPT.Rsm.Reader.pas) |
+| Frames of a Win64 image from its unwind information (not from the `.rsm`) | [DPT.Win64.Unwind.pas](DPT.Win64.Unwind.pas) |
 | Scanner-only contract tests        | [Test.DPT.Rsm.Scanner.pas](../Test/Test.DPT.Rsm.Scanner.pas) |
 | Reader facade contract tests       | [Test.DPT.Rsm.Reader.pas](../Test/Test.DPT.Rsm.Reader.pas) |
 | Wider behavioural tests + perf     | [Test.DPT.Rsm.LocalsReader.pas](../Test/Test.DPT.Rsm.LocalsReader.pas) |
@@ -9399,5 +9631,6 @@ uniformly without nil checks.
 | Fields from the definitions (fixture units `DebugTarget.Fields*`) | [Test.DPT.Rsm.Fields.pas](../Test/Test.DPT.Rsm.Fields.pas) |
 | Unsigned integers, `Real48`, `Extended` by name, the type of a property with run-time type information (fixture units `DebugTarget.Numbers*`) | [Test.DPT.Numbers.pas](../Test/Test.DPT.Numbers.pas) |
 | Sets: the bytes of a set type and a value shown by its elements (fixture units `DebugTarget.Sets*`) | [Test.DPT.Sets.pas](../Test/Test.DPT.Sets.pas) |
-| Parameters passed by reference: the tag, and the value read behind the reference (fixture unit `DebugTarget.RefParams`); the hidden result parameter of a function (fixture unit `DebugTarget.Results`); the slot a Win32 parameter record names, and the frame kind of a 32-bit routine (fixture unit `DebugTarget.ParamSlots`) | [Test.DPT.RefParams.pas](../Test/Test.DPT.RefParams.pas) |
+| Parameters passed by reference: the tag, and the value read behind the reference (fixture unit `DebugTarget.RefParams`); the hidden result parameter of a function (fixture unit `DebugTarget.Results`); the slot a parameter record names, routines without a frame pointer, parameters before a routine's first instruction and the callers in the stack trace (fixture unit `DebugTarget.ParamSlots`) | [Test.DPT.RefParams.pas](../Test/Test.DPT.RefParams.pas) |
+| The unwind information of a Win64 image against the system's unwinder (the fixture image, the test program's own, and made-up ones) | [Test.DPT.Win64.Unwind.pas](../Test/Test.DPT.Win64.Unwind.pas) |
 | Size and reading of a value from the definition of its type, the first definition of a unit (fixture units `DebugTarget.FieldTypes*`, `DebugTarget.UnitConsts`) | [Test.DPT.Rsm.FieldTypes.pas](../Test/Test.DPT.Rsm.FieldTypes.pas) |
