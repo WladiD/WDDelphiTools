@@ -14,8 +14,14 @@ unit Test.DPT.RefParams;
 // reference once, and a field of a record or of an object passed that way
 // is read through it.
 //
+// TResultTests does the same for the hidden parameter a function returns
+// a string, a record or another value through that does not fit a
+// register, on the fixture unit DebugTarget.Results: its record has a tag
+// of its own, and Result is read where that parameter points.
+//
 // Every value follows from the argument DebugTarget.dpr passes to
-// RefParamsProbe and the rules of the fixture, which are repeated here.
+// RefParamsProbe and to ResultsProbe and the rules of the fixtures, which
+// are repeated here.
 
 interface
 
@@ -29,15 +35,24 @@ uses
   DPT.Debugger,
   DPT.Debugger.Types,
   DPT.Rsm.Model,
-  DPT.Rsm.Reader;
+  DPT.Rsm.Reader,
+  DPT.Rsm.Scanner;
 
 type
 
-  [TestFixture]
-  TRefParamTests = class
-  private
+  /// <summary>
+  ///   What the two fixtures share: a live session of a fixture unit with
+  ///   breakpoints on marker comments, and expectations that are noted and
+  ///   asserted together.
+  /// </summary>
+  TReferenceTests = class
+  protected
     FMismatches: TStringList;
     FUse64Bit  : Boolean;
+    /// File name of the fixture unit the markers are in.
+    function  FixtureFile: String; virtual; abstract;
+    /// What a marker comment starts with: "// <prefix>: <marker>".
+    function  MarkerPrefix: String; virtual; abstract;
     function  Evaluated(ADebugger: TDebugger; const AName: String; var AType: String; out AHint: String): String;
     function  ExePath(AUse64Bit: Boolean): String;
     procedure Expect(ADebugger: TDebugger; const AName, AExpected: String; const AExpectedType: String = '');
@@ -50,6 +65,14 @@ type
     function  MarkerLine(const AMarker: String): Integer;
     function  StartSession(AUseTd32: Boolean; const AMarkers: array of String): TDebugger;
     procedure WaitForMarker(ADebugger: TDebugger; const AMarker: String);
+  end;
+
+  [TestFixture]
+  TRefParamTests = class(TReferenceTests)
+  protected
+    function  FixtureFile: String; override;
+    function  MarkerPrefix: String; override;
+  private
     procedure DoTestRecords(AUse64Bit: Boolean);
     procedure DoTestSimpleTypes(AUse64Bit, AUseTd32: Boolean);
     procedure DoTestOtherForms(AUse64Bit, AUseTd32: Boolean);
@@ -100,14 +123,101 @@ type
 {$ENDIF}
   end;
 
+  [TestFixture]
+  TResultTests = class(TReferenceTests)
+  protected
+    function  FixtureFile: String; override;
+    function  MarkerPrefix: String; override;
+  private
+    procedure DoTestRecords(AUse64Bit: Boolean);
+    procedure DoTestBehindText(AUse64Bit, AUseTd32: Boolean);
+    procedure DoTestOddSize(AUse64Bit, AUseTd32: Boolean);
+    procedure ExpectSlot(ADebugger: TDebugger; const ALocals: TArray<TLocalVar>; const AName: String;
+      AHoldsReference: Boolean);
+    procedure DoTestTexts(AUse64Bit, AUseTd32: Boolean);
+    procedure DoTestStructs(AUse64Bit, AUseTd32: Boolean);
+    procedure DoTestPlaces(AUse64Bit, AUseTd32: Boolean);
+    procedure DoTestOthers(AUse64Bit, AUseTd32: Boolean);
+    procedure DoTestRegisters(AUse64Bit, AUseTd32: Boolean);
+  public
+    [SetupFixture]
+    procedure SetupFixture;
+    [TearDownFixture]
+    procedure TearDownFixture;
+    [Test]
+    procedure TestRecords32;
+    [Test]
+    procedure TestBehindText32;
+    [Test]
+    procedure TestBehindTextRsmOnly32;
+    [Test]
+    procedure TestOddSize32;
+    [Test]
+    procedure TestOddSizeRsmOnly32;
+    [Test]
+    procedure TestTexts32;
+    [Test]
+    procedure TestTextsRsmOnly32;
+    [Test]
+    procedure TestStructs32;
+    [Test]
+    procedure TestStructsRsmOnly32;
+    [Test]
+    procedure TestPlaces32;
+    [Test]
+    procedure TestPlacesRsmOnly32;
+    [Test]
+    procedure TestOthers32;
+    [Test]
+    procedure TestOthersRsmOnly32;
+    [Test]
+    procedure TestRegisters32;
+    [Test]
+    procedure TestRegistersRsmOnly32;
+{$IFDEF CPUX64}
+    [Test]
+    procedure TestRecords64;
+    [Test]
+    procedure TestBehindText64;
+    [Test]
+    procedure TestBehindTextRsmOnly64;
+    [Test]
+    procedure TestOddSize64;
+    [Test]
+    procedure TestOddSizeRsmOnly64;
+    [Test]
+    procedure TestTexts64;
+    [Test]
+    procedure TestTextsRsmOnly64;
+    [Test]
+    procedure TestStructs64;
+    [Test]
+    procedure TestStructsRsmOnly64;
+    [Test]
+    procedure TestPlaces64;
+    [Test]
+    procedure TestPlacesRsmOnly64;
+    [Test]
+    procedure TestOthers64;
+    [Test]
+    procedure TestOthersRsmOnly64;
+    [Test]
+    procedure TestRegisters64;
+    [Test]
+    procedure TestRegistersRsmOnly64;
+{$ENDIF}
+  end;
+
 implementation
 
 const
-  FixtureFile    = 'DebugTarget.RefParams.pas';
   FixtureUnit    = 'DebugTarget.RefParams';
+  ResultsUnit    = 'DebugTarget.Results';
   PauseTimeoutMs = 10000;
   // The argument DebugTarget.dpr passes to RefParamsProbe.
   Seed           = 517;
+  // The argument DebugTarget.dpr passes to ResultsProbe.
+  ResultSeed     = 268;
   ColorNames     : array[0..3] of String = ('rcRed', 'rcGreen', 'rcBlue', 'rcBlack');
 
 /// <summary>
@@ -149,11 +259,12 @@ begin
 end;
 
 /// <summary>
-///   The set the fixture's RpCallStructs passes as AFar, as evaluate
-///   writes it: of 100..200 the numbers N with (N + seed) mod 9 = 0, none
-///   of which follow one another.
+///   The set the fixtures make of a seed -- RpCallStructs passes it as
+///   AFar, RsFar returns it --, as evaluate writes it: of 100..200 the
+///   numbers N with (N + seed) mod 9 = 0, none of which follow one
+///   another.
 /// </summary>
-function FarText: String;
+function FarText(ASeed: Integer): String;
 var
   N    : Integer;
   Parts: TStringBuilder;
@@ -161,7 +272,7 @@ begin
   Parts := TStringBuilder.Create;
   try
     for N := 100 to 200 do
-      if (N + Seed) mod 9 = 0 then
+      if (N + ASeed) mod 9 = 0 then
       begin
         if Parts.Length > 0 then
           Parts.Append(', ');
@@ -175,6 +286,16 @@ end;
 
 { TRefParamTests }
 
+function TRefParamTests.FixtureFile: String;
+begin
+  Result := FixtureUnit + '.pas';
+end;
+
+function TRefParamTests.MarkerPrefix: String;
+begin
+  Result := 'RP-BP';
+end;
+
 procedure TRefParamTests.SetupFixture;
 begin
   FMismatches := TStringList.Create;
@@ -185,7 +306,9 @@ begin
   FreeAndNil(FMismatches);
 end;
 
-function TRefParamTests.ExePath(AUse64Bit: Boolean): String;
+{ TReferenceTests }
+
+function TReferenceTests.ExePath(AUse64Bit: Boolean): String;
 var
   Dir: String;
 begin
@@ -198,7 +321,7 @@ begin
     Result := ExpandFileName(Dir + 'DebugTarget.exe');
 end;
 
-procedure TRefParamTests.ExpectNoMismatch(const AWhere: String);
+procedure TReferenceTests.ExpectNoMismatch(const AWhere: String);
 var
   Text: String;
 begin
@@ -210,14 +333,14 @@ end;
 /// <summary>
 ///   The line of the fixture that ends in the marker comment of AMarker.
 /// </summary>
-function TRefParamTests.MarkerLine(const AMarker: String): Integer;
+function TReferenceTests.MarkerLine(const AMarker: String): Integer;
 var
   Lines : TStringList;
   Source: String;
   Suffix: String;
 begin
   Result := 0;
-  Suffix := '// RP-BP: ' + AMarker;
+  Suffix := '// ' + MarkerPrefix + ': ' + AMarker;
   Source := ExpandFileName(ExtractFilePath(ExePath(FUse64Bit)) + '..\' + FixtureFile);
   Assert.IsTrue(FileExists(Source), 'Fixture source not found: ' + Source);
   Lines := TStringList.Create;
@@ -242,7 +365,7 @@ end;
 ///   AUseTd32 False makes the session ignore the TD32 information of the
 ///   fixture, as for an executable built without it.
 /// </summary>
-function TRefParamTests.StartSession(AUseTd32: Boolean; const AMarkers: array of String): TDebugger;
+function TReferenceTests.StartSession(AUseTd32: Boolean; const AMarkers: array of String): TDebugger;
 var
   Marker: String;
   Path  : String;
@@ -270,7 +393,7 @@ end;
 ///   Blocks until the target pauses and checks that it stopped on the line
 ///   of AMarker.
 /// </summary>
-procedure TRefParamTests.WaitForMarker(ADebugger: TDebugger; const AMarker: String);
+procedure TReferenceTests.WaitForMarker(ADebugger: TDebugger; const AMarker: String);
 var
   Stack: TArray<TStackFrame>;
 begin
@@ -285,7 +408,7 @@ end;
 ///   debugger picks, and AType is what it picked); empty, with the hint in
 ///   AHint, when it declines the name.
 /// </summary>
-function TRefParamTests.Evaluated(ADebugger: TDebugger; const AName: String; var AType: String;
+function TReferenceTests.Evaluated(ADebugger: TDebugger; const AName: String; var AType: String;
   out AHint: String): String;
 var
   EvalValue: String;
@@ -312,7 +435,7 @@ end;
 ///   integer is shown with -- and, where AExpectedType is given, says it
 ///   read the value as that.
 /// </summary>
-procedure TRefParamTests.Expect(ADebugger: TDebugger; const AName, AExpected: String;
+procedure TReferenceTests.Expect(ADebugger: TDebugger; const AName, AExpected: String;
   const AExpectedType: String = '');
 var
   Actual: String;
@@ -333,7 +456,7 @@ end;
 ///   Notes a mismatch unless evaluate AName with the type argument AType
 ///   yields AExpected, alone or followed by the hexadecimal form.
 /// </summary>
-procedure TRefParamTests.ExpectAs(ADebugger: TDebugger; const AName, AType, AExpected: String);
+procedure TReferenceTests.ExpectAs(ADebugger: TDebugger; const AName, AType, AExpected: String);
 var
   Actual: String;
   Asked : String;
@@ -352,7 +475,7 @@ end;
 ///   declined with a hint that starts with AHintStart and has AHintPart
 ///   in it.
 /// </summary>
-procedure TRefParamTests.ExpectHint(ADebugger: TDebugger; const AName, AHintStart: String;
+procedure TReferenceTests.ExpectHint(ADebugger: TDebugger; const AName, AHintStart: String;
   const AHintPart: String = '');
 var
   Actual: String;
@@ -373,7 +496,7 @@ end;
 ///   Notes a mismatch unless evaluate AName, without a type argument,
 ///   yields a text that starts with AExpectedStart.
 /// </summary>
-procedure TRefParamTests.ExpectStart(ADebugger: TDebugger; const AName, AExpectedStart: String);
+procedure TReferenceTests.ExpectStart(ADebugger: TDebugger; const AName, AExpectedStart: String);
 var
   Actual: String;
   Hint  : String;
@@ -393,7 +516,7 @@ end;
 ///   passed by reference or not, as AByReference says, has the address of
 ///   its value exactly when it is, and its bytes begin with AValue.
 /// </summary>
-procedure TRefParamTests.ExpectLocal(const ALocals: TArray<TLocalVar>; const AName: String;
+procedure TReferenceTests.ExpectLocal(const ALocals: TArray<TLocalVar>; const AName: String;
   AByReference: Boolean; const AValue: TBytes);
 var
   Hex: String;
@@ -616,7 +739,7 @@ begin
     Expect(Debugger, 'ABox.FRpWidth', IntToStr(Seed + 5), 'int');
     Expect(Debugger, 'ABox.FRpLabel', 'box' + IntToStr(Seed), 'string');
     Expect(Debugger, 'AColors', '[rcGreen, rcBlack]', 'set');
-    Expect(Debugger, 'AFar', FarText, 'set');
+    Expect(Debugger, 'AFar', FarText(Seed), 'set');
     Expect(Debugger, 'ARef.RpX', IntToStr(Seed + 3), 'int');
     Expect(Debugger, 'ARef.RpY', IntToStr(Seed + 4), 'int');
     Expect(Debugger, 'AMade.RpX', IntToStr((Seed + 1) * 2), 'int');
@@ -920,7 +1043,728 @@ begin
 end;
 {$ENDIF}
 
+{ TResultTests }
+
+function TResultTests.FixtureFile: String;
+begin
+  Result := ResultsUnit + '.pas';
+end;
+
+function TResultTests.MarkerPrefix: String;
+begin
+  Result := 'RS-BP';
+end;
+
+procedure TResultTests.SetupFixture;
+begin
+  FMismatches := TStringList.Create;
+end;
+
+procedure TResultTests.TearDownFixture;
+begin
+  FreeAndNil(FMismatches);
+end;
+
+/// <summary>
+///   The bytes of a text of one-byte characters.
+/// </summary>
+function AsciiBytes(const AText: String): TBytes;
+begin
+  Result := TEncoding.ASCII.GetBytes(AText);
+end;
+
+/// <summary>
+///   The records: a function that returns through a hidden parameter has
+///   a record with the tag $23 for it, named Result and behind the
+///   declared parameters. The reader lists it as a parameter passed by
+///   reference. A function that returns in a register has its Result as a
+///   local -- a record of eight bytes in a 64-bit program, an Integer in
+///   both. The declared parameters next to the hidden one are by value as
+///   before. Over the whole file: each such record is a parameter passed
+///   by reference and named Result (that none is left out behind a
+///   parameter that is read: Test.DPT.Rsm.SubRecords.AuditSubRecords).
+/// </summary>
+procedure TResultTests.DoTestRecords(AUse64Bit: Boolean);
+const
+  ResultTag = $23;
+var
+  Reader : TRsmReader;
+  UnitIdx: Integer;
+
+  procedure ExpectResult(const ARoutine: String; AHidden: Boolean);
+  var
+    Found: Boolean;
+    L    : TRsmLocal;
+    P    : Integer;
+    Proc : TRsmProc;
+    Seen : Integer;
+  begin
+    Found := False;
+    for P := 0 to Reader.Procs.Count - 1 do
+    begin
+      Proc := Reader.Procs[P];
+      if (Proc.SourceFileIdx <> UnitIdx) or not SameText(Proc.Name, ARoutine) then Continue;
+      Found := True;
+      Seen := 0;
+      for var K: Integer := 0 to Proc.Locals.Count - 1 do
+      begin
+        L := Proc.Locals[K];
+        if SameText(L.Name, 'Result') then
+        begin
+          Inc(Seen);
+          if L.ByReference <> AHidden then
+            FMismatches.Add(Format('%s.Result: by reference expected %s, is %s',
+              [ARoutine, BoolToStr(AHidden, True), BoolToStr(L.ByReference, True)]));
+          if (L.Kind in [lkRegister, lkStackParam]) <> AHidden then
+            FMismatches.Add(Format('%s.Result: kind %d', [ARoutine, Ord(L.Kind)]));
+          if (Reader.Scanner.ByteAt(NativeInt(L.StreamOffset)) = ResultTag) <> AHidden then
+            FMismatches.Add(Format('%s.Result: the record has the tag $%.2x',
+              [ARoutine, Reader.Scanner.ByteAt(NativeInt(L.StreamOffset))]));
+        end
+        else if L.ByReference then
+          FMismatches.Add(Format('%s.%s: by reference', [ARoutine, L.Name]));
+      end;
+      if Seen <> 1 then
+        FMismatches.Add(Format('%s: %d locals named Result', [ARoutine, Seen]));
+    end;
+    if not Found then
+      FMismatches.Add(Format('%s: no such routine in %s', [ARoutine, ResultsUnit]));
+  end;
+
+var
+  L        : TRsmLocal;
+  NotResult: Integer;
+  Records  : Integer;
+  Scanner  : TRsmScanner;
+begin
+  FUse64Bit := AUse64Bit;
+  Reader := TRsmReader.Create;
+  try
+    Reader.LoadFromFile(ExePath(AUse64Bit));
+    UnitIdx := Reader.Scanner.FindSourceFileByUnitName(ResultsUnit);
+    Assert.IsTrue(UnitIdx >= 0, 'unit ' + ResultsUnit);
+
+    ExpectResult('RsText', True);
+    ExpectResult('RsAnsi', True);
+    ExpectResult('RsShort', True);
+    ExpectResult('RsWide', True);
+    // No declared parameter: the record is the first of the routine.
+    ExpectResult('RsNone', True);
+    // Behind a parameter whose record is followed by an attribute record.
+    ExpectResult('RsChars', True);
+    ExpectResult('RsOdd', True);
+    ExpectResult('RsTriple', True);
+    ExpectResult('RsFar', True);
+    ExpectResult('RsItems', True);
+    ExpectResult('RsFixed', True);
+    ExpectResult('RsThree', True);
+    ExpectResult('Inner', True);
+    ExpectResult('RsOptimized', True);
+    ExpectResult('RsLeaf', True);
+    ExpectResult('TRsHost.Corner', True);
+    ExpectResult('RsIntf', True);
+    ExpectResult('RsVariant', True);
+    ExpectResult('RsEvent', True);
+    ExpectResult('TRsHost.Name', True);
+    ExpectResult('TRsHost.Describe', True);
+    ExpectResult('TRsHost.Make', True);
+    // Eight bytes fit the result register of a 64-bit program.
+    ExpectResult('RsPair', not AUse64Bit);
+    ExpectResult('RsPlain', False);
+    ExpectResult('RsSafe', True);
+    ExpectResult('RsOuter', False);
+    ExpectNoMismatch('the records of ' + ResultsUnit);
+
+    Scanner := Reader.Scanner;
+    Records := 0;
+    NotResult := 0;
+    for var P: Integer := 0 to Reader.Procs.Count - 1 do
+      for var K: Integer := 0 to Reader.Procs[P].Locals.Count - 1 do
+      begin
+        L := Reader.Procs[P].Locals[K];
+        if Scanner.ByteAt(NativeInt(L.StreamOffset)) <> ResultTag then Continue;
+        Inc(Records);
+        if (L.Name <> 'Result') or (not L.ByReference) or not (L.Kind in [lkRegister, lkStackParam]) then
+          Inc(NotResult);
+      end;
+    Writeln(Format('  result records: %d', [Records]));
+    Assert.IsTrue(Records > 1000, Format('only %d result records in the whole file', [Records]));
+    Assert.AreEqual(0, NotResult, 'result records that are not a by-reference parameter named Result');
+  finally
+    Reader.Free;
+  end;
+end;
+
+/// <summary>
+///   Live: the records behind a parameter whose own record is followed by
+///   an attribute record (its type is declared under another name). The
+///   attribute record is passed over as a whole, and the parameter behind
+///   it, the Result and the local are read where they stand. (That the
+///   bytes of an attribute record end no scope is checked over the whole
+///   file: Test.DPT.Rsm.SubRecords.AuditSubRecords.)
+/// </summary>
+procedure TResultTests.DoTestBehindText(AUse64Bit, AUseTd32: Boolean);
+var
+  Debugger: TDebugger;
+  Locals  : TArray<TLocalVar>;
+begin
+  FUse64Bit := AUse64Bit;
+  Debugger := StartSession(AUseTd32, ['Chars']);
+  try
+    WaitForMarker(Debugger, 'Chars');
+    Locals := Debugger.GetLocals(Debugger.LastThreadHit);
+    ExpectLocal(Locals, 'ASeed', False, IntBytes(ResultSeed, 4));
+    ExpectLocal(Locals, 'Result', True, nil);
+    ExpectLocal(Locals, 'LCount', False, IntBytes(ResultSeed + 90, 4));
+    Expect(Debugger, 'ASeed', IntToStr(ResultSeed), 'int');
+    Expect(Debugger, 'Result', 'chars' + IntToStr(ResultSeed + 90), 'string');
+    Expect(Debugger, 'LCount', IntToStr(ResultSeed + 90), 'int');
+    ExpectNoMismatch('RsChars');
+  finally
+    Debugger.Free;
+  end;
+end;
+
+/// <summary>
+///   Live: a const parameter of three bytes (AOdd of RsOdd), which is no
+///   size a register takes. A 64-bit caller passes the address of the
+///   record, and the parameter's place holds that address, whole -- the
+///   three bytes of the type say nothing about how wide the place is. Its
+///   record has the tag of a value parameter, so the bytes shown are the
+///   address (DPT.Rsm.Format.md §6.101); the record itself is read at
+///   that address here. A 32-bit caller pushes the three bytes
+///   themselves. The Integer behind it is as wide as its type, and the
+///   Result is found behind both.
+/// </summary>
+procedure TResultTests.DoTestOddSize(AUse64Bit, AUseTd32: Boolean);
+const
+  OddSize = 3;
+var
+  Address : UInt64;
+  Debugger: TDebugger;
+  Fields  : TBytes;
+  Found   : Boolean;
+  Locals  : TArray<TLocalVar>;
+begin
+  FUse64Bit := AUse64Bit;
+  Debugger := StartSession(AUseTd32, ['Odd']);
+  try
+    WaitForMarker(Debugger, 'Odd');
+    Locals := Debugger.GetLocals(Debugger.LastThreadHit);
+    Found := False;
+    for var L: TLocalVar in Locals do
+    begin
+      if not SameText(L.Name, 'AOdd') then Continue;
+      Found := True;
+      Assert.IsFalse(L.ByReference, 'AOdd: its record has the tag of a value parameter');
+      Assert.IsTrue(Length(L.RawBytes) >= SizeOf(Address), 'AOdd: bytes read');
+      if AUse64Bit then
+      begin
+        Move(L.RawBytes[0], Address, SizeOf(Address));
+        Fields := Debugger.ReadProcessMemory(Pointer(NativeUInt(Address)), OddSize);
+        Assert.AreEqual(OddSize, Integer(Length(Fields)), Format('AOdd: nothing to read at %x', [Address]));
+      end
+      else
+        Fields := Copy(L.RawBytes, 0, OddSize);
+      for var F := 0 to OddSize - 1 do
+        Assert.AreEqual<Byte>(Byte(ResultSeed + 1 + F), Fields[F], Format('AOdd: byte %d', [F]));
+    end;
+    Assert.IsTrue(Found, 'AOdd among the locals');
+    ExpectLocal(Locals, 'ASeed', False, IntBytes(ResultSeed, 8));
+    ExpectLocal(Locals, 'Result', True, nil);
+    Expect(Debugger, 'ASeed', IntToStr(ResultSeed), 'int');
+    Expect(Debugger, 'Result', 'odd' + IntToStr(Byte(ResultSeed + 1) + Byte(ResultSeed + 2) +
+      Byte(ResultSeed + 3) + ResultSeed), 'string');
+    ExpectNoMismatch('RsOdd');
+  finally
+    Debugger.Free;
+  end;
+end;
+
+/// <summary>
+///   Live: the Result of functions that return a string of each kind.
+///   The line each pauses on is behind the assignment.
+/// </summary>
+procedure TResultTests.DoTestTexts(AUse64Bit, AUseTd32: Boolean);
+var
+  Debugger: TDebugger;
+  Locals  : TArray<TLocalVar>;
+  Short   : String;
+begin
+  FUse64Bit := AUse64Bit;
+  Debugger := StartSession(AUseTd32, ['Text', 'Ansi', 'Short', 'Wide']);
+  try
+    WaitForMarker(Debugger, 'Text');
+    Locals := Debugger.GetLocals(Debugger.LastThreadHit);
+    ExpectLocal(Locals, 'Result', True, nil);
+    ExpectLocal(Locals, 'ASeed', False, IntBytes(ResultSeed, 4));
+    Expect(Debugger, 'Result', 'text' + IntToStr(ResultSeed), 'string');
+    Expect(Debugger, 'ASeed', IntToStr(ResultSeed), 'int');
+    ExpectNoMismatch('RsText');
+
+    Debugger.ResumeExecution;
+    WaitForMarker(Debugger, 'Ansi');
+    Locals := Debugger.GetLocals(Debugger.LastThreadHit);
+    ExpectLocal(Locals, 'Result', True, nil);
+    Expect(Debugger, 'Result', 'ansi' + IntToStr(ResultSeed + 1), 'ansistring');
+    ExpectNoMismatch('RsAnsi');
+
+    Debugger.ResumeExecution;
+    WaitForMarker(Debugger, 'Short');
+    Locals := Debugger.GetLocals(Debugger.LastThreadHit);
+    // A ShortString is its length byte and its characters, in place.
+    Short := 'short' + IntToStr(ResultSeed + 2);
+    ExpectLocal(Locals, 'Result', True, IntBytes(Length(Short), 1) + AsciiBytes(Short.Substring(0, 7)));
+    Expect(Debugger, 'Result', Short, 'shortstring');
+    ExpectNoMismatch('RsShort');
+
+    Debugger.ResumeExecution;
+    WaitForMarker(Debugger, 'Wide');
+    Locals := Debugger.GetLocals(Debugger.LastThreadHit);
+    ExpectLocal(Locals, 'Result', True, nil);
+    Expect(Debugger, 'Result', 'wide' + IntToStr(ResultSeed + 3), 'widestring');
+    ExpectNoMismatch('RsWide');
+  finally
+    Debugger.Free;
+  end;
+end;
+
+/// <summary>
+///   Live: the Result of functions that return a record, a wide set, a
+///   dynamic array and an array. The fields of the record are read
+///   through the hidden parameter; the arrays have no formatter, and the
+///   hint has the bytes -- of the first elements of the array, and of the
+///   reference a dynamic array is.
+/// </summary>
+procedure TResultTests.DoTestStructs(AUse64Bit, AUseTd32: Boolean);
+var
+  Debugger: TDebugger;
+  Locals  : TArray<TLocalVar>;
+begin
+  FUse64Bit := AUse64Bit;
+  Debugger := StartSession(AUseTd32, ['Triple', 'Far', 'Items', 'Fixed']);
+  try
+    WaitForMarker(Debugger, 'Triple');
+    Locals := Debugger.GetLocals(Debugger.LastThreadHit);
+    ExpectLocal(Locals, 'Result', True, IntBytes(ResultSeed + 4, 4) + IntBytes(ResultSeed + 5, 4));
+    Expect(Debugger, 'Result', 'record TRsTriple (use .FieldName to inspect fields)');
+    Expect(Debugger, 'Result.RsA', IntToStr(ResultSeed + 4), 'int');
+    Expect(Debugger, 'Result.RsB', IntToStr(ResultSeed + 5), 'int');
+    Expect(Debugger, 'Result.RsC', IntToStr(ResultSeed + 6), 'int');
+    ExpectNoMismatch('RsTriple');
+
+    Debugger.ResumeExecution;
+    WaitForMarker(Debugger, 'Far');
+    Locals := Debugger.GetLocals(Debugger.LastThreadHit);
+    ExpectLocal(Locals, 'Result', True, nil);
+    Expect(Debugger, 'Result', FarText(ResultSeed), 'set');
+    ExpectNoMismatch('RsFar');
+
+    Debugger.ResumeExecution;
+    WaitForMarker(Debugger, 'Items');
+    Locals := Debugger.GetLocals(Debugger.LastThreadHit);
+    ExpectLocal(Locals, 'Result', True, nil);
+    ExpectHint(Debugger, 'Result', 'Result could not be auto-typed', 'Resolved bytes (LE): ');
+    ExpectNoMismatch('RsItems');
+
+    Debugger.ResumeExecution;
+    WaitForMarker(Debugger, 'Fixed');
+    Locals := Debugger.GetLocals(Debugger.LastThreadHit);
+    ExpectLocal(Locals, 'Result', True, IntBytes(ResultSeed + 10, 4) + IntBytes(ResultSeed + 11, 4));
+    ExpectHint(Debugger, 'Result', 'Result could not be auto-typed',
+      'Resolved bytes (LE): ' + HexText(IntBytes(ResultSeed + 10, 4) + IntBytes(ResultSeed + 11, 4)) +
+      ' at address');
+    ExpectNoMismatch('RsFixed');
+  finally
+    Debugger.Free;
+  end;
+end;
+
+/// <summary>
+///   Live: where the hidden parameter is. Behind three parameters, which
+///   leaves no register for it in a 32-bit program; behind the Self of a
+///   method, and behind Self and two parameters; in a nested function,
+///   next to the frame of the routine around it. The declared parameters
+///   are read as before.
+/// </summary>
+procedure TResultTests.DoTestPlaces(AUse64Bit, AUseTd32: Boolean);
+var
+  Debugger: TDebugger;
+  Locals  : TArray<TLocalVar>;
+begin
+  FUse64Bit := AUse64Bit;
+  Debugger := StartSession(AUseTd32, ['Three', 'MethodName', 'MethodDescribe', 'Nested']);
+  try
+    WaitForMarker(Debugger, 'Three');
+    Locals := Debugger.GetLocals(Debugger.LastThreadHit);
+    ExpectLocal(Locals, 'Result', True, nil);
+    ExpectLocal(Locals, 'AFirst', False, IntBytes(ResultSeed, 4));
+    ExpectLocal(Locals, 'ASecond', False, IntBytes(1, 4));
+    ExpectLocal(Locals, 'AThird', False, IntBytes(2, 4));
+    Expect(Debugger, 'Result', 'three' + IntToStr(ResultSeed + 3), 'string');
+    Expect(Debugger, 'AThird', '2', 'int');
+    ExpectNoMismatch('RsThree');
+
+    Debugger.ResumeExecution;
+    WaitForMarker(Debugger, 'MethodName');
+    Locals := Debugger.GetLocals(Debugger.LastThreadHit);
+    ExpectLocal(Locals, 'Result', True, nil);
+    ExpectLocal(Locals, 'Self', False, nil);
+    Expect(Debugger, 'Result', 'host' + IntToStr(ResultSeed + 14), 'string');
+    Expect(Debugger, 'Self.FRsBase', IntToStr(ResultSeed + 14), 'int');
+    Expect(Debugger, 'FRsBase', IntToStr(ResultSeed + 14), 'int');
+    ExpectNoMismatch('TRsHost.Name');
+
+    Debugger.ResumeExecution;
+    WaitForMarker(Debugger, 'MethodDescribe');
+    Locals := Debugger.GetLocals(Debugger.LastThreadHit);
+    ExpectLocal(Locals, 'Result', True, nil);
+    ExpectLocal(Locals, 'Self', False, nil);
+    ExpectLocal(Locals, 'AFirst', False, IntBytes(4, 4));
+    ExpectLocal(Locals, 'ASecond', False, IntBytes(5, 4));
+    Expect(Debugger, 'Result', 'desc' + IntToStr(ResultSeed + 14 + 4 + 5), 'string');
+    Expect(Debugger, 'Self.FRsBase', IntToStr(ResultSeed + 14), 'int');
+    ExpectNoMismatch('TRsHost.Describe');
+
+    Debugger.ResumeExecution;
+    WaitForMarker(Debugger, 'Nested');
+    Locals := Debugger.GetLocals(Debugger.LastThreadHit);
+    ExpectLocal(Locals, 'Result', True, nil);
+    ExpectLocal(Locals, 'AAdd', False, IntBytes(3, 4));
+    Expect(Debugger, 'Result', 'inner' + IntToStr(ResultSeed + 20 + 3), 'string');
+    Expect(Debugger, 'AAdd', '3', 'int');
+    ExpectNoMismatch('Inner of RsOuter');
+  finally
+    Debugger.Free;
+  end;
+end;
+
+/// <summary>
+///   Live: a record of eight bytes, which has a hidden parameter in a
+///   32-bit program and is a local in a 64-bit one, read the same either
+///   way; the record a class method returns; and an Integer, whose Result
+///   is a local and nothing to read through.
+/// </summary>
+procedure TResultTests.DoTestOthers(AUse64Bit, AUseTd32: Boolean);
+var
+  Debugger: TDebugger;
+  Locals  : TArray<TLocalVar>;
+begin
+  FUse64Bit := AUse64Bit;
+  Debugger := StartSession(AUseTd32, ['Pair', 'ClassMethod', 'Plain', 'Safe']);
+  try
+    WaitForMarker(Debugger, 'Pair');
+    Locals := Debugger.GetLocals(Debugger.LastThreadHit);
+    ExpectLocal(Locals, 'Result', not AUse64Bit, IntBytes(ResultSeed + 30, 4) + IntBytes(ResultSeed + 31, 4));
+    Expect(Debugger, 'Result', 'record TRsPair (use .FieldName to inspect fields)');
+    Expect(Debugger, 'Result.RsLow', IntToStr(ResultSeed + 30), 'int');
+    Expect(Debugger, 'Result.RsHigh', IntToStr(ResultSeed + 31), 'int');
+    ExpectNoMismatch('RsPair');
+
+    Debugger.ResumeExecution;
+    WaitForMarker(Debugger, 'ClassMethod');
+    Locals := Debugger.GetLocals(Debugger.LastThreadHit);
+    ExpectLocal(Locals, 'Result', True, IntBytes(ResultSeed + 60, 4) + IntBytes(ResultSeed + 61, 4));
+    ExpectLocal(Locals, 'ASeed', False, IntBytes(ResultSeed, 4));
+    Expect(Debugger, 'Result.RsA', IntToStr(ResultSeed + 60), 'int');
+    Expect(Debugger, 'Result.RsC', IntToStr(ResultSeed + 62), 'int');
+    ExpectNoMismatch('TRsHost.Make');
+
+    Debugger.ResumeExecution;
+    WaitForMarker(Debugger, 'Plain');
+    Locals := Debugger.GetLocals(Debugger.LastThreadHit);
+    ExpectLocal(Locals, 'Result', False, IntBytes(ResultSeed + 40, 4));
+    Expect(Debugger, 'Result', IntToStr(ResultSeed + 40), 'int');
+    ExpectNoMismatch('RsPlain');
+
+    // A safecall function hands its caller the code of an error; the
+    // Integer goes through a hidden parameter.
+    Debugger.ResumeExecution;
+    WaitForMarker(Debugger, 'Safe');
+    Locals := Debugger.GetLocals(Debugger.LastThreadHit);
+    ExpectLocal(Locals, 'Result', True, IntBytes(ResultSeed + 100, 4));
+    ExpectLocal(Locals, 'ASeed', False, IntBytes(ResultSeed, 4));
+    Expect(Debugger, 'Result', IntToStr(ResultSeed + 100), 'int');
+    Expect(Debugger, 'ASeed', IntToStr(ResultSeed), 'int');
+    ExpectNoMismatch('RsSafe');
+  finally
+    Debugger.Free;
+  end;
+end;
+
+/// <summary>
+///   The offset reported for a parameter that is in a frame slot leads
+///   from the frame pointer to that slot: the slot holds the first bytes
+///   of the value or, for a parameter passed by reference, the address of
+///   the value. (The offset is not the one of the record, which counts
+///   from the top of the routine's locals: the frame pointer of a 64-bit
+///   routine is at their bottom.)
+/// </summary>
+procedure TResultTests.ExpectSlot(ADebugger: TDebugger; const ALocals: TArray<TLocalVar>; const AName: String;
+  AHoldsReference: Boolean);
+const
+  ValueBytes = 4;
+var
+  InSlot: TBytes;
+  Wanted: TBytes;
+begin
+  for var L: TLocalVar in ALocals do
+  begin
+    if not SameText(L.Name, AName) then Continue;
+    if AHoldsReference then
+    begin
+      SetLength(Wanted, SizeOf(Pointer));
+      Move(L.ValueAddress, Wanted[0], SizeOf(Pointer));
+    end
+    else
+      Wanted := Copy(L.RawBytes, 0, ValueBytes);
+    InSlot := ADebugger.ReadProcessMemory(
+      Pointer(NativeInt(ADebugger.GetRegisters(ADebugger.LastThreadHit).Ebp) + L.BpOffset), Length(Wanted));
+    if (Length(Wanted) = 0) or (Length(InSlot) <> Length(Wanted)) or
+       not CompareMem(@InSlot[0], @Wanted[0], Length(Wanted)) then
+      FMismatches.Add(Format('%s: the slot at offset %d does not hold it', [AName, L.BpOffset]));
+    Exit;
+  end;
+  FMismatches.Add(Format('%s: not among the locals', [AName]));
+end;
+
+/// <summary>
+///   Live: functions compiled with optimisation, whose hidden parameter
+///   is in a register -- one the routine moved it to because it calls
+///   others, and, in the two that call nothing, the one it arrived in:
+///   behind the declared parameter in a 32-bit program, in front of it in
+///   a 64-bit one, and behind Self in both. The pause is on the line that
+///   assigns the third field.
+/// </summary>
+procedure TResultTests.DoTestRegisters(AUse64Bit, AUseTd32: Boolean);
+const
+  // The arguments RsCallOthers passes to RsNarrow.
+  NarrowByte = (ResultSeed + 100) and $FF;
+  NarrowWord = ResultSeed + 5000;
+var
+  Debugger: TDebugger;
+  Locals  : TArray<TLocalVar>;
+begin
+  FUse64Bit := AUse64Bit;
+  Debugger := StartSession(AUseTd32, ['Optimized', 'Leaf', 'MethodLeaf', 'Narrow']);
+  try
+    WaitForMarker(Debugger, 'Optimized');
+    Locals := Debugger.GetLocals(Debugger.LastThreadHit);
+    ExpectLocal(Locals, 'Result', True, nil);
+    // All eight bytes: the four of the Integer, and nothing of what
+    // stands behind it in its slot.
+    ExpectLocal(Locals, 'ASeed', False, IntBytes(ResultSeed, 8));
+    Expect(Debugger, 'Result',
+      'opt' + IntToStr(ResultSeed + 1) + IntToStr(ResultSeed + 2) + IntToStr(ResultSeed + 3), 'string');
+    Expect(Debugger, 'ASeed', IntToStr(ResultSeed), 'int');
+    // 64-bit: the routine keeps both in slots of its own, and the offset
+    // reported for each leads from the frame pointer to that slot.
+    if AUse64Bit then
+    begin
+      ExpectSlot(Debugger, Locals, 'ASeed', False);
+      ExpectSlot(Debugger, Locals, 'Result', True);
+    end;
+    ExpectNoMismatch('RsOptimized');
+
+    Debugger.ResumeExecution;
+    WaitForMarker(Debugger, 'Leaf');
+    Locals := Debugger.GetLocals(Debugger.LastThreadHit);
+    ExpectLocal(Locals, 'Result', True, IntBytes(ResultSeed + 70, 4) + IntBytes(ResultSeed + 71, 4));
+    ExpectLocal(Locals, 'ASeed', False, IntBytes(ResultSeed, 4));
+    Expect(Debugger, 'Result.RsA', IntToStr(ResultSeed + 70), 'int');
+    Expect(Debugger, 'Result.RsB', IntToStr(ResultSeed + 71), 'int');
+    Expect(Debugger, 'ASeed', IntToStr(ResultSeed), 'int');
+    ExpectNoMismatch('RsLeaf');
+
+    Debugger.ResumeExecution;
+    WaitForMarker(Debugger, 'MethodLeaf');
+    Locals := Debugger.GetLocals(Debugger.LastThreadHit);
+    ExpectLocal(Locals, 'Result', True, IntBytes(ResultSeed + 80, 4) + IntBytes(ResultSeed + 81, 4));
+    ExpectLocal(Locals, 'Self', False, nil);
+    Expect(Debugger, 'Result.RsA', IntToStr(ResultSeed + 80), 'int');
+    Expect(Debugger, 'Result.RsB', IntToStr(ResultSeed + 81), 'int');
+    Expect(Debugger, 'Self.FRsBase', IntToStr(ResultSeed), 'int');
+    ExpectNoMismatch('TRsHost.Corner');
+
+    // Parameters narrower than a register: each is as wide as its type,
+    // whatever stands beside it in the register or the slot.
+    Debugger.ResumeExecution;
+    WaitForMarker(Debugger, 'Narrow');
+    Locals := Debugger.GetLocals(Debugger.LastThreadHit);
+    ExpectLocal(Locals, 'AByte', False, IntBytes(NarrowByte, 8));
+    ExpectLocal(Locals, 'AWord', False, IntBytes(NarrowWord, 8));
+    ExpectLocal(Locals, 'ACount', True, IntBytes(ResultSeed + 300 + NarrowByte, 4));
+    ExpectLocal(Locals, 'Result', True, nil);
+    Expect(Debugger, 'AByte', IntToStr(NarrowByte));
+    Expect(Debugger, 'AWord', IntToStr(NarrowWord));
+    Expect(Debugger, 'ACount', IntToStr(ResultSeed + 300 + NarrowByte), 'int');
+    Expect(Debugger, 'Result',
+      'narrow' + IntToStr(NarrowByte + NarrowWord + 1) + IntToStr(NarrowByte + NarrowWord + 2), 'string');
+    if AUse64Bit then
+    begin
+      ExpectSlot(Debugger, Locals, 'ACount', True);
+      ExpectSlot(Debugger, Locals, 'Result', True);
+    end;
+    ExpectNoMismatch('RsNarrow');
+  finally
+    Debugger.Free;
+  end;
+end;
+
+procedure TResultTests.TestRecords32;
+begin
+  DoTestRecords(False);
+end;
+
+procedure TResultTests.TestBehindText32;
+begin
+  DoTestBehindText(False, True);
+end;
+
+procedure TResultTests.TestBehindTextRsmOnly32;
+begin
+  DoTestBehindText(False, False);
+end;
+
+procedure TResultTests.TestOddSize32;
+begin
+  DoTestOddSize(False, True);
+end;
+
+procedure TResultTests.TestOddSizeRsmOnly32;
+begin
+  DoTestOddSize(False, False);
+end;
+
+procedure TResultTests.TestTexts32;
+begin
+  DoTestTexts(False, True);
+end;
+
+procedure TResultTests.TestTextsRsmOnly32;
+begin
+  DoTestTexts(False, False);
+end;
+
+procedure TResultTests.TestStructs32;
+begin
+  DoTestStructs(False, True);
+end;
+
+procedure TResultTests.TestStructsRsmOnly32;
+begin
+  DoTestStructs(False, False);
+end;
+
+procedure TResultTests.TestPlaces32;
+begin
+  DoTestPlaces(False, True);
+end;
+
+procedure TResultTests.TestPlacesRsmOnly32;
+begin
+  DoTestPlaces(False, False);
+end;
+
+procedure TResultTests.TestOthers32;
+begin
+  DoTestOthers(False, True);
+end;
+
+procedure TResultTests.TestOthersRsmOnly32;
+begin
+  DoTestOthers(False, False);
+end;
+
+procedure TResultTests.TestRegisters32;
+begin
+  DoTestRegisters(False, True);
+end;
+
+procedure TResultTests.TestRegistersRsmOnly32;
+begin
+  DoTestRegisters(False, False);
+end;
+
+{$IFDEF CPUX64}
+procedure TResultTests.TestRecords64;
+begin
+  DoTestRecords(True);
+end;
+
+procedure TResultTests.TestBehindText64;
+begin
+  DoTestBehindText(True, True);
+end;
+
+procedure TResultTests.TestBehindTextRsmOnly64;
+begin
+  DoTestBehindText(True, False);
+end;
+
+procedure TResultTests.TestOddSize64;
+begin
+  DoTestOddSize(True, True);
+end;
+
+procedure TResultTests.TestOddSizeRsmOnly64;
+begin
+  DoTestOddSize(True, False);
+end;
+
+procedure TResultTests.TestTexts64;
+begin
+  DoTestTexts(True, True);
+end;
+
+procedure TResultTests.TestTextsRsmOnly64;
+begin
+  DoTestTexts(True, False);
+end;
+
+procedure TResultTests.TestStructs64;
+begin
+  DoTestStructs(True, True);
+end;
+
+procedure TResultTests.TestStructsRsmOnly64;
+begin
+  DoTestStructs(True, False);
+end;
+
+procedure TResultTests.TestPlaces64;
+begin
+  DoTestPlaces(True, True);
+end;
+
+procedure TResultTests.TestPlacesRsmOnly64;
+begin
+  DoTestPlaces(True, False);
+end;
+
+procedure TResultTests.TestOthers64;
+begin
+  DoTestOthers(True, True);
+end;
+
+procedure TResultTests.TestOthersRsmOnly64;
+begin
+  DoTestOthers(True, False);
+end;
+
+procedure TResultTests.TestRegisters64;
+begin
+  DoTestRegisters(True, True);
+end;
+
+procedure TResultTests.TestRegistersRsmOnly64;
+begin
+  DoTestRegisters(True, False);
+end;
+{$ENDIF}
+
 initialization
   TDUnitX.RegisterTestFixture(TRefParamTests);
+  TDUnitX.RegisterTestFixture(TResultTests);
 
 end.

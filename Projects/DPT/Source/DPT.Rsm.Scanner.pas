@@ -151,6 +151,9 @@ type
     /// The types, ordinal constants and enumeration definitions of each
     /// unit under the unit's own type numbers; see DPT.Rsm.UnitTypes.
     FUnitTypes       : TRsmUnitTypes;
+    /// Reads the attribute record behind the record of a parameter or
+    /// local (SkipAttributeRecord).
+    FTrailerWalker   : TRsmTypeDefWalker;
     /// Number of type imports of the unit the scan is in, and whether its
     /// import block was read to the end -- a type number above the count
     /// is then one of the unit's own types. Follows FCurrentSourceFileIdx.
@@ -254,6 +257,7 @@ type
     function  WalkImportBlock(ABlockPos: NativeInt; const AFindSymbol: RawByteString;
       out AOffsets, ASegments: TArray<NativeUInt>; out AComplete: Boolean;
       AFindNumber: UInt32; out AFoundPos: NativeInt): NativeInt;
+    function  SkipAttributeRecord(APos: NativeInt): NativeInt;
     function  SkipMemberTrailer(APos: NativeInt): NativeInt;
     procedure ScanSymbolStream;
     procedure ScanTypeDefinitions;
@@ -427,6 +431,7 @@ begin
   FEnumDecoder      := TRsmEnumDecoder.Create;
   FUnitTypes        := TRsmUnitTypes.Create;
   FTypeDefScanner   := TRsmTypeDefScanner.Create(FUnitTypes);
+  FTrailerWalker    := TRsmTypeDefWalker.Create;
   FStructDiscoverer := TRsmStructDiscoverer.Create(FClasses, FClassByName);
 end;
 
@@ -435,6 +440,7 @@ begin
   if FOwnsMapping then
     FMapping.UnMap;
   FStructDiscoverer.Free;
+  FTrailerWalker.Free;
   FTypeDefScanner.Free;
   FUnitTypes.Free;
   FEnumDecoder.Free;
@@ -1280,26 +1286,30 @@ begin
 end;
 
 /// <summary>
-///   Parameter record: $21 (value parameter) or $22 (by-reference
-///   parameter) with the common body. With the tag $22 the place the
-///   record names holds the address of the value (ByReference). The
-///   record says where the parameter is once the prologue has run:
+///   Parameter record: $21 (value parameter), $22 (by-reference
+///   parameter) or $23 (the hidden parameter a function returns through
+///   when its result does not fit a register, named Result) with the
+///   common body. With the tags $22 and $23 the place the record names
+///   holds the address of the value (ByReference). The record says where
+///   the parameter is once the prologue has run:
 ///
 ///     * register form -- in the register named by the location
 ///       (CpuRegIndex);
 ///     * memory form -- in a frame slot: the home the prologue spills a
-///       register parameter to (kept in BpOffset), or the slot the caller
-///       pushed it to (lkStackParam);
+///       register parameter to or, on Win64 with a negative offset, a
+///       slot of the routine's own (both kept in BpOffset), or the slot
+///       the caller pushed it to (lkStackParam);
 ///     * neither -- declarations of imported and assembler routines.
 ///
 ///   A parameter that is not stack-passed is numbered by position
 ///   (RegParamIdx); the consumer maps the number to the register of the
 ///   calling convention. The hidden high index of an open array is a
 ///   parameter record of its own (named "."), so it takes its position
-///   without further ado. Other hidden parameters (result pointer, parent
-///   frame of a nested routine) have no record; on Win64 they take a slot
-///   in front of the declared parameters, so there the position is taken
-///   from the record's own location wherever it names one
+///   without further ado. The record of the result pointer stands behind
+///   the declared parameters, and that is its position on Win32; the
+///   parent frame of a nested routine has no record. On Win64 both take a
+///   slot in front of the declared parameters, so there the position is
+///   taken from the record's own location wherever it names one
 ///   (Win64DeclaredParamPosition) and only counted on from the previous
 ///   parameter where it does not. See DPT.Rsm.Format.md §4.2.
 /// </summary>
@@ -1318,7 +1328,7 @@ begin
   Loc.Form         := Rec.Form;
   Loc.TypeIdx      := Rec.TypeIdx;
   Loc.CpuRegIndex  := $FF;
-  Loc.ByReference  := ByteAt(P) = TRsmTag.PARAM_TAG;
+  Loc.ByReference  := ByteAt(P) in [TRsmTag.PARAM_TAG, TRsmTag.RESULT_TAG];
   if FIs64Bit then
   begin
     // A home slot is exact. A register only moves the count forward: the
@@ -1352,7 +1362,7 @@ begin
   end;
   AddLocalToScope(Loc);
   FScanSeenLocalSinceProc := True;
-  P := Rec.EndPos;
+  P := SkipAttributeRecord(Rec.EndPos);
   Result := True;
 end;
 
@@ -1386,7 +1396,7 @@ begin
   // them from there (§6.41 / §6.42).
   PublishUnitVariable(Name, P, Rec);
   FScanSeenLocalSinceProc := True;
-  P := Rec.EndPos;
+  P := SkipAttributeRecord(Rec.EndPos);
   Result := True;
   if Rec.HasStaticAddress then Exit;
 
@@ -1625,6 +1635,20 @@ begin
       if Name <> '' then
         FEnumDecoder.RecordProgramLocalConstant(RawId, Integer(AValue), Name);
     end);
+end;
+
+/// <summary>
+///   The position behind the attribute record ($9C, items, $FF) at APos,
+///   as it follows the record of a parameter or local -- for one whose
+///   declared type is an alias, for instance. APos itself when no such
+///   record stands there or it has an item the grammar does not know
+///   (TRsmTypeDefWalker.ReadTrailer). The bytes of the record are no
+///   records of their own: read one by one, a number or a text among
+///   them that holds the byte $63 would end the scope of the routine.
+/// </summary>
+function TRsmScanner.SkipAttributeRecord(APos: NativeInt): NativeInt;
+begin
+  FTrailerWalker.ReadTrailer(APos, Result);
 end;
 
 /// <summary>
@@ -2829,6 +2853,7 @@ const
   LOCAL_TAG         = TRsmTag.LOCAL_TAG;
   PARAM_TAG         = TRsmTag.PARAM_TAG;
   REGVAR_TAG        = TRsmTag.REGVAR_TAG;
+  RESULT_TAG        = TRsmTag.RESULT_TAG;
   GLOBAL_PRIM_TAG   = TRsmTag.GLOBAL_PRIM_TAG;
   ENUM_CONST_TAG    = TRsmTag.ENUM_CONST_TAG;
   TYPE_REGISTRY_TAG = TRsmTag.TYPE_REGISTRY_TAG;
@@ -2845,6 +2870,7 @@ begin
   FScanSeenLocalSinceProc := False;
   FScanRegParam := 0;
   FScanProcIdx := -1;
+  FTrailerWalker.Init(FBuf, FSz);
   FPendingRoutineConsts.Clear;
   FCurrentSourceFileIdx := -1;
   FCurImportCount := 0;
@@ -2857,7 +2883,7 @@ begin
     case Tag of
       PROC_TAG:
         if HandleProcRecord(P) then Continue;
-      PARAM_TAG, REGVAR_TAG:
+      PARAM_TAG, REGVAR_TAG, RESULT_TAG:
         if FScanInProc and (FProcs.Count > 0) and
            HandleParamRecord(P) then Continue;
       LOCAL_TAG:

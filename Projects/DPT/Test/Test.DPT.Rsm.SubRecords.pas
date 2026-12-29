@@ -61,6 +61,8 @@ type
     /// The four bytes in front of the type, present when the form has
     /// bit $80 (little-endian), else 0.
     Extra      : UInt32;
+    /// First byte behind the record.
+    EndPos     : NativeInt;
   end;
 
   /// <summary>
@@ -80,10 +82,16 @@ type
     /// Parameters whose record has the tag $22: the place it names holds
     /// a reference to the value.
     ByReference: Integer;
-    /// Parameters with the out bit in their form, and those of them with
-    /// another tag than $22.
+    /// Records with the out bit in their form; those of them with the
+    /// tag $23 (the result of a safecall function); and those with a tag
+    /// that says no reference ($20, $21).
     OutParams        : Integer;
+    OutResults       : Integer;
     OutNotByReference: Integer;
+    /// The first records with the out bit and another tag, and the first
+    /// result records with another name, one per line.
+    OutExamples       : String;
+    ResultNameExamples: String;
     /// Parameters named Self by the tag of their type's definition
     /// (TRsmTypeDefTag; 0 where the definition was not read), and those
     /// of each tag whose record has the tag $22.
@@ -94,6 +102,37 @@ type
     /// one per line.
     SelfAgainstRule: Integer;
     SelfExamples   : String;
+    /// Records with the tag $23, the hidden parameter a function returns
+    /// through, and those of them that are not named Result.
+    ResultRecords : Integer;
+    ResultsNamedOtherwise: Integer;
+    /// Records followed by an attribute record ($9C, items, $FF); those
+    /// of them whose attribute record the grammar does not read, with
+    /// the first of them; and those whose attribute record holds the byte
+    /// $63, which ends the scope of a routine where it is a record of its
+    /// own.
+    Trailers      : Integer;
+    TrailersUnread: Integer;
+    TrailerExamples: String;
+    TrailersWithScopeEnd: Integer;
+    /// Parameters whose record has the memory form: those with a
+    /// negative offset, and those with an offset from 0 to 15. In a
+    /// 64-bit file the first are in a slot of the routine itself and the
+    /// second do not occur: the slots of the arguments begin at 16.
+    ParamOffsetsNegative: Integer;
+    ParamOffsetsBelow16 : Integer;
+    /// Parameter records ($21, $22, $23) and local records ($20) that
+    /// stand directly behind a record of a routine and its attribute
+    /// record and are not the next local of that routine, with the first
+    /// of them. Counted apart: the ones whose name has a byte from $80 on
+    /// (a letter outside ASCII, written as UTF-8), which the scanner does
+    /// not take for a name (DPT.Rsm.Format.md §6.104).
+    ParamsLeftOut  : Integer;
+    LocalsLeftOut  : Integer;
+    LeftOutExamples: String;
+    ParamsLeftOutNonAscii: Integer;
+    LocalsLeftOutNonAscii: Integer;
+    NonAsciiExamples     : String;
     function ReferenceSummary: String;
   end;
 
@@ -122,6 +161,7 @@ type
     procedure DoTestUnitLevelVariablesLive(AUse64Bit: Boolean);
     procedure DoTestParamsBehindHiddenParameterLive(AUse64Bit: Boolean);
     procedure DoTestExtraBytesAreTheLinkToken(AUse64Bit: Boolean);
+    procedure DoTestAttributeRecordBehindAParameter(AUse64Bit: Boolean);
   public
     [Test]
     procedure TestEveryLocalMatchesItsRecord32;
@@ -151,6 +191,10 @@ type
     procedure TestParamsBehindHiddenParameterLive32;
     [Test]
     procedure TestExtraBytesAreTheLinkToken32;
+    [Test]
+    procedure TestAttributeRecordBehindAParameter32;
+    [Test]
+    procedure TestAttributeRecordWithUnknownItem;
     {$IFDEF CPUX64}
     [Test]
     procedure TestEveryLocalMatchesItsRecord64;
@@ -180,6 +224,8 @@ type
     procedure TestParamsBehindHiddenParameterLive64;
     [Test]
     procedure TestExtraBytesAreTheLinkToken64;
+    [Test]
+    procedure TestAttributeRecordBehindAParameter64;
     {$ENDIF}
   end;
 
@@ -301,6 +347,7 @@ begin
   for I := 0 to TypeLen - 1 do
     AReading.TypeIdx := AReading.TypeIdx or (UInt32(AScanner.ByteAt(Body + I)) shl (8 * I));
   Result := ReadVarint(AScanner, Body + TypeLen, True, AReading.Location, AReading.LocationLen);
+  AReading.EndPos := Body + TypeLen + AReading.LocationLen;
 end;
 
 /// <summary>
@@ -335,14 +382,22 @@ end;
 /// </summary>
 function TSubRecordAudit.ReferenceSummary: String;
 begin
-  Result := Format('%d parameters by reference, %d of them out (%d out bits without the tag); Self by ' +
-    'definition tag, count (by reference):', [ByReference, OutParams - OutNotByReference, OutNotByReference]);
+  Result := Format('%d parameters by reference, %d of them out, %d of these a result (%d out bits ' +
+    'without a tag of a reference); Self by definition tag, count (by reference):',
+    [ByReference, OutParams - OutNotByReference, OutResults, OutNotByReference]);
   for var T := 0 to 255 do
     if SelfByDef[T] > 0 then
       Result := Result + Format(' $%.2x %d (%d)', [T, SelfByDef[T], SelfByReferenceByDef[T]]);
+  Result := Result + Format('; %d result records; %d attribute records behind a record (%d not read, %d ' +
+    'with the byte $63); %d parameters in memory with a negative offset; left out for a name outside ' +
+    'ASCII: %d parameters, %d locals', [ResultRecords, Trailers, TrailersUnread, TrailersWithScopeEnd,
+    ParamOffsetsNegative, ParamsLeftOutNonAscii, LocalsLeftOutNonAscii]);
 end;
 
 function AuditSubRecords(AReader: TRsmReader; AMaxExamples: Integer): TSubRecordAudit;
+const
+  FormInMemory       = $20;
+  StaticAddressBytes = 4;
 var
   Scanner  : TRsmScanner;
   DefTags  : IKeyValue<UInt64, Integer>;
@@ -398,14 +453,24 @@ var
   IsParam    : Boolean;
   Local      : TRsmLocal;
   Proc       : TRsmProc;
+  Behind     : TSubRecordReading;
+  Follower   : NativeInt;
+  NonAscii   : Boolean;
   Reading    : TSubRecordReading;
   SelfDef    : Integer;
+  ShownResults: Integer;
+  TrailerEnd : NativeInt;
+  TrailerHex : String;
+  Walker     : TRsmTypeDefWalker;
   ShownUnread: Integer;
 begin
   Result := Default(TSubRecordAudit);
   Scanner := AReader.Scanner;
   DefTags := Collections.NewKeyValue<UInt64, Integer>;
+  Walker := TRsmTypeDefWalker.Create;
+  Walker.Init(Scanner.Buf, Scanner.Sz);
   Shown := 0;
+  ShownResults := 0;
   ShownSelf := 0;
   ShownUnread := 0;
   FillChar(FormCount, SizeOf(FormCount), 0);
@@ -435,9 +500,92 @@ begin
       end;
       Inc(Result.Checked);
       IsParam := Reading.Tag <> $20;
+      if IsParam and ((Reading.Form and TRsmLocalForm.IN_MEMORY) <> 0) then
+        if Reading.Location < 0 then
+          Inc(Result.ParamOffsetsNegative)
+        else if Reading.Location < 16 then
+          Inc(Result.ParamOffsetsBelow16);
+      if Reading.Tag = $23 then
+      begin
+        Inc(Result.ResultRecords);
+        if Local.Name <> 'Result' then
+        begin
+          Inc(Result.ResultsNamedOtherwise);
+          if Result.ResultsNamedOtherwise <= AMaxExamples then
+            Result.ResultNameExamples := Result.ResultNameExamples + sLineBreak +
+              Format('  %s.%s: bytes behind the name [%s]', [Proc.Name, Local.Name, BytesBehindName(Scanner, Local)]);
+        end;
+      end;
+      // The scope of a routine goes on behind a record and the attribute
+      // record that may follow it: the record of a parameter or local
+      // there is the next local of the routine. A $20 record in memory
+      // with a location of four bytes is a unit-level variable with its
+      // address, which stands behind a routine whose scope stayed open,
+      // and belongs to no routine.
+      Follower := Reading.EndPos;
+      if (Follower + 8 < Scanner.Sz) and (Scanner.ByteAt(Follower) = $9C) then
+        if Walker.ReadTrailer(Follower, TrailerEnd) then
+        begin
+          Inc(Result.Trailers);
+          for var B := Follower + 1 to TrailerEnd - 2 do
+            if Scanner.ByteAt(B) = $63 then
+            begin
+              Inc(Result.TrailersWithScopeEnd);
+              Break;
+            end;
+          Follower := TrailerEnd;
+        end
+        else
+        begin
+          Inc(Result.TrailersUnread);
+          if Result.TrailersUnread <= AMaxExamples then
+          begin
+            TrailerHex := '';
+            for var B := Follower to Follower + 23 do
+              if B < Scanner.Sz then
+                TrailerHex := TrailerHex + IntToHex(Scanner.ByteAt(B), 2) + ' ';
+            Result.TrailerExamples := Result.TrailerExamples + sLineBreak +
+              Format('  %s.%s: [%s]', [Proc.Name, Local.Name, Trim(TrailerHex)]);
+          end;
+        end;
+      if (Follower + 8 < Scanner.Sz) and (Scanner.ByteAt(Follower) in [$20, $21, $22, $23]) and
+         ReadSubRecordAt(Scanner, Follower, Behind) and
+         not ((Behind.Tag = $20) and ((Behind.Form and FormInMemory) <> 0) and
+              (Behind.LocationLen >= StaticAddressBytes)) and
+         ((L = Proc.Locals.Count - 1) or (NativeInt(Proc.Locals[L + 1].StreamOffset) <> Follower)) then
+      begin
+        NonAscii := False;
+        for var B := Follower + 2 to Follower + 1 + Scanner.ByteAt(Follower + 1) do
+          if Scanner.ByteAt(B) >= $80 then
+            NonAscii := True;
+        if NonAscii then
+        begin
+          if Behind.Tag = $20 then
+            Inc(Result.LocalsLeftOutNonAscii)
+          else
+            Inc(Result.ParamsLeftOutNonAscii);
+          if Result.ParamsLeftOutNonAscii + Result.LocalsLeftOutNonAscii <= AMaxExamples then
+            Result.NonAsciiExamples := Result.NonAsciiExamples + sLineBreak +
+              Format('  %s: the record with tag $%.2x behind %s', [Proc.Name, Behind.Tag, Local.Name]);
+        end
+        else
+        begin
+          if Behind.Tag = $20 then
+            Inc(Result.LocalsLeftOut)
+          else
+            Inc(Result.ParamsLeftOut);
+          if ShownResults < AMaxExamples then
+          begin
+            Inc(ShownResults);
+            Result.LeftOutExamples := Result.LeftOutExamples + sLineBreak +
+              Format('  %s: the record with tag $%.2x behind %s', [Proc.Name, Behind.Tag, Local.Name]);
+          end;
+        end;
+      end;
 
-      // The tag $22 is what says that the place holds a reference.
-      if Local.ByReference <> (Reading.Tag = $22) then
+      // The tag says that the place holds a reference: $22 of a parameter,
+      // $23 of the hidden parameter a function returns through.
+      if Local.ByReference <> (Reading.Tag in [$22, $23]) then
       begin
         Mismatch(Result, Proc, Local, Format('by reference %s, the record has the tag $%.2x',
           [BoolToStr(Local.ByReference, True), Reading.Tag]));
@@ -448,8 +596,16 @@ begin
       if (Reading.Form and TRsmLocalForm.OUT_PARAM) <> 0 then
       begin
         Inc(Result.OutParams);
-        if Reading.Tag <> $22 then
+        if Reading.Tag = $23 then
+          Inc(Result.OutResults);
+        if not (Reading.Tag in [$22, $23]) then
+        begin
           Inc(Result.OutNotByReference);
+          if Result.OutNotByReference <= AMaxExamples then
+            Result.OutExamples := Result.OutExamples + sLineBreak +
+              Format('  %s.%s: tag $%.2x, form $%.3x, bytes behind the name [%s]', [Proc.Name, Local.Name,
+                Reading.Tag, Reading.Form, BytesBehindName(Scanner, Local)]);
+        end;
       end;
       if IsParam and SameText(Local.Name, 'Self') then
       begin
@@ -523,6 +679,7 @@ begin
       FormList := FormList + Format(' $%.2x x %d', [F, FormCount[F]]);
   if FormList <> '' then
     Result.UnreadableExamples := Result.UnreadableExamples + sLineBreak + '  form bytes:' + FormList;
+  Walker.Free;
 end;
 
 { TRsmSubRecordTests }
@@ -692,13 +849,39 @@ begin
     // the Self of a method has by what its type is.
     Assert.IsTrue(Audit.ByReference > 1000, Format('only %d parameters by reference', [Audit.ByReference]));
     Assert.IsTrue(Audit.OutParams > 100, Format('only %d out parameters', [Audit.OutParams]));
-    Assert.AreEqual(0, Audit.OutNotByReference, 'out parameters whose record has another tag than $22');
+    Assert.AreEqual(0, Audit.OutNotByReference, 'out bits on a record with the tag $20 or $21');
+    // The result of a safecall function (RsSafe of DebugTarget.Results).
+    Assert.IsTrue(Audit.OutResults > 0, 'no result record with the out bit');
     Assert.IsTrue(Audit.SelfByDef[TRsmTypeDefTag.CLASS_TYPE] > 1000, 'Self parameters of a class');
     Assert.IsTrue(Audit.SelfByDef[TRsmTypeDefTag.RECORD_TYPE] > 100, 'Self parameters of a record');
     Assert.IsTrue(Audit.SelfByDef[TRsmTypeDefTag.INTEGER_RANGE] > 10, 'Self parameters of a helper for a number');
     Assert.AreEqual(0, Audit.SelfAgainstRule,
       Format('%d Self parameters are passed against the rule, e.g.%s',
         [Audit.SelfAgainstRule, Audit.SelfExamples]));
+    // The hidden parameter a function returns through: its record is
+    // read wherever the parameters in front of it are.
+    Assert.IsTrue(Audit.ResultRecords > 1000, Format('only %d result records', [Audit.ResultRecords]));
+    Assert.AreEqual(0, Audit.ResultsNamedOtherwise, 'result records that are not named Result');
+    // 64-bit: a parameter in memory is in the slot of its argument, from
+    // +16 on, or -- with a negative offset -- in a slot of the routine.
+    if AUse64Bit then
+    begin
+      Assert.IsTrue(Audit.ParamOffsetsNegative > 1000,
+        Format('only %d parameters in a slot of the routine', [Audit.ParamOffsetsNegative]));
+      Assert.AreEqual(0, Audit.ParamOffsetsBelow16, 'parameters with an offset from 0 to 15');
+    end;
+    // The records of a routine go on behind an attribute record, whatever
+    // bytes it holds.
+    Assert.IsTrue(Audit.Trailers > 1000, Format('only %d attribute records behind a record', [Audit.Trailers]));
+    Assert.AreEqual(0, Audit.TrailersUnread, 'attribute records behind a record that the grammar does not read');
+    Assert.IsTrue(Audit.TrailersWithScopeEnd > 50,
+      Format('only %d attribute records hold the byte $63', [Audit.TrailersWithScopeEnd]));
+    Assert.AreEqual(0, Audit.ParamsLeftOut,
+      Format('%d parameter records behind a record of a routine are not among its locals, e.g.%s',
+        [Audit.ParamsLeftOut, Audit.LeftOutExamples]));
+    Assert.AreEqual(0, Audit.LocalsLeftOut,
+      Format('%d local records behind a record of a routine are not among its locals, e.g.%s',
+        [Audit.LocalsLeftOut, Audit.LeftOutExamples]));
   finally
     Reader.Free;
   end;
@@ -986,9 +1169,10 @@ end;
 ///   of the file whose parameters are all declared in registers, with the
 ///   position counted here in the order of the declaration.
 ///
-///   On Win64 the declaration order is one short for the parameters behind
-///   a hidden one (result pointer, parent frame of a nested routine), for
-///   which the stream has no record; that is the share missing to 100 %.
+///   On Win64 the order of the records is one short for the parameters
+///   behind a hidden one -- the result pointer, whose record stands
+///   behind theirs, and the parent frame of a nested routine, which has
+///   none; that is the share missing to 100 %.
 ///   The scanner therefore takes the position from the record: where a
 ///   parameter is declared in a parameter register, RegParamIdx must name
 ///   that register, except where the optimiser moved the parameter to an
@@ -1548,6 +1732,95 @@ begin
   end;
 end;
 
+/// <summary>
+///   A parameter whose type is declared under another name of it (AChars:
+///   MarshaledAString, of RsChars in DebugTarget.Results): its record is
+///   followed by an attribute record -- $9C, an item $17 that names the
+///   declared type, $FF -- and the record of the next parameter stands
+///   right behind that. The walker reads the attribute record there and
+///   nowhere else: not at the record of the parameter itself.
+/// </summary>
+procedure TRsmSubRecordTests.DoTestAttributeRecordBehindAParameter(AUse64Bit: Boolean);
+const
+  AttributeRecordTag = $9C;
+  DeclaredTypeItem   = $17;
+  AttributeRecordEnd = $FF;
+var
+  Chars  : TRsmLocal;
+  EndPos : NativeInt;
+  ProcIdx: Integer;
+  Reader : TRsmReader;
+  Reading: TSubRecordReading;
+  Seed   : TRsmLocal;
+  Walker : TRsmTypeDefWalker;
+begin
+  Reader := TRsmReader.Create;
+  Walker := TRsmTypeDefWalker.Create;
+  try
+    Reader.LoadFromFile(ResolveExePath(AUse64Bit));
+    Walker.Init(Reader.Scanner.Buf, Reader.Scanner.Sz);
+    Chars := FindScannedLocal(Reader, 'RsChars', 'AChars', ProcIdx);
+    Seed := FindScannedLocal(Reader, 'RsChars', 'ASeed', ProcIdx);
+    Assert.IsTrue(ReadSubRecordAt(Reader.Scanner, NativeInt(Chars.StreamOffset), Reading), 'record of AChars');
+    Assert.AreEqual<Byte>(AttributeRecordTag, Reader.Scanner.ByteAt(Reading.EndPos), 'byte behind the record');
+    Assert.AreEqual<Byte>(DeclaredTypeItem, Reader.Scanner.ByteAt(Reading.EndPos + 1), 'first item');
+    Assert.IsTrue(Walker.ReadTrailer(Reading.EndPos, EndPos), 'the attribute record is read');
+    Assert.AreEqual<Byte>(AttributeRecordEnd, Reader.Scanner.ByteAt(EndPos - 1), 'last byte of the attribute record');
+    Assert.AreEqual(NativeInt(Seed.StreamOffset), EndPos, 'the record of ASeed stands behind the attribute record');
+    // No attribute record at the record of the parameter.
+    Assert.IsFalse(Walker.ReadTrailer(NativeInt(Chars.StreamOffset), EndPos), 'a parameter record is no attribute record');
+    Assert.AreEqual(NativeInt(Chars.StreamOffset), EndPos, 'position where nothing was read');
+  finally
+    Walker.Free;
+    Reader.Free;
+  end;
+end;
+
+procedure TRsmSubRecordTests.TestAttributeRecordBehindAParameter32;
+begin
+  DoTestAttributeRecordBehindAParameter(False);
+end;
+
+/// <summary>
+///   An attribute record with an item the grammar does not have is not
+///   read, and the position stays at its first byte: the scanner then
+///   walks it byte by byte as it walks everything it does not know. The
+///   bytes are those behind the parameter of _errno in Winapi.Dwmapi of
+///   TFW.rsm (item $13, DPT.Rsm.Format.md §6.73); no fixture routine has
+///   such an item. The same walker reads the record with the item $17
+///   that stands behind AChars of RsChars.
+/// </summary>
+procedure TRsmSubRecordTests.TestAttributeRecordWithUnknownItem;
+const
+  UnknownItem: array[0..9] of Byte = ($9C, $13, $4D, $02, $08, $08, $00, $00, $00, $FF);
+  KnownItem  : array[0..6] of Byte = ($9C, $17, $D8, $02, $52, $00, $FF);
+  // Bytes behind the record: the walker reads nothing in the last bytes
+  // of its buffer.
+  BytesBehind = 32;
+var
+  Buf   : TBytes;
+  EndPos: NativeInt;
+  Walker: TRsmTypeDefWalker;
+begin
+  Walker := TRsmTypeDefWalker.Create;
+  try
+    SetLength(Buf, Length(UnknownItem) + BytesBehind);
+    Move(UnknownItem[0], Buf[0], Length(UnknownItem));
+    Walker.Init(@Buf[0], Length(Buf));
+    Assert.IsFalse(Walker.ReadTrailer(0, EndPos), 'an item $13 is not in the grammar');
+    Assert.AreEqual(NativeInt(0), EndPos, 'position behind a record that was not read');
+
+    Buf := nil;
+    SetLength(Buf, Length(KnownItem) + BytesBehind);
+    Move(KnownItem[0], Buf[0], Length(KnownItem));
+    Walker.Init(@Buf[0], Length(Buf));
+    Assert.IsTrue(Walker.ReadTrailer(0, EndPos), 'the item $17');
+    Assert.AreEqual(NativeInt(Length(KnownItem)), EndPos, 'position behind the record with the item $17');
+  finally
+    Walker.Free;
+  end;
+end;
+
 procedure TRsmSubRecordTests.TestEveryLocalMatchesItsRecord32;
 begin
   DoTestEveryLocalMatchesItsRecord(False);
@@ -1619,6 +1892,11 @@ begin
 end;
 
 {$IFDEF CPUX64}
+procedure TRsmSubRecordTests.TestAttributeRecordBehindAParameter64;
+begin
+  DoTestAttributeRecordBehindAParameter(True);
+end;
+
 procedure TRsmSubRecordTests.TestEveryLocalMatchesItsRecord64;
 begin
   DoTestEveryLocalMatchesItsRecord(True);

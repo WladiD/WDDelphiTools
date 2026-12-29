@@ -264,6 +264,7 @@ type
     function  ReadMembers(APos: NativeInt; out ADef: TRsmTypeDef; out AMembers: TArray<TRsmTypeDefMember>): Boolean;
     function  ReadFiller(APos: NativeInt; out AEnd: NativeInt): Boolean;
     function  ReadSize(APos: NativeInt; out ASize: UInt64): Boolean;
+    function  ReadTrailer(APos: NativeInt; out AEnd: NativeInt): Boolean;
     function  SettleStart(APos, AFrom: NativeInt; out AFits: Boolean): NativeInt;
     function  IsCodeBlockAt(APos: NativeInt): Boolean;
     /// Reads stop in front of this offset; Init sets it to the end of
@@ -1592,6 +1593,27 @@ begin
   U;
   ASize := U;
   Result := FOk;
+end;
+
+/// <summary>
+///   Reads the attribute record at <paramref name="APos"/> -- $9C, items,
+///   $FF, as it stands behind a member, an argument, and behind the record
+///   of a parameter or local of a routine -- and returns the position
+///   behind it. False when no such record stands there or an item is not
+///   one the grammar has (Trailer).
+/// </summary>
+function TRsmTypeDefWalker.ReadTrailer(APos: NativeInt; out AEnd: NativeInt): Boolean;
+const
+  TrailerTag = $9C;
+begin
+  AEnd := APos;
+  if (FBuf = nil) or (APos < 0) or (APos >= FLimit) or ((FBuf + APos)^ <> TrailerTag) then Exit(False);
+  FP := APos;
+  FOk := True;
+  Trailer(False);
+  Result := FOk;
+  if Result then
+    AEnd := FP;
 end;
 
 /// <summary>

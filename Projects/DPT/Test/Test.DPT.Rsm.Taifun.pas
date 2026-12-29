@@ -1494,6 +1494,21 @@ procedure TRsmTfwTests.TestTfwEveryLocalMatchesItsRecord;
     Writeln(Format('  %s: %d records audited, %d not readable by the grammar, %d mismatches',
       [ATag, Audit.Checked, Audit.Unreadable, Audit.Mismatches]));
     Writeln(Format('  %s: %s', [ATag, Audit.ReferenceSummary]));
+    // Bytes that are no record of a variable and follow the grammar all
+    // the same (DPT.Rsm.Format.md §6.103): printed, not asserted.
+    if Audit.OutNotByReference > 0 then
+      Writeln(Format('  %s: %d out bits without a tag of a reference, e.g.%s',
+        [ATag, Audit.OutNotByReference, Audit.OutExamples]));
+    if Audit.ResultsNamedOtherwise > 0 then
+      Writeln(Format('  %s: %d result records with another name, e.g.%s',
+        [ATag, Audit.ResultsNamedOtherwise, Audit.ResultNameExamples]));
+    // A name with a letter outside ASCII is not read (§6.104).
+    if Audit.ParamsLeftOutNonAscii + Audit.LocalsLeftOutNonAscii > 0 then
+      Writeln(Format('  %s: %d parameter and %d local records behind a record are not read for their name, e.g.%s',
+        [ATag, Audit.ParamsLeftOutNonAscii, Audit.LocalsLeftOutNonAscii, Audit.NonAsciiExamples]));
+    if Audit.TrailersUnread > 0 then
+      Writeln(Format('  %s: %d attribute records behind a record that the grammar does not read, e.g.%s',
+        [ATag, Audit.TrailersUnread, Audit.TrailerExamples]));
     Assert.IsTrue(Audit.Checked > 500000,
       Format('%s: only %d records audited', [ATag, Audit.Checked]));
     Assert.AreEqual(0, Audit.Unreadable,
@@ -1511,6 +1526,15 @@ procedure TRsmTfwTests.TestTfwEveryLocalMatchesItsRecord;
     Assert.AreEqual(0, Audit.SelfAgainstRule,
       Format('%s: %d Self parameters are passed against the rule, e.g.%s',
         [ATag, Audit.SelfAgainstRule, Audit.SelfExamples]));
+    // The hidden parameter a function returns through.
+    Assert.IsTrue(Audit.ResultRecords > 50000,
+      Format('%s: only %d result records', [ATag, Audit.ResultRecords]));
+    Assert.AreEqual(0, Audit.ParamsLeftOut,
+      Format('%s: %d parameter records behind a record of a routine are not among its locals, e.g.%s',
+        [ATag, Audit.ParamsLeftOut, Audit.LeftOutExamples]));
+    Assert.AreEqual(0, Audit.LocalsLeftOut,
+      Format('%s: %d local records behind a record of a routine are not among its locals, e.g.%s',
+        [ATag, Audit.LocalsLeftOut, Audit.LeftOutExamples]));
   end;
 
 begin

@@ -50,6 +50,8 @@ type
     [Test]
     procedure TestMcpGetLocalsByReference;
     [Test]
+    procedure TestMcpGetLocalsResult;
+    [Test]
     procedure TestMcpEvaluateNotesInlineVariableOutOfScope;
     [Test]
     procedure TestMcpBreakpointOnGenericMethodLine;
@@ -1041,6 +1043,130 @@ begin
       Assert.AreEqual(8, OutputWriter.GetCount, 'evaluate response missing');
       Text := OutputWriter.GetLine(7);
       Assert.IsTrue(Text.Contains(IntToStr(Count) + ' '), 'evaluate ACount must read the value, got: ' + Text);
+    finally
+      Server.Free;
+      InputReader.Free;
+      OutputWriter.Free;
+    end;
+  finally
+    Debugger.Free;
+  end;
+end;
+
+/// <summary>
+///   get_locals in a function that returns a record (RsTriple of
+///   DebugTarget.Results.pas): Result, which the function writes through
+///   a hidden parameter, is in the answer with "by_reference", and its
+///   "hex" are the bytes of the record, not of its address. The declared
+///   parameter has no such mark. evaluate reads a field of the Result.
+/// </summary>
+procedure TMcpServerTests.TestMcpGetLocalsResult;
+const
+  // The argument DebugTarget.dpr passes to ResultsProbe; the fields of
+  // the record are seed + 4, + 5 and + 6.
+  Seed        = 268;
+  FixtureFile = 'DebugTarget.Results.pas';
+  Marker      = '// RS-BP: Triple';
+var
+  BpLine      : Integer;
+  ContentArr  : TJSONArray;
+  Count       : Integer;
+  Debugger    : TDebugger;
+  ExePath     : String;
+  Inner       : TJSONObject;
+  InputReader : TStringTextReader;
+  LJSON       : TJSONObject;
+  Locals      : TJSONArray;
+  OutputWriter: TStringTextWriter;
+  Seen        : Integer;
+  Server      : TMcpServer;
+  Source      : TStringList;
+  Text        : String;
+begin
+  ExePath := ResolveTargetPath('DebugTarget.exe', False);
+  Count := Seed + 4;
+  BpLine := 0;
+  Source := TStringList.Create;
+  try
+    Source.LoadFromFile(ExpandFileName(ExtractFilePath(ExePath) + '..\' + FixtureFile));
+    for var I: Integer := 0 to Source.Count - 1 do
+      if Source[I].TrimRight.EndsWith(Marker) then
+        BpLine := I + 1;
+  finally
+    Source.Free;
+  end;
+  Assert.IsTrue(BpLine > 0, 'Marker not found in ' + FixtureFile);
+
+  InputReader := TStringTextReader.Create(
+    '{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}}' + sLineBreak +
+    Format('{"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "set_breakpoint", "arguments": {"unit": "%s", "line": %d}}}',
+      [FixtureFile, BpLine]) + sLineBreak +
+    '{"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "ignore_exception", "arguments": {"class_name": "Exception"}}}' + sLineBreak +
+    '{"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "continue", "arguments": {}}}');
+
+  Debugger := TDebugger.Create;
+  try
+    Debugger.LoadMapFile(ChangeFileExt(ExePath, '.map'));
+    Debugger.LoadDebugInfoFromExe(ExePath);
+    TDebuggerThread.Create(Debugger, ExePath);
+
+    OutputWriter := TStringTextWriter.Create;
+    Server := TMcpServer.Create(Debugger, InputReader, OutputWriter);
+    try
+      Server.RunOnce; // init
+      Server.RunOnce; // set_bp
+      Server.RunOnce; // ignore_exc
+      Server.RunOnce; // continue (async)
+
+      WaitForOutput(OutputWriter, 6); // stopped notification + sampling request
+
+      InputReader.FLines.Add('{"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "get_locals", "arguments": {}}}');
+      Server.RunOnce;
+
+      Assert.AreEqual(7, OutputWriter.GetCount, 'get_locals response missing');
+      LJSON := TJSONObject.ParseJSONValue(OutputWriter.GetLine(6)) as TJSONObject;
+      try
+        ContentArr := (LJSON.GetValue('result') as TJSONObject).GetValue('content') as TJSONArray;
+        Inner := TJSONObject.ParseJSONValue(
+          (ContentArr.Items[0] as TJSONObject).GetValue('text').Value) as TJSONObject;
+        try
+          Assert.IsTrue(Inner.GetValue('procedure').Value.Contains('RsTriple'),
+            'procedure should be RsTriple, got: ' + Inner.GetValue('procedure').Value);
+          Locals := Inner.GetValue('locals') as TJSONArray;
+          Assert.IsNotNull(Locals, 'locals array missing');
+          Seen := 0;
+          for var I: Integer := 0 to Locals.Count - 1 do
+          begin
+            var Entry: TJSONObject := Locals.Items[I] as TJSONObject;
+            var Name: String := Entry.GetValue('name').Value;
+            if Name = 'Result' then
+            begin
+              Inc(Seen);
+              Assert.IsNotNull(Entry.GetValue('by_reference'), 'Result: no "by_reference"');
+              Assert.AreEqual('true', Entry.GetValue('by_reference').Value, 'Result: by_reference');
+              Assert.IsTrue(Entry.GetValue('hex').Value.ToUpper.StartsWith(
+                Format('%.2X %.2X 00 00 %.2X %.2X 00 00', [Count and $FF, Count shr 8, (Count + 1) and $FF,
+                  (Count + 1) shr 8])), 'Result: hex is ' + Entry.GetValue('hex').Value);
+            end
+            else if Name = 'ASeed' then
+            begin
+              Inc(Seen);
+              Assert.IsNull(Entry.GetValue('by_reference'), 'ASeed is passed by value');
+            end;
+          end;
+          Assert.AreEqual(2, Seen, 'Result and ASeed in the answer');
+        finally
+          Inner.Free;
+        end;
+      finally
+        LJSON.Free;
+      end;
+
+      InputReader.FLines.Add('{"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "evaluate", "arguments": {"name": "Result.RsB"}}}');
+      Server.RunOnce;
+      Assert.AreEqual(8, OutputWriter.GetCount, 'evaluate response missing');
+      Text := OutputWriter.GetLine(7);
+      Assert.IsTrue(Text.Contains(IntToStr(Count + 1) + ' '), 'evaluate Result.RsB must read the field, got: ' + Text);
     finally
       Server.Free;
       InputReader.Free;
