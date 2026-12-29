@@ -3454,8 +3454,9 @@ end;
 ///   Before the fix, the locals reader returned the live register, so
 ///   <c>evaluate Self</c> reported the junk pointer $336699D3 and
 ///   <c>evaluate Self.FMarker</c> failed (dereferencing garbage). With
-///   <c>TryFindRegParamSpillDisp</c> sourcing <c>Self</c> from the home
-///   slot, both resolve: <c>FMarker</c> = $5E1F5E1F = 1579114015.
+///   <c>Self</c> read from the home slot -- the one its record names; at
+///   first it was found by a scan of the prologue -- both resolve:
+///   <c>FMarker</c> = $5E1F5E1F = 1579114015.
 ///
 ///   Win32-only (<c>AUse64Bit = False</c>) like the sibling Self tests:
 ///   on Win64 the RSM proc-boundary table maps this PC to the preceding
@@ -3565,8 +3566,11 @@ end;
 ///   "Object @ &lt;garbage&gt;" (the stale EAX), NOT a real instance.
 ///   This pin goes red→green once the consumer recognises the reg→reg
 ///   spill and sources <c>Self</c> from the callee-saved register
-///   (ESI). Win32-only like the sibling §6.18 pin (the §6.17 Win64
-///   proc-boundary off-by-one prevents reliable Win64 live-debugging).
+///   (ESI). Today the record of the parameter names ESI itself, with a
+///   register form, and that is where it is read; the scan of the
+///   prologue for the move is gone. Win32-only like the sibling §6.18
+///   pin (the §6.17 Win64 proc-boundary off-by-one prevents reliable
+///   Win64 live-debugging).
 /// </summary>
 procedure TMcpServerTests.TestMcpEvaluateFramelessRegParamFromCalleeSavedSpill;
 var
@@ -3598,10 +3602,11 @@ end;
 ///   32-bit-only `89 55 NN` match missed, so it fell back to the live EDX
 ///   and `evaluate AByteParam` as int returned 0x00B9FDC7 (the low byte
 ///   is the param, the high three are the caller's stale EDX = a stack
-///   address leak). The fix matches the byte/word store forms, returns
-///   the store width, and reads exactly that many bytes zero-extended, so
-///   the result is the clean 0x000000C7 = 199. Win32-only like the
-///   sibling §6.18 pin.
+///   address leak). The fix matched the byte/word store forms, returned
+///   the store width, and read exactly that many bytes zero-extended, so
+///   the result is the clean 0x000000C7 = 199. Today the slot is the one
+///   the record names and the width that of the type; the scan is gone
+///   for 32-bit targets. Win32-only like the sibling §6.18 pin.
 /// </summary>
 procedure TMcpServerTests.TestMcpEvaluateByteParamFromMemorySpill;
 var
@@ -3682,7 +3687,7 @@ end;
 ///   yield garbage; the debugger must read the home. This pins that
 ///   <c>evaluate AFirst/ASecond (string)</c> recovers the ORIGINAL values
 ///   ("Hallo"/"Welt") at the post-clobber PC — the same recovery the Delphi
-///   IDE does on debug builds, via §6.35 <c>TryFindRegParamSpillDisp</c>.
+///   IDE does on debug builds, from the home slots their records name.
 ///
 ///   Mirrors Test.Lib's <c>Test(const AWords,Input: String; ...)</c>, where
 ///   the same evaluate FAILED several lines into the method. The difference
