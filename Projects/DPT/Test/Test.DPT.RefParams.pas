@@ -602,8 +602,9 @@ end;
 
 /// <summary>
 ///   Notes a mismatch unless the local AName of ALocals is marked as
-///   passed by reference or not, as AByReference says, has the address of
-///   its value exactly when it is, and its bytes begin with AValue.
+///   passed by reference or not, as AByReference says, has the address
+///   its reference names when it is and bytes are expected, and its bytes
+///   begin with AValue.
 /// </summary>
 procedure TReferenceTests.ExpectLocal(const ALocals: TArray<TLocalVar>; const AName: String;
   AByReference: Boolean; const AValue: TBytes);
@@ -627,8 +628,8 @@ begin
   if ALocals[L].ByReference <> AByReference then
     FMismatches.Add(Format('%s: by reference expected %s, is %s',
       [AName, BoolToStr(AByReference, True), BoolToStr(ALocals[L].ByReference, True)]));
-  if (ALocals[L].ValueAddress <> nil) <> AByReference then
-    FMismatches.Add(Format('%s: address of the value is %p', [AName, ALocals[L].ValueAddress]));
+  if AByReference and (Length(AValue) > 0) and (ALocals[L].ValueAddress = nil) then
+    FMismatches.Add(Format('%s: no address of the value', [AName]));
   Hex := '';
   for I := 0 to High(ALocals[L].RawBytes) do
     Hex := Hex + IntToHex(ALocals[L].RawBytes[I], 2);
@@ -1319,9 +1320,10 @@ end;
 ///   size a register takes. A 64-bit caller passes the address of the
 ///   record, and the parameter's place holds that address, whole -- the
 ///   three bytes of the type say nothing about how wide the place is. Its
-///   record has the tag of a value parameter, so the bytes shown are the
-///   address (DPT.Rsm.Format.md §6.101); the record itself is read at
-///   that address here. A 32-bit caller pushes the three bytes
+///   record has the tag of a value parameter; that the place holds an
+///   address follows from what the parameter is declared as
+///   (TDebugger.PassedAsAddress), and the bytes shown are
+///   those of the record. A 32-bit caller pushes the three bytes
 ///   themselves. The Integer behind it is as wide as its type, and the
 ///   Result is found behind both.
 /// </summary>
@@ -1329,9 +1331,7 @@ procedure TResultTests.DoTestOddSize(AUse64Bit, AUseTd32: Boolean);
 const
   OddSize = 3;
 var
-  Address : UInt64;
   Debugger: TDebugger;
-  Fields  : TBytes;
   Found   : Boolean;
   Locals  : TArray<TLocalVar>;
 begin
@@ -1345,18 +1345,10 @@ begin
     begin
       if not SameText(L.Name, 'AOdd') then Continue;
       Found := True;
-      Assert.IsFalse(L.ByReference, 'AOdd: its record has the tag of a value parameter');
-      Assert.IsTrue(Length(L.RawBytes) >= SizeOf(Address), 'AOdd: bytes read');
-      if AUse64Bit then
-      begin
-        Move(L.RawBytes[0], Address, SizeOf(Address));
-        Fields := Debugger.ReadProcessMemory(Pointer(NativeUInt(Address)), OddSize);
-        Assert.AreEqual(OddSize, Integer(Length(Fields)), Format('AOdd: nothing to read at %x', [Address]));
-      end
-      else
-        Fields := Copy(L.RawBytes, 0, OddSize);
+      Assert.AreEqual(AUse64Bit, L.ByReference, 'AOdd: its place holds the address of the record');
+      Assert.IsTrue(Length(L.RawBytes) >= OddSize, 'AOdd: bytes read');
       for var F := 0 to OddSize - 1 do
-        Assert.AreEqual<Byte>(Byte(ResultSeed + 1 + F), Fields[F], Format('AOdd: byte %d', [F]));
+        Assert.AreEqual<Byte>(Byte(ResultSeed + 1 + F), L.RawBytes[F], Format('AOdd: byte %d', [F]));
     end;
     Assert.IsTrue(Found, 'AOdd among the locals');
     ExpectLocal(Locals, 'ASeed', False, IntBytes(ResultSeed, 8));

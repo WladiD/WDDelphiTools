@@ -473,6 +473,7 @@ type
     /// </summary>
     function  RegisterParamBytes(const ARegs: TRegisters; ARegParamIdx: Byte): TBytes;
     function  ArrivesInXmmRegister(const AProc: TRsmProc; AIndex: Integer): Boolean;
+    function  PassedAsAddress(const AProc: TRsmProc; AIndex: Integer; out ACopiedByRoutine: Boolean): Boolean;
     function  IsPushedByCaller(const ALocal: TRsmLocal; AHasFrame: Boolean): Boolean;
     function  Win32EntryRegisterPosition(const AProc: TRsmProc; AIndex: Integer; AHasFrame: Boolean): Byte;
     function  ProcUsesEbpFrame(AProcStart: Pointer): Boolean;
@@ -1640,6 +1641,86 @@ begin
 end;
 
 /// <summary>
+///   Whether the caller passes the address of the value for the parameter
+///   AIndex of AProc although its record has the tag of a value
+///   parameter, and whether the routine makes a copy of the value in its
+///   own frame (<paramref name="ACopiedByRoutine"/>), which is what the
+///   record of the parameter then names. The record says neither; kind
+///   and size of the type's definition do, and whether the parameter is
+///   <c>const</c> -- its form is not assignable then. The caller passes
+///   the address of
+///   <list type="bullet">
+///     <item>a record, an object, a set or an array of more than four
+///       bytes, and on Win64 of one of three bytes as well, which a
+///       32-bit caller pushes; an instance of a generic record is a
+///       record;</item>
+///     <item>a Variant;</item>
+///     <item>a short string;</item>
+///     <item>on Win64 a method pointer, which is two pointers wide;</item>
+///     <item>an open array.</item>
+///   </list>
+///   The routine copies every one of them that is passed by value, and a
+///   <c>const</c> short string shorter than the longest. The copy of an
+///   open array is not in the frame the record counts in: there the
+///   place of the parameter holds the address before and after.
+///   (Where a 32-bit caller pushes a value whole -- stdcall and the
+///   like --, the record names the pushed bytes, and the routine reads
+///   them there.)
+/// </summary>
+function TDebugger.PassedAsAddress(const AProc: TRsmProc; AIndex: Integer; out ACopiedByRoutine: Boolean): Boolean;
+const
+  // The widest structured value a caller passes as it is.
+  WidestPassedAsItIs = 4;
+  // Win64: a value of this size has no register part of its width.
+  OddSize            = 3;
+  // The size of ShortString and of string[255].
+  LongestShortString = 256;
+  // Win64: code and data pointer. (Win32 has no type of this kind and
+  // size; its method pointer of eight bytes is pushed.)
+  MethodPointer64    = 16;
+var
+  Def     : TRsmTypeDef;
+  DefUnit : Integer;
+  IndexDef: TRsmTypeDef;
+  L       : TRsmLocal;
+  TooWide : Boolean;
+begin
+  Result := False;
+  L := AProc.Locals[AIndex];
+  ACopiedByRoutine := (L.Form and TRsmLocalForm.ASSIGNABLE) <> 0;
+  if not FLocalsReader.TryGetTypeDef(AProc.SourceFileIdx, L.TypeIdx, DefUnit, Def) then Exit;
+  // What an instance of a generic type is -- a record, a class, a
+  // dynamic array -- is in the definition the instance has of its own.
+  if (Def.Tag = TRsmTypeDefTag.GENERIC_INSTANCE) and
+     not FLocalsReader.Scanner.ReadTypeDef(DefUnit, Def.InstanceNumber, Def) then Exit;
+  // Whether a structured value of this size fits a register or a slot.
+  TooWide := (Def.Size > WidestPassedAsItIs) or ((Def.Size = OddSize) and not FTargetIs32Bit);
+  case Def.Tag of
+    TRsmTypeDefTag.ARRAY_TYPE:
+      // An open array has an index type without a value.
+      if FLocalsReader.Scanner.ReadTypeDef(DefUnit, Def.IndexNumber, IndexDef) and
+         (IndexDef.MaxValue < IndexDef.MinValue) then
+      begin
+        ACopiedByRoutine := False;
+        Result := True;
+      end
+      else
+        Result := TooWide;
+    TRsmTypeDefTag.RECORD_TYPE, TRsmTypeDefTag.OBJECT_TYPE, TRsmTypeDefTag.SET_TYPE:
+      Result := TooWide;
+    TRsmTypeDefTag.VARIANT:
+      Result := True;
+    TRsmTypeDefTag.SHORT_STRING:
+    begin
+      ACopiedByRoutine := ACopiedByRoutine or (Def.Size < LongestShortString);
+      Result := True;
+    end;
+    TRsmTypeDefTag.PROCEDURAL:
+      Result := Def.Size = MethodPointer64;
+  end;
+end;
+
+/// <summary>
 ///   Win32: the slot of the return address of the routine a thread is
 ///   paused in, where EBP does not lead to it -- at the first instruction
 ///   of a routine, which has pushed nothing yet, and in a routine without
@@ -2583,85 +2664,25 @@ begin
   end;
 end;
 
+/// <summary>
+///   The address of the value of the local or parameter AName of the
+///   routine the thread is paused in, as GetLocals reads it: its slot in
+///   the frame, or where the reference of a parameter passed by
+///   reference points. False for a value that is in a register, for a
+///   variable without storage and for a reference that is nil.
+/// </summary>
 function TDebugger.GetLocalAddress(AThreadHandle: THandle; const AName: String;
   out AAddress: Pointer): Boolean;
-const
-  CodeSectionRVA = $1000;
-var
-  Anchors     : TFrameAnchors;
-  BaseAddr    : NativeInt;
-  ProcIdx     : Integer;
-  Proc        : TRsmProc;
-  Regs        : TRegisters;
-  SegmentOff  : NativeUInt;
-  ProcStartOff: NativeUInt;
-  Td32ProcIdx : Integer;
-  I           : Integer;
 begin
-  Result := False;
   AAddress := nil;
-  if not Assigned(FLocalsReader) then
-    Exit;
-
-  Regs := GetRegisters(AThreadHandle);
-  if Regs.Eip = 0 then
-    Exit;
-  if Regs.Eip < FBaseAddress + CodeSectionRVA then
-    Exit;
-  SegmentOff := NativeUInt(Regs.Eip - FBaseAddress - CodeSectionRVA);
-
-  ProcIdx := FLocalsReader.FindProcContaining(SegmentOff);
-  ProcIdx := MapCorrectedProcIdx(SegmentOff, ProcIdx, ProcStartOff);   // §6.39: .map-authoritative PC->proc
-  if ProcIdx < 0 then
-    Exit;
-
-  // The same anchors as GetLocals reads from (§6.39: the .map-corrected
-  // start of the routine).
-  Proc := FLocalsReader.Procs[ProcIdx];
-  Anchors := FrameAnchors(Regs, Pointer(NativeUInt(FBaseAddress) + CodeSectionRVA + ProcStartOff));
-  BaseAddr := Anchors.Locals;
-
   // Of several inline variables of the name, the one GetLocals keeps.
-  Td32ProcIdx := Td32ProcAt(SegmentOff);
-  for I := 0 to Proc.Locals.Count - 1 do
-    if SameText(Proc.Locals[I].Name, AName) and
-       not LocalGivesWay(Td32ProcIdx, SegmentOff, Proc, I) then
+  for var Loc: TLocalVar in ReadLocals(AThreadHandle, False) do
+    if SameText(Loc.Name, AName) then
     begin
-      // Register-passed locals (Self, register params) have no stack
-      // slot -- they live in a CPU register, so BpOffset is 0 (a
-      // valid frame address that happens to point at the saved-EBP
-      // slot). Returning that as the local's address would mislead
-      // the caller into dereferencing the saved frame pointer as if
-      // it were the parameter's value. The dotted-walk has a
-      // dedicated path that sources the instance pointer from
-      // <Locals[].RawBytes> for lkRegister; here we just decline.
-      // §6.35 lkRegisterResident locals likewise have no stack address,
-      // and an lkNoLocation local has no storage at all.
-      // A parameter passed by reference is where its reference points,
-      // wherever the reference itself is.
-      if Proc.Locals[I].ByReference then
-      begin
-        for var Loc: TLocalVar in ReadLocals(AThreadHandle, False) do
-          if SameText(Loc.Name, AName) then
-          begin
-            AAddress := Loc.ValueAddress;
-            Break;
-          end;
-        Exit(AAddress <> nil);
-      end;
-      if Proc.Locals[I].Kind in [lkRegister, lkRegisterResident, lkNoLocation] then
-        Exit(False);
-      // A stack-passed parameter counts from the slot below the return
-      // address, not from the anchor of the routine's own locals.
-      if Proc.Locals[I].Kind = lkStackParam then
-      begin
-        if not Anchors.HasCallerSlots then
-          Exit(False);
-        BaseAddr := Anchors.CallerSlots;
-      end;
-      AAddress := Pointer(BaseAddr + Proc.Locals[I].BpOffset);
-      Exit(True);
+      AAddress := Loc.ValueAddress;
+      Break;
     end;
+  Result := AAddress <> nil;
 end;
 
 /// <summary>
@@ -2682,7 +2703,10 @@ end;
 ///   Turns a parameter whose register or slot holds a reference -- the
 ///   bytes just read from there -- into its value: <c>ValueAddress</c>
 ///   becomes the address the reference names and <c>RawBytes</c> the
-///   bytes at that address, none where nothing can be read there.
+///   bytes at that address, none where nothing can be read there. That is
+///   a parameter with the tag of one passed by reference, and one with
+///   the tag of a value parameter the caller passes the address of
+///   (PassedAsAddress).
 /// </summary>
 procedure TDebugger.FollowReference(var ALocal: TLocalVar);
 const
@@ -2741,6 +2765,9 @@ var
   ResultList: IList<TLocalVar>;
   SegmentOff: NativeUInt;
   ProcStartOff: NativeUInt;
+  ArrivesAsAddress: Boolean;
+  CopiedByRoutine: Boolean;
+  HoldsReference: Boolean;
   SlotAddr  : UIntPtr;
   Td32ProcIdx: Integer;
   I         : Integer;
@@ -2800,6 +2827,10 @@ begin
     // local by the imported type's name.
     Loc.TypeOrigin := FLocalsReader.ResolveProcTypeIndex(ProcIdx, Loc.TypeIdx, Loc.TypeName);
     Loc.TypeSourceFileIdx := Proc.SourceFileIdx;
+    // The place holds the address of the value: by the tag of the record,
+    // or by what the parameter is declared as.
+    ArrivesAsAddress := PassedAsAddress(Proc, I, CopiedByRoutine);
+    HoldsReference := Proc.Locals[I].ByReference or (ArrivesAsAddress and not CopiedByRoutine);
     if Proc.Locals[I].Kind = lkRegister then
     begin
       // The record's own home slot (TRsmLocal.BpOffset of a memory form)
@@ -2821,6 +2852,9 @@ begin
           Loc.RawBytes := nil
         else
           Loc.RawBytes := RegisterParamBytes(Regs, Proc.Locals[I].RegParamIdx);
+        // Nothing is copied yet either: what arrived is the address,
+        // also where the routine is about to make its copy.
+        HoldsReference := HoldsReference or (ArrivesAsAddress and (Loc.RawBytes <> nil));
       end
       else if TryReadDeclaredParamRegister(Regs, Proc.Locals[I].CpuRegIndex, RegBytes) then
         // The record names the register the parameter is in. It has no
@@ -2864,13 +2898,15 @@ begin
           Loc.BpOffset := Int32(NativeInt(SlotAddr) - Anchors.FramePointer);
         end;
         Loc.RawBytes := ReadProcessMemory(Pointer(SlotAddr), ReadSize);
+        Loc.ValueAddress := Pointer(SlotAddr);
       end
       else
         // The record names no place (the declaration of an imported
         // routine): the register of the parameter's position.
         Loc.RawBytes := RegisterParamBytes(Regs, Proc.Locals[I].RegParamIdx);
-      // A value is as wide as its type, wherever it was read from.
-      if not Proc.Locals[I].ByReference then
+      // A value is as wide as its type, wherever it was read from; an
+      // address is as wide as an address.
+      if not HoldsReference then
         ClearBehindNarrowValue(Loc.RawBytes,
           FLocalsReader.TypeSizeOf(Proc.SourceFileIdx, Proc.Locals[I].TypeIdx));
     end
@@ -2883,6 +2919,7 @@ begin
       begin
         SlotAddr := UIntPtr(Anchors.CallerSlots + Loc.BpOffset);
         Loc.RawBytes := ReadProcessMemory(Pointer(SlotAddr), ReadSize);
+        Loc.ValueAddress := Pointer(SlotAddr);
         // Win64: report the displacement from the frame pointer itself, as
         // for a register parameter in its home slot. (Win32: the record's
         // offset is that displacement.)
@@ -2919,8 +2956,9 @@ begin
     begin
       SlotAddr := UIntPtr(BaseAddr + Loc.BpOffset);
       Loc.RawBytes := ReadProcessMemory(Pointer(SlotAddr), ReadSize);
+      Loc.ValueAddress := Pointer(SlotAddr);
     end;
-    if Proc.Locals[I].ByReference then
+    if HoldsReference then
       FollowReference(Loc);
     ResultList.Add(Loc);
   end;

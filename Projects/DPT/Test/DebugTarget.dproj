@@ -67,6 +67,8 @@
         <DCCReference Include="DebugTarget.RefParams.pas"/>
         <DCCReference Include="DebugTarget.Results.pas"/>
         <DCCReference Include="DebugTarget.ParamSlots.pas"/>
+        <DCCReference Include="DebugTarget.RecordParams.pas"/>
+        <DCCReference Include="DebugTarget.StructParams.pas"/>
         <DCCReference Include="DebugTarget.Parents.pas"/>
         <DCCReference Include="DebugTarget.Parents.Other.pas"/>
         <DCCReference Include="DebugTarget.Properties.pas"/>
