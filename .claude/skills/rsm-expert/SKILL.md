@@ -968,11 +968,19 @@ auto-resolve in `evaluate`" work, e.g. §6.24):
   plain local.
 - **Where a parameter is, the record says** — read it before reasoning
   about calling conventions: a register form names the register the
-  value is in, whichever it is (`TryReadDeclaredParamRegister`), and a
-  Win64 memory form with a negative offset a slot among the routine's
-  locals. The position among the register parameters (`RegParamIdx`)
-  and the prologue scan are only for a record that names the home slot
-  or nothing (§4.2 "Register-declared parameters", §6.61).
+  value is in, whichever it is (`TryReadDeclaredParamRegister`); a
+  Win32 memory form the slot, counted like a local's offset (from EBP,
+  or from ESP in a routine that does not set EBP); a Win64 memory form
+  with a negative offset a slot among the routine's locals. The
+  position among the register parameters (`RegParamIdx`) is only for a
+  record that names nothing, and the prologue scan only for a Win64
+  home slot (§4.2 "Win32: the record names the slot", §6.61). The
+  position is not reliable: a pushed parameter or an empty record in
+  front is counted although it takes no register.
+- **A prologue scan that a record makes superfluous goes.** Switch it
+  off and run the live tests; when they stay green, remove it rather
+  than keep two sources for one fact (the Win32 spill scan and the
+  register-move scan went that way).
 - **The bytes of a local are asserted in full.** A register or slot is
   wider than a `Byte`, `Word` or (Win64) `Integer`, and `evaluate`
   reads only as many bytes as the type has — so a test that compares

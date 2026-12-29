@@ -456,55 +456,9 @@ type
     ///   caller will see an empty byte slice for them.
     /// </summary>
     function  RegisterParamBytes(const ARegs: TRegisters; ARegParamIdx: Byte): TBytes;
-    /// <summary>
-    ///   Recovers the frame home slot of a register-passed parameter by
-    ///   reading the procedure prologue. Delphi receives <c>Self</c> and
-    ///   the leading scalar parameters in registers (EAX/EDX/ECX on
-    ///   Win32; RCX/RDX/R8/R9 on Win64) but, when the method has a stack
-    ///   frame, immediately spills each to a home slot and reloads it
-    ///   from there for every later access. The RSM only records the
-    ///   register slot (no frame offset), so deep in the body the live
-    ///   register is stale -- the home slot is the authoritative copy.
-    ///   Scans the prologue for the spill store of the register that
-    ///   carries <c>ARegParamIdx</c> and, on a match, returns its signed
-    ///   displacement from the frame pointer (EBP/RBP) in
-    ///   <c>ADispFromFramePtr</c> plus the store WIDTH in bytes (§6.35:
-    ///   1 for `mov [ebp-NN],dl` = 88, 2 for `66 89`, 4 for `89`) in
-    ///   <c>AStoreWidth</c> -- a sub-4-byte register parameter
-    ///   (Byte/Word/Boolean/enum) is spilled with a narrow store, so the
-    ///   caller must read only that many bytes and zero-extend, else the
-    ///   neighbouring frame bytes leak into the high part. Returns
-    ///   <c>False</c> when the parameter is kept in its register (no spill
-    ///   emitted) or the index has no register slot, in which case the
-    ///   caller falls back to the live register value.
-    /// </summary>
     function  TryFindRegParamSpillDisp(AProcStart: Pointer; ARegParamIdx: Byte;
       out ADispFromFramePtr: Integer; out AStoreWidth: Integer): Boolean;
-    /// <summary>
-    ///   §6.35: tells whether an x86 procedure establishes a classic
-    ///   <c>push ebp; mov ebp,esp</c> frame (locals anchored to EBP) or
-    ///   is FRAMELESS -- the optimiser (STACKFRAMES OFF) form that saves
-    ///   EBP as a callee-saved scratch register and addresses its locals
-    ///   off ESP. The TD32 frame-relative offsets are anchored to ESP in
-    ///   the frameless case, so <c>GetLocals</c>/<c>GetLocalAddress</c>
-    ///   must read them off ESP, not the (now garbage) EBP. Returns
-    ///   <c>True</c> (the historical EBP assumption) for x64 and whenever
-    ///   the prologue is ambiguous, so a real EBP frame is never rebased.
-    /// </summary>
     function  ProcUsesEbpFrame(AProcStart: Pointer): Boolean;
-    /// <summary>
-    ///   §6.35 reg→reg residual: in a FRAMELESS x86 proc a register
-    ///   parameter is spilled into a callee-saved register (EBX/ESI/EDI)
-    ///   rather than a frame slot — e.g. `mov esi,eax` (Self → ESI),
-    ///   `mov ebx,edx` (2nd param → EBX). Scans the prologue's register-
-    ///   move run for the spill of <c>ARegParamIdx</c>'s inbound register
-    ///   and, on a match, returns the live value of the destination
-    ///   register (8 LE bytes) from <c>ARegs</c>. Returns <c>False</c>
-    ///   (x64, or no reg→reg spill found) so the caller falls back to the
-    ///   memory-spill / live-inbound-register paths.
-    /// </summary>
-    function  TryFindRegParamRegSpill(AProcStart: Pointer; ARegParamIdx: Byte;
-      const ARegs: TRegisters; out ABytes: TBytes): Boolean;
     function  SetTargetContext(AThreadHandle: THandle; var AContext: TContext{$IFDEF CPUX64}; var AWow64Context: TWow64Context{$ENDIF}): Boolean;
     procedure SetHardwareBreakpointInContext(var AContext: TContext; {$IFDEF CPUX64}var AWow64Context: TWow64Context;{$ENDIF} AAddress: Pointer; ASlot: Integer);
   public
@@ -1796,162 +1750,107 @@ begin
   end;
 end;
 
+/// <summary>
+///   Win64: the home slot a register parameter is stored to, found in the
+///   first bytes of the routine. A 64-bit routine with a frame stores
+///   each parameter that arrives in RCX / RDX / R8 / R9 to its home slot
+///   and reads it from there afterwards, so the register is stale in the
+///   body. On a match ADispFromFramePtr is the displacement of the store
+///   from RBP and AStoreWidth its width in bytes: an Integer or narrower
+///   parameter is stored without REX.W, so only that many bytes of the
+///   slot are the value. False when no store of the register of
+///   ARegParamIdx is found, or the index is beyond the four registers.
+///   <para>Not for a 32-bit target: its records name the slot a parameter
+///   is in (DPT.Rsm.Format.md §4.2 "Win32: the record names the
+///   slot").</para>
+/// </summary>
 function TDebugger.TryFindRegParamSpillDisp(AProcStart: Pointer;
   ARegParamIdx: Byte; out ADispFromFramePtr: Integer;
   out AStoreWidth: Integer): Boolean;
 const
-  // How far into the prologue to look for the spill store. Delphi emits
-  // the spills immediately after the frame setup (verified: Win32 Self at
-  // proc+4, Win64 Self at proc+8), so a small window suffices and keeps
-  // us clear of body code that could contain coincidental byte runs.
+  // How far into the routine to look for the store. Delphi emits the
+  // stores immediately after the frame setup (Self at proc+8), so a
+  // small window suffices.
   ScanWindow = 96;
+  // MOV r/m, r
+  Op = $89;
 var
-  Buf  : TBytes;
-  P    : Integer;
-  Rex  : Byte;   // required REX prefix on x64 ($00 = none on x86)
-  Op   : Byte;   // store opcode -- always $89 (MOV r/m, r) for these spills
-  M8   : Byte;   // ModRM for the [framePtr + disp8]  form (mod=01, rm=EBP/RBP)
-  M32  : Byte;   // ModRM for the [framePtr + disp32] form (mod=10, rm=EBP/RBP)
+  Buf: TBytes;
+  P  : Integer;
+  Rex: Byte;   // REX prefix of the store
+  M8 : Byte;   // ModRM for the [rbp + disp8]  form (mod=01, rm=RBP)
+  M32: Byte;   // ModRM for the [rbp + disp32] form (mod=10, rm=RBP)
 begin
   Result := False;
   ADispFromFramePtr := 0;
   AStoreWidth := 4;
 
-  // Map the register-parameter index to the spill store's opcode bytes.
-  // The store is `mov [framePtr + disp], <reg>`; the ModRM reg field
-  // selects the source register, the rm field (101) selects EBP/RBP, and
-  // the mod field selects disp8 ($40-block) vs disp32 ($80-block).
-  Op := $89;
-  if FTargetIs32Bit then
-  begin
-    Rex := $00;
-    case ARegParamIdx of
-      0: begin M8 := $45; M32 := $85; end;  // EAX (Self)
-      1: begin M8 := $55; M32 := $95; end;  // EDX
-      2: begin M8 := $4D; M32 := $8D; end;  // ECX
-    else
-      Exit;  // 4th+ scalar param is stack-passed; no register spill
-    end;
-  end
+  // The store is `mov [rbp + disp], <reg>`; the ModRM reg field selects
+  // the source register. RCX/RDX use REX.W ($48); R8/R9 add REX.R ($4C),
+  // which extends the reg field, so R8 reuses RAX's encoding and R9
+  // RCX's.
+  case ARegParamIdx of
+    0: begin Rex := $48; M8 := $4D; M32 := $8D; end;  // RCX (Self)
+    1: begin Rex := $48; M8 := $55; M32 := $95; end;  // RDX
+    2: begin Rex := $4C; M8 := $45; M32 := $85; end;  // R8
+    3: begin Rex := $4C; M8 := $4D; M32 := $8D; end;  // R9
   else
-  begin
-    // x64: RCX/RDX use REX.W ($48); R8/R9 add REX.R ($4C) which extends
-    // the ModRM reg field, so R8 reuses EAX's reg encoding and R9 ECX's.
-    case ARegParamIdx of
-      0: begin Rex := $48; M8 := $4D; M32 := $8D; end;  // RCX (Self)
-      1: begin Rex := $48; M8 := $55; M32 := $95; end;  // RDX
-      2: begin Rex := $4C; M8 := $45; M32 := $85; end;  // R8
-      3: begin Rex := $4C; M8 := $4D; M32 := $8D; end;  // R9
-    else
-      Exit;  // 5th+ scalar param is stack-passed; no register spill
-    end;
+    Exit;  // from the fifth on the caller put the argument on the stack
   end;
 
   Buf := ReadProcessMemory(AProcStart, ScanWindow);
   if Length(Buf) < 4 then
     Exit;
 
-  // x64: read the spill block as instructions first. It finds the stores
+  // Read the run of stores as instructions first. It finds the stores
   // the byte scan below cannot express -- a 32-bit or narrower parameter
-  // is spilled WITHOUT the REX.W prefix (mov [rbp+40h],ecx = 89 4D 40) --
+  // is stored WITHOUT the REX.W prefix (mov [rbp+40h],ecx = 89 4D 40) --
   // and cannot take the tail of another instruction for a store.
-  if (not FTargetIs32Bit) and
-     TryFindRegParamSpillInX64Prologue(Buf, ARegParamIdx, ADispFromFramePtr, AStoreWidth) then
+  if TryFindRegParamSpillInX64Prologue(Buf, ARegParamIdx, ADispFromFramePtr, AStoreWidth) then
     Exit(True);
 
-  // Take the FIRST matching store: the prologue spill precedes any body
-  // reload (which uses the MOV-load opcode $8B, not $89) and any later
-  // store, so the earliest hit is the authoritative home slot.
+  // Take the FIRST matching store: the one of the prologue precedes any
+  // reload in the body (which uses the MOV-load opcode $8B, not $89) and
+  // any later store. The prefix asked for carries REX.W: a store of all
+  // eight bytes.
   P := 0;
   while P < Length(Buf) - 3 do
   begin
-    if FTargetIs32Bit then
+    if (Buf[P] = Rex) and (Buf[P + 1] = Op) then
     begin
-      // §6.35: a sub-4-byte register param is spilled with a NARROW store
-      // that shares the dword store's ModRM byte (DL and EDX both reg-code
-      // 010, so `88 55 NN` and `89 55 NN` differ only in the opcode):
-      //   88 <M8/M32>      -> byte store  (mov [ebp+disp],dl),  width 1
-      //   66 89 <M8/M32>   -> word store  (mov [ebp+disp],dx),  width 2
-      //   89 <M8/M32>      -> dword store (mov [ebp+disp],edx),  width 4
-      // The 32-bit-only match used to miss the narrow forms, leaving the
-      // caller on the stale live register. Try the narrow forms first; a
-      // `66` prefix shifts the opcode/ModRM by one byte.
-      if (Buf[P] = $88) and (Buf[P + 1] = M8) then
-      begin
-        ADispFromFramePtr := ShortInt(Buf[P + 2]);
-        AStoreWidth := 1;
-        Exit(True);
-      end;
-      if (Buf[P] = $88) and (Buf[P + 1] = M32) and (P + 6 <= Length(Buf)) then
-      begin
-        ADispFromFramePtr := PInteger(@Buf[P + 2])^;
-        AStoreWidth := 1;
-        Exit(True);
-      end;
-      if (Buf[P] = $66) and (Buf[P + 1] = $89) and (Buf[P + 2] = M8) then
+      if Buf[P + 2] = M8 then
       begin
         ADispFromFramePtr := ShortInt(Buf[P + 3]);
-        AStoreWidth := 2;
+        AStoreWidth := 8;
         Exit(True);
       end;
-      if (Buf[P] = $66) and (Buf[P + 1] = $89) and (Buf[P + 2] = M32) and
-         (P + 7 <= Length(Buf)) then
+      if (Buf[P + 2] = M32) and (P + 7 <= Length(Buf)) then
       begin
         ADispFromFramePtr := PInteger(@Buf[P + 3])^;
-        AStoreWidth := 2;
+        AStoreWidth := 8;
         Exit(True);
-      end;
-      if Buf[P] = Op then
-      begin
-        if Buf[P + 1] = M8 then
-        begin
-          ADispFromFramePtr := ShortInt(Buf[P + 2]);
-          Exit(True);
-        end;
-        if (Buf[P + 1] = M32) and (P + 6 <= Length(Buf)) then
-        begin
-          ADispFromFramePtr := PInteger(@Buf[P + 2])^;
-          Exit(True);
-        end;
-      end;
-    end
-    else
-    begin
-      // The prefix asked for carries REX.W: a store of all eight bytes.
-      if (Buf[P] = Rex) and (Buf[P + 1] = Op) then
-      begin
-        if Buf[P + 2] = M8 then
-        begin
-          ADispFromFramePtr := ShortInt(Buf[P + 3]);
-          AStoreWidth := 8;
-          Exit(True);
-        end;
-        if (Buf[P + 2] = M32) and (P + 7 <= Length(Buf)) then
-        begin
-          ADispFromFramePtr := PInteger(@Buf[P + 3])^;
-          AStoreWidth := 8;
-          Exit(True);
-        end;
       end;
     end;
     Inc(P);
   end;
 end;
 
+/// <summary>
+///   Whether a 32-bit routine addresses its frame through EBP. One that
+///   does begins with <c>push ebp; mov ebp,esp</c>; every other routine
+///   has no frame of that kind and counts the offsets of its locals and
+///   stored parameters from ESP, whatever it begins with: an allocation
+///   (<c>add esp,-N</c>), a push that makes room for one slot
+///   (<c>push ecx</c>), pushes of the registers it saves -- EBP may be
+///   among them, as a register like the others -- or the first
+///   instruction of its body. Always True for a 64-bit target, whose
+///   frame is found another way (GetStackFrameInfo).
+/// </summary>
 function TDebugger.ProcUsesEbpFrame(AProcStart: Pointer): Boolean;
 var
   Buf: TBytes;
   P  : Integer;
 begin
-  // x86 Delphi establishes an EBP frame with `push ebp; mov ebp,esp`
-  // (55 8B EC) right at the entry, before any other register pushes. The
-  // FRAMELESS form (STACKFRAMES OFF / optimised) instead emits a run of
-  // callee-saved register pushes (50..57, which may include `push ebp`
-  // saving it merely as scratch) followed DIRECTLY by a stack allocation
-  // with NO `mov ebp,esp`. So: skip the leading pushes, then a `mov
-  // ebp,esp` means EBP frame, a bare stack-allocation means frameless.
-  // Default True (EBP frame) for x64 and any ambiguous prologue, so a
-  // genuine EBP frame is never mis-rebased onto ESP.
   Result := True;
   if not FTargetIs32Bit then
     Exit;
@@ -1963,95 +1862,9 @@ begin
     Inc(P);
   if P + 1 >= Length(Buf) then
     Exit;
-  // mov ebp,esp == 8B EC (or 89 E5) -> genuine EBP frame.
-  if ((Buf[P] = $8B) and (Buf[P + 1] = $EC)) or
-     ((Buf[P] = $89) and (Buf[P + 1] = $E5)) then
-    Exit(True);
-  // A stack allocation with no preceding `mov ebp,esp` -> frameless:
-  //   sub esp,imm8/imm32 (83 EC / 81 EC) or add esp,-imm8/-imm32
-  //   (83 C4 <neg> / 81 C4 <neg>).
-  if ((Buf[P] = $83) and (Buf[P + 1] = $EC)) or
-     ((Buf[P] = $81) and (Buf[P + 1] = $EC)) then
-    Exit(False);
-  if (P + 2 < Length(Buf)) and (Buf[P] = $83) and (Buf[P + 1] = $C4) and
-     (ShortInt(Buf[P + 2]) < 0) then
-    Exit(False);
-  if (P + 5 < Length(Buf)) and (Buf[P] = $81) and (Buf[P + 1] = $C4) and
-     (PLongInt(@Buf[P + 2])^ < 0) then
-    Exit(False);
-  // Ambiguous: keep the historical EBP assumption.
-end;
-
-function TDebugger.TryFindRegParamRegSpill(AProcStart: Pointer;
-  ARegParamIdx: Byte; const ARegs: TRegisters; out ABytes: TBytes): Boolean;
-var
-  Buf      : TBytes;
-  P        : Integer;
-  InboundRm: Byte;   // ModRM reg-code of the param's inbound register
-  DestCode : Byte;   // ModRM reg-code of the move's destination register
-  Val      : UIntPtr;
-begin
-  Result := False;
-  ABytes := nil;
-  if not FTargetIs32Bit then
-    Exit;
-  // x86 Delphi register convention: param 0=EAX(000), 1=EDX(010), 2=ECX(001).
-  case ARegParamIdx of
-    0: InboundRm := 0;  // EAX
-    1: InboundRm := 2;  // EDX
-    2: InboundRm := 1;  // ECX
-  else
-    Exit;  // 4th+ scalar param is stack-passed; no register
-  end;
-  Buf := ReadProcessMemory(AProcStart, 48);
-  if Length(Buf) < 2 then
-    Exit;
-  P := 0;
-  // Skip the leading callee-saved register pushes ($50..$57).
-  while (P < Length(Buf)) and (Buf[P] in [$50..$57]) do
-    Inc(P);
-  // Skip the stack allocation (sub esp / add esp,-imm), if present.
-  if (P + 2 < Length(Buf)) and (Buf[P] = $83) and (Buf[P + 1] in [$EC, $C4]) then
-    Inc(P, 3)
-  else if (P + 5 < Length(Buf)) and (Buf[P] = $81) and
-          (Buf[P + 1] in [$EC, $C4]) then
-    Inc(P, 6);
-  // Inspect the run of register-direct MOVs that follows (the param
-  // reg→reg spills, e.g. `8B DA 8B F0`). Stop at the first instruction that
-  // is NOT such a MOV -- bounding the scan to the prologue so an immediate
-  // byte further down can never be mis-read as a spill.
-  while (P + 1 < Length(Buf)) and
-        ((Buf[P] = $8B) or (Buf[P] = $89)) and ((Buf[P + 1] and $C0) = $C0) do
-  begin
-    DestCode := $FF;
-    if Buf[P] = $8B then
-    begin
-      // 8B /r : reg field = destination, rm field = source.
-      if (Buf[P + 1] and $07) = InboundRm then
-        DestCode := (Buf[P + 1] shr 3) and $07;
-    end
-    else
-    begin
-      // 89 /r : reg field = source, rm field = destination.
-      if ((Buf[P + 1] shr 3) and $07) = InboundRm then
-        DestCode := Buf[P + 1] and $07;
-    end;
-    // Destination is a callee-saved register (EBX=3, ESI=6, EDI=7): the
-    // param survives there across the body, so read its live value.
-    if (DestCode = 3) or (DestCode = 6) or (DestCode = 7) then
-    begin
-      case DestCode of
-        3: Val := ARegs.Ebx;
-        6: Val := ARegs.Esi;
-      else Val := ARegs.Edi;
-      end;
-      SetLength(ABytes, 8);
-      FillChar(ABytes[0], 8, 0);
-      PCardinal(@ABytes[0])^ := Cardinal(Val);
-      Exit(True);
-    end;
-    Inc(P, 2);
-  end;
+  // mov ebp,esp == 8B EC (or 89 E5)
+  Result := ((Buf[P] = $8B) and (Buf[P + 1] = $EC)) or
+            ((Buf[P] = $89) and (Buf[P + 1] = $E5));
 end;
 
 function TDebugger.GetStackTrace(AThreadHandle: THandle): TArray<TStackFrame>;
@@ -3000,7 +2813,6 @@ const
   Win64FirstHomeSlotOffset = 16;
 var
   BaseAddr  : NativeInt;
-  Frameless : Boolean;
   FrameInfo : TStackFrameInfo;
   Loc       : TLocalVar;
   ProcIdx   : Integer;
@@ -3052,7 +2864,6 @@ begin
   ProcStart := Pointer(NativeUInt(FBaseAddress) + CodeSectionRVA + ProcStartOff);
 
   BaseAddr := NativeInt(Regs.Ebp);
-  Frameless := False;
   if not FTargetIs32Bit then
   begin
     FrameInfo := GetStackFrameInfo(AThreadHandle);
@@ -3060,12 +2871,9 @@ begin
       BaseAddr := BaseAddr + Win64LocalsAnchorOffset(FrameInfo.LocalSize);
   end
   else if not ProcUsesEbpFrame(ProcStart) then
-  begin
-    // §6.35: frameless x86 proc reuses EBP as scratch and addresses its
-    // locals off ESP (the frame bottom the TD32 offsets are anchored to).
-    Frameless := True;
+    // §6.35: an x86 routine without a frame uses EBP like any register
+    // and addresses its locals and stored parameters off ESP.
     BaseAddr := NativeInt(Regs.Esp);
-  end;
   ResultList := Collections.NewPlainList<TLocalVar>;
   for I := 0 to Proc.Locals.Count - 1 do
   begin
@@ -3089,19 +2897,35 @@ begin
       // is not what bp_offset reports: that is the slot the value was
       // actually read from, or 0.
       Loc.BpOffset := 0;
-      // Register-passed (Self / leading params): prefer the prologue's
-      // frame home slot over the live register, which goes stale once the
-      // body reuses the register. The spill displacement is relative to
-      // the RAW frame pointer (EBP/RBP), not the LocalSize-corrected
-      // BaseAddr, so apply it to Regs.Ebp directly. Fall back to the live
-      // register when no spill was emitted (leaf / unspilled parameter).
       if TryReadDeclaredParamRegister(Regs, Proc.Locals[I].CpuRegIndex, RegBytes) then
         // The record names the register the parameter is in. It has no
         // home slot then, and a store that looks like its spill is
         // something else; where the routine moved it, the register it
         // arrived in is free for other use.
         Loc.RawBytes := RegBytes
-      else if (not FTargetIs32Bit) and (Proc.Locals[I].BpOffset < 0) then
+      else if FTargetIs32Bit then
+      begin
+        if (Proc.Locals[I].Form and TRsmLocalForm.IN_MEMORY) <> 0 then
+        begin
+          // Win32: the record names the slot the parameter is in, with an
+          // offset that counts like that of a local -- from EBP in a
+          // routine with a frame, from ESP in one without. Below EBP it
+          // is the slot the prologue stores the register to, or the copy
+          // the routine makes of a record passed by value; above it a
+          // slot the caller pushed, which a record of this form can name
+          // as well (seen where the routine takes the parameter's
+          // address). The parameter's position among the registers is not
+          // needed, and the count of the records in front of it is not
+          // that position where one of them takes no register.
+          Loc.BpOffset := Proc.Locals[I].BpOffset;
+          Loc.RawBytes := ReadProcessMemory(Pointer(UIntPtr(BaseAddr + Proc.Locals[I].BpOffset)), ReadSize);
+        end
+        else
+          // The record names no place (the declaration of an imported
+          // routine): the register of the parameter's position.
+          Loc.RawBytes := RegisterParamBytes(Regs, Proc.Locals[I].RegParamIdx);
+      end
+      else if Proc.Locals[I].BpOffset < 0 then
       begin
         // Win64: a negative offset names a slot of the routine itself,
         // counted like the offset of a local -- where the routine put the
@@ -3115,21 +2939,21 @@ begin
       else if TryFindRegParamSpillDisp(ProcStart, Proc.Locals[I].RegParamIdx,
            SpillDisp, SpillWidth) then
       begin
+        // Win64: the home slot the prologue stores the register to, which
+        // is read in place of the register -- that goes stale once the
+        // body reuses it. The displacement is relative to RBP itself, not
+        // to the anchor of the locals.
         Loc.BpOffset := SpillDisp;
         SlotAddr := UIntPtr(NativeInt(Regs.Ebp) + SpillDisp);
-        if (SpillWidth = 1) or (SpillWidth = 2) or
-           ((SpillWidth = 4) and not FTargetIs32Bit) then
+        if SpillWidth < ReadSize then
         begin
-          // §6.35: a sub-4-byte (Byte/Word) register param is spilled with
-          // a narrow store -- read only that width and zero-extend, so the
-          // neighbouring frame bytes don't leak into the high part of an
-          // int read. The same holds for a 4-byte store into the 8-byte
-          // home slot of a Win64 parameter. (x86 dword and x64 qword
-          // spills keep the full 8-byte read.)
+          // A parameter of four bytes or less is stored with a store of
+          // its width into the 8-byte home slot: read only that width and
+          // zero-extend, so the bytes beside it do not leak into the
+          // value.
           SetLength(RegBytes, ReadSize);
           FillChar(RegBytes[0], ReadSize, 0);
           var NarrowBytes := ReadProcessMemory(Pointer(SlotAddr), SpillWidth);
-          // SpillWidth is 1, 2 or 4 here, always < ReadSize, so the copy fits.
           if Length(NarrowBytes) > 0 then
             Move(NarrowBytes[0], RegBytes[0], Length(NarrowBytes));
           Loc.RawBytes := RegBytes;
@@ -3137,8 +2961,7 @@ begin
         else
           Loc.RawBytes := ReadProcessMemory(Pointer(SlotAddr), ReadSize);
       end
-      else if (not FTargetIs32Bit) and
-              ((Proc.Locals[I].Form and TRsmLocalForm.IN_MEMORY) <> 0) and
+      else if ((Proc.Locals[I].Form and TRsmLocalForm.IN_MEMORY) <> 0) and
               (Proc.Locals[I].BpOffset >= Win64FirstHomeSlotOffset) and
               TryGetStackParamBase(AThreadHandle, Regs, ProcStart, StackParamBase) then
       begin
@@ -3151,12 +2974,6 @@ begin
         Loc.RawBytes := ReadProcessMemory(Pointer(SlotAddr), ReadSize);
         Loc.BpOffset := Int32(NativeInt(SlotAddr) - NativeInt(Regs.Ebp));
       end
-      else if Frameless and TryFindRegParamRegSpill(ProcStart,
-                Proc.Locals[I].RegParamIdx, Regs, RegBytes) then
-        // §6.35: a frameless proc spills a register param into a callee-saved
-        // register (mov esi,eax / mov ebx,edx), not a frame slot -- read it
-        // from that register; the live inbound register is stale at the BP.
-        Loc.RawBytes := RegBytes
       else
         Loc.RawBytes := RegisterParamBytes(Regs, Proc.Locals[I].RegParamIdx);
       // A value is as wide as its type, wherever it was read from.

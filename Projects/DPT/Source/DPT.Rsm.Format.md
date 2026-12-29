@@ -829,8 +829,10 @@ variable" in `evaluate`).
   with a stack frame. Delphi's `register`
   convention pushes left to right, so the last parameter is at `+8`, the
   one before it at `+12`. A register parameter the prologue spilled has
-  form `$066` / `$062` and a negative offset instead. (A few `$06x`
-  records with a positive offset exist; they are not understood, §6.61.)
+  form `$066` / `$062` and a negative offset instead. A pushed
+  parameter can have that form as well, with its positive offset
+  ("Win32: the record names the slot" below); the scanner takes it for
+  a register parameter (§6.61).
   `TI21Derived.SetBounds(ALeft, ATop, AWidth, AHeight)`:
   `Self 66 00 00 <T> F8`, `ALeft 66 00 00 04 F0`, `ATop 66 00 00 04 E8`,
   `AWidth 26 00 00 04 18` (+12), `AHeight 26 00 00 04 10` (+8). A
@@ -898,14 +900,16 @@ DebugTarget.Results (Win64) receives the result pointer in RCX and
 00`; `mov rax, rcx` is the first instruction behind `push rbp; mov
 rbp, rsp`) and RDX for `ASeed`. Only a parameter whose record names no
 register, or one the debugger does not read (a floating-point
-register), goes on to the spill slot, the register-to-register spill
-and the inbound register of the position. The declared
-register comes first because such a parameter has no home slot, and the
+register), goes on: to the slot its record names, on Win64 else to the
+store in the prologue and the home slot, and last to the inbound
+register of the position. The declared
+register comes first because such a parameter has no home slot, and a
 scan for one finds stores that are something else: in `RpOptimized(var
 ACount: Integer; var APoint: TRpPoint)` of DebugTarget.RefParams
-(Win32, `ACount` in ESI, `APoint` in EDI) it took `mov [ebp-4], eax` of
-the body, which stores the result, for the spill of the first parameter
-and a store of the routine behind it for the second (§6.61). Pinned by
+(Win32, `ACount` in ESI, `APoint` in EDI) the scan of that time took
+`mov [ebp-4], eax` of the body, which stores the result, for the spill
+of the first parameter and a store of the routine behind it for the
+second. Pinned by
 `Test.DPT.RefParams.TestOtherForms…` and by
 `Test.DPT.Issue21.TestStackParamsOfOptimizedRoutineLive32/64` (Win64
 covers the three-push anchor of the stack parameter),
@@ -968,12 +972,90 @@ it reads the slot at the anchor of the locals plus the offset, in front
 of the search for a spill, and reports the displacement from RBP
 (`$34`, `$28`) in `bp_offset`. Before, it searched for the spill of the
 counted position and showed the result pointer as `ASeed`. The Win64
-DebugTarget.rsm has 1,653 parameter records in memory with a negative
+DebugTarget.rsm has 1,657 parameter records in memory with a negative
 offset.
 
-On Win32 a negative offset is the home slot the prologue spills the
-register to, and `GetLocals` goes on finding it by the store in the
-prologue (§6.61).
+On Win32 every record of a stored parameter names its slot; the next
+section.
+
+#### Win32: the record names the slot
+
+A parameter record with a memory form and bit `$040` (`$066`; `$062`
+for a `const` parameter) names the place the parameter is in while the
+body runs. The offset counts like that of a local of the routine
+(§4.4): from EBP in a routine with a frame, from ESP in one without.
+`GetLocals` reads the parameter there and reports the offset of the
+record in `bp_offset`; the position of the parameter among the
+registers is not used. Fixture DebugTarget.ParamSlots, Win32:
+
+| Routine | Records | Where |
+|---|---|---|
+| `PsAddressed(AValue: Double; ASeed: Integer)` | `AValue 66 00 00 06 10`, `ASeed 66 00 00 04 F8` | `AValue` at +8, the slot the caller pushed; `ASeed` at −4, stored from EAX |
+| `PsEmptyFirst(const AEmpty: TPsEmpty; ATwin: Integer)` | `AEmpty 62 00 00 0E F8`, `ATwin 66 00 00 04 F8` | `ATwin` at −4, stored from EAX |
+| `PsCopied(ASpan: TPsSpan; ASeed: Integer)` | `ASpan 66 00 00 0A F0`, `ASeed 66 00 00 04 E8` | `ASpan` at −8: the routine's copy; `ASeed` at −12, stored from EDX |
+| `PsCopiedWide(AWide: TPsWide; ASeed: Integer)` | `AWide 66 00 00 0C C0`, `ASeed 66 00 00 04 F8` | `AWide` at −32: the copy; `ASeed` at −4 |
+| `PsFrameless(ASkip, ASeed, AStep: Integer)`, `{$O+}`, no frame | `ASkip 16 00 00 04 08`, `ASeed 66 00 00 04 00`, `AStep 66 00 00 04 08` | `ASkip` in ESI; `ASeed` at [esp], `AStep` at [esp+4] |
+
+* **A pushed parameter with the stored form.** A 32-bit caller pushes
+  a `Double` or an `Int64`. The record is the classic one of a stack
+  parameter where
+  the routine only reads or changes it (`AValue 26 00 00 02 10` of
+  `PsModified(AValue: Int64; AFlag: Boolean)`), and has the form `$066`
+  with the same positive offset in `PsAddressed`, which passes the
+  parameter on as a `var` parameter (`lea eax, [ebp+8]`). The runtime
+  library has the shape too (`X 62 00 00 20 10` of `Int(const X:
+  Extended)`). The scanner takes such a record for a register parameter
+  and counts it, so `ASeed` has the position of EDX although it arrives
+  in EAX (§6.61). `GetLocals` used to look for the store of the counted
+  register in the prologue: it showed the content of a register as
+  `AValue` and an address as `ASeed`.
+* **A record without fields** takes no register either: `ATwin`
+  arrives in EAX (`push ebp; mov ebp, esp; push ecx; mov [ebp-4], eax`)
+  and was read as the second register parameter.
+* **A record passed by value** that does not fit a register arrives as
+  an address, and the routine copies it into its frame before the body
+  (`mov esi, eax; lea edi, [ebp-8]; movsd; movsd` in `PsCopied`, `rep
+  movsd` over six doublewords in `PsCopiedWide`). The record of the
+  parameter — tag `$21`, not by reference, typed as the record — names
+  the copy. The bytes there are the record as the routine sees it;
+  the fixture changes the copy before the breakpoint, and the changed
+  value is what is read. Before, the slot of the counted register was
+  read, which is no place of the record. (The fields of such a
+  parameter are not reached yet, §6.101.)
+* **A routine without a frame** counts from ESP, like its locals
+  (`push ebx; push esi; add esp, -8; mov [esp+4], ecx; mov [esp], edx`
+  in `PsFrameless`). `GetLocals` showed the registers the parameters
+  arrived in, which the routine had long reused. That the offset is
+  applied to the right register depends on the frame kind — consumer
+  note "frameless (ESP-addressed) procedures" below.
+
+The offset of every other stored parameter is the home slot the
+prologue stores the register to (`Self 66 00 00 <T> F8`: `mov [ebp-4],
+eax`). The debugger found that slot by a scan of the routine's first
+bytes for the store of the register of the parameter's position, which
+also told the width of the store; that scan is gone for 32-bit targets
+(the width follows from the type, next section), and with it the scan
+for a move into a callee-saved register, whose target the record names
+as a register form. When both were compared over the stored
+parameters of the Win32 fixture with a negative offset — once, with
+the debugger attached — the scan agreed with the record for 2,230,
+named another slot for 4 (`digCnt` of `EmitDigits`, `Precision` of
+`@Str2Ext`, `Right` of `TTimeSpan.&op_Addition` and `&op_Subtraction`)
+and found nothing for 21; where the prologue was read by hand (12
+routines), the record was right.
+
+A record that names no place — the parameters of the declaration of an
+imported routine, such as `Handle` of `CloseHandle` (form `$006`) — is
+read from the register of its position, as before.
+
+Pinned by `Test.DPT.RefParams.TParamSlotTests`: `TestRecords32/64`
+(the forms and offsets above, the home slots of the 64-bit file, the
+size of the copied records), `TestSlots…` and `TestOptimized…` (the
+values, live, with all eight bytes; `{$O+}` variants whose `Integer` is
+kept in a register; `PsModified` as the shape that was read before),
+`TestFrameless…32` (`PsFrameless` and `PsFramelessOne`, the reported
+offsets 0 and 4). Without the rule 30 of the 114 tests on the
+reference-parameter and issue-21 fixtures fail.
 
 #### A value parameter is as wide as its type
 
@@ -1297,32 +1379,29 @@ record behind it as well ("By-reference parameters" above).
 > `Test.DPT.Rsm.Taifun.TRsmTfwTests.TestTfwLocalTypeIndexResolvesViaUnitImports`
 > (lower bound 99 %).
 
-> **Consumer note — the debugger finds a register parameter's home in
-> the prologue.** The record of a spilled register parameter names its
-> home (`Self 66 00 00 51 03 F8`: −4), and the scanner keeps it in
-> `TRsmLocal.BpOffset`; `GetLocals` does not use it except on Win64 for
-> a slot of the routine (a negative offset) and for
-> a parameter without an integer-register store (above), because the
-> prologue also tells it the width of the store (below) and the code
-> predates the decoded offset (§6.61). Delphi receives `Self` and the
-> leading scalar params in EAX/EDX/ECX (Win32) or RCX/RDX/R8/R9 (Win64),
-> but a method *with a stack frame* immediately spills each to a frame
-> home in the prologue and reloads it from there for every later access.
-> So at any PC past the prologue the live register is **stale** — reading
-> it yields whatever the body last computed (the original `evaluate
-> Self.FAd` → wrong pointer on TFW's `TFormAd`). The debugger therefore
-> recovers the home slot by scanning the prologue for the spill store
-> (`mov [ebp-NN], eax` = `89 45 NN` on Win32; `mov [rbp+NN], rcx` =
-> `48 89 4D NN` on Win64) rather than trusting the register —
-> [DPT.Debugger.pas TryFindRegParamSpillDisp](DPT.Debugger.pas) feeding
-> `GetLocals`. When no spill was emitted (leaf / unspilled param) it
-> falls back to the live register. Pinned by
+> **Consumer note — a register parameter is read from the home its
+> record names.** Delphi receives `Self` and the leading scalar params
+> in EAX/EDX/ECX (Win32) or RCX/RDX/R8/R9 (Win64), but a method *with a
+> stack frame* immediately spills each to a frame home in the prologue
+> and reloads it from there for every later access. So at any PC past
+> the prologue the live register is **stale** — reading it yields
+> whatever the body last computed (the original `evaluate Self.FAd` →
+> wrong pointer on TFW's `TFormAd`). The record names the home (`Self 66
+> 00 00 51 03 F8`: −4) and the scanner keeps it in `TRsmLocal.BpOffset`.
+> On Win32 `GetLocals` reads the parameter there (§4.2 "Win32: the
+> record names the slot"). On Win64 it still finds the home by the
+> store in the prologue (`mov [rbp+NN], rcx` = `48 89 4D NN`,
+> [DPT.Debugger.pas TryFindRegParamSpillDisp](DPT.Debugger.pas)), except
+> for a slot of the routine (a negative offset) and for a parameter
+> without an integer-register store (above); the code predates the
+> decoded offset (§6.61). A record that names no place falls back to
+> the register of the position. Pinned by
 > `Test.DPT.MCP.Server.TestMcpEvaluateSelfFromSpillHomeAfterRegisterClobber`.
 >
 > **This covers value-typed register params too, not just `Self`.** A
 > `const String` param (a pointer-sized reference in EDX/ECX) reads back
 > correctly at a post-clobber PC because `GetLocals` sources its bytes from
-> the spill home and `evaluate … (string)` dereferences that pointer (it
+> the home slot and `evaluate … (string)` dereferences that pointer (it
 > uses the bytes, not a stack address — so register params need no
 > `GetLocalAddress`). Pinned by
 > `Test.DPT.MCP.Server.TestMcpEvaluateConstStringRegParamAfterClobber`
@@ -1366,8 +1445,7 @@ record behind it as well ("By-reference parameters" above).
 > **correctly** (ESP-relative); the defect was purely that the consumer
 > applied them to EBP. [DPT.Debugger.pas ProcUsesEbpFrame](DPT.Debugger.pas)
 > classifies the prologue (skip leading `push` opcodes `$50..$57`; a
-> following `mov ebp,esp` ⇒ EBP frame, a bare `sub esp`/`add esp,-imm` ⇒
-> frameless; ambiguous ⇒ EBP, so a real frame is never mis-rebased), and
+> following `mov ebp,esp` ⇒ EBP frame, anything else ⇒ no frame), and
 > `GetLocals` / `GetLocalAddress` read frameless locals off **ESP** (the
 > frame bottom = `Regs.Esp` at a statement-boundary PC) instead of EBP.
 > Pinned by `Test.DPT.MCP.Server.TestMcpEvaluateFramelessProcLocalsDecoded`
@@ -1375,23 +1453,45 @@ record behind it as well ("By-reference parameters" above).
 > `{$STACKFRAMES OFF}{$O+}` with six live `Int64` locals so the overflow
 > spills to `[esp+N]`).
 >
-> **Register parameters in such a proc are spilled into a callee-saved
+> **A routine has a frame only when it sets EBP.** At first a routine
+> counted as frameless only when an allocation (`sub esp` / `add esp,
+> -N`) followed its pushes, and every other prologue as one with a
+> frame. But a routine that needs a single slot makes room for it with
+> a push: `PsFramelessOne(ASkip, ASeed: Integer)` of
+> DebugTarget.ParamSlots begins `53 56 51 89 14 24` — `push ebx; push
+> esi; push ecx; mov [esp], edx` — and its `ASeed` (`66 00 00 04 00`,
+> offset 0) was read from the frame of the caller. Counted once over
+> the Win32 fixture with the debugger attached: of 6,371 routines with
+> code 2,313 set EBP; the earlier rule took some 5,850 for routines with
+> a frame, and with it 121 locals and 311 stored parameters whose offsets
+> count from ESP were read from EBP (`Result` of `AllocateLargeBlock`,
+> `LBytesWritten` of `ShowMessage`, `Self` of
+> `TExtended80Rec.GetBytes`). With the rule as it is, no local of a
+> routine with a frame has an offset that is not negative (3,181
+> locals), and the routines without one have 946 locals and 608 stored
+> parameters at offset 0 and above; one local and three parameters
+> have a negative offset there, all in routines whose name occurs
+> twice (`WriteUTF8Str`, `WriteByte`, `ReadComponentRes` — the address
+> taken for the count may be that of the namesake, §6.39). Pinned by
+> `Test.DPT.RefParams.TParamSlotTests.TestFrameless…32`.
+>
+> **Register parameters in such a proc are moved into a callee-saved
 > register, not a frame slot** (`mov esi,eax` = Self → ESI, `mov ebx,edx`
 > = 2nd param → EBX), so the live inbound register is stale once the body
-> reuses it. [DPT.Debugger.pas TryFindRegParamRegSpill](DPT.Debugger.pas)
-> scans the prologue's register-move run (after the pushes + `sub esp`)
-> for the spill of the param's inbound register into EBX/ESI/EDI and reads
-> that register at the BP — tried in `GetLocals` after the memory-spill
-> path and only for frameless procs, before the live-register fallback.
+> reuses it. The record of the parameter names that register with a
+> register form (`ASkip 16 00 00 04 08` of `PsFrameless`: ESI), and
+> `GetLocals` reads it there (§4.2 "Register-declared parameters"). A
+> scan of the prologue for the move, which did this before the form was
+> read, was removed when no test needed it any more.
 > Pinned by `Test.DPT.MCP.Server.TestMcpEvaluateFramelessRegParamFromCalleeSavedSpill`
 > (`Self` → ESI, EAX clobbered before the BP).
 >
 > **Sub-4-byte register params are spilled to memory with a NARROW
 > store** even in a normal EBP frame — `mov [ebp-NN],dl` = `88 55 NN`
-> (byte), `66 89 55 NN` (word) — which share the dword store's ModRM byte
-> and so differ from `89 55 NN` only in the opcode. `TryFindRegParamSpillDisp`
-> now matches the `88` / `66 89` forms too and returns the **store width**;
-> `GetLocals` reads exactly that many bytes and zero-extends, so a
+> (byte), `66 89 55 NN` (word). The slot is the one the record names
+> (−5 for a `Byte`), and what stands behind the value in the eight
+> bytes read is cleared by the size of the type (§4.2 "A value
+> parameter is as wide as its type"), so a
 > `Byte`/`Word`/`Boolean`/`enum` param reads back clean (e.g. `199 =
 > 0x000000C7`) instead of leaking the inbound register's stale high bytes
 > (`0x00B9FDC7`). Pinned by
@@ -8133,12 +8233,24 @@ Walked or skipped, never interpreted:
 * **Win32 routine without an EBP frame** that has stack-passed
   parameters: declined (no value). The saved-frame-pointer slot would
   have to be derived from the prologue's pushes and allocation. No
-  compiled Pascal routine of that kind was found — `{$STACKFRAMES OFF}
-  {$OPTIMIZATION ON}` still produced a frame for `I21OptimizedSum`;
-  assembler routines are the likely case.
-* **Win64 routine without `push rbp`** (leaf routines): no anchor, so
-  neither a stack-passed parameter nor a floating-point parameter's home
-  slot is read.
+  compiled Pascal routine of that kind was found in the fixture units —
+  `{$STACKFRAMES OFF} {$OPTIMIZATION ON}` still produced a frame for
+  `I21OptimizedSum` —, but the Win32 DebugTarget.rsm has 8 records of
+  that kind in routines that do not set EBP (counted once, with the
+  frame rule of the §4.2 consumer note "frameless (ESP-addressed)
+  procedures"; which routines was not looked at).
+* **Win64 routine without `push rbp`**: no anchor, so neither a
+  stack-passed parameter nor a parameter's home slot is read, and RBP
+  is that of the caller. `PsFrameless(ASkip, ASeed, AStep: Integer)` of
+  DebugTarget.ParamSlots, `{$O+} {$STACKFRAMES OFF}`, begins `push rsi;
+  push rbx; sub rsp, $28; mov ebx, ecx; mov [rsp+$48], edx; mov
+  [rsp+$50], r8d`; its records name the home slots (`ASeed 66 00 00 04
+  30`, `AStep 66 00 00 04 40`: +24 and +32), which lie where the rule
+  for a routine with a frame puts them — counted from the slot of the
+  first push, here RSP + $28 + 8. `get_locals` shows another value for
+  `ASeed` (not pinned; the tests of the routine are 32-bit only).
+  RSP does not move in the body of a 64-bit routine, so the anchor
+  could be taken from RSP and the allocation.
 
 (Closed here: the Win64 floating-point parameter is read from the home
 slot its record names, and a hidden result pointer or parent frame no
@@ -8244,36 +8356,59 @@ DebugTarget.rsm, where the source is at hand.
 — the records are read completely now; these are the places where the
 location they give is not, or not correctly, turned into a value:
 
-* **Win32 `$06x` parameter with a positive offset.** `Int(const X:
-  Extended)` has `X` with form `$062` and offset +8 — an `Extended` is
-  passed on the stack, yet the record has bit `$040`, so the scanner
-  takes it for a register parameter (position 0) and every parameter
-  behind it is one position late. `TGUID.&op_Inequality` has `Left` /
-  `Right` with `$062` and offsets 0 / 4: homes of a frameless routine,
-  counted from ESP. Telling the two apart needs the routine's frame
-  kind, or the meaning of `$040` (§6.60).
+* **Win32: a pushed parameter with the stored form is counted as a
+  register parameter.** `Int(const X: Extended)` has `X 62 00 00 20
+  10`, `PsAddressed(AValue: Double; ASeed: Integer)` of
+  DebugTarget.ParamSlots `AValue 66 00 00 06 10`: the caller pushes
+  both, yet the records have bit `$040`, so the scanner stores them as
+  register parameters (`lkRegister`, position 0) and every parameter
+  behind is one position late. The value does not depend on it any
+  more — `GetLocals` reads the slot the record names (§4.2 "Win32: the
+  record names the slot") — but kind and position are wrong for
+  whoever uses them, and for a parameter behind it whose record names
+  no place. A record without fields is counted the same way
+  (`PsEmptyFirst`). Telling the pushed parameter from a stored one in
+  the scanner needs the frame kind of the routine — the offset is +8
+  and above with a frame, 0 and above without (`Left` / `Right` of
+  `TGUID.&op_Inequality`: `62 00 00 6C 00`, `62 00 00 6C 08`) —, which
+  the reader does not have, or the meaning of `$040` (§6.60).
+* **A `const` record without fields** has a record with a place that
+  is none: `AEmpty 62 00 00 52 00` of `UefTouch` in
+  DebugTarget.UnitEnums.Fields — offset 0 in a routine with a frame,
+  the saved EBP — and `AEmpty 62 00 00 0E F8` of `PsEmptyFirst`, the
+  slot of the parameter behind it. `get_locals` shows the eight bytes
+  there. (The 64-bit record of `PsEmptyFirst` names no place: `02 00
+  00 0E 00`.)
 * **Parameters without a location** (declarations of imported `stdcall`
   routines, assembler routines) are stored as register parameters and
   numbered by position, although the convention of an import puts them
   on the stack. The calling convention is not read from the proc record
-  (§6.50).
-* **The declared home of a spilled register parameter is not used on
-  Win32**, and on Win64 only for a slot of the routine (a negative
-  offset) and when the prologue scan finds no store (§4.2 "Win64: the
-  record names the argument slot" and consumer note). Elsewhere the
-  prologue scan stays the primary source because it also yields the
-  store width; using the record would remove the dependence on
-  recognised prologue shapes.
-* **The spill scan takes other stores for a spill.**
-  [`TryFindRegParamSpillDisp`](DPT.Debugger.pas) looks through the
-  first 96 bytes of a routine for a store of the inbound register, not
-  through its prologue only. In `RpOptimized` of DebugTarget.RefParams
-  (Win32, `{$O+}`) it found `mov [ebp-4], eax` of the body for the
-  first parameter and a store of the next routine for the second.
-  `GetLocals` avoids it where the record names a register (§4.2
-  "Register-declared parameters") or, on Win64, a slot of the routine;
-  a parameter whose record names its home slot or no location is still
-  exposed to it.
+  (§6.50). No test stops in such a routine; that the Win32 reading of
+  the slot leaves these records alone (the memory form is asked for)
+  is not pinned for that reason.
+* **Win64: the declared home slot of a register parameter is used only
+  for a slot of the routine** (a negative offset) and when the scan of
+  the prologue finds no store (§4.2 "Win64: the record names the
+  argument slot" and consumer note). Elsewhere the scan
+  ([`TryFindRegParamSpillDisp`](DPT.Debugger.pas)) is the source,
+  though the record names the same slot; Win32 reads the record. The
+  width of the store that the scan also yields is not needed any more:
+  with the narrow read of the home slot switched off all tests stay
+  green, because the bytes behind a value are cleared by the size of
+  its type (§4.2 "A value parameter is as wide as its type"). Next
+  step: read the home slot of the record from the anchor of the
+  argument slots (`TryGetStackParamBase`) and remove the scan and its
+  width.
+* **The Win64 scan takes other stores for a spill.** Where the reading
+  of the prologue instruction by instruction finds nothing,
+  `TryFindRegParamSpillDisp` looks through the first 96 bytes of the
+  routine for a store of the inbound register with REX.W, not through
+  the prologue only. `GetLocals` avoids it where the record names a
+  register (§4.2 "Register-declared parameters") or a slot of the
+  routine; a parameter whose record names its home slot or no location
+  is still exposed to it. (The 32-bit scan, which had the same fault —
+  it took a store of the body of `RpOptimized` and one of the routine
+  behind it for spills —, is removed.)
 * **Registers without a mapping.** Win32 numbers 6 and 16 .. 21 occur
   and are not identified (the floating-point stack and EBP are the
   candidates); Win64 16 and above are XMM registers, which `TRegisters`
@@ -9084,7 +9219,21 @@ record. `get_locals` shows the bytes of the place in both, so the
 address in the 64-bit program
 (`Test.DPT.RefParams.TResultTests.TestOddSize…`).
 
-Not looked at: larger records, arrays and `Variant` passed by value or
+Seen on records passed by value, `ASpan: TPsSpan` (8 bytes) of
+`PsCopied` and `AWide: TPsWide` (24 bytes) of `PsCopiedWide` in
+DebugTarget.ParamSlots: the record names a negative frame offset on
+both platforms (Win32 −8 / −32, Win64 −8 / −24), and in a session the
+bytes there are the copy — the routine changes it before the
+breakpoint, and `get_locals` shows the changed value, on Win32 since
+the slot of the record is read (§4.2 "Win32: the record names the
+slot"). The fields are not reached: `evaluate ASpan.PsTicks` and
+`evaluate AWide.PsF` answer "Could not navigate" on both platforms,
+because the debugger gives no address for a parameter that is not
+passed by reference ([`GetLocalAddress`](DPT.Debugger.pas)). The slot
+of such a copy is its address; what is missing is the rule that tells
+the copy from a slot that holds a reference.
+
+Not looked at: arrays and `Variant` passed by value or
 `const`; which sizes of which kinds go by reference under each
 convention; whether the record of every by-value parameter with a copy
 names the copy. A fix needs the rule of the convention applied to the
@@ -9250,5 +9399,5 @@ uniformly without nil checks.
 | Fields from the definitions (fixture units `DebugTarget.Fields*`) | [Test.DPT.Rsm.Fields.pas](../Test/Test.DPT.Rsm.Fields.pas) |
 | Unsigned integers, `Real48`, `Extended` by name, the type of a property with run-time type information (fixture units `DebugTarget.Numbers*`) | [Test.DPT.Numbers.pas](../Test/Test.DPT.Numbers.pas) |
 | Sets: the bytes of a set type and a value shown by its elements (fixture units `DebugTarget.Sets*`) | [Test.DPT.Sets.pas](../Test/Test.DPT.Sets.pas) |
-| Parameters passed by reference: the tag, and the value read behind the reference (fixture unit `DebugTarget.RefParams`); the hidden result parameter of a function (fixture unit `DebugTarget.Results`) | [Test.DPT.RefParams.pas](../Test/Test.DPT.RefParams.pas) |
+| Parameters passed by reference: the tag, and the value read behind the reference (fixture unit `DebugTarget.RefParams`); the hidden result parameter of a function (fixture unit `DebugTarget.Results`); the slot a Win32 parameter record names, and the frame kind of a 32-bit routine (fixture unit `DebugTarget.ParamSlots`) | [Test.DPT.RefParams.pas](../Test/Test.DPT.RefParams.pas) |
 | Size and reading of a value from the definition of its type, the first definition of a unit (fixture units `DebugTarget.FieldTypes*`, `DebugTarget.UnitConsts`) | [Test.DPT.Rsm.FieldTypes.pas](../Test/Test.DPT.Rsm.FieldTypes.pas) |
