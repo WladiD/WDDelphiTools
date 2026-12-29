@@ -337,14 +337,13 @@ end;
 ///   chain written out (Self.Self.X) reads what it read before.
 ///   In the body of an anonymous method inside an anonymous method the
 ///   object is reached through the instances of the enclosing bodies.
-///   On the first line of a body nothing of this applies yet: Self does
-///   not hold the instance there.
+///   On the first line of a body, where its parameter Self is not stored
+///   in its home yet, the same holds: Self is read from the register it
+///   arrives in.
 /// </summary>
 procedure TClosureSelfTests.DoTestObjectOfBody(AUse64Bit, AUseTd32: Boolean);
 var
-  Debugger     : TDebugger;
-  FirstLine    : String;
-  FirstLineHint: String;
+  Debugger: TDebugger;
 begin
   FUse64Bit := AUse64Bit;
   // In the order the program reaches them: the line of the middle body
@@ -353,18 +352,13 @@ begin
   try
     WaitForMarker(Debugger, 'make begin');
     // On the first line of the body its parameter Self is not stored in
-    // its home yet (the open point 6.53 of the format reference): the
-    // local holds no instance, so nothing is listed as captured and no
-    // name is rewritten.
-    ExpectCapturedObject(Debugger, '');
-    ExpectDeclined(Debugger, 'Self.FCsBase', 'Could not navigate "Self.FCsBase"');
-    ExpectDeclined(Debugger, 'LCsLocal', 'Unknown variable');
-    ExpectDeclined(Debugger, 'FCsBase', 'Unknown variable');
-    // Self alone is still the local as it is -- whatever its home holds --
-    // and not a chain through it.
-    FirstLine := Evaluated(Debugger, 'Self', FirstLineHint);
-    if (FirstLineHint <> '') or FirstLine.StartsWith(HostClass + ' @ ') then
-      FMismatches.Add(Format('Self: expected the local as it is, got "%s" (%s)', [FirstLine, FirstLineHint]));
+    // its home yet. It is read from the register the caller passed it
+    // in, so the object is reached here as on every other line.
+    ExpectCapturedObject(Debugger, 'Self');
+    Expect(Debugger, 'Self.FCsBase', IntToStr(HostBase));
+    Expect(Debugger, 'LCsLocal', IntToStr(Seed + 11));
+    Expect(Debugger, 'FCsBase', IntToStr(HostBase));
+    ExpectObject(Debugger, 'Self', HostClass, 'Self.Self');
     ExpectNoMismatch('make begin');
     Debugger.ResumeExecution;
     WaitForMarker(Debugger, 'make body');

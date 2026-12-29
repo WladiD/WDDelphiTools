@@ -806,7 +806,7 @@ event. After the change:
 6. **Prefer name-anchored refs; drift-check the line-anchored ones.**
    Default to `[file FunctionName](file)` (no line) when documenting
    code —
-   `[DPT.Debugger.pas TryFindRegParamSpillDisp](DPT.Debugger.pas)`
+   `[DPT.Debugger.pas ProcUsesEbpFrame](DPT.Debugger.pas)`
    has survived every rebuild on this branch, while
    `Scanner.pas:457-471` and `StructDiscoverer.pas:209-246` have
    each needed manual drift-fixing **twice**. Reserve
@@ -971,16 +971,34 @@ auto-resolve in `evaluate`" work, e.g. §6.24):
   value is in, whichever it is (`TryReadDeclaredParamRegister`); a
   Win32 memory form the slot, counted like a local's offset (from EBP,
   or from ESP in a routine that does not set EBP); a Win64 memory form
-  with a negative offset a slot among the routine's locals. The
-  position among the register parameters (`RegParamIdx`) is only for a
-  record that names nothing, and the prologue scan only for a Win64
-  home slot (§4.2 "Win32: the record names the slot", §6.61). The
+  with a negative offset a slot among the routine's locals, any other
+  the home slot above the return address. The position among the
+  register parameters (`RegParamIdx`) is only for a record that names
+  nothing and for a routine paused before its first instruction, where
+  nothing is stored or moved yet (§4.2 "Win32: the record names the
+  slot", "Frames: where the offsets count from", §6.61). The Win32
   position is not reliable: a pushed parameter or an empty record in
-  front is counted although it takes no register.
+  front is counted although it takes no register
+  (`Win32EntryRegisterPosition` counts again).
 - **A prologue scan that a record makes superfluous goes.** Switch it
   off and run the live tests; when they stay green, remove it rather
-  than keep two sources for one fact (the Win32 spill scan and the
-  register-move scan went that way).
+  than keep two sources for one fact (the Win32 spill scan, the
+  register-move scan and the Win64 home-slot scan went that way). To
+  judge a scan before removing it, compare it with the record over the
+  whole fixture file in a throwaway diagnostic and read the routines
+  where they differ by hand.
+- **A Win64 frame comes from the unwind information of the image**
+  (`DPT.Win64.Unwind`, `TDebugger.FrameAnchors`), not from RBP: about
+  half of the routines of a Win64 image do not set RBP. The system's
+  `RtlVirtualUnwind` is the reference for that unit — it works on an
+  image mapped into a buffer, so the test compares every routine
+  without running anything. On Win32 only the frame the thread is
+  paused in is worked out from the prologue (`TryGetWin32TopFrame`).
+- **A test that pins a limitation turns red when the limitation goes.**
+  `Test.DPT.ClosureSelf` asserted that `Self` holds no instance on the
+  first line of a body; after the fix the slot happened to hold a stale
+  instance. Change such a test to the correct behaviour, do not relax
+  it.
 - **The bytes of a local are asserted in full.** A register or slot is
   wider than a `Byte`, `Word` or (Win64) `Integer`, and `evaluate`
   reads only as many bytes as the type has — so a test that compares

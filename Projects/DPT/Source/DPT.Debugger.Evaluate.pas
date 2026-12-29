@@ -1109,8 +1109,7 @@ begin
     if Locals[LeadingLocalIdx].ValueAddress = nil then
       AHint := Format('%s is passed by reference, and its reference is nil.', [LeadingName])
     else
-      AHint := Format('%s is passed by reference, and its reference points at %s, where nothing can be ' +
-        'read. On the first line of a routine the reference is not in its place yet: step once and ask again.',
+      AHint := Format('%s is passed by reference, and its reference points at %s, where nothing can be read.',
         [LeadingName, IntToHex(NativeUInt(Locals[LeadingLocalIdx].ValueAddress), TargetPointerSize * 2)]);
     Exit;
   end;
