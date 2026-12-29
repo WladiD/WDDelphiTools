@@ -957,10 +957,28 @@ auto-resolve in `evaluate`" work, e.g. §6.24):
   `TLocalVar.ByReference`, `ValueAddress` and `RawBytes` are those of
   the value, `BpOffset` is the place of the reference, and
   `GetLocalAddress` answers with `ValueAddress`. In a field chain it is
-  a variable in memory, never an instance pointer in a register. A
-  value or `const` parameter the convention passes by reference has the
-  tag `$21` and is still read as its slot (§6.101); a wrong value of
-  such a parameter is that gap and no defect of the formatter.
+  a variable in memory, never an instance pointer in a register.
+- A parameter the caller passes the address of although its record has
+  the tag `$21` — a record, object, set or array of more than 4 bytes
+  (Win64: of 3 too), a `Variant`, a short string, on Win64 a method
+  pointer, an open array, `const` and by value alike — is told by
+  `TDebugger.PassedAsAddress` from the definition of its type and the
+  `ASSIGNABLE` bit of its form (§4.2 "Value and `const` parameters
+  passed as an address"). The place of a `const` one holds the address
+  and is followed like a `$22` one; a by-value one (and a `const`
+  `string[N]` below 255) is copied by the routine, and its record names
+  the copy — but at the first instruction the register still holds the
+  address, and it is followed there too. Measure a new kind in
+  DebugTarget.StructParams before adding it to the rule: the by-value
+  routine changes its parameter before the breakpoint, so that the copy
+  is told from the caller's variable, and a marker on the `begin`
+  shows what arrives.
+- A strange value is not always a defect of the reader: the 64-bit
+  compiler passes the address of an `object` of 8 bytes and reads the
+  register as the object in the routine, so the routine itself computes
+  with the address. Read the code bytes of the caller and of the
+  routine (the map file gives the offsets) before fitting a rule to
+  such a value.
 - The `Result` of a function that returns through a hidden pointer (a
   string, a record, an interface, every `safecall` result) is such a
   parameter too: tag `$23`, `ByReference`, read where the pointer

@@ -1323,8 +1323,12 @@ begin
             FirstLocalSourceFileIdx := Locals[I].TypeSourceFileIdx;
           FirstSegIsLocal   := True;
           // A parameter passed by reference is a variable in memory, at
-          // the address its reference names (GetLocalAddress below).
+          // the address its reference names, and one stored in a slot is
+          // a variable at that slot (GetLocalAddress below): only a
+          // parameter kept in a register has no address, and what it holds
+          // is taken for the instance pointer.
           if (Locals[I].Kind = lkRegister) and (not Locals[I].ByReference) and
+             (Locals[I].ValueAddress = nil) and
              (Length(Locals[I].RawBytes) >= TargetPointerSize) then
           begin
             Move(Locals[I].RawBytes[0], FirstHopInstancePtr, TargetPointerSize);
@@ -2087,10 +2091,10 @@ begin
   // Consolidate the address handle for IsLocal callers so the
   // ShortString / Extended formatters -- which need to re-read more
   // than RawBytes' 8 bytes -- can rely on a single Addr regardless
-  // of whether the variable is local or global. Register-passed
-  // locals correctly leave Addr at nil here (GetLocalAddress
-  // declines them), which makes the > 8-byte formatters cleanly
-  // fail rather than dereference a junk stack pointer.
+  // of whether the variable is local or global. A local kept in a
+  // register leaves Addr at nil here (GetLocalAddress declines it),
+  // which makes the > 8-byte formatters fail instead of reading
+  // somewhere else.
   if IsLocal and (Addr = nil) then
     GetLocalAddress(LastThreadHit, AName, Addr);
 
@@ -2188,9 +2192,8 @@ begin
     if Result then
       Exit;
     if SetSize > 0 then
-      AHint := Format('%s is a set of %d bytes that could not be read. A set wider than its slot needs an ' +
-        'address, and it has none when it is in a register or is a value or const parameter the caller ' +
-        'passes a reference for: that reference is not followed.', [AName, SetSize])
+      AHint := Format('%s is a set of %d bytes that could not be read: there is no address to read it at, or ' +
+        'the memory there is not readable.', [AName, SetSize])
     else
       AHint := Format('%s is not of a set type, as far as its declared type is known. "set" shows a value by ' +
         'the elements its type declares; give another type= to read its bytes.', [AName]);
