@@ -354,6 +354,7 @@ type
     function  LocalGivesWay(ATd32ProcIdx: Integer; ASegmentOffset: NativeUInt; const AProc: TRsmProc;
       ALocalIdx: Integer): Boolean;
     function  ReadLocals(AThreadHandle: THandle; AWithNamesakes: Boolean): TArray<TLocalVar>;
+    procedure FollowReference(var ALocal: TLocalVar);
     function  ReadTargetPointer(AAddress: Pointer): UIntPtr;
     /// Returns True (with the record's type name) when the type index of
     /// a local or unit-level variable is a record. Used by
@@ -2912,6 +2913,18 @@ begin
       // <Locals[].RawBytes> for lkRegister; here we just decline.
       // §6.35 lkRegisterResident locals likewise have no stack address,
       // and an lkNoLocation local has no storage at all.
+      // A parameter passed by reference is where its reference points,
+      // wherever the reference itself is.
+      if Proc.Locals[I].ByReference then
+      begin
+        for var Loc: TLocalVar in ReadLocals(AThreadHandle, False) do
+          if SameText(Loc.Name, AName) then
+          begin
+            AAddress := Loc.ValueAddress;
+            Break;
+          end;
+        Exit(AAddress <> nil);
+      end;
       if Proc.Locals[I].Kind in [lkRegister, lkRegisterResident, lkNoLocation] then
         Exit(False);
       // A stack-passed parameter counts from the saved-frame-pointer
@@ -2925,6 +2938,26 @@ begin
       AAddress := Pointer(BaseAddr + Proc.Locals[I].BpOffset);
       Exit(True);
     end;
+end;
+
+/// <summary>
+///   Turns a parameter whose register or slot holds a reference -- the
+///   bytes just read from there -- into its value: <c>ValueAddress</c>
+///   becomes the address the reference names and <c>RawBytes</c> the
+///   bytes at that address, none where nothing can be read there.
+/// </summary>
+procedure TDebugger.FollowReference(var ALocal: TLocalVar);
+const
+  ReadSize = 8;
+var
+  Reference: UIntPtr;
+begin
+  ALocal.ByReference := True;
+  Reference := 0;
+  if Length(ALocal.RawBytes) >= FTargetPointerSize then
+    Move(ALocal.RawBytes[0], Reference, FTargetPointerSize);
+  ALocal.ValueAddress := Pointer(Reference);
+  ALocal.RawBytes := ReadProcessMemory(Pointer(Reference), ReadSize);
 end;
 
 /// <summary>
@@ -3054,7 +3087,13 @@ begin
       // the RAW frame pointer (EBP/RBP), not the LocalSize-corrected
       // BaseAddr, so apply it to Regs.Ebp directly. Fall back to the live
       // register when no spill was emitted (leaf / unspilled parameter).
-      if TryFindRegParamSpillDisp(ProcStart, Proc.Locals[I].RegParamIdx,
+      if TryReadDeclaredParamRegister(Regs, Proc.Locals[I].CpuRegIndex, RegBytes) then
+        // The record names a callee-saved register the optimiser keeps the
+        // parameter in. It has no home slot then, and a store that looks
+        // like its spill is something else: the inbound register is free
+        // for other use from the move on.
+        Loc.RawBytes := RegBytes
+      else if TryFindRegParamSpillDisp(ProcStart, Proc.Locals[I].RegParamIdx,
            SpillDisp, SpillWidth) then
       begin
         Loc.BpOffset := SpillDisp;
@@ -3098,11 +3137,6 @@ begin
         // §6.35: a frameless proc spills a register param into a callee-saved
         // register (mov esi,eax / mov ebx,edx), not a frame slot -- read it
         // from that register; the live inbound register is stale at the BP.
-        Loc.RawBytes := RegBytes
-      else if TryReadDeclaredParamRegister(Regs, Proc.Locals[I].CpuRegIndex, RegBytes) then
-        // The record names a callee-saved register the optimiser keeps the
-        // parameter in; the inbound register is stale (or, for a parameter
-        // that arrived on the stack, does not exist).
         Loc.RawBytes := RegBytes
       else
         Loc.RawBytes := RegisterParamBytes(Regs, Proc.Locals[I].RegParamIdx);
@@ -3150,6 +3184,8 @@ begin
       SlotAddr := UIntPtr(BaseAddr + Loc.BpOffset);
       Loc.RawBytes := ReadProcessMemory(Pointer(SlotAddr), ReadSize);
     end;
+    if Proc.Locals[I].ByReference then
+      FollowReference(Loc);
     ResultList.Add(Loc);
   end;
   Result := ResultList.AsArray;

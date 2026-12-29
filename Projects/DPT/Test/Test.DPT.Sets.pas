@@ -727,13 +727,12 @@ end;
 
 /// <summary>
 ///   A set parameter that is passed by value in a register is shown by
-///   its elements. One the caller passes by reference is not: a set too
-///   wide for a register, passed by value or as const, has only the
-///   reference in its slot, and that is not followed (DPT.Rsm.Format.md
-///   §6.101) -- evaluate says so instead of showing the bytes of the
-///   reference as elements. (A var parameter is not asked for here: its
-///   slot holds a reference as well, and a set of one byte is read from
-///   it. These expectations change when references are followed.)
+///   its elements, and so is a var parameter, whose reference is
+///   followed. A set too wide for a register that is passed by value or
+///   as const is not: it has a reference in its slot as well, but its
+///   record does not say so, and that reference is not followed
+///   (DPT.Rsm.Format.md §6.101) -- evaluate says so instead of showing
+///   the bytes of the reference as elements.
 /// </summary>
 procedure TSetTests.DoTestParameters(AUse64Bit, AUseTd32: Boolean);
 var
@@ -744,6 +743,8 @@ begin
   try
     WaitForMarker(Debugger, 'Params');
     Expect(Debugger, 'AColors', SetText(Seed + 2, 0, 4, ColorName));
+    // Passed by var: read through the reference.
+    Expect(Debugger, 'AVar', SetText(Seed + 8, 0, 4, ColorName));
     ExpectHint(Debugger, 'AFar', '', 'AFar is a set of 14 bytes that could not be read');
     ExpectHint(Debugger, 'AChars', '', 'AChars is a set of 32 bytes that could not be read');
     ExpectNoMismatch('SeParams');

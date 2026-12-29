@@ -84,6 +84,13 @@ type
     /// The .rsm marks the local as belonging to a block of the routine: an
     /// inline variable (TRsmLocal.BlockScoped).
     BlockScoped: Boolean;
+    /// A parameter the caller passes a reference for
+    /// (TRsmLocal.ByReference). Its register or slot -- the one
+    /// <c>BpOffset</c> names -- holds the address of the value;
+    /// <c>ValueAddress</c> is that address and <c>RawBytes</c> are the
+    /// bytes read there, none where nothing can be read at it.
+    ByReference : Boolean;
+    ValueAddress: Pointer;
   end;
 
   /// <summary>

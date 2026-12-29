@@ -3,7 +3,7 @@ program DebugTarget;
 {$O-}
 {$D+}
 {$STACKFRAMES ON}
-uses System.SysUtils, System.Classes, Winapi.Windows, DebugTarget.EnumAlpha, DebugTarget.EnumBeta, DebugTarget.EnumGamma, DebugTarget.RecTypes, DebugTarget.IfaceProbe, DebugTarget.ComplexRec, DebugTarget.SharedHdr, DebugTarget.Issue21, DebugTarget.SubRecords, DebugTarget.UnitEnums, DebugTarget.TypeIndex, DebugTarget.TypeDefs, DebugTarget.TypeDefs.Members, DebugTarget.TypeDefs.LongUnitNameBeyondSixtyFourCharactersInTheFileName, DebugTarget.GenericInstances, DebugTarget.GenericInstances.Other, DebugTarget.Closures, DebugTarget.Closures.Other, DebugTarget.InlineBlocks, DebugTarget.CharTypes, DebugTarget.ClosureSelf, DebugTarget.ImplicitSelf, DebugTarget.Parents, DebugTarget.Parents.Other, DebugTarget.Properties, DebugTarget.Properties.Other, DebugTarget.Fields.Other, DebugTarget.Fields, DebugTarget.Fields.Next, DebugTarget.Fields.Last, DebugTarget.Attributes, DebugTarget.FieldTypes, DebugTarget.UnitConsts, DebugTarget.Numbers, DebugTarget.Sets;
+uses System.SysUtils, System.Classes, Winapi.Windows, DebugTarget.EnumAlpha, DebugTarget.EnumBeta, DebugTarget.EnumGamma, DebugTarget.RecTypes, DebugTarget.IfaceProbe, DebugTarget.ComplexRec, DebugTarget.SharedHdr, DebugTarget.Issue21, DebugTarget.SubRecords, DebugTarget.UnitEnums, DebugTarget.TypeIndex, DebugTarget.TypeDefs, DebugTarget.TypeDefs.Members, DebugTarget.TypeDefs.LongUnitNameBeyondSixtyFourCharactersInTheFileName, DebugTarget.GenericInstances, DebugTarget.GenericInstances.Other, DebugTarget.Closures, DebugTarget.Closures.Other, DebugTarget.InlineBlocks, DebugTarget.CharTypes, DebugTarget.ClosureSelf, DebugTarget.ImplicitSelf, DebugTarget.Parents, DebugTarget.Parents.Other, DebugTarget.Properties, DebugTarget.Properties.Other, DebugTarget.Fields.Other, DebugTarget.Fields, DebugTarget.Fields.Next, DebugTarget.Fields.Last, DebugTarget.Attributes, DebugTarget.FieldTypes, DebugTarget.UnitConsts, DebugTarget.Numbers, DebugTarget.Sets, DebugTarget.RefParams;
 var
   GGlobalInt: Integer = Integer($87654321);
   GGlobalString: string = 'Hello Global';
@@ -1397,6 +1397,7 @@ begin
     FieldTypesProbe(770);
     NumbersProbe(815);
     SetsProbe(743);
+    RefParamsProbe(517);
   finally
     GGlobalOuter.FOuterInner.Free;
     GGlobalOuter.Free;

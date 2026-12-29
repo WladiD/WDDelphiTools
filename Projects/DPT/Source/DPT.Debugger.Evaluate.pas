@@ -830,7 +830,14 @@ begin
   for Li := 0 to High(ALocals) do
     if SameText(ALocals[Li].Name, Seg0) then
     begin
-      if (ALocals[Li].Kind = lkRegister) and
+      if ALocals[Li].ByReference then
+      begin
+        // Passed by reference: TD32 types such a parameter as a pointer
+        // to its declared type, and the pointer is the reference.
+        RegInst := UIntPtr(ALocals[Li].ValueAddress);
+        HasRegInst := True;
+      end
+      else if (ALocals[Li].Kind = lkRegister) and
          (Length(ALocals[Li].RawBytes) >= TargetPointerSize) then
       begin
         Move(ALocals[Li].RawBytes[0], RegInst, TargetPointerSize);
@@ -1094,6 +1101,19 @@ begin
   // different blocks, and nothing says which of them the paused line
   // belongs to. Reading the first would be a guess.
   if NamesSeveralLocals(Locals, LeadingName, AHint) then Exit;
+  // A parameter passed by reference whose reference leads nowhere has no
+  // value, and nothing can be read behind it.
+  if (LeadingLocalIdx >= 0) and Locals[LeadingLocalIdx].ByReference and
+     (Length(Locals[LeadingLocalIdx].RawBytes) = 0) then
+  begin
+    if Locals[LeadingLocalIdx].ValueAddress = nil then
+      AHint := Format('%s is passed by reference, and its reference is nil.', [LeadingName])
+    else
+      AHint := Format('%s is passed by reference, and its reference points at %s, where nothing can be ' +
+        'read. On the first line of a routine the reference is not in its place yet: step once and ask again.',
+        [LeadingName, IntToHex(NativeUInt(Locals[LeadingLocalIdx].ValueAddress), TargetPointerSize * 2)]);
+    Exit;
+  end;
   var CapturedHint: String;
   // Self in the body of an anonymous method is the object the source
   // means, which is a captured variable itself.
@@ -1303,7 +1323,9 @@ begin
           if Locals[I].TypeOrigin <> tioUnknown then
             FirstLocalSourceFileIdx := Locals[I].TypeSourceFileIdx;
           FirstSegIsLocal   := True;
-          if (Locals[I].Kind = lkRegister) and
+          // A parameter passed by reference is a variable in memory, at
+          // the address its reference names (GetLocalAddress below).
+          if (Locals[I].Kind = lkRegister) and (not Locals[I].ByReference) and
              (Length(Locals[I].RawBytes) >= TargetPointerSize) then
           begin
             Move(Locals[I].RawBytes[0], FirstHopInstancePtr, TargetPointerSize);
@@ -2168,8 +2190,8 @@ begin
       Exit;
     if SetSize > 0 then
       AHint := Format('%s is a set of %d bytes that could not be read. A set wider than its slot needs an ' +
-        'address, and it has none when it is in a register or is a parameter passed by reference: the ' +
-        'reference is not followed.', [AName, SetSize])
+        'address, and it has none when it is in a register or is a value or const parameter the caller ' +
+        'passes a reference for: that reference is not followed.', [AName, SetSize])
     else
       AHint := Format('%s is not of a set type, as far as its declared type is known. "set" shows a value by ' +
         'the elements its type declares; give another type= to read its bytes.', [AName]);

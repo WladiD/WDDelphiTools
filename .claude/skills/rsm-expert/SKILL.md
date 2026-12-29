@@ -951,10 +951,16 @@ auto-resolve in `evaluate`" work, e.g. §6.24):
   need) and the element type as a type number of the unit that
   declares the *set*. A formatter that needs more than the bytes of the
   value goes this way, not through a stash like `LastEnumTypeId`.
-- A parameter the caller passes by reference — `var`, `out`, a `const`
-  or value parameter too wide for a register — is read as its slot,
-  which holds the address (§6.101). A wrong value of such a parameter
-  is that gap and no defect of the formatter.
+- A parameter whose record has the tag `$22` — `var`, `out`, no type,
+  `const [Ref]`, an open array, the `Self` of a record's method — is
+  read where its reference points (§4.2 "By-reference parameters"):
+  `TLocalVar.ByReference`, `ValueAddress` and `RawBytes` are those of
+  the value, `BpOffset` is the place of the reference, and
+  `GetLocalAddress` answers with `ValueAddress`. In a field chain it is
+  a variable in memory, never an instance pointer in a register. A
+  value or `const` parameter the convention passes by reference has the
+  tag `$21` and is still read as its slot (§6.101); a wrong value of
+  such a parameter is that gap and no defect of the formatter.
 - `Member.Size` is the size of the field's type, not the distance to
   the next field (§4.14 "The size of a field"); 0 is a real size (an
   empty record, `array[0..-1]`).

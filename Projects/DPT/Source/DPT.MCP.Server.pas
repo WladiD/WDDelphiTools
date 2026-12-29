@@ -903,6 +903,7 @@ begin
   ToolLocals.AddPair('name', 'get_locals');
   ToolLocals.AddPair('description', 'Returns the named local variables of the procedure that contains the current PC, as a JSON object with "procedure" and a "locals" array. Each local has "name", "bp_offset" (signed, EBP/RBP-relative), "hex" (8 raw little-endian bytes read from the live process) and "type" (the name of the declared Delphi type; absent when the symbol file does not name it, e.g. for an anonymous type). ' +
     'Interpret the hex per that type: first 4 bytes for Integer/Cardinal, all 8 bytes for Int64/Pointer/Double; for a record or a string the bytes are only the start of the value or a pointer to it - use evaluate for the value. ' +
+    'A parameter the caller passes a reference for (var, out, untyped, const [Ref], an open array, the Self of a record''s method) has "by_reference": true: "bp_offset" is where the reference is, and "hex" are the first 8 bytes of the value it points at (empty when the reference is nil or cannot be read). ' +
     'A variable that an anonymous method captured is listed too. It is a field of a heap instance and has no frame slot, so it carries "captured_in" (the expression for that instance: "__frame" in the routine that creates the anonymous method, "Self" in its body, "Self.___Parent" for a variable of an enclosing routine) and "field_offset" in place of "bp_offset"; evaluate reads it by its plain name or as <captured_in>.<name>. ' +
     'In the body of an anonymous method evaluate takes Self the way the source does, as the object of the method the anonymous method is declared in (the captured variable Self): Self.X is a member of that object. Only a name the instance of captured variables has and the class of the object does not have is read from the instance behind Self (Self.<name>, Self.___Parent, Self.Self). A captured parameter is listed once, with the value of the captured copy the routine works with. ' +
     'Two entries of one name are inline variables of different blocks. With TD32 information (a .tds file, or built into the EXE) an inline variable carries "block": where the current line is, seen from the code range recorded for the variable - "inside" (in scope), "before" (not declared yet) or "after" (out of scope). ' +
@@ -2590,6 +2591,10 @@ begin
       end
       else
         LocObj.AddPair('bp_offset', TJSONNumber.Create(Loc.BpOffset));
+      // A parameter the caller passes a reference for: the slot holds the
+      // address of the value, and the bytes are those of the value.
+      if Loc.ByReference then
+        LocObj.AddPair('by_reference', TJSONBool.Create(True));
       // An inline variable whose block the debug information records:
       // where the paused line is, seen from that block.
       if Loc.BlockScope <> lbsNoBlock then
