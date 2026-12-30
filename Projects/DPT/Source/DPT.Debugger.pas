@@ -2736,7 +2736,7 @@ begin
           // Win64: in an XMM register, which this debugger does not read.
           Loc.RawBytes := nil
         else
-          Loc.RawBytes := RegisterParamBytes(Regs, Proc.Locals[I].RegParamIdx);
+          Loc.RawBytes := RegisterParamBytes(Regs, Byte(FParamPassing.Win64EntryPosition(Proc, I)));
         // Nothing is copied yet either: what arrived is the address,
         // also where the routine is about to make its copy.
         HoldsReference := HoldsReference or (ArrivesAsAddress and (Loc.RawBytes <> nil));

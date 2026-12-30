@@ -991,16 +991,31 @@ auto-resolve in `evaluate`" work, e.g. §6.24):
   works it out: on Win32 from the order of the slots under the
   convention (`Win32SlotOrder`; the result pointer is the first
   argument under `cdecl` and `stdcall`) and the widths of the pushed
-  parameters, on Win64 from the position — which the scanner corrects
-  for a copy behind a hidden argument (`MoveCountedParams`). §4.2
-  "Where a parameter is at the first instruction".
+  parameters, on Win64 from the position
+  (`TParamPassing.Win64EntryPosition`). §4.2 "Where a parameter is at
+  the first instruction".
+- **A Win64 position is laid out, not counted.** The scanner gives the
+  positions from what the proc record says — nested (payload header
+  bit 0), `Self` first, the `$23` result pointer in front of the
+  declared parameters (last under `safecall`) — and takes a home slot
+  a record names as exact; a register form says nothing about the
+  position (an optimised routine keeps `Self` in R8). Do not bring
+  back a rule that reads a position off a register or lets one record
+  move the ones counted before it: that was §6.106. A record without
+  fields takes no position, which only the type says —
+  `Win64EntryPosition` takes it out, the scanner cannot.
+  `TestLayoutOfTheWholeFile64` lays the list out a second time in the
+  test and holds it against every home slot of the file; a routine it
+  reports is either a new exception to the rule (measure it, as the
+  method without a body of §6.107) or a fault in the scanner.
 - **A rule about parameters is checked against every record of the
   file**, not only on the fixture routines it was measured on:
   `Test.DPT.EntryParams` has `TestCopiesOfTheWholeFile32/64` (a record
   names a slot of the caller unless the rule says "address, copied"),
   `TestPushedSlotsOfTheWholeFile32` (order and widths of the pushed
-  slots) and `TestParameterPositionsOfTheWholeFile64` (positions
-  ascend, none is the result pointer's). Run them after any change of
+  slots), `TestParameterPositionsOfTheWholeFile64` (positions ascend,
+  none is the result pointer's) and `TestLayoutOfTheWholeFile64` (the
+  list against the home slots). Run them after any change of
   `TParamPassing` or of the counting in `HandleParamRecord`; a new
   type or convention in a fixture unit is covered by them without a
   new test. Only the units of the fixture program are compiled without
@@ -1011,7 +1026,10 @@ auto-resolve in `evaluate`" work, e.g. §6.24):
   once per variant, and diff the dumps. The diff names the routines the
   variant changes; then read their records and their declaration in
   the RTL source. That is how a mismatch first blamed on the optimiser
-  turned out to be a fault of the new rule, and how §6.106 was found.
+  turned out to be a fault of the new rule, and how §6.106 was found
+  — and closed: the dump of a rule that used nothing but the proc
+  record agreed with 4,603 of 4,606 home slots before a line of the
+  scanner was changed.
 - **What a byte means: vary one thing.** The byte in front of the
   attributes of a proc record was taken for a mark of the platform
   (`$02` Win32, `$04` Win64) until four routines with the same body and

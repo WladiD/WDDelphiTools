@@ -1019,9 +1019,8 @@ register yet; there it is read from the register of its position
 Win64 gives every argument one slot: position N arrives in RCX / RDX /
 R8 / R9 (XMM0..XMM3 for a floating-point value) and owns the home slot
 at `+16 + 8 * N`; from position 4 on that slot is where the caller put
-the argument. A memory-form record holds exactly that offset, and a
-register form that is still in a parameter register names the position
-through the register.
+the argument. A memory-form record with such an offset names the
+position; a register form does not (below).
 
 The position in the **declaration** is not the same thing. Two hidden
 arguments take a slot in front of the declared parameters (behind
@@ -1039,24 +1038,38 @@ has none. Fixture DebugTarget.SubRecords, Win64:
 A count of the records in stream order is therefore one short for these
 parameters: `get_locals` read `ACount` of `SrLabel` from the spill slot
 of RCX and showed the result pointer (`-969935048` instead of 12).
-[`TRsmScanner.Win64DeclaredParamPosition`](DPT.Rsm.Scanner.pas) takes
-the position from the record instead — a home slot is exact; a register
-only moves the count forward, because the optimiser may have moved a
-parameter into a scratch register that happens to be an earlier
-parameter register (`A`, `B`, `Epsilon` of an RTL comparison: XMM6,
-XMM7, XMM0) — and `HandleParamRecord` counts on from there for a record
-that names neither. In the Win64 fixture file about 92 % of the
-parameters that are still in a parameter register sit in the one of
-their declaration order (3,747 of 4,061 integer-register parameters
-when measured); the others are one further on.
 
-**A counted position is corrected by what follows.** A parameter the
-routine copies ("Value and `const` parameters passed as an address"
-below) has a record that names the copy — a negative offset —, so its
-position can only be counted on from the parameter in front of it. That
-count is one short where a hidden argument stands between the two.
-Fixture DebugTarget.EntryParams, Win64, a short string passed by value
-as the first parameter:
+**The list is laid out from the proc record.** What the records of the
+parameters leave open, the proc record says: a routine is nested by its
+payload header (§4.1, bit 0), it has a `Self` when its first parameter
+record has that name — no parameter can be declared with it —, and it
+has a pointer for its result when a `$23` record follows the declared
+parameters. [`HandleParamRecord`](DPT.Rsm.Scanner.pas) gives the
+positions in this order:
+
+1. the frame of the routine around a nested one — no record;
+   [`BeginProcScope`](DPT.Rsm.Scanner.pas) starts the count at 1;
+2. `Self`;
+3. the pointer for the result. Its record comes last, so the
+   parameters read by then get their positions again when it arrives
+   ([`PlaceWin64ResultPointer`](DPT.Rsm.Scanner.pas)). Under `safecall`
+   it is the last argument, where its record stands;
+4. the declared parameters in the order of their records. The hidden
+   high index of an open array is one of them.
+
+A record that names a home slot says the position by itself
+([`Win64HomeSlotPosition`](DPT.Rsm.Scanner.pas)), and the count goes on
+from it. A register form says nothing: an optimised routine keeps a
+parameter in a register of its choice, which may be the parameter
+register of another position (`Self` of `TInstHashMap.FreeInstItem` in
+R8; `A`, `B`, `Epsilon` of an RTL comparison in XMM6, XMM7, XMM0).
+
+No record has to name a slot for this. That is a parameter the routine
+copies ("Value and `const` parameters passed as an address" below),
+whose record names the copy — a negative offset —, and every parameter
+of a routine compiled with optimisation, whose records name registers
+and slots of its own. Fixture DebugTarget.EntryParams, Win64; the
+routines marked `{$O+}` are compiled with optimisation:
 
 | Routine | Records | Positions |
 |---|---|---|
@@ -1064,53 +1077,116 @@ as the first parameter:
 | `EpSafecallResult(AShort; ALast): TEpWide` | `AShort … F0`, `ALast … 30`, `$23 Result CD 02 00 00 22 40` | `AShort` 0, `ALast` 1, result pointer 2 |
 | `TEpHost.Make(AShort; ALast): TEpWide` | `Self … 20`, `AShort … F0`, `ALast … 50`, `$23 Result … 30` | `Self` 0, result pointer 1, `AShort` 2, `ALast` 3 |
 | nested `EpInnerFirst(AShort; ALast)` | `AShort … F0`, `ALast … 40` | parent frame 0, `AShort` 1, `ALast` 2 |
+| `EpOptText(AFirst, ASecond): string`, `{$O+}` | `AFirst 26 00 00 02 E0`, `ASecond 26 00 00 02 E8`, `$23 Result 26 00 00 0C D0` | result pointer 0, `AFirst` 1, `ASecond` 2 |
+| `TEpHost.OptName(AFirst, ASecond): string`, `{$O+}` | `Self 16 00 00 5A 02` (RCX), the others as `EpOptText` | `Self` 0, result pointer 1, `AFirst` 2, `ASecond` 3 |
+| nested `EpOptInner(AFirst, ASecond): Integer`, `{$O+}` | `AFirst 16 00 00 02 0C` (RSI), `ASecond 16 00 00 02 0E` (RDI) | parent frame 0, `AFirst` 1, `ASecond` 2 |
+| nested `EpOptInnerText(AFirst, ASecond): string`, `{$O+}` | as `EpOptText` | parent frame 0, result pointer 1, `AFirst` 2, `ASecond` 3 |
+| `TEpHost.OptMake(AFirst, ASecond): TEpWide`, a static class function, `{$O+}` | `AFirst 16 00 00 02 0C` (RSI), `ASecond 16 00 00 02 0E` (RDI), `$23 Result 16 00 00 2E 06` (RBX) | result pointer 0, `AFirst` 1, `ASecond` 2 |
+| `EpOptCopy(AWide: TEpWide; AFirst, ASecond): string`, `{$O+}` | `AWide 66 00 00 2E D0` (the copy), `AFirst 26 00 00 02 A0`, `ASecond 26 00 00 02 A8`, `$23 Result 26 00 00 0C 90` | result pointer 0, `AWide` 1, `AFirst` 2, `ASecond` 3 |
 
-[`HandleParamRecord`](DPT.Rsm.Scanner.pas) remembers the parameters it
-has counted on since a record last named a position and moves them
-([`MoveCountedParams`](DPT.Rsm.Scanner.pas)) when a later record tells:
+That the rule is the compiler's shows where a record does name a home
+slot, which says the position without it: of the 6,121 parameter
+records of the Win64 DebugTarget.rsm that name one, the rule gives all
+but one the position of the slot (`TestLayoutOfTheWholeFile64`; the one
+is the method without a body of §6.107). The scanner used to count the
+records and correct the count by a home slot further on and by a
+register form that was a parameter register; against that, laying out
+changed the positions in 206 routines of the file when measured — 103
+functions with a result pointer whose parameters had been counted from
+0, 80 nested routines (12 of them functions with a result pointer, off
+by two), 18 methods whose `Self` a later record had moved to position 1
+or 2, 2 routines whose parameters a register form had moved on, and 3
+with a parameter the routine never reads, which takes its position
+without a place (`06` form).
 
-* a parameter whose record names a home slot further on than the count
-  has reached — `ALast` at position 2 where the count stands at 1 —
-  moves the ones counted in front of it on by the difference. That
-  covers the parent frame as well, which has no record;
-* the record of the result pointer, which names its slot, moves the
-  ones counted from in front of it and standing at its position or
-  beyond on by one. That is the function whose parameters are all
-  copies, so that no home slot says anything;
-* the record of the result pointer takes a parameter that stands on
-  its position back by one where a home slot behind both has been
-  seen ([`MoveParamBackFrom`](DPT.Rsm.Scanner.pas)). That is `Self`
-  where its record names no home slot: the first rule took the gap
-  for one in front of `Self`, and it was the pointer. Three methods of
-  the fixture file have it, `TList<T>.ExtractItem` for three `T`, whose
-  `Self` the optimiser keeps in a register: `Self 16 00 00 85 08 02`
-  (RCX), `Value 62 00 00 18 40` (+32, position 2), `Direction 16 00 00
-  8D 02 12` (R9), `$23 Result 66 00 00 18 30` (+24, position 1).
+**A record without fields takes no position.** For a parameter of such
+a type by value or as `const` nothing is passed, on Win64 under every
+convention; its record names no place (`06`, `02` as `const`), and the
+parameters behind it arrive one position earlier than their order says.
+Fixture DebugTarget.EntryParams, Win64:
 
-Only a memory form corrects. A register form moves the count forward
-as before and tells of no gap, which leaves positions of optimised
-routines wrong (§6.106). Pinned by
-`Test.DPT.EntryParams.TEntryParamTests.TestResultPointer64` and
-`TestFirstBehindHiddenArguments64` — the four routines above and the
-`cdecl`, `pascal` and `register` variants, paused on their `begin`,
-where `AShort` is read from the register of its position —,
-`TestPositionsInSyntheticStream64` — the four records of
-`ExtractItem` in a made-up routine; the same records in front of
-every routine, where they belong to none; and a function with the
-pointer in the home slot of position 0, in front of which nothing
-stands to be taken back — and
-`TestParameterPositionsOfTheWholeFile64`: in every routine of the Win64
-DebugTarget.rsm the positions of the declared parameters ascend in the
-order of the records and none is the position of a result pointer
-whose record names a home slot, and a parameter whose record names a
-home slot has the position of that slot, whatever was counted behind
-it (19,479 parameters when written, 10 of them copies right behind a
-result pointer and 3 in front of one without a home slot of their
-own).
+| Routine | Records | Positions |
+|---|---|---|
+| `EpEmptyConst(const AEmpty: TEpEmpty; AFirst, ASecond): Integer` — `EpEmptyStd` (by value, `stdcall`) alike | `AEmpty 02 00 00 2E 00`, `AFirst 66 00 00 02 20`, `ASecond 66 00 00 02 30` | `AFirst` 0 (+16), `ASecond` 1 (+24) |
+| `EpEmptyText(AEmpty; AFirst, ASecond): string` | `AEmpty 06 00 00 2E 00`, `AFirst 66 00 00 02 30`, `ASecond 66 00 00 02 40`, `$23 Result 66 00 00 0C 20` | result pointer 0, `AFirst` 1, `ASecond` 2 |
+| `EpOptEmpty(AEmpty; AFirst, ASecond): Integer`, `{$O+}` | `AEmpty 06 00 00 2E 00`, `AFirst 16 00 00 02 02` (RCX), `ASecond 16 00 00 02 04` (RDX) | `AFirst` 0, `ASecond` 1 |
+| `EpOptEmptyText(AFirst; const AEmpty; ASecond): string`, `{$O+}` | `AFirst 26 00 00 02 E0`, `AEmpty 02 00 00 2E 00`, `ASecond 26 00 00 02 E8`, `$23 Result 26 00 00 0C D0` | result pointer 0, `AFirst` 1, `ASecond` 2 |
+| `EpOptEmptySafe(AEmpty; AFirst, ASecond): string; safecall`, `{$O+}` | `AEmpty 06 00 00 2E 00`, `AFirst 26 00 00 02 C0`, `ASecond 26 00 00 02 C8`, `$23 Result 4D 02 00 00 0C D0` | `AFirst` 0, `ASecond` 1, result pointer 2 |
+| `EpEmptyFar(AEmpty; AOne, ATwo, AThree, AFour: Integer; AOther: TEpEmpty; AWide: TEpWide): Integer` | `AEmpty 06 00 00 2E 00`, `AOne 66 00 00 02 20` … `AFour 66 00 00 02 50`, `AOther 06 00 00 2E 00`, `AWide 66 00 00 30 D0` (the copy) | `AOne` 0 … `AFour` 3, `AWide` 4: its address is in the slot at +48 |
+| `EpOptEmptyVar(var AEmpty; AFirst, ASecond): Integer`, `{$O+}` | `$22 AEmpty 06 00 00 2E 00`, `AFirst 16 00 00 02 04` (RDX), `ASecond 16 00 00 02 10` (R8) | `AEmpty` 0, `AFirst` 1, `ASecond` 2 |
+
+As `var` (or `out`) the address is passed, and the parameter takes its
+position like any other — the last row; on Win32 it takes its register
+as well.
+
+That a type has no fields is in its definition, which the scanner does
+not read while it reads the records; it gives such a parameter a
+position like any other, and a home slot behind it sets the count right
+again. Where none does — the optimised routines, and `AWide` of
+`EpEmptyFar` behind `AOther` —
+[`TParamPassing.Win64EntryPosition`](DPT.Debugger.ParamPassing.pas)
+takes the records without fields out: from the parameter back to the
+nearest record that names a home slot, each one passed by value in
+front of it is one position less. The pointer for a result stands in
+front of the declared parameters and has none in front of it, except
+under `safecall`.
+`TDebugger.ReadLocals` and `TryGetEntrySlot` ask it for a thread on the
+first instruction of a routine; `TRsmLocal.RegParamIdx` itself stays
+the position by the order of the records (§6.61).
+
+Pinned by `TEntryParamTests` in
+[Test.DPT.EntryParams.pas](../Test/Test.DPT.EntryParams.pas):
+
+* `TestResultPointer64`, `TestFirstBehindHiddenArguments64` — the first
+  four routines of the first table and the `cdecl`, `pascal` and
+  `register` variants, paused on their `begin`, where `AShort` is read
+  from the register of its position.
+* `TestOptimised64`, `TestOptimisedOthers64` — the six routines
+  compiled with optimisation, paused on their `begin`: every parameter
+  has the value the caller passed. With the counting of before each
+  showed the argument one position earlier, two earlier in
+  `EpOptInnerText`.
+* `TestEmptyRecords64`, `TestEmptyRecordsOthers64` — the routines
+  with a record without fields, likewise. (`…32`: the same routines on
+  Win32, where the record takes no register and, under `stdcall`, no
+  slot — "Where a parameter is at the first instruction" below.
+  `EpOptEmptyVar` was read one register late there until
+  `Win32EntryRegisterPosition` left out only the record passed by
+  value.)
+* `TestPositionsByDeclaration64` — the positions of the tables for the
+  routines whose records name no home slot and for `EpEmptyText` and
+  `EpEmptyFar`, the pointer for the result among them, which no live
+  test reads.
+* `TestLayoutOfTheWholeFile64` — every routine of the Win64
+  DebugTarget.rsm: the list laid out by the rule in the test itself
+  against the home slots the records name and against the positions
+  reader and `TParamPassing` give (34,969 parameters when written,
+  6,121 records with a home slot, 233 nested routines, 1,109
+  result pointers in front of the declared parameters, 10 records
+  without fields).
+* `TestParameterPositionsOfTheWholeFile64` — without the rule: in every
+  routine the positions of the declared parameters ascend in the order
+  of the records, none is the position of the result pointer, and a
+  parameter whose record names a home slot has the position of that
+  slot (19,513 parameters with a place when written, 116 of
+  them copies right behind a result pointer).
+* `TestPositionsInSyntheticStream64` — a made-up routine with the four
+  records of `TList<T>.ExtractItem` (`Self` in RCX, `Value` in the home
+  slot of position 2, `Direction` in R9, the result pointer in the home
+  slot of position 1); the same records in front of every routine,
+  where they belong to none; and a function with the records of
+  `@StrLong` — `val` in RAX, `width` in R8 — and the pointer in the
+  home slot of position 0: `val` 1, `width` 2.
 
 On Win32 nothing shifts: the result pointer is passed behind the
 declared parameters (`Result 66 00 00 35 03 E8` of `SrLabel`, spilled
-from ECX to −12) and the parent frame on the stack.
+from ECX to −12) and the parent frame on the stack. `RegParamIdx` of a
+parameter that is not pushed is the number of such parameters in front
+of it, in the order of the records —
+`TestRegisterPositionsOfTheWholeFile32` holds that for the 32,056 of
+the Win32 DebugTarget.rsm, among them 159 of nested routines, 2,692 in
+routines with a result pointer and 219 behind a pushed parameter at +16
+or above, an offset that names a home slot on Win64.
 
 **A slot of the routine.** A memory form with a **negative** offset is
 no argument slot: the routine stored the parameter among its own
@@ -1164,7 +1240,11 @@ registers is not used. Fixture DebugTarget.ParamSlots, Win32:
   `AValue` and an address as `ASeed`.
 * **A record without fields** takes no register either: `ATwin`
   arrives in EAX (`push ebp; mov ebp, esp; push ecx; mov [ebp-4], eax`)
-  and was read as the second register parameter.
+  and was read as the second register parameter. That is the record
+  passed by value or as `const`; as `var` its address is passed and
+  takes a register (`AEmpty` of `EpOptEmptyVar` in
+  DebugTarget.EntryParams, `$22 AEmpty 16 00 00 2C 00`: EAX, with
+  `AFirst` in EDX and `ASecond` in ECX).
 * **A record passed by value** that does not fit a register arrives as
   an address, and the routine copies it into its frame before the body
   (`mov esi, eax; lea edi, [ebp-8]; movsd; movsd` in `PsCopied`, `rep
@@ -1364,7 +1444,8 @@ stored or moved, so:
   a routine with a frame, whether the record is the classic one of a
   stack parameter or has the stored form — in a routine without a
   frame such an offset is a slot of the routine, as `AThree 66 00 00 04
-  10` of `PsFramelessThree`) and the record without fields. A record
+  10` of `PsFramelessThree`) and the record without fields that is not
+  passed by reference. A record
   with fields that is passed by value takes a register, for its
   address (`ASpan` of `PsCopied`). That holds for the `register`
   convention; under the others nothing arrives in a register, and a
@@ -1458,8 +1539,11 @@ parameter, from the anchor of the stack-passed parameters (`ARatio 62
 
 Pinned by `Test.DPT.Rsm.SubRecords.TestParamsBehindHiddenParameterLive32/64`
 (the three routines above and an optimised string function),
-`…TestDeclaredRegisterFollowsPosition64` (every parameter behind a
-hidden one has the `RegParamIdx` of its register),
+`…TestDeclaredRegisterFollowsPosition64` (of the parameters in a
+parameter register further on than their order, all but six have the
+`RegParamIdx` of that register — they stand behind a hidden argument;
+the six the routine moved there itself, as `Self` of
+`TInstHashMap.FreeInstItem` in R8),
 `…TestConstAndVarParamsLive32/64` (the `Double`),
 `Test.DPT.RefParams.TResultTests.TestRegisters64` (`ASeed` and `Result`
 of `RsOptimized` in slots of the routine, and that the reported offset
@@ -1860,10 +1944,16 @@ whose record names a copy, with the slot the address was read in:
 | `EpPascalResult`, the same list | `Result` +8, `ALast` +12, [`AShort`] +16 |
 | `EpSafecallResult`, the same list | [`AShort`] +8, `ALast` +12, `Result` +16 |
 
+A record without fields pushes nothing: under `stdcall` the parameters
+behind it lie where they would without it (`EpEmptyStd(AEmpty: TEpEmpty;
+AFirst, ASecond): Integer; stdcall` — `AFirst` +8, `ASecond` +12; the
+record of `AEmpty`, `66 00 00 2C F8`, names −4, the slot the routine
+has for its result). `Win32PushedWidth` is 0 for it.
+
 **Win64.** Every argument has the slot of its position, +16 + 8 ·
 position, whatever the convention, and the first four arrive in
-registers. The position of a parameter the routine copies is counted
-("Win64: the record names the argument slot").
+registers. The position follows from the proc record and the order of
+the parameter records ("Win64: the record names the argument slot").
 
 > **Consumer note.**
 > [`TParamPassing.TryGetEntrySlot`](DPT.Debugger.ParamPassing.pas)
@@ -1876,7 +1966,9 @@ registers. The position of a parameter the routine copies is counted
 > `register` no parameter in a register stands below one whose slot is
 > asked for — its address would fit a register, so the three were taken
 > when it was reached, and every parameter behind it is pushed. On
-> Win64 it is the slot of `TRsmLocal.RegParamIdx`, from position 4 on.
+> Win64 it is the slot of the position
+> ([`Win64EntryPosition`](DPT.Debugger.ParamPassing.pas)), from position
+> 4 on.
 > [`TDebugger.ReadLocals`](DPT.Debugger.pas) asks it for a thread on
 > the first instruction of a routine and reads the slot; where the
 > slot holds an address the value behind it is shown, the caller's,
@@ -1905,8 +1997,9 @@ follows from the argument of `EntryParamsProbe`:
 * `TestPushedSlotsOfTheWholeFile32` — every routine of the Win32
   DebugTarget.rsm that builds a frame: going up from +8 in the order of
   `Win32SlotOrder`, each record that names a pushed slot names the one
-  the widths below it add up to, with 4 bytes for each parameter in
-  between whose record names a copy. 1,437 such records when written
+  the widths below it add up to, with what is pushed for each parameter
+  in between whose record names no pushed slot — 4 bytes for a copy,
+  none for a record without fields. 1,437 such records when written
   (1,227 `register`, 148 `stdcall`, 23 `cdecl`, 20 `pascal`, 19
   `safecall`), 117 of them above a copy. `TryGetEntrySlot` counts the
   same way and from +8 alone, without looking at a slot a record
@@ -8618,9 +8711,11 @@ leakage/non-vacuity: a cross-unit homonym still survives).
 > caller passes the address of — is closed and stands in §4.2; §6.105 —
 > a parameter whose address the caller pushed, at the first instruction
 > of its routine — is closed and stands in §4.2 "Where a parameter is
-> at the first instruction".) The
-> highest §6 number ever used is **§6.106**; the next
-> gap discovered MUST be numbered **§6.107**. Numbers are never reused or recycled — commit
+> at the first instruction"; §6.106 — the position of a parameter of
+> an optimised Win64 routine behind a hidden argument — is closed and
+> stands in §4.2 "Win64: the record names the argument slot".) The
+> highest §6 number ever used is **§6.107**; the next
+> gap discovered MUST be numbered **§6.108**. Numbers are never reused or recycled — commit
 > messages, code comments, and pin docstrings reference closed §6.N entries
 > by their original number long after the §6 entry itself is gone, and
 > renumbering would silently invalidate those references.
@@ -9121,7 +9216,11 @@ location they give is not, or not correctly, turned into a value:
   instruction (`Win32EntryRegisterPosition`) — but kind and position
   are wrong for whoever else uses them, and for a parameter behind it
   whose record names no place. A record without fields is counted the
-  same way (`PsEmptyFirst`). Telling the pushed parameter from a stored one in
+  same way (`PsEmptyFirst`), on Win64 as well, where it takes no
+  position: in a routine whose records name no home slot the
+  parameters behind it have a `RegParamIdx` one too high, and
+  `TParamPassing.Win64EntryPosition` counts again (§4.2 "Win64: the
+  record names the argument slot"). Telling the pushed parameter from a stored one in
   the scanner needs the frame kind of the routine — the offset is +8
   and above with a frame, 0 and above without (`Left` / `Right` of
   `TGUID.&op_Inequality`: `62 00 00 6C 00`, `62 00 00 6C 08`) —, which
@@ -9997,60 +10096,49 @@ name reader for sub-records that takes the bytes from `$80` on and
 decodes UTF-8 (`RsmReadIdentifier` decodes as ANSI); and a count of the
 byte runs the wider alphabet lets in by chance (§6.103).
 
-### 6.106 Win64: the position of a parameter of an optimised routine is one short behind a hidden argument (`GAP`)
+### 6.107 Win64: the argument list of a method without a body (`GAP`)
 
-[DPT.Rsm.Scanner.pas `HandleParamRecord`, `Win64DeclaredParamPosition`](DPT.Rsm.Scanner.pas)
-— the position of a parameter in the argument list
-(`TRsmLocal.RegParamIdx`) is what a thread on the first instruction of
-a routine is read by. Where the record of a parameter names no home
-slot, the position is counted, and the count is corrected by a home
-slot further on and by the record of the result pointer where that
-names a home slot (§4.2 "Win64: the record names the argument slot").
-An optimised routine has neither: its parameters and the pointer for
-its result have register forms, and a register form only moves the
-count forward. So a parameter counted in front of one stays one short
-where a hidden argument stands in front of it. Win64 DebugTarget.rsm,
-all in the RTL:
+[DPT.Rsm.Scanner.pas `HandleParamRecord`](DPT.Rsm.Scanner.pas),
+[DPT.Debugger.ParamPassing.pas `Win64EntryPosition`](DPT.Debugger.ParamPassing.pas)
+— an abstract method has a proc record with parameter records, but the
+compiler never compiled a body for it: no record names a place the
+routine chose, and a function that returns through a pointer has no
+`$23` record for that pointer. The one sample of the Win64
+DebugTarget.rsm:
 
-| Routine | Records | Counted | Passed at |
-|---|---|---|---|
-| `@StrLong(val, width: Integer)`, a function with a short string for its result | `val 16 00 00 0C 00` (RAX), `width 16 00 00 0C 10` (R8), `$23 Result 16 00 00 2A 02` (RCX) | `val` 0, `width` 2 | pointer 0, `val` 1, `width` 2 |
-| `TGUID.Create(const Data; BigEndian: Boolean): TGUID` (static) | `Data 12 00 00 46 0C` (RSI), `BigEndian 16 00 00 02 10` (R8), `$23 Result 16 00 00 6C 02` (RCX) | `Data` 0 | `Data` 1 |
-| `AppendString(var P; const S; const Count)`, nested in `_StrC64Digits` | `P 16 00 00 32 06` (RBX), `S 12 00 00 32 10` (R8), `Count 12 00 00 0C 12` (R9) | `P` 0 | parent frame 0, `P` 1 |
-| `TMarshal.ReadStringAsAnsi(Ptr; Len): string` | `Self 16 … 02` (RCX), `Ptr 66 … F0` (a copy), `Len 16 00 00 0C 12` (R9), `$23 Result 16 … 06` (RBX) | `Self` 0, `Ptr` 1, `Len` 3 | `Self` 0, pointer 1, `Ptr` 2, `Len` 3 |
+```
+TRttiInvokableType.Invoke(const ProcOrMeth: TValue;
+                          const Args: array of TValue): TValue; virtual; abstract;
+$21 Self        06 00 00 E5 04 00          no place
+$21 ProcOrMeth  02 00 00 A9 03 00          no place
+$22 Args        02 00 00 E9 04 00          no place
+$21 .           22 00 00 ED 04 60          +48, the home slot of position 4
+```
 
-("Passed at" is what the declaration says of the list; no thread was
-stopped in one of them.) What was tried: letting a register form
-further on than the count tell of a gap as a home slot does, moving the
-parameters counted in front of it. That changes 76 parameters of 68
-routines of the file: 32 that are not `Self` — `val`, `Data` and `P`
-of the table and `Val` and `Width` of `_StrC64Digits` among them, which
-get the position of their declaration — and `Self` of 44 methods,
-which gets position 1 and is wrong: there the gap is the pointer
-behind `Self`, and its record, in a register that is not its parameter
-register, does not say so. It was left as it is.
+The high index of `Args` names the slot of position 4, where it is
+with the pointer for the result in front: `Self` 0, pointer 1,
+`ProcOrMeth` 2, `Args` 3. The layout of §4.2 knows of no pointer and
+gives `ProcOrMeth` 1 and `Args` 2; the home slot sets only the high
+index right. It is the one record of the file whose home slot the
+layout does not give
+(`Test.DPT.EntryParams.TEntryParamTests.TestLayoutOfTheWholeFile64`
+passes such a slot over in a routine without a `$23` record where no
+record in front names a place, and holds that there are at most
+three). The proc record has an address — a stub of five bytes
+(code size `0A`) — and no line, so a thread gets there only by a step
+into a call that raises `EAbstractError`.
 
-The records cannot settle it, but the rest of the proc record may: a
-routine is nested by its payload header (§4.1, bit 0), a method by the
-owner class in its signature block, which is the type of its `Self`
-(§4.1 "Code size and tail"), and it has a pointer for the result when
-it has a `$23` record — in front of the declared parameters, behind
-`Self` or the frame of the routine around a nested one ("The hidden
-result parameter"), last under `safecall`. From that the list can be
-laid out without counting, and every home slot a record names would
-have to agree with it (`TestParameterPositionsOfTheWholeFile64` has
-19,479 parameters for that). To verify on a thread: routines compiled
-with `{$O+}`, as DebugTarget.Results has two — a function that returns
-a string or a record and keeps its parameters in other registers, a
-method like it and a nested routine, each paused on its `begin`.
-
-The second routine of
-`Test.DPT.EntryParams.TEntryParamTests.TestPositionsInSyntheticStream64`
-pins what the scanner does with such records today where the pointer
-names the home slot of position 0: `val` stays at 0, the position of
-the pointer.
+To close it: the result type is in the signature block of the proc
+record (§4.1, `A9 03` here, the type of `TValue`); whether a value of
+that type is returned through a pointer follows from its definition
+— a rule of its own, as "Value and `const` parameters passed as an
+address" is for parameters, which nothing in the reader has yet. A
+fixture needs an abstract method that returns a string or a record,
+with an open array behind a parameter, in a class that is linked in.
 
 ---
+
+## 7. Loader contract (caller perspective)---
 
 ## 7. Loader contract (caller perspective)
 
