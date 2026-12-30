@@ -417,8 +417,8 @@ type
     {$IFDEF CPUX64}
     /// <summary>
     ///   §6.22 closure pin (Win64). The same assertions on the Win64
-    ///   fixture, where the block's lead byte is <c>$04</c> instead of
-    ///   <c>$02</c> and the address slot in front of it is shorter.
+    ///   fixture, where the block's alignment byte is <c>$04</c> instead
+    ///   of <c>$02</c> and the address slot in front of it is shorter.
     /// </summary>
     [Test]
     procedure TestProcMarkerOwnerRefDecodes64;
@@ -2576,9 +2576,9 @@ var
           Inc(Q, Len);
         end;
         if AUse64Bit then
-          Assert.AreEqual<Byte>($04, S.ByteAt(Q), AName + ': lead byte of the signature block (Win64)')
+          Assert.AreEqual<Byte>($04, S.ByteAt(Q), AName + ': code alignment of 16 bytes (Win64)')
         else
-          Assert.AreEqual<Byte>($02, S.ByteAt(Q), AName + ': lead byte of the signature block (Win32)');
+          Assert.AreEqual<Byte>($02, S.ByteAt(Q), AName + ': code alignment of 4 bytes (Win32)');
         Inc(Q);
         // Attributes, result type.
         for var Field: Integer := 1 to 2 do

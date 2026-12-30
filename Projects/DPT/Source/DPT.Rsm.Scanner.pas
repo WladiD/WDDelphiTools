@@ -204,6 +204,12 @@ type
     FScanInProc            : Boolean;
     FScanSeenLocalSinceProc: Boolean;
     FScanRegParam          : Integer;
+    /// Win64: the position the count of the parameters was last taken
+    /// from a record at (-1: from the start of the list), and the index
+    /// in the locals of the open proc of the first parameter counted on
+    /// from there (-1: none). See HandleParamRecord.
+    FScanCountAnchor       : Integer;
+    FScanCountedFrom       : Integer;
     /// FProcs index the open proc scope collects its `$20` / `$21` /
     /// `$22` records into, or -1 for a parse-and-discard scope (a
     /// repeated reference record whose re-emitted parameters belong to
@@ -225,6 +231,8 @@ type
     function  GetEnumDefs: IList<TRsmEnumDef>;
     procedure ReportPhase(const APhase: String); inline;
     function  DecodeProcAddrPayload(AStartOff: NativeInt): NativeUInt;
+    function  DecodeProcCallingConvention(AStartOff: NativeInt): TRsmCallingConvention;
+    function  ProcAddrSlotOffset(AStartOff: NativeInt): NativeInt;
     function  IsProcPayloadHeaderAt(AOffset: NativeInt): Boolean;
     function  AddProc(const AName: String; ARecordPos: NativeInt;
       ASegmentOffset: NativeUInt; AReferenceOnly: Boolean): Integer;
@@ -235,6 +243,8 @@ type
     function  ReadNamedSubRecord(P: NativeInt; out AName: String;
       out ARecord: TRsmSubRecord): Boolean;
     function  IsStackPassedParam(const ARecord: TRsmSubRecord): Boolean;
+    procedure MoveCountedParams(AFromPosition, ABy: Integer);
+    procedure MoveParamBackFrom(APosition: Integer);
     function  Win64DeclaredParamPosition(const ARecord: TRsmSubRecord): Integer;
     procedure PublishUnitVariable(const AName: String; ARecordPos: NativeInt;
       const ARecord: TRsmSubRecord; AOwnerNumber: UInt32 = 0);
@@ -341,8 +351,10 @@ type
     property Sz : NativeInt read FSz;
     /// Architecture flag (see <see cref="FIs64Bit"/>). Public so the
     /// reader and tests can confirm the right decoder path was
-    /// selected.
-    property Is64Bit: Boolean read FIs64Bit;
+    /// selected, and writable for a stream that comes without an
+    /// executable to take it from (LoadFromBytes, LoadFromBuffer): set
+    /// it before loading.
+    property Is64Bit: Boolean read FIs64Bit write FIs64Bit;
 
     property Procs              : IList<TRsmProc> read FProcs;
     property Classes            : IList<TRsmClassInfo> read FClasses;
@@ -624,7 +636,8 @@ begin
   // FIs64Bit is set by LoadFromFile from the .exe's PE header. The
   // LoadFromBytes / LoadFromBuffer entry points have no .exe to
   // inspect, so we don't reset it here; callers that need a clean
-  // arch slate must call LoadFromFile or set the flag explicitly.
+  // arch slate must call LoadFromFile or set the flag explicitly
+  // (Is64Bit).
   if (ABuf = nil) or (ASize < 8) then
     Exit;
   if PUInt32(ABuf)^ <> TRsmTag.SigCSH7 then
@@ -641,6 +654,72 @@ begin
   ReportPhase('RecomputeProcSizes');
   FStructDiscoverer.Run(FBuf, FSz);
   ReportPhase('DiscoverAndParseAllStructs');
+end;
+
+/// <summary>
+///   Where the address slot of the proc payload at AStartOff begins: behind
+///   the header of 3 bytes, of 4 for a nested routine (bit 0 of the flags
+///   byte), and behind the four more bytes bit 7 announces. -1 for a
+///   payload without a slot (neither bit $40 nor $20; Format.md §4.1).
+/// </summary>
+function TRsmScanner.ProcAddrSlotOffset(AStartOff: NativeInt): NativeInt;
+var
+  Flags: Byte;
+begin
+  Result := -1;
+  if AStartOff + 3 >= FSz then Exit;
+  Flags := ByteAt(AStartOff);
+  if (Flags and $60) = 0 then Exit;
+  if (Flags and $01) <> 0 then
+    Result := AStartOff + 4
+  else
+    Result := AStartOff + 3;
+  if (Flags and $80) <> 0 then
+    Inc(Result, 4);
+end;
+
+/// <summary>
+///   The calling convention the proc payload at AStartOff names
+///   (Format.md §4.1 "Code size and tail"). Behind the address slot and
+///   the code size, the record has one byte for the alignment of the
+///   code -- its exponent: $02 for the 4 bytes of Win32, $04 for the 16
+///   of Win64, and what {$CODEALIGN} sets --, three varints (attributes,
+///   result type, owner class) and then, for another convention than
+///   register, one byte: $81 cdecl, $82 pascal, $83 stdcall, $84
+///   safecall. A payload without an address slot says nothing that is
+///   read here: ccRegister.
+/// </summary>
+function TRsmScanner.DecodeProcCallingConvention(AStartOff: NativeInt): TRsmCallingConvention;
+const
+  NamedBase    = $80;
+  FirstNamed   = NamedBase + Ord(ccCdecl);
+  LastNamed    = NamedBase + Ord(High(TRsmCallingConvention));
+  // Address slot and code size; attributes, result type and owner.
+  FieldsBefore = 2;
+  FieldsBehind = 3;
+  // The exponent of the code alignment, between the two.
+  AlignmentSize = 1;
+var
+  Len  : Integer;
+  Q    : NativeInt;
+  Value: UInt64;
+begin
+  Result := ccRegister;
+  Q := ProcAddrSlotOffset(AStartOff);
+  if Q < 0 then Exit;
+  for var Field: Integer := 1 to FieldsBefore do
+  begin
+    if not RsmReadVarUInt(FBuf, FSz, Q, Value, Len) then Exit;
+    Inc(Q, Len);
+  end;
+  Inc(Q, AlignmentSize);
+  for var Field: Integer := 1 to FieldsBehind do
+  begin
+    if not RsmReadVarUInt(FBuf, FSz, Q, Value, Len) then Exit;
+    Inc(Q, Len);
+  end;
+  if (Q < FSz) and (ByteAt(Q) >= FirstNamed) and (ByteAt(Q) <= LastNamed) then
+    Result := TRsmCallingConvention(ByteAt(Q) - NamedBase);
 end;
 
 function TRsmScanner.DecodeProcAddrPayload(AStartOff: NativeInt): NativeUInt;
@@ -679,21 +758,13 @@ const
   MaxSegmentOffset = $10000000;   // integrity bound (256 MB of code)
 var
   Dec    : Int64;
-  Flags  : Byte;
   Len    : Integer;
   SlotOff: NativeInt;
   Value  : UInt64;
 begin
   Result := 0;
-  if AStartOff + 3 >= FSz then Exit;
-  Flags := ByteAt(AStartOff);
-  if (Flags and $60) = 0 then Exit;
-  if (Flags and $01) <> 0 then
-    SlotOff := AStartOff + 4
-  else
-    SlotOff := AStartOff + 3;
-  if (Flags and $80) <> 0 then
-    Inc(SlotOff, 4);
+  SlotOff := ProcAddrSlotOffset(AStartOff);
+  if SlotOff < 0 then Exit;
   if not RsmReadVarUInt(FBuf, FSz, SlotOff, Value, Len) then Exit;
   // A Win32 virtual address ($401000 and up) never fits the shorter
   // forms, so a short slot is an RVA even when the bitness is unknown
@@ -762,6 +833,8 @@ begin
   // stream import thunks).
   Proc.StreamOffset := NativeUInt(ARecordPos);
   Proc.SourceFileIdx := FCurrentSourceFileIdx;
+  // The payload begins behind the name.
+  Proc.CallingConvention := DecodeProcCallingConvention(ARecordPos + 2 + ByteAt(ARecordPos + 1));
   Proc.Locals := Collections.NewPlainList<TRsmLocal>;
   Result := FProcs.Count;
   FProcs.Add(Proc);
@@ -777,6 +850,8 @@ begin
   FScanInProc := True;
   FScanSeenLocalSinceProc := False;
   FScanRegParam := 0;
+  FScanCountAnchor := -1;
+  FScanCountedFrom := -1;
 end;
 
 procedure TRsmScanner.AddLocalToScope(const ALocal: TRsmLocal);
@@ -886,6 +961,7 @@ begin
     Proc.StreamOffset := NativeUInt(P);
     if FCurrentSourceFileIdx >= 0 then
       Proc.SourceFileIdx := FCurrentSourceFileIdx;
+    Proc.CallingConvention := DecodeProcCallingConvention(PayloadOff);
     FProcs[ExistingIdx] := Proc;
     BeginProcScope(ExistingIdx);
   end
@@ -1054,6 +1130,57 @@ begin
     Result := ARecord.Location >= Win64FirstStackParamOffset
   else
     Result := ((ARecord.Form and FormBit40) = 0) and (ARecord.Location > 0);
+end;
+
+/// <summary>
+///   Win64: moves the parameters of the open proc from the first one
+///   whose position was counted (FScanCountedFrom) that have a position
+///   of AFromPosition or beyond on by ABy positions.
+/// </summary>
+procedure TRsmScanner.MoveCountedParams(AFromPosition, ABy: Integer);
+var
+  L     : TRsmLocal;
+  Locals: IList<TRsmLocal>;
+begin
+  if FScanCountedFrom < 0 then Exit;
+  Locals := FProcs[FScanProcIdx].Locals;
+  for var I: Integer := FScanCountedFrom to Locals.Count - 1 do
+  begin
+    L := Locals[I];
+    if L.RegParamIdx >= AFromPosition then
+    begin
+      Inc(L.RegParamIdx, ABy);
+      Locals[I] := L;
+    end;
+  end;
+end;
+
+/// <summary>
+///   Win64: takes the parameter of the open proc that stands at the
+///   position APosition one position back. That position is the one the
+///   record of the pointer for a result names, which stands behind the
+///   records of the declared parameters; a parameter that was counted in
+///   front of the pointer -- Self -- and moved on by a home slot behind
+///   both (MoveCountedParams) is on the pointer's position then, and the
+///   gap that home slot told of was the pointer. (Only parameters are
+///   among the locals of the proc at that point.)
+/// </summary>
+procedure TRsmScanner.MoveParamBackFrom(APosition: Integer);
+var
+  L     : TRsmLocal;
+  Locals: IList<TRsmLocal>;
+begin
+  if (FScanProcIdx < 0) or (FScanProcIdx >= FProcs.Count) then Exit;
+  Locals := FProcs[FScanProcIdx].Locals;
+  for var I: Integer := 0 to Locals.Count - 1 do
+  begin
+    L := Locals[I];
+    if L.RegParamIdx = APosition then
+    begin
+      Dec(L.RegParamIdx);
+      Locals[I] := L;
+    end;
+  end;
 end;
 
 /// <summary>
@@ -1311,10 +1438,17 @@ end;
 ///   slot in front of the declared parameters, so there the position is
 ///   taken from the record's own location wherever it names one
 ///   (Win64DeclaredParamPosition) and only counted on from the previous
-///   parameter where it does not. See DPT.Rsm.Format.md §4.2.
+///   parameter where it does not -- a parameter the routine copies, whose
+///   record names the copy. Such a count is corrected by what follows:
+///   a parameter whose record names a home slot further on than the
+///   count has reached says by how much the ones counted before it are
+///   further on as well, and the record of the result pointer, which
+///   names its slot, says that it stands in front of the ones counted
+///   from in front of it. See DPT.Rsm.Format.md §4.2.
 /// </summary>
 function TRsmScanner.HandleParamRecord(var P: NativeInt): Boolean;
 var
+  Counted    : Boolean;
   DeclaredPos: Integer;
   Loc        : TRsmLocal;
   Name       : String;
@@ -1329,6 +1463,7 @@ begin
   Loc.TypeIdx      := Rec.TypeIdx;
   Loc.CpuRegIndex  := $FF;
   Loc.ByReference  := ByteAt(P) in [TRsmTag.PARAM_TAG, TRsmTag.RESULT_TAG];
+  Counted := FIs64Bit;
   if FIs64Bit then
   begin
     // A home slot is exact. A register only moves the count forward: the
@@ -1336,7 +1471,21 @@ begin
     // happens to be an earlier parameter register.
     DeclaredPos := Win64DeclaredParamPosition(Rec);
     if (DeclaredPos >= 0) and (Rec.InMemory or (DeclaredPos > FScanRegParam)) then
-      FScanRegParam := DeclaredPos;
+    begin
+      if Rec.InMemory then
+        if ByteAt(P) = TRsmTag.RESULT_TAG then
+        begin
+          if FScanCountAnchor < DeclaredPos then
+            MoveCountedParams(DeclaredPos, 1)
+          else if DeclaredPos > 0 then
+            MoveParamBackFrom(DeclaredPos);
+        end
+        else if DeclaredPos > FScanRegParam then
+          MoveCountedParams(0, DeclaredPos - FScanRegParam);
+      FScanRegParam    := DeclaredPos;
+      FScanCountAnchor := DeclaredPos;
+      Counted := False;
+    end;
   end;
   if IsStackPassedParam(Rec) then
   begin
@@ -1352,6 +1501,8 @@ begin
     Loc.Kind        := lkRegister;
     Loc.RegParamIdx := Byte(FScanRegParam);
     Inc(FScanRegParam);
+    if Counted and (FScanCountedFrom < 0) and (FScanProcIdx >= 0) and (FScanProcIdx < FProcs.Count) then
+      FScanCountedFrom := FProcs[FScanProcIdx].Locals.Count;
     if Rec.InRegister then
     begin
       if (Rec.Location >= 0) and (Rec.Location < $FF) then

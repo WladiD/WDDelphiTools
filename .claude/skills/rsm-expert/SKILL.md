@@ -962,8 +962,9 @@ auto-resolve in `evaluate`" work, e.g. §6.24):
   the tag `$21` — a record, object, set or array of more than 4 bytes
   (Win64: of 3 too), a `Variant`, a short string, on Win64 a method
   pointer, an open array, `const` and by value alike — is told by
-  `TDebugger.PassedAsAddress` from the definition of its type and the
-  `ASSIGNABLE` bit of its form (§4.2 "Value and `const` parameters
+  `TParamPassing.PassedAsAddress` (DPT.Debugger.ParamPassing) from the
+  definition of its type, the `ASSIGNABLE` bit of its form and the
+  calling convention of the routine (§4.2 "Value and `const` parameters
   passed as an address"). The place of a `const` one holds the address
   and is followed like a `$22` one; a by-value one (and a `const`
   `string[N]` below 255) is copied by the routine, and its record names
@@ -973,6 +974,58 @@ auto-resolve in `evaluate`" work, e.g. §6.24):
   routine changes its parameter before the breakpoint, so that the copy
   is told from the caller's variable, and a marker on the `begin`
   shows what arrives.
+- **The calling convention is in the proc record** (one byte `$81` ..
+  `$84` behind the owner class, none for `register`;
+  `TRsmProc.CallingConvention`, §4.1 "Code size and tail"), and it
+  changes more than the order of the pushes: `cdecl`, `stdcall` and
+  `safecall` push a by-value record and Variant whole on Win32 and
+  pass a record or array of 8 bytes as it is on Win64; `pascal` passes
+  as `register` does. Do not assume that a rule measured under
+  `register` holds under the others — measure it in
+  DebugTarget.EntryParams, on the `begin` and in the body, and let the
+  routine return a sum over its parameters: the sum says what the
+  routine itself computed with (that is how the object of 8 bytes
+  showed that caller and routine disagree).
+- **On the `begin` of a routine** a parameter whose record names a
+  copy is in a slot no record names. `TParamPassing.TryGetEntrySlot`
+  works it out: on Win32 from the order of the slots under the
+  convention (`Win32SlotOrder`; the result pointer is the first
+  argument under `cdecl` and `stdcall`) and the widths of the pushed
+  parameters, on Win64 from the position — which the scanner corrects
+  for a copy behind a hidden argument (`MoveCountedParams`). §4.2
+  "Where a parameter is at the first instruction".
+- **A rule about parameters is checked against every record of the
+  file**, not only on the fixture routines it was measured on:
+  `Test.DPT.EntryParams` has `TestCopiesOfTheWholeFile32/64` (a record
+  names a slot of the caller unless the rule says "address, copied"),
+  `TestPushedSlotsOfTheWholeFile32` (order and widths of the pushed
+  slots) and `TestParameterPositionsOfTheWholeFile64` (positions
+  ascend, none is the result pointer's). Run them after any change of
+  `TParamPassing` or of the counting in `HandleParamRecord`; a new
+  type or convention in a fixture unit is covered by them without a
+  new test. Only the units of the fixture program are compiled without
+  optimisation — an RTL routine keeps a parameter where it likes, so a
+  check of "this record names a copy" must stay in those units.
+- **Comparing two variants of a counting rule:** dump the position of
+  every parameter of the file to a text file from a temporary test,
+  once per variant, and diff the dumps. The diff names the routines the
+  variant changes; then read their records and their declaration in
+  the RTL source. That is how a mismatch first blamed on the optimiser
+  turned out to be a fault of the new rule, and how §6.106 was found.
+- **What a byte means: vary one thing.** The byte in front of the
+  attributes of a proc record was taken for a mark of the platform
+  (`$02` Win32, `$04` Win64) until four routines with the same body and
+  another `{$CODEALIGN}` each showed `$04`, `$03`, `$01`, `$00`: it is
+  the exponent of the code alignment (§4.1 "Code size and tail"). A
+  value that differs between the platforms may follow a default of the
+  platform — look for the directive or option that sets it and build
+  fixture routines that differ in nothing else. And a rule that tells
+  "known value, else skip" apart hides the cases it skips: no
+  convention was read for an aligned routine of a 32-bit unit.
+- **A synthetic 64-bit stream:** `TRsmScanner.Is64Bit` can be set
+  before `LoadFromBytes`, so the records of a real routine can be put
+  under a made-up one and scanned as a 64-bit file
+  (`TestPositionsInSyntheticStream64`).
 - A strange value is not always a defect of the reader: the 64-bit
   compiler passes the address of an `object` of 8 bytes and reads the
   register as the object in the routine, so the routine itself computes
@@ -997,7 +1050,7 @@ auto-resolve in `evaluate`" work, e.g. §6.24):
   slot", "Frames: where the offsets count from", §6.61). The Win32
   position is not reliable: a pushed parameter or an empty record in
   front is counted although it takes no register
-  (`Win32EntryRegisterPosition` counts again).
+  (`TParamPassing.Win32EntryRegisterPosition` counts again).
 - **A prologue scan that a record makes superfluous goes.** Switch it
   off and run the live tests; when they stay green, remove it rather
   than keep two sources for one fact (the Win32 spill scan, the

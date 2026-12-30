@@ -434,8 +434,11 @@ Samples: `07 D5 DB 04` → `$4DBD50` (Win32 `TI21Derived.SetBounds`, .map
 .map `0001:0014A710`). The result must lie in `(0, $10000000)`. The
 bitness comes from `TRsmScanner.Is64Bit`, set in `LoadFromFile` from the
 .exe's PE header; when the scanner is fed through `LoadFromBytes` /
-`LoadFromBuffer` the flag keeps its previous value, and a slot shorter
-than 4 bytes is then taken for an RVA (a Win32 address never fits one).
+`LoadFromBuffer` the flag keeps its previous value — the caller sets
+it beforehand for a 64-bit stream, as
+`Test.DPT.EntryParams.TEntryParamTests.TestPositionsInSyntheticStream64`
+does —, and a slot shorter than 4 bytes is then taken for an RVA (a
+Win32 address never fits one).
 
 Earlier revisions of this document described the same bytes as three
 unrelated encodings — the Win32 "DWORD `(VA shl 4) or $07`" (the 4-byte
@@ -495,9 +498,13 @@ The bytes between the code size and the first sub-record are a short
 signature block. Read as varints they are, in every sample looked at,
 
 ```
-<$02 on Win32 | $04 on Win64>  <attributes: varint>  <result type: varint>  <owner class: varint | $00>  [<$9E | $B6> <varint>]
+<code alignment: 1 byte>  <attributes: varint>  <result type: varint>  <owner class: varint | $00>  [<calling convention: $81 .. $84>]  [$B6 <varint>]  [$9E <varint>]
 ```
 
+* *code alignment* — one byte, not a varint: the exponent of the
+  alignment of the routine's code. `$02` (4 bytes) in a Win32 unit and
+  `$04` (16 bytes) in a Win64 unit unless `{$CODEALIGN}` says otherwise;
+  measured below;
 * *attributes* — `$10` plain procedure, `$98` / `$88` instance method,
   bit `$04` set for functions (`$04`, `$14`, `$9C`), wider values for
   constructors (`31 03`) and overloads (`09 20`, `13 40 02`);
@@ -506,10 +513,83 @@ signature block. Read as varints they are, in every sample looked at,
   per unit and platform there (`11 2E` in DebugTarget.dpr Win32, `3D 2E`
   Win64, `26` / `2A` in DebugTarget.Issue21);
 * *owner class* — for a method the type index of its class, the same
-  value its `Self` sub-record carries; `$00` otherwise.
+  value its `Self` sub-record carries; `$00` otherwise;
+* *calling convention* — one byte for a routine that is not called by
+  the `register` convention: `$81` `cdecl`, `$82` `pascal`, `$83`
+  `stdcall`, `$84` `safecall`. A `register` routine has none. It stands
+  right behind the owner class, in front of the `$B6` and `$9E` items
+  (`… 00 83 B6 …`, `… 00 83 9E …`). The definition of a procedural type
+  names its convention with a byte of the same range (§4.21, `$48`).
 
-No reader path consumes any of it; the layout is recorded as an
-observation, not a decoded contract (§6.50).
+**The calling convention is read.**
+[`TRsmScanner.DecodeProcCallingConvention`](DPT.Rsm.Scanner.pas) goes
+through the block as far as that byte — past the address slot and the
+code size, the alignment byte and the three varints — and
+`HandleProcRecord` keeps the result in `TRsmProc.CallingConvention`
+(`ccRegister` where the byte is missing, and for a record without an
+address slot, which has no block). The bytes of two fixture routines of
+DebugTarget.EntryParams, Win32, from the payload header on:
+
+```
+EpRegBehind   20 00 00  87 66 FB 04  9A  02  04  02  00
+EpStdShort    20 00 00  C7 F9 FB 04  88  02  04  02  00  83
+              header    address      size align attr result owner convention
+```
+
+The reader finds 243 `stdcall`, 7 `cdecl`, 6 `pascal` and 5 `safecall`
+routines in the Win32 DebugTarget.rsm and 253, 9, 6 and 5 in the Win64
+file: the API of Windows (`CloseHandle`, `WriteFile`, …) is `stdcall`,
+`cdecl` are helpers the compiler calls with a list of arguments of any
+length (`@VarArrayGet`, `@VarArrayPut` in the 32-bit RTL; `@UStrCatN`,
+`@DynArraySetLength`, `@DispCallByIDError` in the 64-bit one), and the
+rest are fixture routines. What the convention decides is in §4.2
+"Where a parameter is at the first instruction" and "Value and `const`
+parameters passed as an address".
+
+**The byte in front of the attributes is the code alignment.** Four
+`stdcall` functions of DebugTarget.EntryParams with the same body, each
+under another `{$CODEALIGN}`, beside one with none and one written in
+assembler (from the code size on):
+
+| Routine | Win32 | Win64 |
+|---|---|---|
+| `EpStdShort`, nothing set | `88  02  04 02 00 83` | `9E  04  04 02 00 83` |
+| `EpAsmStd`, an `asm` body | `1A  02  04 02 00 83` | `08  04  04 02 00 83` |
+| `EpAlignedStd`, `{$CODEALIGN 16}` | `2A  04  04 02 00 83` | `40  04  04 02 00 83` |
+| `EpAligned8Std`, `{$CODEALIGN 8}` | `2A  03  04 02 00 83` | `40  03  04 02 00 83` |
+| `EpAligned2Std`, `{$CODEALIGN 2}` | `2A  01  04 02 00 83` | `40  01  04 02 00 83` |
+| `EpAligned1Std`, `{$CODEALIGN 1}` | `2A  00  04 02 00 83` | `40  00  04 02 00 83` |
+
+The byte is the binary logarithm of the alignment, and the rest of the
+block does not depend on it. That explains `$02` in nearly every record
+of a Win32 file and `$04` in every one of a Win64 file — the defaults
+of the platforms — and `$04` for `Move` and `_REP_MOVSB` of the 32-bit
+RTL, which System.pas puts under `{$CODEALIGN 16}`. Routines linked
+from object files have `$00` (`@_FUnloadDelayLoadedDLL2`,
+`ShutdownDelayHelp2`). Whether a routine is written in assembler does
+not show in it. (Before the alignment was measured the
+byte was taken for a mark of the platform, and the scanner read no
+convention behind another one: `EpAlignedStd` was a `register` routine
+on Win32 then, and its two pushed parameters were looked for in the
+wrong order.)
+
+Behind the owner a generic method has `$A5 …` (121 records of the Win32
+file when counted) and the two `thunk_InitPropVariantFrom…` routines
+from an object file have `$1A …`; neither is decoded (§6.50).
+
+Pinned by `Test.DPT.EntryParams.TEntryParamTests.TestCallingConventions32/64`
+— fixture routines of all five conventions, a method and a nested
+routine among them, `CloseHandle` and `WriteFile`, the `cdecl` helper
+of each RTL, and the six routines of the table, which are `stdcall`
+whatever their alignment — and
+`TestConventionInSyntheticStream`: the bytes of `EpStdShort` under
+another name give `stdcall`; with `$85` in the place of `$83` they give
+`register`; and behind a record without an address that referred to
+the routine before, whose entry the definition completes, they give
+`stdcall` as well.
+
+Nothing else of the block is consumed; attributes and result type are
+recorded as an observation, not a decoded contract (§6.50).
 
 **The "`$04` marker" of §6.22, re-read.** §6.22 described the same bytes
 as a variable-length marker `$04 <middle> <platform-anchor> $2E
@@ -528,18 +608,18 @@ the program's own types had the numbers 2944 .. 3007):
 In the terms above: on Win32 the leading `$04` is the **top byte of the
 address slot** (every DebugTarget address is `$004x_xxxx`), the next one
 or two bytes are the code size (`81 03` = 224, `F0` = 120), `$02` is the
-fixed lead byte, then attributes, result type and owner. The "platform
+alignment byte, then attributes, result type and owner. The "platform
 anchor + `$2E`" pair `11 2E` (`3D 2E` on Win64) is one 2-byte varint —
 the result-type slot of a procedure — and it is absent from the "short
 form" simply because `TPropHost.GetCalcInt` is a function: its
 attributes are `$9C` and its result type is the 1-byte `02` (Integer).
 On Win64 the same block reads `<3-byte address> <size> 04 <attributes>
-3D 2E <owner>`, where `04` is the lead byte. The owner values (`21 2E` =
+3D 2E <owner>`, where `04` is the alignment byte. The owner values (`21 2E` =
 `TDerived`, …) are the class's type number in the table of the routine's
 unit (§4.20).
 
 `Test.DPT.Rsm.Scanner.TestProcMarkerOwnerRefDecodes32/64` pins the block
-in these terms: it reads header, address, code size, lead byte,
+in these terms: it reads header, address, code size, alignment byte,
 attributes and result type by their grammar and compares the owner
 varint with the number of the class's `$2A` entry in the program's
 table — for a plain procedure (owner 0), two methods, a constructor and
@@ -970,6 +1050,64 @@ parameters that are still in a parameter register sit in the one of
 their declaration order (3,747 of 4,061 integer-register parameters
 when measured); the others are one further on.
 
+**A counted position is corrected by what follows.** A parameter the
+routine copies ("Value and `const` parameters passed as an address"
+below) has a record that names the copy — a negative offset —, so its
+position can only be counted on from the parameter in front of it. That
+count is one short where a hidden argument stands between the two.
+Fixture DebugTarget.EntryParams, Win64, a short string passed by value
+as the first parameter:
+
+| Routine | Records | Positions |
+|---|---|---|
+| `EpStdResult(AShort; ALast): TEpWide` | `AShort 66 00 00 28 F0`, `ALast … 40`, `$23 Result … 20` | result pointer 0, `AShort` 1, `ALast` 2 |
+| `EpSafecallResult(AShort; ALast): TEpWide` | `AShort … F0`, `ALast … 30`, `$23 Result CD 02 00 00 22 40` | `AShort` 0, `ALast` 1, result pointer 2 |
+| `TEpHost.Make(AShort; ALast): TEpWide` | `Self … 20`, `AShort … F0`, `ALast … 50`, `$23 Result … 30` | `Self` 0, result pointer 1, `AShort` 2, `ALast` 3 |
+| nested `EpInnerFirst(AShort; ALast)` | `AShort … F0`, `ALast … 40` | parent frame 0, `AShort` 1, `ALast` 2 |
+
+[`HandleParamRecord`](DPT.Rsm.Scanner.pas) remembers the parameters it
+has counted on since a record last named a position and moves them
+([`MoveCountedParams`](DPT.Rsm.Scanner.pas)) when a later record tells:
+
+* a parameter whose record names a home slot further on than the count
+  has reached — `ALast` at position 2 where the count stands at 1 —
+  moves the ones counted in front of it on by the difference. That
+  covers the parent frame as well, which has no record;
+* the record of the result pointer, which names its slot, moves the
+  ones counted from in front of it and standing at its position or
+  beyond on by one. That is the function whose parameters are all
+  copies, so that no home slot says anything;
+* the record of the result pointer takes a parameter that stands on
+  its position back by one where a home slot behind both has been
+  seen ([`MoveParamBackFrom`](DPT.Rsm.Scanner.pas)). That is `Self`
+  where its record names no home slot: the first rule took the gap
+  for one in front of `Self`, and it was the pointer. Three methods of
+  the fixture file have it, `TList<T>.ExtractItem` for three `T`, whose
+  `Self` the optimiser keeps in a register: `Self 16 00 00 85 08 02`
+  (RCX), `Value 62 00 00 18 40` (+32, position 2), `Direction 16 00 00
+  8D 02 12` (R9), `$23 Result 66 00 00 18 30` (+24, position 1).
+
+Only a memory form corrects. A register form moves the count forward
+as before and tells of no gap, which leaves positions of optimised
+routines wrong (§6.106). Pinned by
+`Test.DPT.EntryParams.TEntryParamTests.TestResultPointer64` and
+`TestFirstBehindHiddenArguments64` — the four routines above and the
+`cdecl`, `pascal` and `register` variants, paused on their `begin`,
+where `AShort` is read from the register of its position —,
+`TestPositionsInSyntheticStream64` — the four records of
+`ExtractItem` in a made-up routine; the same records in front of
+every routine, where they belong to none; and a function with the
+pointer in the home slot of position 0, in front of which nothing
+stands to be taken back — and
+`TestParameterPositionsOfTheWholeFile64`: in every routine of the Win64
+DebugTarget.rsm the positions of the declared parameters ascend in the
+order of the records and none is the position of a result pointer
+whose record names a home slot, and a parameter whose record names a
+home slot has the position of that slot, whatever was counted behind
+it (19,479 parameters when written, 10 of them copies right behind a
+result pointer and 3 in front of one without a home slot of their
+own).
+
 On Win32 nothing shifts: the result pointer is passed behind the
 declared parameters (`Result 66 00 00 35 03 E8` of `SrLabel`, spilled
 from ECX to −12) and the parent frame on the stack.
@@ -1220,19 +1358,23 @@ stored or moved, so:
   On Win64 the
   position is `TRsmLocal.RegParamIdx`. On Win32 that count is off
   behind a record that takes no register (§6.61), so
-  [`Win32EntryRegisterPosition`](DPT.Debugger.pas) counts again and
-  leaves out every parameter the caller pushed
-  ([`IsPushedByCaller`](DPT.Debugger.pas): an offset of +8 or above in
+  [`TParamPassing.Win32EntryRegisterPosition`](DPT.Debugger.ParamPassing.pas)
+  counts again and leaves out every parameter the caller pushed
+  ([`IsPushedByCaller`](DPT.Debugger.ParamPassing.pas): an offset of +8 or above in
   a routine with a frame, whether the record is the classic one of a
   stack parameter or has the stored form — in a routine without a
   frame such an offset is a slot of the routine, as `AThree 66 00 00 04
   10` of `PsFramelessThree`) and the record without fields. A record
   with fields that is passed by value takes a register, for its
-  address (`ASpan` of `PsCopied`).
+  address (`ASpan` of `PsCopied`). That holds for the `register`
+  convention; under the others nothing arrives in a register, and a
+  parameter whose record does not name its pushed slot gets the slot
+  from its neighbours ("Where a parameter is at the first instruction"
+  below).
 * On Win64 a `Single` or a `Double` passed by value — `Extended` is a
   `Double` there, in its type definition too — arrives in an XMM
   register, which the debugger does not read: no value
-  ([`ArrivesInXmmRegister`](DPT.Debugger.pas), from the definition of
+  ([`ArrivesInXmmRegister`](DPT.Debugger.ParamPassing.pas), from the definition of
   the type). A `Currency` is an integer and arrives in an integer
   register; so does the address of a `var` parameter of any type.
 
@@ -1452,7 +1594,7 @@ it. Two things the record does say settle it:
 
 | Type (definition) | The caller passes the address |
 |---|---|
-| record `$4D`, object `$4E`, set `$4A`, array `$4C` | of one of more than 4 bytes; on Win64 of one of 3 bytes too |
+| record `$4D`, object `$4E`, set `$4A`, array `$4C` | of one of more than 4 bytes; on Win64 of one of 3 bytes too. The calling convention makes exceptions: "Eight bytes on Win64" and "Pushed whole" below |
 | instance of a generic record (`$5A`) | as a record |
 | `Variant` `$53` | always |
 | short string `$4B` | always, whatever its length |
@@ -1488,26 +1630,53 @@ from the caller's variable:
   value in a register or pushes it — but for a record, array or object
   of 3 bytes on Win64, which is passed as its address (a 32-bit caller
   passes it as it is).
-* **Eight bytes on Win64.** A record as wide as a register is passed as
-  its address all the same, `const` and by value: every shape measured
-  — two Integers, one Int64, one pointer, one Double, one string, an
-  Int64 in a generic record — and the sets and arrays of 8 bytes as
-  well. The scalar types of 8 bytes are values.
-* **Pushed whole.** With `stdcall`, `cdecl`, `pascal` and `safecall` a
-  32-bit caller pushes a by-value record itself (one of 5 bytes takes 8,
-  one of 24 its 24 bytes), and the record of the parameter names the
-  pushed bytes — a positive offset, no copy. A `const` one is pushed as
-  its address there too. `Extended` (a slot of 12 bytes) and a method
-  pointer (8) are pushed whole, `const` or not.
+* **Eight bytes on Win64.** Under `register` and `pascal` a record as
+  wide as a register is passed as its address all the same, `const` and
+  by value: every shape measured — two Integers, one Int64, one
+  pointer, one Double, one string, an Int64 in a generic record — and
+  the sets and arrays of 8 bytes as well. Under `cdecl`, `stdcall` and
+  `safecall` a record and an array of 8 bytes are passed as they are,
+  in the register or the slot of their position, `const` and by value:
+  `EpStdEights` of DebugTarget.EntryParams has `ARec8 66 00 00 2E 20`
+  and `AArr8 … 50`, the home slots +16 and +40, where `EpRegEights` has
+  the copies `… F0` and `… D0`. A set of 8 bytes is passed as its
+  address there too (`ASet8 … F0`), and so are arrays of 5 and 16
+  bytes and records of 3, 5 and 24. `EpStdEights` is read live;
+  `EpCdeclEights` and `EpSafecallEights` have the same records, and
+  `EpPascalEights` those of `EpRegEights`. Records of 1, 2 and 4 bytes
+  are values under `stdcall` as under `register` (`EpStdSmall`). The
+  scalar types of 8 bytes are values.
+* **Pushed whole.** With `cdecl`, `stdcall` and `safecall` a 32-bit
+  caller pushes a by-value record itself (one of 5 bytes takes 8, one
+  of 24 its 24 bytes) and a by-value `Variant` (16 bytes), and the
+  record of the parameter names the pushed bytes — a positive offset,
+  no copy. A set, an array, an object and a short string passed by
+  value are passed as their address under these conventions as well
+  and copied by the routine: `EpStdEights` has `ARec8 66 00 00 2E 10`
+  (+8, pushed) beside `ASet8 … F0`, `AObj8 … E0` and `AArr8 … D0`. A
+  `const` one is pushed as its address there too. `pascal` passes
+  everything as `register` does, only without the registers: a
+  by-value record and Variant as their address, copied by the routine
+  (`AWide` and `AVar` of `EpPascal` have negative offsets). (Until
+  DebugTarget.EntryParams was measured this paragraph named `pascal`
+  with the three.) `Extended` (a slot of 12 bytes) and a method
+  pointer (8) are pushed whole, `const` or not — the method pointer
+  under `stdcall` as well (`AEvent` of `EpStdSmall` and
+  `EpStdSmallConst`, with `ALast` 8 bytes above it), where a 64-bit
+  caller passes its address as under `register`.
 * **Short strings.** `const AShort7: string[7]` has `62 00 00 52 EC`:
   the form of a `const` parameter and the negative offset of the copy,
   so its place holds the string — measured for `string[1]`, `string[7]`
   and `string[200]`. `ShortString` and `string[255]`, 256 bytes, are
   not copied, and their place holds the address. The form is the same
   `62` for both; the size in the definition tells them apart.
-* **Conventions.** The same with `register`, `stdcall`, `cdecl`,
-  `pascal` and `safecall` (which on Win64 are one convention) and for a
-  method, whose `Self` takes the first register.
+* **Conventions.** `register` and `pascal` pass alike, but for the
+  registers. `cdecl`, `stdcall` and `safecall` differ from them in the
+  two points above — on Win64 too, where the registers and slots are
+  those of the one convention of the platform. Everything else is the
+  same under all five, and for a method, whose `Self` takes the first
+  register. The convention of a routine is in its definition record
+  (§4.1 "Code size and tail").
 * **In a register.** With optimisation the routine may keep a `const`
   parameter in the register it arrived in (`12`, `RvConstOpt`); the
   register then holds the address.
@@ -1527,18 +1696,33 @@ from the caller's variable:
   of its type (`Extended` 12, a method pointer 8); and each by-value
   record with a pushed place takes its own width (6, among them a
   record of 40 bytes in two thread-pool routines of the Windows API).
-* **An object of 8 bytes on Win64** is left out of the fixtures. A
-  fixture routine with one, since taken out again, showed that the two
-  sides of the compiler disagree: the caller passes the address, `const`
-  and by value (`lea rcx, [rbp+550h]`), while the routine reads the
-  object itself from the register's slot (`mov eax, [rbp+50h]` for the
-  first field, `add dword ptr [rbp+58h], 1000` to change the by-value
-  one). Such a routine computes with the address. Objects of every
-  other size measured follow the record rule.
+* **An object of 8 bytes on Win64.** Under `register` and `pascal` the
+  two sides of the compiler disagree: the caller passes the address, `const` and by
+  value, while the routine reads the object itself from the register's
+  home slot (read off the code of an earlier fixture routine: `lea rcx,
+  [rbp+550h]` at the call; `mov eax, [rbp+50h]` for the first field
+  and `add dword ptr [rbp+58h], 1000` to change the by-value one in
+  the routine), and the record names that slot: `AObj8 66 00 00 3A 40`
+  (+32) of `EpRegEights`, between the copies of the record and of the
+  array.
+  Such a routine computes with the address. `EpRegEights`,
+  `EpRegEightsConst`, `EpRegObjects`, `EpPascalEights` and
+  `EpPascalEightsConst` return a sum over their
+  parameters, and the sum has the low four bytes of the address in it
+  where the first field of the object belongs. Under `cdecl`, `stdcall`
+  and `safecall` the caller passes the object itself, and the two
+  sides agree (`EpStdEights`, `EpStdObjects`). The debugger shows the
+  parameter as the routine reads it: the bytes in its place, not what
+  is behind them. Objects of 3 and 5 bytes are passed as their address
+  on Win64 under both kinds of convention, and so are the larger ones
+  measured (12 bytes under `stdcall`, 16 under `register`); on Win32 an
+  object of more than 4 bytes always is, also where a record is pushed
+  whole.
 
 > **Consumer note — the debugger follows the address.**
-> [`TDebugger.PassedAsAddress`](DPT.Debugger.pas) applies the two
-> tables to a parameter. Where its place holds the address,
+> [`TParamPassing.PassedAsAddress`](DPT.Debugger.ParamPassing.pas)
+> applies the two tables to a parameter, with the exceptions the
+> calling convention makes. Where its place holds the address,
 > [`ReadLocals`](DPT.Debugger.pas) reads behind it as for a `$22`
 > parameter ([`FollowReference`](DPT.Debugger.pas)):
 > `TLocalVar.ByReference` is true, `ValueAddress` the address of the
@@ -1584,14 +1768,153 @@ bytes at `ValueAddress`:
 * `TRecordParamTests.TestAtBegin…`, `TStructParamTests.TestAtBegin…` —
   paused on the `begin` of a routine: `const` and by-value records,
   short strings of both kinds, a Variant, an array of 3 bytes and a
-  method pointer on Win64 behind the register they arrived in; what
+  method pointer on Win64 behind the register they arrived in, the
+  ones behind the registers behind the slot the caller pushed; what
   arrives as a value as that value.
+* `Test.DPT.EntryParams.TEntryParamTests.TestEightsUnder…`,
+  `TestObjects…`, `TestStdcallAndCdecl…`, `TestPascalAndSafecall…`,
+  `TestConstUnderStackConventions…` — what the calling convention
+  changes: records, sets, objects and arrays of 8 bytes and arrays of
+  4, 5 and 16, by value and `const`, under `stdcall` and `register`;
+  objects of 3, 5 and 8 bytes; a record of 24 bytes, a set, an array,
+  a short string, a Variant and an object under each of `stdcall`,
+  `cdecl`, `pascal` and `safecall`. The routines with the 8-byte types
+  and the objects return a sum over their parameters, and the test
+  compares it with the sum of the values it read.
+  `TestEightsUnderPascal…` has the list of the 8-byte types under
+  `pascal`, `TestSmallUnderStdcall…` records of 1, 2 and 4 bytes and a
+  method pointer under `stdcall`.
+* `Test.DPT.EntryParams.TEntryParamTests.TestCopiesOfTheWholeFile32/64`
+  — the rule against the records of a whole file. A routine compiled
+  without optimisation leaves a parameter that arrives as its value in
+  the slot the caller has for it (Win64: the home slot of its position;
+  Win32: the pushed slot), and the record names that slot; where the
+  address is passed and the value copied, the record names the copy.
+  So the record of a value parameter names a slot of the caller unless
+  `PassedAsAddress` says "address, copied" — checked in every routine
+  for the records that name such a slot, and for the others in the
+  routines of the fixture program's own units that keep no variable in
+  a register (on Win32 under the conventions that pass nothing in a
+  register): an optimised routine keeps a parameter where it likes
+  (`AFormatSettings` of `InternalTextToCurrency`, `const`, at −96 on
+  Win64).
+  4,980 parameters with 122 copies in the Win64 file when
+  written, 45 of them under `cdecl`, `stdcall` and `safecall`; 1,272
+  with 52 and 36 in the Win32 file. An open array passed by value is
+  left out: its place holds an address before and after, in a slot of
+  the caller (`meths` of `_MakeExtInstance`) or among the locals
+  (`AOpen` of `EpStdOpen`).
 * `TStructParamTests.TestSlotWidthsOfTheWholeFile32` — the slot widths
   of the whole Win32 file.
 * `Test.DPT.Sets.TSetTests.TestParameters…` — a set of 14 bytes passed
   by value and one of 32 bytes passed as `const`, shown by their
   elements; `Test.DPT.RefParams.TResultTests.TestOddSize…` — a `const`
   record of 3 bytes on both platforms.
+
+#### Where a parameter is at the first instruction
+
+On the `begin` of a routine — where a step into it ends — nothing is
+stored or copied yet, and every parameter is where the caller put it:
+in a register or in a slot above the return address. For a parameter
+the routine leaves in its slot the record names that slot. For one the
+routine copies — passed as its address, by value — the record names
+the copy, and no record names the slot the address is in. It follows
+from the parameters around it.
+
+**Win32.** The pushed parameters lie one behind the other, the lowest
+at +8 from the slot below the return address. Their order depends on
+the calling convention (§4.1 "Code size and tail"):
+
+| Convention | In registers | From +8 upwards | The pointer for a result (`$23`) |
+|---|---|---|---|
+| `register` | the first three that fit one (EAX, EDX, ECX) | the others, the last declared first | the last argument: in a register that is free, else at +8 |
+| `pascal` | none | all, the last declared first | the last argument, at +8 |
+| `cdecl`, `stdcall` | none | all, the first declared first | the first argument, at +8 |
+| `safecall` | none | all, the first declared first | the last argument, above the last declared parameter |
+
+The record of the result pointer is the last of the parameter records
+under every convention; only its slot differs. A parameter takes what
+is pushed for it, rounded up to 4 bytes: 4 for an address — a `$22`
+parameter, the result pointer, every parameter the caller passes the
+address of — and else the size of its type (`Int64` and `Double` 8,
+`Extended` 12, a record pushed whole its size). The frame of the
+routine around a nested one is pushed in front of all parameters, above
+them, and shifts none.
+
+Fixture DebugTarget.EntryParams, Win32; in brackets the parameters
+whose record names a copy, with the slot the address was read in:
+
+| Routine | Slots |
+|---|---|
+| `EpRegBehind(AOne, ATwo, AThree: Integer; AWide: TEpWide; ALast: Integer)` | `ALast` +8, [`AWide`] +12 |
+| `EpRegBetween(AOne, ATwo, AThree; AFirst: Int64; AWide; ASet: TEpSet32; ALast: Double)` | `ALast` +8, [`ASet`] +16, [`AWide`] +20, `AFirst` +24 |
+| `EpRegAlone(AOne, ATwo, AThree; AWide; AVar: Variant; AShort: string[7])` | [`AShort`] +8, [`AVar`] +12, [`AWide`] +16 |
+| `EpRegResult(AOne, ATwo, AThree; AWide): TEpWide` | `Result` +8, [`AWide`] +12 |
+| `EpRegWidths(AOne, ATwo, AThree; AWide; AExt: Extended)` | `AExt` +8, [`AWide`] +20 |
+| nested `EpInner(AOne, ATwo, AThree; AWide; ALast)` | `ALast` +8, [`AWide`] +12, parent frame +16 |
+| `EpStd(AFirst: Integer; AWide; ASet; AArr: TEpArr8; AShort; AVar; AObj: TEpObj; ALast: Integer); stdcall` — `EpCdecl` and `EpSafecall` alike | `AFirst` +8, `AWide` +12 (24 bytes), [`ASet`] +36, [`AArr`] +40, [`AShort`] +44, `AVar` +48 (16 bytes), [`AObj`] +64, `ALast` +68 |
+| `EpPascal`, the same list | `ALast` +8, [`AObj`] +12, [`AVar`] +16, [`AShort`] +20, [`AArr`] +24, [`ASet`] +28, [`AWide`] +32, `AFirst` +36 |
+| `EpStdWidths(AExt: Extended; AShort); stdcall` | `AExt` +8, [`AShort`] +20 |
+| `EpStdOpen(AFirst; AOpen: array of Integer; ALast); stdcall` | `AFirst` +8, `AOpen` +12, its high index +16, `ALast` +20 |
+| `EpStdResult(AShort; ALast: Integer): TEpWide; stdcall` — `EpCdeclResult` alike | `Result` +8, [`AShort`] +12, `ALast` +16 |
+| `EpPascalResult`, the same list | `Result` +8, `ALast` +12, [`AShort`] +16 |
+| `EpSafecallResult`, the same list | [`AShort`] +8, `ALast` +12, `Result` +16 |
+
+**Win64.** Every argument has the slot of its position, +16 + 8 ·
+position, whatever the convention, and the first four arrive in
+registers. The position of a parameter the routine copies is counted
+("Win64: the record names the argument slot").
+
+> **Consumer note.**
+> [`TParamPassing.TryGetEntrySlot`](DPT.Debugger.ParamPassing.pas)
+> gives the slot of a parameter whose record does not name it. On
+> Win32 it goes through the pushed parameters from the lowest slot
+> upwards ([`Win32SlotOrder`](DPT.Debugger.ParamPassing.pas)) and adds
+> the width of each ([`Win32PushedWidth`](DPT.Debugger.ParamPassing.pas)),
+> from +8 alone: the slots other records name are not looked at, and
+> the sum agrees with every one of them in the fixture file. Under
+> `register` no parameter in a register stands below one whose slot is
+> asked for — its address would fit a register, so the three were taken
+> when it was reached, and every parameter behind it is pushed. On
+> Win64 it is the slot of `TRsmLocal.RegParamIdx`, from position 4 on.
+> [`TDebugger.ReadLocals`](DPT.Debugger.pas) asks it for a thread on
+> the first instruction of a routine and reads the slot; where the
+> slot holds an address the value behind it is shown, the caller's,
+> until the routine has made its copy. Under `cdecl`, `stdcall`,
+> `safecall` and `pascal` no parameter of a 32-bit routine is read from
+> a register any more.
+>
+> Not reached: a 32-bit routine without an EBP frame (§6.57). The
+> parameters of an imported routine, whose records name no place
+> (§6.61), get their slots by the same rule; no test stops in one.
+
+Pinned by `TEntryParamTests` in
+[Test.DPT.EntryParams.pas](../Test/Test.DPT.EntryParams.pas), each for
+Win32 and Win64 and the live ones with and without TD32; every value
+follows from the argument of `EntryParamsProbe`:
+
+* `TestRegisterConvention…`, `TestRegisterConventionOthers…` — the
+  first six routines of the table on their `begin`.
+* `TestStdcallAndCdecl…`, `TestPascalAndSafecall…`,
+  `TestConstUnderStackConventions…`, `TestSingleParameter…`,
+  `TestWidthsUnderStdcall…` — the routines of the other conventions on
+  their `begin` and in the body, where the by-value parameters are the
+  copies the routine changed.
+* `TestResultPointer…`, `TestFirstBehindHiddenArguments…` — the result
+  pointer under each convention, behind `Self`, and the parent frame.
+* `TestPushedSlotsOfTheWholeFile32` — every routine of the Win32
+  DebugTarget.rsm that builds a frame: going up from +8 in the order of
+  `Win32SlotOrder`, each record that names a pushed slot names the one
+  the widths below it add up to, with 4 bytes for each parameter in
+  between whose record names a copy. 1,437 such records when written
+  (1,227 `register`, 148 `stdcall`, 23 `cdecl`, 20 `pascal`, 19
+  `safecall`), 117 of them above a copy. `TryGetEntrySlot` counts the
+  same way and from +8 alone, without looking at a slot a record
+  names; the test holds that it works out no slot for a parameter
+  whose record names one, nor for one that arrives in a register.
+* `TestSlotsBehindTheRegistersOfTheWholeFile64` — a Win64 parameter
+  behind a copy that is behind the registers sits one slot above the
+  slot worked out for the copy.
 
 #### The hidden result parameter (tag `$23`)
 
@@ -1632,6 +1955,15 @@ among the register parameters is the one the scanner counts — and
 stands in front of them on Win64, behind `Self` and the parent frame of
 a nested routine. The scanner does not need the position there: the
 record names the argument slot, a slot of the routine or a register.
+(The declared parameters behind it need it, where their own records
+name a copy: "Win64: the record names the argument slot".)
+
+That is the `register` convention. Under `cdecl` and `stdcall` the
+pointer is the first argument on both platforms — `Result 26 00 00 22
+10` (+8) of `EpStdResult` in DebugTarget.EntryParams, Win32, with the
+declared parameters above it —, under `pascal` the last one pushed on
+Win32 (+8 as well, the declared parameters above it in reverse) and
+the first on Win64; `safecall` is the row of the table.
 
 A **`safecall`** function hands its caller the code of an error, and
 every result, an `Integer` too, goes through the hidden parameter. Its
@@ -1657,8 +1989,10 @@ with the tag and another name follow the grammar by chance (§6.103).
 At a function's first instruction the pointer is not in the place the
 record names yet. `GetLocals` reads a register parameter from the
 register of its position there (§4.2 "Frames: where the offsets count
-from"); no test stops on the `begin` of a function with a result
-pointer.
+from"). `Test.DPT.EntryParams.TEntryParamTests.TestResultPointer…` and
+`TestFirstBehindHiddenArguments…` stop on the `begin` of functions
+with a result pointer and read the declared parameters around it; what
+is behind the pointer is not asserted there.
 
 Pinned by `TResultTests` in
 [Test.DPT.RefParams.pas](../Test/Test.DPT.RefParams.pas) on
@@ -8281,9 +8615,12 @@ leakage/non-vacuity: a cross-unit homonym still survives).
 > §4.9 and §4.24; §6.96 — the size of a field — is closed and stands in
 > §4.14; §6.54 — the `$23` record of the hidden result parameter — is
 > closed and stands in §4.2; §6.101 — a value or `const` parameter the
-> caller passes the address of — is closed and stands in §4.2.) The
-> highest §6 number ever used is **§6.105**; the next
-> gap discovered MUST be numbered **§6.106**. Numbers are never reused or recycled — commit
+> caller passes the address of — is closed and stands in §4.2; §6.105 —
+> a parameter whose address the caller pushed, at the first instruction
+> of its routine — is closed and stands in §4.2 "Where a parameter is
+> at the first instruction".) The
+> highest §6 number ever used is **§6.106**; the next
+> gap discovered MUST be numbered **§6.107**. Numbers are never reused or recycled — commit
 > messages, code comments, and pin docstrings reference closed §6.N entries
 > by their original number long after the §6 entry itself is gone, and
 > renumbering would silently invalidate those references.
@@ -8526,9 +8863,13 @@ at the `$4000` cap's other users.
 rest of the payload is walked byte by byte. Three pieces around a proc
 record are not consumed:
 
-* the **signature tail** behind the code size (§4.1 — lead byte,
-  attributes, result type, owner class, optional `$9E` / `$B6` items;
-  read off about a dozen records, not decoded as a contract);
+* the **signature tail** behind the code size (§4.1 — code alignment,
+  attributes, result type, owner class, calling convention, optional
+  `$B6` / `$9E` items). The calling convention is read from it
+  (`DecodeProcCallingConvention`), and the alignment byte is measured;
+  attributes and result type are read off about a dozen records and
+  not decoded as a contract, the items, the `$A5 …` of a generic method
+  and the `$1A …` of two routines from an object file not at all;
 * the **scope trailer** behind `$63` (§4.10);
 * whatever the linker writes for a routine whose qualified name exceeds
   **255 characters** (long generic instantiations) — no sample of a proc
@@ -8600,7 +8941,9 @@ Walked or skipped, never interpreted:
 Not covered:
 
 * **Win32 routine without an EBP frame** that has stack-passed
-  parameters: declined (no value). No compiled Pascal routine of that
+  parameters: declined (no value), and the slot of a parameter whose
+  record names a copy is not worked out there either
+  (`TParamPassing.TryGetEntrySlot`). No compiled Pascal routine of that
   kind was found in the fixture units — every routine of
   DebugTarget.ParamSlots and DebugTarget.Issue21 with a pushed
   parameter has a frame, also under `{$STACKFRAMES OFF}
@@ -8638,10 +8981,9 @@ Not covered:
 * **Before the first instruction** every local in memory is shown as
   the body would have it, although it is not there yet: it shows what
   the stack holds. Not pinned. (A parameter passed by value that the
-  routine copies into its frame is read behind the address in its
-  register there — §4.2 "Value and `const` parameters passed as an
-  address" —; one whose address the caller pushed has no value,
-  §6.105.)
+  routine copies into its frame is read behind the address the caller
+  passed, in its register or in its pushed slot — §4.2 "Where a
+  parameter is at the first instruction".)
 * **Win64: frames outside the image.** The unwind information of the
   program is read, not that of the DLLs it has loaded, so the stack
   trace ends with the first frame outside the image: a thread paused
@@ -8794,10 +9136,14 @@ location they give is not, or not correctly, turned into a value:
 * **Parameters without a location** (declarations of imported `stdcall`
   routines, assembler routines) are stored as register parameters and
   numbered by position, although the convention of an import puts them
-  on the stack. The calling convention is not read from the proc record
-  (§6.50). No test stops in such a routine; that the Win32 reading of
-  the slot leaves these records alone (the memory form is asked for)
-  is not pinned for that reason.
+  on the stack. The calling convention is read from the proc record now
+  (§4.1 "Code size and tail"), and at the first instruction of such a
+  routine `TParamPassing.TryGetEntrySlot` gives each parameter the
+  slot the convention and the widths in front of it leave (§4.2 "Where
+  a parameter is at the first instruction"); kind and position in the
+  model are what they were. No test stops in such a routine, so
+  neither that nor that the Win32 reading of the slot leaves these
+  records alone in the body (the memory form is asked for) is pinned.
 * **Registers without a mapping.** Win32 numbers 16 .. 21 occur and are
   not identified (the floating-point stack is the candidate); Win64 16
   and above are XMM registers, which `TRegisters` does not carry. A
@@ -9651,31 +9997,58 @@ name reader for sub-records that takes the bytes from `$80` on and
 decodes UTF-8 (`RsmReadIdentifier` decodes as ANSI); and a count of the
 byte runs the wider alphabet lets in by chance (§6.103).
 
-### 6.105 At a routine's first instruction, a parameter whose address the caller pushed has no value (`GAP`)
+### 6.106 Win64: the position of a parameter of an optimised routine is one short behind a hidden argument (`GAP`)
 
-[DPT.Debugger.pas `ReadLocals`](DPT.Debugger.pas) — a thread paused
-on the first instruction of a routine reads a parameter where the
-caller passed it: in the register of its position, or in the slot the
-caller pushed, which the record of a pushed parameter names (§4.2
-"Frames: where the offsets count from"). A parameter the caller passes
-the address of and the routine copies (§4.2 "Value and `const`
-parameters passed as an address") has a record that names the copy — a
-negative offset in a frame that is not built yet. Where the address
-arrived in a register it is followed. Where the caller pushed it — on
-Win32 behind the three register parameters, on Win64 behind the fourth
-parameter — the record names no pushed slot, and the parameter has no
-value: `AWide` (24 bytes, the fourth parameter) of `RvValueBig` and
-`AVar` (a Variant, the fourth) of `SvValueStrings` on Win32; `AFive`,
-`AEight` and `AWide`, the last three arrays of `SvValueArrays`, on both
-platforms (`Test.DPT.RecordParams…TestAtBegin…` pin that nothing is
-shown, and no address taken for a value). Behind the prologue the copy
-is read. The slot follows from the pushed parameters around it — in
-`RvValueStack` the two addresses of `ASixteen` and `AEight` lie between
-`AThree` at +8 and `AFourth` at +20 —, which needs the order the
-convention pushes in and says nothing where the routine has no other
-pushed parameter. Next step: the position of such a parameter among
-the pushed ones from the records in front of and behind it, under each
-convention, in a fixture routine paused on its `begin`.
+[DPT.Rsm.Scanner.pas `HandleParamRecord`, `Win64DeclaredParamPosition`](DPT.Rsm.Scanner.pas)
+— the position of a parameter in the argument list
+(`TRsmLocal.RegParamIdx`) is what a thread on the first instruction of
+a routine is read by. Where the record of a parameter names no home
+slot, the position is counted, and the count is corrected by a home
+slot further on and by the record of the result pointer where that
+names a home slot (§4.2 "Win64: the record names the argument slot").
+An optimised routine has neither: its parameters and the pointer for
+its result have register forms, and a register form only moves the
+count forward. So a parameter counted in front of one stays one short
+where a hidden argument stands in front of it. Win64 DebugTarget.rsm,
+all in the RTL:
+
+| Routine | Records | Counted | Passed at |
+|---|---|---|---|
+| `@StrLong(val, width: Integer)`, a function with a short string for its result | `val 16 00 00 0C 00` (RAX), `width 16 00 00 0C 10` (R8), `$23 Result 16 00 00 2A 02` (RCX) | `val` 0, `width` 2 | pointer 0, `val` 1, `width` 2 |
+| `TGUID.Create(const Data; BigEndian: Boolean): TGUID` (static) | `Data 12 00 00 46 0C` (RSI), `BigEndian 16 00 00 02 10` (R8), `$23 Result 16 00 00 6C 02` (RCX) | `Data` 0 | `Data` 1 |
+| `AppendString(var P; const S; const Count)`, nested in `_StrC64Digits` | `P 16 00 00 32 06` (RBX), `S 12 00 00 32 10` (R8), `Count 12 00 00 0C 12` (R9) | `P` 0 | parent frame 0, `P` 1 |
+| `TMarshal.ReadStringAsAnsi(Ptr; Len): string` | `Self 16 … 02` (RCX), `Ptr 66 … F0` (a copy), `Len 16 00 00 0C 12` (R9), `$23 Result 16 … 06` (RBX) | `Self` 0, `Ptr` 1, `Len` 3 | `Self` 0, pointer 1, `Ptr` 2, `Len` 3 |
+
+("Passed at" is what the declaration says of the list; no thread was
+stopped in one of them.) What was tried: letting a register form
+further on than the count tell of a gap as a home slot does, moving the
+parameters counted in front of it. That changes 76 parameters of 68
+routines of the file: 32 that are not `Self` — `val`, `Data` and `P`
+of the table and `Val` and `Width` of `_StrC64Digits` among them, which
+get the position of their declaration — and `Self` of 44 methods,
+which gets position 1 and is wrong: there the gap is the pointer
+behind `Self`, and its record, in a register that is not its parameter
+register, does not say so. It was left as it is.
+
+The records cannot settle it, but the rest of the proc record may: a
+routine is nested by its payload header (§4.1, bit 0), a method by the
+owner class in its signature block, which is the type of its `Self`
+(§4.1 "Code size and tail"), and it has a pointer for the result when
+it has a `$23` record — in front of the declared parameters, behind
+`Self` or the frame of the routine around a nested one ("The hidden
+result parameter"), last under `safecall`. From that the list can be
+laid out without counting, and every home slot a record names would
+have to agree with it (`TestParameterPositionsOfTheWholeFile64` has
+19,479 parameters for that). To verify on a thread: routines compiled
+with `{$O+}`, as DebugTarget.Results has two — a function that returns
+a string or a record and keeps its parameters in other registers, a
+method like it and a nested routine, each paused on its `begin`.
+
+The second routine of
+`Test.DPT.EntryParams.TEntryParamTests.TestPositionsInSyntheticStream64`
+pins what the scanner does with such records today where the pointer
+names the home slot of position 0: `val` stays at 0, the position of
+the pointer.
 
 ---
 
@@ -9721,7 +10094,7 @@ uniformly without nil checks.
 
 | Field on `TRsmReader` / `TRsmScanner` | Source pass                       | Key                                     | Value                          |
 |--------------------------------------|-----------------------------------|-----------------------------------------|--------------------------------|
-| `Procs: IList<TRsmProc>`             | `HandleProcRecord`; `Locals` by `HandleParamRecord` / `HandleLocalRecord` | (index)       | `TRsmProc { Name, SegmentOffset, Size, Locals }`; a local is `TRsmLocal { Name, Kind, Form, BlockScoped, ByReference, TypeIdx, BpOffset, RegParamIdx, CpuRegIndex, StreamOffset }` |
+| `Procs: IList<TRsmProc>`             | `HandleProcRecord`; `Locals` by `HandleParamRecord` / `HandleLocalRecord` | (index)       | `TRsmProc { Name, SegmentOffset, Size, Locals, CallingConvention }`; a local is `TRsmLocal { Name, Kind, Form, BlockScoped, ByReference, TypeIdx, BpOffset, RegParamIdx, CpuRegIndex, StreamOffset }` |
 | `Classes: IList<TRsmClassInfo>`      | `TRsmStructDiscoverer.Run`; `Members` and `Properties` by `TRsmReader.ResolveDeclaredMembers` | (index)                                 | `TRsmClassInfo { Name, UnitName, TypeIdx, Kind, Members, ParentName, Size, Properties }`; a member is `TRsmClassMember { Name, Offset, Size, TypeIdx, PointerTargetTypeIdx, PrimitiveTypeId, UnitTypeIdx, SourceFileIdx }`; a property (`ResolveDeclaredProperties`, §4.16) is `TRsmClassProperty { Name, Read, FieldOffset, UnderlyingField, GetterName, GetterClass, GetterUnit, GetterSlot, UnitTypeIdx, SourceFileIdx, HasIndex, Index, IsArray, IsDefault, IsClassProperty }` |
 | `ProcByName`                         | `HandleProcRecord`                | lower(name) + lower(stripped `@`) + lower(stripped `{Unit}`) | `Procs` index                  |
 | `ClassByName`                        | `TRsmStructDiscoverer.Run`        | lower(name)                             | `Classes` index — of the classes of one name the first, of classes of captured variables the last; by name and unit: `TRsmReader.FindClassByName(AName, AUnitName)` (§4.11) |
@@ -9760,6 +10133,7 @@ uniformly without nil checks.
 | `$2A` type registry of the whole file (what is left of the Format-A linker) | [DPT.Rsm.FormatALinker.pas](DPT.Rsm.FormatALinker.pas) |
 | Public facade, parents and properties of the classes | [DPT.Rsm.Reader.pas](DPT.Rsm.Reader.pas) |
 | Frames of a Win64 image from its unwind information (not from the `.rsm`) | [DPT.Win64.Unwind.pas](DPT.Win64.Unwind.pas) |
+| How the caller passes a parameter: as its address or not, and the register or slot it is in before the first instruction (consumer of the reader, used by the debugger) | [DPT.Debugger.ParamPassing.pas](DPT.Debugger.ParamPassing.pas) |
 | Scanner-only contract tests        | [Test.DPT.Rsm.Scanner.pas](../Test/Test.DPT.Rsm.Scanner.pas) |
 | Reader facade contract tests       | [Test.DPT.Rsm.Reader.pas](../Test/Test.DPT.Rsm.Reader.pas) |
 | Wider behavioural tests + perf     | [Test.DPT.Rsm.LocalsReader.pas](../Test/Test.DPT.Rsm.LocalsReader.pas) |
@@ -9774,5 +10148,6 @@ uniformly without nil checks.
 | Sets: the bytes of a set type and a value shown by its elements (fixture units `DebugTarget.Sets*`) | [Test.DPT.Sets.pas](../Test/Test.DPT.Sets.pas) |
 | Parameters passed by reference: the tag, and the value read behind the reference (fixture unit `DebugTarget.RefParams`); the hidden result parameter of a function (fixture unit `DebugTarget.Results`); the slot a parameter record names, routines without a frame pointer, parameters before a routine's first instruction and the callers in the stack trace (fixture unit `DebugTarget.ParamSlots`) | [Test.DPT.RefParams.pas](../Test/Test.DPT.RefParams.pas) |
 | Value and `const` parameters the caller passes the address of: records, objects, sets, arrays, short strings, a Variant, method pointers, an open array, in the body of a routine and on its `begin` (fixture units `DebugTarget.RecordParams`, `DebugTarget.StructParams`) | [Test.DPT.RecordParams.pas](../Test/Test.DPT.RecordParams.pas) |
+| The calling convention of a routine, and where each parameter is on the `begin` of a routine under each convention: pushed slots, the result pointer, the positions on Win64 (fixture unit `DebugTarget.EntryParams`) | [Test.DPT.EntryParams.pas](../Test/Test.DPT.EntryParams.pas) |
 | The unwind information of a Win64 image against the system's unwinder (the fixture image, the test program's own, and made-up ones) | [Test.DPT.Win64.Unwind.pas](../Test/Test.DPT.Win64.Unwind.pas) |
 | Size and reading of a value from the definition of its type, the first definition of a unit (fixture units `DebugTarget.FieldTypes*`, `DebugTarget.UnitConsts`) | [Test.DPT.Rsm.FieldTypes.pas](../Test/Test.DPT.Rsm.FieldTypes.pas) |

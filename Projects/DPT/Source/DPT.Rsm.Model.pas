@@ -150,6 +150,15 @@ type
   end;
 
   /// <summary>
+  ///   The calling convention of a routine, as the definition record of
+  ///   the routine names it behind the owner class: a byte <c>$81</c> ..
+  ///   <c>$84</c> whose low part is the ordinal value here, and none for
+  ///   the register convention (DPT.Rsm.Format.md §4.1 "Code size and
+  ///   tail").
+  /// </summary>
+  TRsmCallingConvention = (ccRegister, ccCdecl, ccPascal, ccStdCall, ccSafeCall);
+
+  /// <summary>
   ///   A procedure scope extracted from an RSM symbol stream, with
   ///   all of its locals attached. <c>SegmentOffset</c> is the RVA
   ///   of the procedure's first instruction within the executable's
@@ -183,6 +192,11 @@ type
     /// parameter list with its own and clears this flag. See §4.1
     /// "Duplicate-name handling".
     ReferenceOnly: Boolean;
+    /// The calling convention the definition record names. An entry
+    /// known from reference records only, and a routine whose record
+    /// has another signature block than that of a routine compiled
+    /// from Pascal source, is left at <c>ccRegister</c>.
+    CallingConvention: TRsmCallingConvention;
   end;
 
   /// <summary>

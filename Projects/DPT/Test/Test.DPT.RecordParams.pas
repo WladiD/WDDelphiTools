@@ -128,7 +128,6 @@ type
     procedure DoTestAtBegin(AUse64Bit, AUseTd32: Boolean);
     procedure ExpectArrival(ADebugger: TDebugger; const ALocals: TArray<TLocalVar>; const AName: String;
       AAsAddress: Boolean; const AValue: TBytes);
-    procedure ExpectNothing(const ALocals: TArray<TLocalVar>; const AName: String);
     procedure ExpectPlace(ADebugger: TDebugger; const ALocals: TArray<TLocalVar>; const AName: String;
       AByReference: Boolean; const AValue: TBytes);
     procedure NoteRoutine(const ARoutine: String);
@@ -709,7 +708,8 @@ end;
 ///   and what the register holds is the address of the caller's record.
 ///   The fourth record of a 32-bit routine arrives as an address the
 ///   caller pushed; the record of the parameter names the copy and not
-///   that slot, so it has no value there (DPT.Rsm.Format.md §6.105).
+///   that slot, which follows from the parameters around it
+///   (TParamPassing.TryGetEntrySlot; Test.DPT.EntryParams has the cases).
 /// </summary>
 procedure TRecordParamTests.DoTestAtBegin(AUse64Bit, AUseTd32: Boolean);
 var
@@ -736,12 +736,7 @@ begin
     ExpectRecord(Debugger, Locals, 'AFive', True, FiveBytes(0));
     ExpectRecord(Debugger, Locals, 'AEight', True, EightBytes(0));
     ExpectRecord(Debugger, Locals, 'ATwelve', True, TwelveBytes(0));
-    if AUse64Bit then
-      ExpectRecord(Debugger, Locals, 'AWide', True, WideBytes(0))
-    else
-      for var L: TLocalVar in Locals do
-        if SameText(L.Name, 'AWide') and (L.ByReference or (Length(L.RawBytes) > 0)) then
-          FMismatches.Add('AWide: a value where the address is in a slot the record does not name');
+    ExpectRecord(Debugger, Locals, 'AWide', True, WideBytes(0));
     Expect(Debugger, 'AEight.RvI8a', IntToStr(Seed + 10), 'int');
     NoteRoutine('RvValueBig');
   finally
@@ -1185,30 +1180,16 @@ begin
 end;
 
 /// <summary>
-///   Notes a mismatch unless the local AName has no value and is not
-///   reported as passed by reference.
-/// </summary>
-procedure TStructParamTests.ExpectNothing(const ALocals: TArray<TLocalVar>; const AName: String);
-begin
-  for var L: TLocalVar in ALocals do
-    if SameText(L.Name, AName) then
-    begin
-      if L.ByReference or (Length(L.RawBytes) > 0) then
-        FMismatches.Add(AName + ': a value where none can be read');
-      Exit;
-    end;
-  FMismatches.Add(AName + ': not among the locals');
-end;
-
-/// <summary>
 ///   Live: routines paused on their <c>begin</c>, where no parameter is
 ///   stored or copied yet. What the caller passes the address of is read
 ///   behind the register it arrived in, also where the routine is about
 ///   to copy it: short strings of every length, `const` and by value, a
 ///   Variant, an array of three bytes in a 64-bit routine, a method
 ///   pointer there. What arrives as a value is that value. A parameter
-///   whose address the caller pushed and whose record names the copy has
-///   no value (DPT.Rsm.Format.md §6.105).
+///   whose address the caller pushed and whose record names the copy --
+///   the arrays behind the registers, the Variant of a 32-bit routine --
+///   is read behind the slot the parameters around it leave for it
+///   (TParamPassing.TryGetEntrySlot; Test.DPT.EntryParams has the cases).
 /// </summary>
 procedure TStructParamTests.DoTestAtBegin(AUse64Bit, AUseTd32: Boolean);
 var
@@ -1230,9 +1211,9 @@ begin
     ExpectArrival(Debugger, Locals, 'ATwo', False, PatternBytes(StructSeed + 58, 2));
     ExpectArrival(Debugger, Locals, 'AThree', AUse64Bit, PatternBytes(StructSeed + 60, 3));
     ExpectArrival(Debugger, Locals, 'AFour', False, PatternBytes(StructSeed + 64, 4));
-    ExpectNothing(Locals, 'AFive');
-    ExpectNothing(Locals, 'AEight');
-    ExpectNothing(Locals, 'AWide');
+    ExpectArrival(Debugger, Locals, 'AFive', True, PatternBytes(StructSeed + 68, 5));
+    ExpectArrival(Debugger, Locals, 'AEight', True, PatternBytes(StructSeed + 74, 8));
+    ExpectArrival(Debugger, Locals, 'AWide', True, PatternBytes(StructSeed + 82, 16));
     NoteRoutine('SvValueArrays');
 
     Debugger.ResumeExecution;
@@ -1250,10 +1231,7 @@ begin
     ExpectArrival(Debugger, Locals, 'AShort1', True, ShortBytes('A'));
     ExpectArrival(Debugger, Locals, 'AShort7', True, ShortBytes('sv120'));
     ExpectArrival(Debugger, Locals, 'ALong', True, ShortBytes('long120'));
-    if AUse64Bit then
-      ExpectArrival(Debugger, Locals, 'AVar', True, Variant)
-    else
-      ExpectNothing(Locals, 'AVar');
+    ExpectArrival(Debugger, Locals, 'AVar', True, Variant);
     NoteRoutine('SvValueStrings');
 
     Debugger.ResumeExecution;
@@ -1320,7 +1298,10 @@ end;
 ///   Static, over every routine of the Win32 symbol file -- the RTL as
 ///   the compiler built it, beside the fixtures: how wide the slot of a
 ///   parameter is that the caller pushed, which is the distance to the
-///   parameter pushed in front of it. A `const` one whose place holds an
+///   parameter pushed in front of it -- where the records of the two
+///   stand side by side: a parameter between them whose record names a
+///   copy the routine makes has a slot as well (Test.DPT.EntryParams
+///   counts those in). A `const` one whose place holds an
 ///   address -- a record, set, array or object of more than four bytes
 ///   -- takes the four bytes of an address, however wide its type is;
 ///   a `const` floating-point number, Int64 and method pointer take the
@@ -1382,6 +1363,7 @@ begin
       for var O: Integer := 0 to Offs.Count - 2 do
       begin
         Loc := Proc.Locals[Slots[Offs[O]]];
+        if Abs(Slots[Offs[O + 1]] - Slots[Offs[O]]) <> 1 then Continue;
         if (Reader.Scanner.ByteAt(Loc.StreamOffset) <> TRsmTag.REGVAR_TAG) or
            not Reader.TryGetTypeDef(Proc.SourceFileIdx, Loc.TypeIdx, DefUnit, Def) then Continue;
         ByValue := (Loc.Form and TRsmLocalForm.ASSIGNABLE) <> 0;
