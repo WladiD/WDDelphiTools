@@ -111,6 +111,7 @@ type
       const AName: String): Integer;
     procedure GetSourceFileRange(ASourceFileIdx: Integer;
       out AStartOff, AEndOff: NativeUInt);
+    function  DefNeedsFinalization(ADefSourceFileIdx: Integer; ADefNumber: UInt32): Boolean;
     function  FollowTypeNumber(ASourceFileIdx: Integer; ANumber: UInt32;
       out ADefSourceFileIdx: Integer; out ADefNumber: UInt32): Boolean;
     function  GetOnPhase: TProc<String>;
@@ -319,6 +320,7 @@ type
       AOrdinal: Int64; out AName: String): Boolean;
     function  TryGetTypeDef(ASourceFileIdx: Integer; ATypeIdx: UInt32;
       out ADefSourceFileIdx: Integer; out ADef: TRsmTypeDef): Boolean;
+    function  TypeNeedsFinalization(ASourceFileIdx: Integer; ATypeIdx: UInt32): Boolean;
     function  TryGetEnumTypeDef(ASourceFileIdx: Integer; ATypeIdx: UInt32;
       out ADef: TRsmUnitEnumDef): Boolean;
     function  TryGetSetType(ASourceFileIdx: Integer; ATypeIdx: UInt32; out AInfo: TRsmSetTypeInfo): Boolean;
@@ -2150,6 +2152,67 @@ begin
   Result := DecodeTypeIndex(ATypeIdx, Number) and
     FollowTypeNumber(ASourceFileIdx, Number, ADefSourceFileIdx, DefNumber) and
     FScanner.ReadTypeDef(ADefSourceFileIdx, DefNumber, ADef);
+end;
+
+/// <summary>
+///   Whether the compiler has to finalise a value of the type with the
+///   index <paramref name="ATypeIdx"/> of the unit
+///   <paramref name="ASourceFileIdx"/> (DefNeedsFinalization). False for
+///   a type whose definition is not found.
+/// </summary>
+function TRsmReader.TypeNeedsFinalization(ASourceFileIdx: Integer; ATypeIdx: UInt32): Boolean;
+var
+  DefNumber: UInt32;
+  DefUnit  : Integer;
+  Number   : UInt32;
+begin
+  Result := DecodeTypeIndex(ATypeIdx, Number) and FollowTypeNumber(ASourceFileIdx, Number, DefUnit, DefNumber) and
+    DefNeedsFinalization(DefUnit, DefNumber);
+end;
+
+/// <summary>
+///   Whether the compiler has to finalise a value of the type
+///   <paramref name="ADefNumber"/> the unit
+///   <paramref name="ADefSourceFileIdx"/> defines: a long string, an
+///   interface, a dynamic array or a Variant; an array of such a type; a
+///   record whose definition says so (<c>TRsmRecordFlag.MANAGED</c>: a
+///   field of such a type, or one of the operators Initialize, Finalize
+///   and Assign); an object with a field of such a type, whose
+///   definition has no such flags. An instance of a generic type is what
+///   its definition with the arguments put in is.
+/// </summary>
+function TRsmReader.DefNeedsFinalization(ADefSourceFileIdx: Integer; ADefNumber: UInt32): Boolean;
+var
+  Def    : TRsmTypeDef;
+  Members: TArray<TRsmTypeDefMember>;
+
+  function NumberNeedsIt(ANumber: UInt32): Boolean;
+  var
+    Number: UInt32;
+    Source: Integer;
+  begin
+    Result := FollowTypeNumber(ADefSourceFileIdx, ANumber, Source, Number) and
+      DefNeedsFinalization(Source, Number);
+  end;
+
+begin
+  Result := False;
+  if not FScanner.ReadTypeDefMembers(ADefSourceFileIdx, ADefNumber, Def, Members) then Exit;
+  case Def.Tag of
+    TRsmTypeDefTag.ANSI_STRING, TRsmTypeDefTag.WIDE_STRING, TRsmTypeDefTag.UNICODE_STRING,
+    TRsmTypeDefTag.VARIANT, TRsmTypeDefTag.INTERFACE_TYPE, TRsmTypeDefTag.DYNAMIC_ARRAY:
+      Result := True;
+    TRsmTypeDefTag.ARRAY_TYPE:
+      Result := NumberNeedsIt(Def.RefNumber);
+    TRsmTypeDefTag.GENERIC_INSTANCE:
+      Result := NumberNeedsIt(Def.InstanceNumber);
+    TRsmTypeDefTag.RECORD_TYPE:
+      Result := (Def.RecordFlags and TRsmRecordFlag.MANAGED) <> 0;
+    TRsmTypeDefTag.OBJECT_TYPE:
+      for var I: Integer := 0 to High(Members) do
+        if (Members[I].Tag = TRsmTypeDefMemberTag.FIELD) and NumberNeedsIt(Members[I].TypeNo) then
+          Exit(True);
+  end;
 end;
 
 /// <summary>

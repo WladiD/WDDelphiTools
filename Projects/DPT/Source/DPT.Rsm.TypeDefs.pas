@@ -93,6 +93,28 @@ type
   /// <summary>
   ///   One type definition, as far as it is read.
   /// </summary>
+  /// <summary>
+  ///   Bits of <c>TRsmTypeDef.RecordFlags</c>, the number behind the
+  ///   alignment in the head of a record definition, as far as they are
+  ///   read.
+  /// </summary>
+  TRsmRecordFlag = record
+  public const
+    /// The record has a field the compiler finalises: a long string, an
+    /// interface, a dynamic array, a Variant, or a record or an array
+    /// of such.
+    MANAGED_FIELDS = $10;
+    /// The record declares the operator Initialize.
+    INITIALIZE     = $20;
+    /// The record declares the operator Finalize.
+    FINALIZE       = $40;
+    /// The record declares the operator Assign.
+    ASSIGN         = $80;
+    /// A value of the record is not just its bytes: the compiler
+    /// initialises, finalises or copies it by a routine.
+    MANAGED        = MANAGED_FIELDS or INITIALIZE or FINALIZE or ASSIGN;
+  end;
+
   PRsmTypeDef = ^TRsmTypeDef;
   TRsmTypeDef = record
     /// Stream offset of the tag byte.
@@ -148,6 +170,9 @@ type
     /// first of them as type numbers of the unit.
     ArgCount    : Byte;
     Args        : array[0..3] of UInt32;
+    /// Record: what the compiler has to do for a value of the type
+    /// (<c>TRsmRecordFlag</c>); 0 for every other tag.
+    RecordFlags : UInt32;
     function HasSizeOfItsTag: Boolean;
     function IsOrdinalRange: Boolean;
   end;
@@ -1346,7 +1371,7 @@ begin
       U;
       B;
       B;
-      U;
+      FDef.RecordFlags := UInt32(U);
       U;
       U;
       U;

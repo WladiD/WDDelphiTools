@@ -30,6 +30,7 @@ uses
   Test.DPT.RefParams,
   Test.DPT.RecordParams,
   Test.DPT.EntryParams,
+  Test.DPT.ReturnTypes,
   Test.DPT.InlineBlocks,
   Test.DPT.CharTypes,
   Test.DPT.ClosureSelf,

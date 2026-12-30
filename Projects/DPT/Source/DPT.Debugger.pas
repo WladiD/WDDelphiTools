@@ -290,7 +290,7 @@ type
     procedure ClearContinueSignal;
     function  HasFreeBreakpointSlot: Boolean;
     function  IsCallInstructionAt(AAddress: UIntPtr): Boolean;
-    function  FrameAnchors(const ARegs: TRegisters; AProcStart: Pointer): TFrameAnchors;
+    function  FrameAnchors(const ARegs: TRegisters; AProcStart: Pointer; AWin32Frame: Boolean): TFrameAnchors;
     function  Win64LocalsAnchorOffset(ALocalSize: Integer): Integer;
     function  TryGetWin32TopFrame(const ARegs: TRegisters; ARoutineStart: Pointer;
       out AReturnSlot, ASavedEbpSlot: Pointer): Boolean;
@@ -1535,10 +1535,11 @@ end;
 ///   from, for the frame the registers ARegs are in.
 ///   <para>Win32: EBP in a routine with a frame (<c>push ebp; mov
 ///   ebp,esp</c>), for its locals and for the parameters its caller
-///   pushed alike. A routine without one counts its locals and stored
-///   parameters from ESP (§6.35); the slots of its caller are not worked
-///   out. Before the first instruction of a routine with a frame the
-///   anchor is where EBP will point: the slot below the return address.</para>
+///   pushed alike (AWin32Frame). A routine without one counts its
+///   locals and stored parameters from ESP (§6.35); the slots of its
+///   caller are not worked out. Before the first instruction of a routine
+///   with a frame the anchor is where EBP will point: the slot below the
+///   return address.</para>
 ///   <para>Win64: the unwind information of the image says what the
 ///   prologue pushes and allocates and whether it sets RBP, so the
 ///   anchors do not depend on RBP being set. The offsets of the locals
@@ -1549,16 +1550,20 @@ end;
 ///   the fixture: the fifth parameter (offset +48) of
 ///   TI21Derived.SetBounds with one push, that of I21OptimizedSum behind
 ///   three, and the parameters and the local of routines that do not set
-///   RBP (DebugTarget.ParamSlots).</para>
+///   RBP (DebugTarget.ParamSlots). Code the image has no unwind
+///   information for has pushed nothing: RSP points to the return
+///   address. Every compiled routine has that information; what has
+///   none and a proc record with parameters is a single jump -- the code
+///   of an abstract method, and the jump to an imported routine.</para>
 /// </summary>
-function TDebugger.FrameAnchors(const ARegs: TRegisters; AProcStart: Pointer): TFrameAnchors;
+function TDebugger.FrameAnchors(const ARegs: TRegisters; AProcStart: Pointer; AWin32Frame: Boolean): TFrameAnchors;
 var
   Frame: TWin64Frame;
 begin
   Result := Default(TFrameAnchors);
   if FTargetIs32Bit then
   begin
-    if ProcUsesEbpFrame(AProcStart) then
+    if AWin32Frame then
     begin
       if Pointer(ARegs.Eip) = AProcStart then
         // Before `push ebp`: ESP points to the return address, and EBP
@@ -1577,6 +1582,13 @@ begin
     Result.FramePointer := NativeInt(Frame.Bottom);
     Result.Locals := NativeInt(Frame.Bottom) + Win64LocalsAnchorOffset(Frame.AllocSize);
     Result.CallerSlots := NativeInt(Frame.ReturnSlot) - 8;
+    Result.HasCallerSlots := True;
+  end
+  else
+  begin
+    Result.FramePointer := NativeInt(ARegs.Esp);
+    Result.Locals := NativeInt(ARegs.Esp);
+    Result.CallerSlots := NativeInt(ARegs.Esp) - 8;
     Result.HasCallerSlots := True;
   end;
 end;
@@ -2678,13 +2690,15 @@ begin
   // (ProcUsesEbpFrame) must hit real code.
   ProcStart := Pointer(NativeUInt(FBaseAddress) + CodeSectionRVA + ProcStartOff);
 
-  Anchors := FrameAnchors(Regs, ProcStart);
+  // The offsets of a method without a body are those of its
+  // declaration, which count like those of a routine with a frame.
+  Win32Frame := FTargetIs32Bit and (FParamPassing.HasNoBody(Proc) or ProcUsesEbpFrame(ProcStart));
+  Anchors := FrameAnchors(Regs, ProcStart, Win32Frame);
   BaseAddr := Anchors.Locals;
   // Before the first instruction of the routine -- where a breakpoint on
   // its `begin` and a step into it stop -- no parameter is stored or
   // moved yet.
   AtEntry := Pointer(Regs.Eip) = ProcStart;
-  Win32Frame := FTargetIs32Bit and ProcUsesEbpFrame(ProcStart);
   ResultList := Collections.NewPlainList<TLocalVar>;
   for I := 0 to Proc.Locals.Count - 1 do
   begin

@@ -229,7 +229,7 @@ type
     function  GetEnumDefs: IList<TRsmEnumDef>;
     procedure ReportPhase(const APhase: String); inline;
     function  DecodeProcAddrPayload(AStartOff: NativeInt): NativeUInt;
-    function  DecodeProcCallingConvention(AStartOff: NativeInt): TRsmCallingConvention;
+    procedure DecodeProcSignature(AStartOff: NativeInt; var AProc: TRsmProc);
     function  ProcAddrSlotOffset(AStartOff: NativeInt): NativeInt;
     function  IsProcPayloadHeaderAt(AOffset: NativeInt): Boolean;
     function  AddProc(const AName: String; ARecordPos: NativeInt;
@@ -678,17 +678,18 @@ begin
 end;
 
 /// <summary>
-///   The calling convention the proc payload at AStartOff names
-///   (Format.md §4.1 "Code size and tail"). Behind the address slot and
-///   the code size, the record has one byte for the alignment of the
-///   code -- its exponent: $02 for the 4 bytes of Win32, $04 for the 16
-///   of Win64, and what {$CODEALIGN} sets --, three varints (attributes,
-///   result type, owner class) and then, for another convention than
-///   register, one byte: $81 cdecl, $82 pascal, $83 stdcall, $84
-///   safecall. A payload without an address slot says nothing that is
-///   read here: ccRegister.
+///   Reads the result type and the calling convention the proc payload
+///   at AStartOff names into AProc (Format.md §4.1 "Code size and
+///   tail"). Behind the address slot and the code size, the record has
+///   one byte for the alignment of the code -- its exponent: $02 for
+///   the 4 bytes of Win32, $04 for the 16 of Win64, and what
+///   {$CODEALIGN} sets --, three varints (attributes, result type,
+///   owner class) and then, for another convention than register, one
+///   byte: $81 cdecl, $82 pascal, $83 stdcall, $84 safecall. A payload
+///   without an address slot says nothing that is read here: no result
+///   type, ccRegister.
 /// </summary>
-function TRsmScanner.DecodeProcCallingConvention(AStartOff: NativeInt): TRsmCallingConvention;
+procedure TRsmScanner.DecodeProcSignature(AStartOff: NativeInt; var AProc: TRsmProc);
 const
   NamedBase    = $80;
   FirstNamed   = NamedBase + Ord(ccCdecl);
@@ -696,6 +697,8 @@ const
   // Address slot and code size; attributes, result type and owner.
   FieldsBefore = 2;
   FieldsBehind = 3;
+  AttrField    = 1;
+  ResultField  = 2;
   // The exponent of the code alignment, between the two.
   AlignmentSize = 1;
 var
@@ -703,7 +706,9 @@ var
   Q    : NativeInt;
   Value: UInt64;
 begin
-  Result := ccRegister;
+  AProc.CallingConvention := ccRegister;
+  AProc.ResultTypeIdx := 0;
+  AProc.Attributes := 0;
   Q := ProcAddrSlotOffset(AStartOff);
   if Q < 0 then Exit;
   for var Field: Integer := 1 to FieldsBefore do
@@ -715,10 +720,15 @@ begin
   for var Field: Integer := 1 to FieldsBehind do
   begin
     if not RsmReadVarUInt(FBuf, FSz, Q, Value, Len) then Exit;
+    if Field = AttrField then
+      AProc.Attributes := UInt32(Value);
+    if Field = ResultField then
+      for var I: Integer := 0 to Len - 1 do
+        AProc.ResultTypeIdx := AProc.ResultTypeIdx or (UInt32(ByteAt(Q + I)) shl (8 * I));
     Inc(Q, Len);
   end;
   if (Q < FSz) and (ByteAt(Q) >= FirstNamed) and (ByteAt(Q) <= LastNamed) then
-    Result := TRsmCallingConvention(ByteAt(Q) - NamedBase);
+    AProc.CallingConvention := TRsmCallingConvention(ByteAt(Q) - NamedBase);
 end;
 
 /// <summary>
@@ -845,7 +855,7 @@ begin
   Proc.StreamOffset := NativeUInt(ARecordPos);
   Proc.SourceFileIdx := FCurrentSourceFileIdx;
   // The payload begins behind the name.
-  Proc.CallingConvention := DecodeProcCallingConvention(ARecordPos + 2 + ByteAt(ARecordPos + 1));
+  DecodeProcSignature(ARecordPos + 2 + ByteAt(ARecordPos + 1), Proc);
   Proc.Locals := Collections.NewPlainList<TRsmLocal>;
   Result := FProcs.Count;
   FProcs.Add(Proc);
@@ -990,7 +1000,7 @@ begin
     Proc.StreamOffset := NativeUInt(P);
     if FCurrentSourceFileIdx >= 0 then
       Proc.SourceFileIdx := FCurrentSourceFileIdx;
-    Proc.CallingConvention := DecodeProcCallingConvention(PayloadOff);
+    DecodeProcSignature(PayloadOff, Proc);
     FProcs[ExistingIdx] := Proc;
     BeginProcScope(ExistingIdx);
   end
