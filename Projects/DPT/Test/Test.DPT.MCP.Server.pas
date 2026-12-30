@@ -56,6 +56,8 @@ type
     [Test]
     procedure TestMcpBreakpointOnGenericMethodLine;
     [Test]
+    procedure TestMcpPauseBeforeTheAnswerIsKept;
+    [Test]
     procedure TestMcpPendingBreakpointsShareSlots;
     [Test]
     procedure TestMcpDescribeBreakpointNamesTenRoutines;
@@ -256,6 +258,60 @@ begin
   Result := ExpandFileName('Projects\DPT\Test\DebugTarget.dproj');
   if not FileExists(Result) then
     Result := ExpandFileName('DebugTarget.dproj');
+end;
+
+/// <summary>
+///   The answer of the server to the request with the id AId among the
+///   lines written so far, the latest one first; empty when there is
+///   none. Requests of the server itself carry an id too, but a method
+///   instead of a result.
+/// </summary>
+function ResponseTo(AWriter: TStringTextWriter; AId: Integer): String;
+var
+  Id  : TJSONValue;
+  Json: TJSONValue;
+  Line: String;
+begin
+  Result := '';
+  for var I: Integer := AWriter.GetCount - 1 downto 0 do
+  begin
+    Line := AWriter.GetLine(I);
+    Json := TJSONObject.ParseJSONValue(Line);
+    try
+      if (Json is TJSONObject) and (TJSONObject(Json).GetValue('method') = nil) then
+      begin
+        Id := TJSONObject(Json).GetValue('id');
+        if (Id is TJSONNumber) and (TJSONNumber(Id).AsInt = AId) then
+          Exit(Line);
+      end;
+    finally
+      Json.Free;
+    end;
+  end;
+end;
+
+/// <summary>
+///   The line of DebugTarget.dpr, next to DebugTarget.exe at AExePath,
+///   that holds AStatement.
+/// </summary>
+function ProgramLineOf(const AExePath, AStatement: String): Integer;
+var
+  Source: TStringList;
+begin
+  Result := 0;
+  Source := TStringList.Create;
+  try
+    Source.LoadFromFile(ExpandFileName(ExtractFilePath(AExePath) + '..\DebugTarget.dpr'));
+    for var I: Integer := 0 to Source.Count - 1 do
+      if Source[I].Contains(AStatement) then
+      begin
+        Assert.AreEqual(0, Result, 'More than one line of DebugTarget.dpr holds ' + AStatement);
+        Result := I + 1;
+      end;
+  finally
+    Source.Free;
+  end;
+  Assert.IsTrue(Result > 0, 'No line of DebugTarget.dpr holds ' + AStatement);
 end;
 
 function TMcpServerTests.ResolveTargetPath(const AExeName: string; AUse64Bit: Boolean): string;
@@ -500,7 +556,10 @@ begin
       // step_into (async)
       InputReader.FLines.Add('{"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "step_into", "arguments": {}}}');
       Server.RunOnce;
-      Assert.IsTrue(OutputWriter.GetLine(5).Contains('Stepping into'), 'Step into should return immediately');
+      // The step may be over before its request is answered: the answer and
+      // the notification of the pause come from two threads, in either order.
+      Assert.IsTrue(ResponseTo(OutputWriter, 4).Contains('Stepping into'),
+        'Step into should return immediately: ' + ResponseTo(OutputWriter, 4));
 
       // Wait for step notification
       WaitForOutput(OutputWriter, 8);
@@ -531,6 +590,118 @@ begin
     end;
   finally
     Debugger.Free;
+  end;
+end;
+
+/// <summary>
+///   A step can be over before the request for it is answered: the debug
+///   loop reports the pause while the request is still on its way out.
+///   The pause must not be lost to the "running" that the request leaves
+///   behind. A single assignment is the shortest way there is from one
+///   pause to the next; the test goes over three of them, once with each
+///   request that lets the program go on, and has to find the server
+///   paused at the next line every time.
+///   <para>
+///   Which thread is first is up to the scheduler, so the test takes the
+///   choice away from it: on one processor, with the requesting thread
+///   below the debug loop and the program, the request only goes on once
+///   both of them wait - the step is always over first.
+///   </para>
+/// </summary>
+procedure TMcpServerTests.TestMcpPauseBeforeTheAnswerIsKept;
+const
+  // LocalA, LocalB and LocalC of LocalsProcedure are assigned a line
+  // each; the breakpoint that "continue" runs into is on the line after.
+  Requests: array[1..3] of record
+    Tool  : String;
+    Answer: String;
+  end = (
+    (Tool: 'step_over'; Answer: 'Stepping over'),
+    (Tool: 'step_into'; Answer: 'Stepping into'),
+    (Tool: 'continue';  Answer: 'Execution resumed'));
+var
+  Debugger    : TDebugger;
+  ExePath     : String;
+  FirstLine   : Integer;
+  InputReader : TStringTextReader;
+  OneCore     : NativeUInt;
+  OutputWriter: TStringTextWriter;
+  Priority    : Integer;
+  ProcessCores: NativeUInt;
+  Server      : TMcpServer;
+  State       : String;
+  SystemCores : NativeUInt;
+begin
+  ExePath := ResolveTargetPath('DebugTarget.exe', False);
+  FirstLine := ProgramLineOf(ExePath, 'LocalA := $12345678;');
+
+  Win32Check(GetProcessAffinityMask(GetCurrentProcess, ProcessCores, SystemCores));
+  OneCore := 1;
+  while (ProcessCores and OneCore) = 0 do
+    OneCore := OneCore shl 1;
+  Priority := GetThreadPriority(GetCurrentThread);
+  // The program is started below and inherits the one processor.
+  Win32Check(SetProcessAffinityMask(GetCurrentProcess, OneCore));
+  Win32Check(SetThreadPriority(GetCurrentThread, THREAD_PRIORITY_LOWEST));
+  try
+    InputReader := TStringTextReader.Create(
+      '{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}}' + sLineBreak +
+      Format('{"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "set_breakpoint", "arguments": {"unit": "DebugTarget.dpr", "line": %d}}}',
+        [FirstLine]) + sLineBreak +
+      Format('{"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "set_breakpoint", "arguments": {"unit": "DebugTarget.dpr", "line": %d}}}',
+        [FirstLine + High(Requests)]) + sLineBreak +
+      '{"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "ignore_exception", "arguments": {"class_name": "Exception"}}}' + sLineBreak +
+      '{"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "continue", "arguments": {}}}' + sLineBreak +
+      '{"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "wait_until_paused", "arguments": {"timeout_ms": 8000}}}');
+
+    Debugger := TDebugger.Create;
+    try
+      Debugger.LoadMapFile(ChangeFileExt(ExePath, '.map'));
+      Debugger.LoadDebugInfoFromExe(ExePath);
+      TDebuggerThread.Create(Debugger, ExePath);
+      Debugger.WaitForReady(5000);
+
+      OutputWriter := TStringTextWriter.Create;
+      Server := TMcpServer.Create(Debugger, InputReader, OutputWriter);
+      try
+        Server.RunOnce; // init
+        Server.RunOnce; // set_breakpoint, at the first assignment
+        Server.RunOnce; // set_breakpoint, behind the last one
+        Server.RunOnce; // ignore_exception: the one the fixture raises on its way
+        Server.RunOnce; // continue
+        Server.RunOnce; // wait_until_paused
+        State := ResponseTo(OutputWriter, 4);
+        Assert.IsTrue(State.Contains('paused') and State.Contains(Format('\"line\":%d', [FirstLine])),
+          'The session should be paused at the breakpoint: ' + State);
+
+        for var Step: Integer := Low(Requests) to High(Requests) do
+        begin
+          InputReader.FLines.Add(Format(
+            '{"jsonrpc": "2.0", "id": %d, "method": "tools/call", "params": {"name": "%s", "arguments": {}}}',
+            [10 * Step, Requests[Step].Tool]));
+          Server.RunOnce;
+          Assert.IsTrue(ResponseTo(OutputWriter, 10 * Step).Contains(Requests[Step].Answer),
+            Format('%s should be accepted: %s', [Requests[Step].Tool, ResponseTo(OutputWriter, 10 * Step)]));
+
+          InputReader.FLines.Add(Format(
+            '{"jsonrpc": "2.0", "id": %d, "method": "tools/call", "params": {"name": "wait_until_paused", "arguments": {"timeout_ms": 2000}}}',
+            [10 * Step + 1]));
+          Server.RunOnce;
+          State := ResponseTo(OutputWriter, 10 * Step + 1);
+          Assert.IsTrue(State.Contains('paused') and State.Contains(Format('\"line\":%d', [FirstLine + Step])),
+            Format('After %s the server should be paused at line %d: %s', [Requests[Step].Tool, FirstLine + Step, State]));
+        end;
+      finally
+        Server.Free;
+        InputReader.Free;
+        OutputWriter.Free;
+      end;
+    finally
+      Debugger.Free;
+    end;
+  finally
+    SetThreadPriority(GetCurrentThread, Priority);
+    SetProcessAffinityMask(GetCurrentProcess, ProcessCores);
   end;
 end;
 
