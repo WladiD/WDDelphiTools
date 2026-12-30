@@ -52,7 +52,8 @@ uses
   DPT.Rsm.Model,
   DPT.Rsm.Reader,
   DPT.Rsm.Scanner,
-  DPT.Td32.Reader;
+  DPT.Td32.Reader,
+  Test.DPT.SharedDebugInfo;
 
 type
 
@@ -685,17 +686,12 @@ var
 
 begin
   FUse64Bit := AUse64Bit;
-  Reader := TRsmReader.Create;
-  try
-    Reader.LoadFromFile(ResolveExePath);
-    ExpectTwoLocals('IbSiblings', TwinName, 'Integer', 'Int64');
-    ExpectTwoLocals('IbNested', InnerName, 'Integer', 'Int64');
-    ExpectTwoLocals('IbLoops', IndexName, 'Integer', 'Integer');
-    ExpectTwoLocals('IbRecords', RecName, 'TIbFirst', 'TIbSecond');
-    ExpectNoMismatch('the local records of the fixture routines');
-  finally
-    Reader.Free;
-  end;
+  Reader := SharedRsmReader(ResolveExePath);
+  ExpectTwoLocals('IbSiblings', TwinName, 'Integer', 'Int64');
+  ExpectTwoLocals('IbNested', InnerName, 'Integer', 'Int64');
+  ExpectTwoLocals('IbLoops', IndexName, 'Integer', 'Integer');
+  ExpectTwoLocals('IbRecords', RecName, 'TIbFirst', 'TIbSecond');
+  ExpectNoMismatch('the local records of the fixture routines');
 end;
 
 /// <summary>
@@ -1000,30 +996,25 @@ var
   TypeName: String;
 begin
   FUse64Bit := AUse64Bit;
-  Reader := TRsmReader.Create;
-  try
-    Reader.LoadFromFile(ResolveExePath);
-    ProcIdx := Reader.FindProcByName('IbHandlers');
-    Assert.IsTrue(ProcIdx >= 0, 'IbHandlers is not in the reader');
-    Proc := Reader.Procs[ProcIdx];
-    Seen := 0;
-    for var I: Integer := 0 to Proc.Locals.Count - 1 do
-      if SameText(Proc.Locals[I].Name, ExcName) then
-      begin
-        Inc(Seen);
-        Reader.ResolveProcTypeIndex(ProcIdx, Proc.Locals[I].TypeIdx, TypeName);
-        if ((Seen = 1) and (TypeName <> 'EAbort')) or ((Seen = 2) and (TypeName <> 'Exception')) then
-          FMismatches.Add(Format('E #%d has the type "%s"', [Seen, TypeName]));
-        if Proc.Locals[I].BlockScoped then
-          FMismatches.Add(Format('E #%d is marked as a local of a block', [Seen]));
-        if Proc.Locals[I].Kind <> lkBpRel then
-          FMismatches.Add(Format('E #%d is not a local in the frame', [Seen]));
-      end;
-    Assert.AreEqual(2, Seen, 'locals E of IbHandlers in the .rsm');
-    ExpectNoMismatch('the records of the exception variables');
-  finally
-    Reader.Free;
-  end;
+  Reader := SharedRsmReader(ResolveExePath);
+  ProcIdx := Reader.FindProcByName('IbHandlers');
+  Assert.IsTrue(ProcIdx >= 0, 'IbHandlers is not in the reader');
+  Proc := Reader.Procs[ProcIdx];
+  Seen := 0;
+  for var I: Integer := 0 to Proc.Locals.Count - 1 do
+    if SameText(Proc.Locals[I].Name, ExcName) then
+    begin
+      Inc(Seen);
+      Reader.ResolveProcTypeIndex(ProcIdx, Proc.Locals[I].TypeIdx, TypeName);
+      if ((Seen = 1) and (TypeName <> 'EAbort')) or ((Seen = 2) and (TypeName <> 'Exception')) then
+        FMismatches.Add(Format('E #%d has the type "%s"', [Seen, TypeName]));
+      if Proc.Locals[I].BlockScoped then
+        FMismatches.Add(Format('E #%d is marked as a local of a block', [Seen]));
+      if Proc.Locals[I].Kind <> lkBpRel then
+        FMismatches.Add(Format('E #%d is not a local in the frame', [Seen]));
+    end;
+  Assert.AreEqual(2, Seen, 'locals E of IbHandlers in the .rsm');
+  ExpectNoMismatch('the records of the exception variables');
 
   Debugger := StartSession(True, ['handler first', 'handler second']);
   try
@@ -1315,23 +1306,18 @@ var
 
 begin
   FUse64Bit := AUse64Bit;
-  Reader := TRsmReader.Create;
-  try
-    Reader.LoadFromFile(ResolveExePath);
-    ProcIdx := Reader.FindProcByName('IbLoopNested');
-    Assert.IsTrue(ProcIdx >= 0, 'IbLoopNested is not in the reader');
-    Proc := Reader.Procs[ProcIdx];
-    Seen := 0;
-    for var I: Integer := 0 to Proc.Locals.Count - 1 do
-      if SameText(Proc.Locals[I].Name, OneName) then
-      begin
-        Inc(Seen);
-        Assert.IsTrue(Proc.Locals[I].BlockScoped, 'LIbOne is an inline variable in the .rsm');
-      end;
-    Assert.AreEqual(1, Seen, 'locals LIbOne of IbLoopNested in the .rsm');
-  finally
-    Reader.Free;
-  end;
+  Reader := SharedRsmReader(ResolveExePath);
+  ProcIdx := Reader.FindProcByName('IbLoopNested');
+  Assert.IsTrue(ProcIdx >= 0, 'IbLoopNested is not in the reader');
+  Proc := Reader.Procs[ProcIdx];
+  Seen := 0;
+  for var I: Integer := 0 to Proc.Locals.Count - 1 do
+    if SameText(Proc.Locals[I].Name, OneName) then
+    begin
+      Inc(Seen);
+      Assert.IsTrue(Proc.Locals[I].BlockScoped, 'LIbOne is an inline variable in the .rsm');
+    end;
+  Assert.AreEqual(1, Seen, 'locals LIbOne of IbLoopNested in the .rsm');
 
   Debugger := StartSession(AUseTd32, ['nested loop body', 'nested loop behind', 'one line', 'one line behind']);
   try

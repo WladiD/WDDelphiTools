@@ -39,7 +39,8 @@ uses
   DPT.Debugger.Types,
   DPT.Rsm.Model,
   DPT.Rsm.Reader,
-  DPT.Rsm.TypeDefs;
+  DPT.Rsm.TypeDefs,
+  Test.DPT.SharedDebugInfo;
 
 type
 
@@ -480,31 +481,26 @@ var
   end;
 
 begin
-  R := TRsmReader.Create;
-  try
-    R.LoadFromFile(ExePath(AUse64Bit));
-    if AUse64Bit then
-      PtrSize := 8
-    else
-      PtrSize := 4;
-    ExpectDef('FNuMinus', 4, True);
-    ExpectDef('FNuBig', 4, False);
-    ExpectDef('FNuHandle', 4, False);
-    ExpectDef('FNuRange', 4, False);
-    ExpectDef('FNuNative', PtrSize, False);
-    ExpectDef('FNuNativeS', PtrSize, True);
-    ExpectDef('FNuHuge', 8, False);
-    ExpectDef('FNuMinus64', 8, True);
-    ExpectDef('FNuWord', 2, False);
-    ExpectDef('FNuByte', 1, False);
-    ExpectReal48('FNuReal');
-    ExpectDeclaredProperty('NpCount', TRsmTypeDefTag.INTEGER_RANGE);
-    ExpectDeclaredProperty('NpTwice', TRsmTypeDefTag.INTEGER_RANGE);
-    ExpectDeclaredProperty('NpText', TRsmTypeDefTag.UNICODE_STRING);
-    ExpectNoMismatch('the definitions of the number types');
-  finally
-    R.Free;
-  end;
+  R := SharedRsmReader(ExePath(AUse64Bit));
+  if AUse64Bit then
+    PtrSize := 8
+  else
+    PtrSize := 4;
+  ExpectDef('FNuMinus', 4, True);
+  ExpectDef('FNuBig', 4, False);
+  ExpectDef('FNuHandle', 4, False);
+  ExpectDef('FNuRange', 4, False);
+  ExpectDef('FNuNative', PtrSize, False);
+  ExpectDef('FNuNativeS', PtrSize, True);
+  ExpectDef('FNuHuge', 8, False);
+  ExpectDef('FNuMinus64', 8, True);
+  ExpectDef('FNuWord', 2, False);
+  ExpectDef('FNuByte', 1, False);
+  ExpectReal48('FNuReal');
+  ExpectDeclaredProperty('NpCount', TRsmTypeDefTag.INTEGER_RANGE);
+  ExpectDeclaredProperty('NpTwice', TRsmTypeDefTag.INTEGER_RANGE);
+  ExpectDeclaredProperty('NpText', TRsmTypeDefTag.UNICODE_STRING);
+  ExpectNoMismatch('the definitions of the number types');
 end;
 
 /// <summary>

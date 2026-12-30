@@ -23,7 +23,8 @@ uses
   mormot.core.collections,
 
   DPT.Rsm.Model,
-  DPT.Rsm.Reader;
+  DPT.Rsm.Reader,
+  Test.DPT.SharedDebugInfo;
 
 type
 
@@ -321,20 +322,15 @@ procedure TRsmReaderLegacyTests.DoTestParsesProcedures(AUse64Bit: Boolean);
 var
   Reader: TRsmReader;
 begin
-  Reader := TRsmReader.Create;
-  try
-    Reader.LoadFromFile(ResolveExePath(AUse64Bit));
-    Assert.IsTrue(Reader.Procs.Count > 0,
-      'Reader must extract at least one procedure from the RSM');
-    Assert.IsTrue(Reader.FindProcByName('LocalsProcedure') >= 0,
-      'LocalsProcedure must be present in the parsed procs');
-    Assert.IsTrue(Reader.FindProcByName('DeepProcedure') >= 0,
-      'DeepProcedure must be present in the parsed procs');
-    Assert.IsTrue(Reader.FindProcByName('TargetProcedure') >= 0,
-      'TargetProcedure must be present in the parsed procs');
-  finally
-    Reader.Free;
-  end;
+  Reader := SharedRsmReader(ResolveExePath(AUse64Bit));
+  Assert.IsTrue(Reader.Procs.Count > 0,
+    'Reader must extract at least one procedure from the RSM');
+  Assert.IsTrue(Reader.FindProcByName('LocalsProcedure') >= 0,
+    'LocalsProcedure must be present in the parsed procs');
+  Assert.IsTrue(Reader.FindProcByName('DeepProcedure') >= 0,
+    'DeepProcedure must be present in the parsed procs');
+  Assert.IsTrue(Reader.FindProcByName('TargetProcedure') >= 0,
+    'TargetProcedure must be present in the parsed procs');
 end;
 
 procedure TRsmReaderLegacyTests.DoTestParsesLocalsForLocalsProcedure(AUse64Bit: Boolean);
@@ -347,29 +343,24 @@ var
   HasC     : Boolean;
   I        : Integer;
 begin
-  Reader := TRsmReader.Create;
-  try
-    Reader.LoadFromFile(ResolveExePath(AUse64Bit));
-    ProcIdx := Reader.FindProcByName('LocalsProcedure');
-    Assert.IsTrue(ProcIdx >= 0, 'LocalsProcedure not found');
+  Reader := SharedRsmReader(ResolveExePath(AUse64Bit));
+  ProcIdx := Reader.FindProcByName('LocalsProcedure');
+  Assert.IsTrue(ProcIdx >= 0, 'LocalsProcedure not found');
 
-    Proc := Reader.Procs[ProcIdx];
-    Assert.IsTrue(Proc.Locals.Count >= 3,
-      Format('Expected at least 3 locals in LocalsProcedure, got %d', [Proc.Locals.Count]));
+  Proc := Reader.Procs[ProcIdx];
+  Assert.IsTrue(Proc.Locals.Count >= 3,
+    Format('Expected at least 3 locals in LocalsProcedure, got %d', [Proc.Locals.Count]));
 
-    HasA := False; HasB := False; HasC := False;
-    for I := 0 to Proc.Locals.Count - 1 do
-    begin
-      if SameText(Proc.Locals[I].Name, 'LocalA') then HasA := True;
-      if SameText(Proc.Locals[I].Name, 'LocalB') then HasB := True;
-      if SameText(Proc.Locals[I].Name, 'LocalC') then HasC := True;
-    end;
-    Assert.IsTrue(HasA, 'LocalA missing from LocalsProcedure locals');
-    Assert.IsTrue(HasB, 'LocalB missing from LocalsProcedure locals');
-    Assert.IsTrue(HasC, 'LocalC missing from LocalsProcedure locals');
-  finally
-    Reader.Free;
+  HasA := False; HasB := False; HasC := False;
+  for I := 0 to Proc.Locals.Count - 1 do
+  begin
+    if SameText(Proc.Locals[I].Name, 'LocalA') then HasA := True;
+    if SameText(Proc.Locals[I].Name, 'LocalB') then HasB := True;
+    if SameText(Proc.Locals[I].Name, 'LocalC') then HasC := True;
   end;
+  Assert.IsTrue(HasA, 'LocalA missing from LocalsProcedure locals');
+  Assert.IsTrue(HasB, 'LocalB missing from LocalsProcedure locals');
+  Assert.IsTrue(HasC, 'LocalC missing from LocalsProcedure locals');
 end;
 
 procedure TRsmReaderLegacyTests.DoTestLocalsHaveDistinctOffsets(AUse64Bit: Boolean);
@@ -381,57 +372,47 @@ var
   I, J   : Integer;
   RealOffsets, SynthOffsets: Integer;
 begin
-  Reader := TRsmReader.Create;
-  try
-    Reader.LoadFromFile(ResolveExePath(AUse64Bit));
-    ProcIdx := Reader.FindProcByName('LocalsProcedure');
-    Assert.IsTrue(ProcIdx >= 0, 'LocalsProcedure not found');
-    Proc := Reader.Procs[ProcIdx];
+  Reader := SharedRsmReader(ResolveExePath(AUse64Bit));
+  ProcIdx := Reader.FindProcByName('LocalsProcedure');
+  Assert.IsTrue(ProcIdx >= 0, 'LocalsProcedure not found');
+  Proc := Reader.Procs[ProcIdx];
 
-    SetLength(Seen, 0);
-    RealOffsets := 0;
-    SynthOffsets := 0;
-    for I := 0 to Proc.Locals.Count - 1 do
-      if Pos('Local', Proc.Locals[I].Name) = 1 then
-      begin
-        for J := 0 to High(Seen) do
-          Assert.AreNotEqual(Seen[J], Proc.Locals[I].BpOffset,
-            Format('Two locals share BP offset %d', [Proc.Locals[I].BpOffset]));
-        SetLength(Seen, Length(Seen) + 1);
-        Seen[High(Seen)] := Proc.Locals[I].BpOffset;
-        // Synthesized fallback values sit at -10000 and below; real
-        // BPRel offsets fit in a few-hundred-bytes window around 0.
-        if Proc.Locals[I].BpOffset <= -5000 then
-          Inc(SynthOffsets)
-        else
-          Inc(RealOffsets);
-      end;
-    Assert.IsTrue(Length(Seen) >= 3,
-      Format('Expected at least 3 LocalA/B/C entries, got %d', [Length(Seen)]));
-    Assert.AreEqual(0, SynthOffsets,
-      Format('LocalsProcedure has %d locals that fell back to a ' +
-             'synthesized BpOffset; the decoder did not recognize ' +
-             'their encoding (real=%d)',
-        [SynthOffsets, RealOffsets]));
-  finally
-    Reader.Free;
-  end;
+  SetLength(Seen, 0);
+  RealOffsets := 0;
+  SynthOffsets := 0;
+  for I := 0 to Proc.Locals.Count - 1 do
+    if Pos('Local', Proc.Locals[I].Name) = 1 then
+    begin
+      for J := 0 to High(Seen) do
+        Assert.AreNotEqual(Seen[J], Proc.Locals[I].BpOffset,
+          Format('Two locals share BP offset %d', [Proc.Locals[I].BpOffset]));
+      SetLength(Seen, Length(Seen) + 1);
+      Seen[High(Seen)] := Proc.Locals[I].BpOffset;
+      // Synthesized fallback values sit at -10000 and below; real
+      // BPRel offsets fit in a few-hundred-bytes window around 0.
+      if Proc.Locals[I].BpOffset <= -5000 then
+        Inc(SynthOffsets)
+      else
+        Inc(RealOffsets);
+    end;
+  Assert.IsTrue(Length(Seen) >= 3,
+    Format('Expected at least 3 LocalA/B/C entries, got %d', [Length(Seen)]));
+  Assert.AreEqual(0, SynthOffsets,
+    Format('LocalsProcedure has %d locals that fell back to a ' +
+           'synthesized BpOffset; the decoder did not recognize ' +
+           'their encoding (real=%d)',
+      [SynthOffsets, RealOffsets]));
 end;
 
 procedure TRsmReaderLegacyTests.DoTestFindProcByName(AUse64Bit: Boolean);
 var
   Reader: TRsmReader;
 begin
-  Reader := TRsmReader.Create;
-  try
-    Reader.LoadFromFile(ResolveExePath(AUse64Bit));
-    Assert.IsTrue(Reader.FindProcByName('localsprocedure') >= 0,
-      'FindProcByName must be case-insensitive');
-    Assert.AreEqual(-1, Reader.FindProcByName('ThisProcedureDoesNotExist__xyz'),
-      'Unknown name must return -1');
-  finally
-    Reader.Free;
-  end;
+  Reader := SharedRsmReader(ResolveExePath(AUse64Bit));
+  Assert.IsTrue(Reader.FindProcByName('localsprocedure') >= 0,
+    'FindProcByName must be case-insensitive');
+  Assert.AreEqual(-1, Reader.FindProcByName('ThisProcedureDoesNotExist__xyz'),
+    'Unknown name must return -1');
 end;
 
 procedure TRsmReaderLegacyTests.DoTestParsesClassMembers(AUse64Bit: Boolean);
@@ -440,41 +421,36 @@ var
   Member     : TRsmClassMember;
   ExpectedPtr: UInt32;
 begin
-  Reader := TRsmReader.Create;
-  try
-    Reader.LoadFromFile(ResolveExePath(AUse64Bit));
+  Reader := SharedRsmReader(ResolveExePath(AUse64Bit));
 
-    Assert.IsTrue(Reader.FindClassByName('TInner') >= 0,
-      'TInner class must be parsed from the RSM type stream');
-    Assert.IsTrue(Reader.FindClassByName('TOuter') >= 0,
-      'TOuter class must be parsed from the RSM type stream');
+  Assert.IsTrue(Reader.FindClassByName('TInner') >= 0,
+    'TInner class must be parsed from the RSM type stream');
+  Assert.IsTrue(Reader.FindClassByName('TOuter') >= 0,
+    'TOuter class must be parsed from the RSM type stream');
 
-    if AUse64Bit then ExpectedPtr := 8 else ExpectedPtr := 4;
+  if AUse64Bit then ExpectedPtr := 8 else ExpectedPtr := 4;
 
-    Assert.IsTrue(Reader.FindClassMember('TInner', 'FInnerInt', Member),
-      'TInner.FInnerInt must be parsed');
-    Assert.AreEqual(ExpectedPtr, Member.Offset);
+  Assert.IsTrue(Reader.FindClassMember('TInner', 'FInnerInt', Member),
+    'TInner.FInnerInt must be parsed');
+  Assert.AreEqual(ExpectedPtr, Member.Offset);
 
-    Assert.IsTrue(Reader.FindClassMember('TInner', 'FInnerStr', Member),
-      'TInner.FInnerStr must be parsed');
-    Assert.AreEqual(ExpectedPtr * 2, Member.Offset);
+  Assert.IsTrue(Reader.FindClassMember('TInner', 'FInnerStr', Member),
+    'TInner.FInnerStr must be parsed');
+  Assert.AreEqual(ExpectedPtr * 2, Member.Offset);
 
-    Assert.IsTrue(Reader.FindClassMember('TOuter', 'FOuterInt', Member));
-    Assert.AreEqual(ExpectedPtr, Member.Offset);
+  Assert.IsTrue(Reader.FindClassMember('TOuter', 'FOuterInt', Member));
+  Assert.AreEqual(ExpectedPtr, Member.Offset);
 
-    Assert.IsTrue(Reader.FindClassMember('TOuter', 'FOuterInner', Member));
-    Assert.AreEqual(ExpectedPtr * 2, Member.Offset);
+  Assert.IsTrue(Reader.FindClassMember('TOuter', 'FOuterInner', Member));
+  Assert.AreEqual(ExpectedPtr * 2, Member.Offset);
 
-    Assert.IsTrue(Reader.FindClassMember('TOuter', 'FOuterStr', Member));
-    Assert.AreEqual(ExpectedPtr * 3, Member.Offset);
+  Assert.IsTrue(Reader.FindClassMember('TOuter', 'FOuterStr', Member));
+  Assert.AreEqual(ExpectedPtr * 3, Member.Offset);
 
-    Assert.IsTrue(Reader.FindClassMember('touter', 'fouterint', Member),
-      'FindClassMember must be case-insensitive');
-    Assert.IsFalse(Reader.FindClassMember('TNoSuchClass', 'X', Member));
-    Assert.IsFalse(Reader.FindClassMember('TInner', 'NoSuchField', Member));
-  finally
-    Reader.Free;
-  end;
+  Assert.IsTrue(Reader.FindClassMember('touter', 'fouterint', Member),
+    'FindClassMember must be case-insensitive');
+  Assert.IsFalse(Reader.FindClassMember('TNoSuchClass', 'X', Member));
+  Assert.IsFalse(Reader.FindClassMember('TInner', 'NoSuchField', Member));
 end;
 
 procedure TRsmReaderLegacyTests.DoTestParsesRecordMembers(AUse64Bit: Boolean);
@@ -484,54 +460,49 @@ var
   PointIdx: Integer;
   RectIdx : Integer;
 begin
-  Reader := TRsmReader.Create;
-  try
-    Reader.LoadFromFile(ResolveExePath(AUse64Bit));
+  Reader := SharedRsmReader(ResolveExePath(AUse64Bit));
 
-    PointIdx := Reader.FindClassByName('TPoint2D');
-    RectIdx  := Reader.FindClassByName('TRect2D');
-    Assert.IsTrue(PointIdx >= 0, 'TPoint2D record must be parsed');
-    Assert.IsTrue(RectIdx  >= 0, 'TRect2D record must be parsed');
+  PointIdx := Reader.FindClassByName('TPoint2D');
+  RectIdx  := Reader.FindClassByName('TRect2D');
+  Assert.IsTrue(PointIdx >= 0, 'TPoint2D record must be parsed');
+  Assert.IsTrue(RectIdx  >= 0, 'TRect2D record must be parsed');
 
-    Assert.IsTrue(Reader.Classes[PointIdx].Kind = skRecord,
-      'TPoint2D must have Kind = skRecord');
-    Assert.IsTrue(Reader.Classes[RectIdx].Kind = skRecord,
-      'TRect2D must have Kind = skRecord');
+  Assert.IsTrue(Reader.Classes[PointIdx].Kind = skRecord,
+    'TPoint2D must have Kind = skRecord');
+  Assert.IsTrue(Reader.Classes[RectIdx].Kind = skRecord,
+    'TRect2D must have Kind = skRecord');
 
-    Assert.IsTrue(Reader.FindClassMember('TPoint2D', 'FX', Member));
-    Assert.AreEqual(UInt32(0), Member.Offset);
-    Assert.IsTrue(Reader.FindClassMember('TPoint2D', 'FY', Member));
-    Assert.AreEqual(UInt32(4), Member.Offset);
+  Assert.IsTrue(Reader.FindClassMember('TPoint2D', 'FX', Member));
+  Assert.AreEqual(UInt32(0), Member.Offset);
+  Assert.IsTrue(Reader.FindClassMember('TPoint2D', 'FY', Member));
+  Assert.AreEqual(UInt32(4), Member.Offset);
 
-    Assert.IsTrue(Reader.FindClassMember('TRect2D', 'FTopLeft', Member));
-    Assert.AreEqual(UInt32(0), Member.Offset);
-    Assert.IsTrue(Reader.FindClassMember('TRect2D', 'FBottomRight', Member));
-    Assert.AreEqual(UInt32(8), Member.Offset);
+  Assert.IsTrue(Reader.FindClassMember('TRect2D', 'FTopLeft', Member));
+  Assert.AreEqual(UInt32(0), Member.Offset);
+  Assert.IsTrue(Reader.FindClassMember('TRect2D', 'FBottomRight', Member));
+  Assert.AreEqual(UInt32(8), Member.Offset);
 
-    // TMixedRec stresses the offset decoder by mixing field widths in
-    // a single record: Int (4) + Int64 (8) + string (pointer-sized).
-    // Offsets must come from the byte stream, NOT from "total size /
-    // field count" which would only happen to fit homogeneous records.
-    Assert.IsTrue(Reader.FindClassByName('TMixedRec') >= 0,
-      'TMixedRec record must be parsed');
-    Assert.IsTrue(Reader.Classes[Reader.FindClassByName('TMixedRec')].Kind = skRecord,
-      'TMixedRec must have Kind = skRecord');
-    Assert.IsTrue(Reader.FindClassMember('TMixedRec', 'FMixedInt', Member),
-      'TMixedRec.FMixedInt must be parsed');
-    Assert.AreEqual(UInt32(0), Member.Offset, 'FMixedInt at offset 0');
-    Assert.IsTrue(Reader.FindClassMember('TMixedRec', 'FMixedInt64', Member),
-      'TMixedRec.FMixedInt64 must be parsed');
-    // Empirically Delphi aligns Int64 to 8 bytes regardless of platform
-    // when it follows a smaller field, so the offset is 8 on both archs.
-    Assert.AreEqual(UInt32(8), Member.Offset,
-      'FMixedInt64 must be 8-byte-aligned after the leading Integer');
-    Assert.IsTrue(Reader.FindClassMember('TMixedRec', 'FMixedStr', Member),
-      'TMixedRec.FMixedStr must be parsed');
-    Assert.AreEqual(UInt32(16), Member.Offset,
-      'FMixedStr lands at 16 (after Int + 4 padding + Int64)');
-  finally
-    Reader.Free;
-  end;
+  // TMixedRec stresses the offset decoder by mixing field widths in
+  // a single record: Int (4) + Int64 (8) + string (pointer-sized).
+  // Offsets must come from the byte stream, NOT from "total size /
+  // field count" which would only happen to fit homogeneous records.
+  Assert.IsTrue(Reader.FindClassByName('TMixedRec') >= 0,
+    'TMixedRec record must be parsed');
+  Assert.IsTrue(Reader.Classes[Reader.FindClassByName('TMixedRec')].Kind = skRecord,
+    'TMixedRec must have Kind = skRecord');
+  Assert.IsTrue(Reader.FindClassMember('TMixedRec', 'FMixedInt', Member),
+    'TMixedRec.FMixedInt must be parsed');
+  Assert.AreEqual(UInt32(0), Member.Offset, 'FMixedInt at offset 0');
+  Assert.IsTrue(Reader.FindClassMember('TMixedRec', 'FMixedInt64', Member),
+    'TMixedRec.FMixedInt64 must be parsed');
+  // Empirically Delphi aligns Int64 to 8 bytes regardless of platform
+  // when it follows a smaller field, so the offset is 8 on both archs.
+  Assert.AreEqual(UInt32(8), Member.Offset,
+    'FMixedInt64 must be 8-byte-aligned after the leading Integer');
+  Assert.IsTrue(Reader.FindClassMember('TMixedRec', 'FMixedStr', Member),
+    'TMixedRec.FMixedStr must be parsed');
+  Assert.AreEqual(UInt32(16), Member.Offset,
+    'FMixedStr lands at 16 (after Int + 4 padding + Int64)');
 end;
 
 procedure TRsmReaderLegacyTests.DoTestRecordTypeIdxRoundTrip(AUse64Bit: Boolean);
@@ -541,28 +512,23 @@ var
   TypeIdx : UInt32;
   Member  : TRsmClassMember;
 begin
-  Reader := TRsmReader.Create;
-  try
-    Reader.LoadFromFile(ResolveExePath(AUse64Bit));
+  Reader := SharedRsmReader(ResolveExePath(AUse64Bit));
 
-    PointIdx := Reader.FindClassByName('TPoint2D');
-    Assert.IsTrue(PointIdx >= 0);
-    TypeIdx := Reader.Classes[PointIdx].TypeIdx;
-    Assert.IsTrue(TypeIdx <> 0,
-      'TPoint2D must carry a non-zero RSM type-id for cross-reference');
+  PointIdx := Reader.FindClassByName('TPoint2D');
+  Assert.IsTrue(PointIdx >= 0);
+  TypeIdx := Reader.Classes[PointIdx].TypeIdx;
+  Assert.IsTrue(TypeIdx <> 0,
+    'TPoint2D must carry a non-zero RSM type-id for cross-reference');
 
-    Assert.AreEqual(PointIdx, Reader.FindStructByTypeIdx(TypeIdx));
+  Assert.AreEqual(PointIdx, Reader.FindStructByTypeIdx(TypeIdx));
 
-    Assert.IsTrue(Reader.FindStructMemberByTypeIdx(TypeIdx, 'FX', Member));
-    Assert.AreEqual(UInt32(0), Member.Offset);
-    Assert.IsTrue(Reader.FindStructMemberByTypeIdx(TypeIdx, 'FY', Member));
-    Assert.AreEqual(UInt32(4), Member.Offset);
+  Assert.IsTrue(Reader.FindStructMemberByTypeIdx(TypeIdx, 'FX', Member));
+  Assert.AreEqual(UInt32(0), Member.Offset);
+  Assert.IsTrue(Reader.FindStructMemberByTypeIdx(TypeIdx, 'FY', Member));
+  Assert.AreEqual(UInt32(4), Member.Offset);
 
-    Assert.IsFalse(Reader.FindStructMemberByTypeIdx($DEADBEEF, 'FX', Member));
-    Assert.IsFalse(Reader.FindStructMemberByTypeIdx(TypeIdx, 'FNoSuchField', Member));
-  finally
-    Reader.Free;
-  end;
+  Assert.IsFalse(Reader.FindStructMemberByTypeIdx($DEADBEEF, 'FX', Member));
+  Assert.IsFalse(Reader.FindStructMemberByTypeIdx(TypeIdx, 'FNoSuchField', Member));
 end;
 
 procedure TRsmReaderLegacyTests.DoTestClassFieldTypeIdxLinking(AUse64Bit: Boolean);
@@ -585,47 +551,42 @@ begin
   // is itself a known class or record must have Member.TypeIdx set
   // to that type's surrogate. This is what removes the
   // size+name-heuristic dependency in EvaluateVariable's dotted walk.
-  Reader := TRsmReader.Create;
-  try
-    Reader.LoadFromFile(ResolveExePath(AUse64Bit));
+  Reader := SharedRsmReader(ResolveExePath(AUse64Bit));
 
-    WithRecIdx := Reader.FindClassByName('TWithRec');
-    PointIdx   := Reader.FindClassByName('TPoint2D');
-    RectIdx    := Reader.FindClassByName('TRect2D');
-    PairIdx    := Reader.FindClassByName('TPair');
-    InnerIdx   := Reader.FindClassByName('TInner');
-    Assert.IsTrue(WithRecIdx >= 0);
-    Assert.IsTrue(PointIdx   >= 0);
-    Assert.IsTrue(RectIdx    >= 0);
-    Assert.IsTrue(PairIdx    >= 0);
-    Assert.IsTrue(InnerIdx   >= 0);
+  WithRecIdx := Reader.FindClassByName('TWithRec');
+  PointIdx   := Reader.FindClassByName('TPoint2D');
+  RectIdx    := Reader.FindClassByName('TRect2D');
+  PairIdx    := Reader.FindClassByName('TPair');
+  InnerIdx   := Reader.FindClassByName('TInner');
+  Assert.IsTrue(WithRecIdx >= 0);
+  Assert.IsTrue(PointIdx   >= 0);
+  Assert.IsTrue(RectIdx    >= 0);
+  Assert.IsTrue(PairIdx    >= 0);
+  Assert.IsTrue(InnerIdx   >= 0);
 
-    FOriginTypeIdx := 0;
-    FBoundsTypeIdx := 0;
-    FPairTypeIdx   := 0;
-    FNestedTypeIdx := 0;
-    Members := Reader.Classes[WithRecIdx].Members;
-    for I := 0 to Members.Count - 1 do
-    begin
-      if SameText(Members[I].Name, 'FOrigin')    then FOriginTypeIdx := Members[I].TypeIdx;
-      if SameText(Members[I].Name, 'FBounds')    then FBoundsTypeIdx := Members[I].TypeIdx;
-      if SameText(Members[I].Name, 'FPair')      then FPairTypeIdx   := Members[I].TypeIdx;
-      if SameText(Members[I].Name, 'FNestedObj') then FNestedTypeIdx := Members[I].TypeIdx;
-    end;
-
-    // Each record-/class-typed field must now resolve back to the
-    // declaring type via FindStructByTypeIdx.
-    Assert.AreEqual(PointIdx, Reader.FindStructByTypeIdx(FOriginTypeIdx),
-      'TWithRec.FOrigin must link to TPoint2D');
-    Assert.AreEqual(RectIdx, Reader.FindStructByTypeIdx(FBoundsTypeIdx),
-      'TWithRec.FBounds must link to TRect2D');
-    Assert.AreEqual(PairIdx, Reader.FindStructByTypeIdx(FPairTypeIdx),
-      'TWithRec.FPair must link to TPair');
-    Assert.AreEqual(InnerIdx, Reader.FindStructByTypeIdx(FNestedTypeIdx),
-      'TWithRec.FNestedObj must link to TInner');
-  finally
-    Reader.Free;
+  FOriginTypeIdx := 0;
+  FBoundsTypeIdx := 0;
+  FPairTypeIdx   := 0;
+  FNestedTypeIdx := 0;
+  Members := Reader.Classes[WithRecIdx].Members;
+  for I := 0 to Members.Count - 1 do
+  begin
+    if SameText(Members[I].Name, 'FOrigin')    then FOriginTypeIdx := Members[I].TypeIdx;
+    if SameText(Members[I].Name, 'FBounds')    then FBoundsTypeIdx := Members[I].TypeIdx;
+    if SameText(Members[I].Name, 'FPair')      then FPairTypeIdx   := Members[I].TypeIdx;
+    if SameText(Members[I].Name, 'FNestedObj') then FNestedTypeIdx := Members[I].TypeIdx;
   end;
+
+  // Each record-/class-typed field must now resolve back to the
+  // declaring type via FindStructByTypeIdx.
+  Assert.AreEqual(PointIdx, Reader.FindStructByTypeIdx(FOriginTypeIdx),
+    'TWithRec.FOrigin must link to TPoint2D');
+  Assert.AreEqual(RectIdx, Reader.FindStructByTypeIdx(FBoundsTypeIdx),
+    'TWithRec.FBounds must link to TRect2D');
+  Assert.AreEqual(PairIdx, Reader.FindStructByTypeIdx(FPairTypeIdx),
+    'TWithRec.FPair must link to TPair');
+  Assert.AreEqual(InnerIdx, Reader.FindStructByTypeIdx(FNestedTypeIdx),
+    'TWithRec.FNestedObj must link to TInner');
 end;
 
 procedure TRsmReaderLegacyTests.TestClassFieldTypeIdxLinking32;          begin DoTestClassFieldTypeIdxLinking(False);         end;
@@ -647,25 +608,20 @@ var
   ProcIdx: Integer;
   Proc   : TRsmProc;
 begin
-  Reader := TRsmReader.Create;
-  try
-    Reader.LoadFromFile(ResolveExePath(AUse64Bit));
-    ProcIdx := Reader.FindProcByName('LocalsProcedure');
-    Assert.IsTrue(ProcIdx >= 0, 'LocalsProcedure not found');
-    Proc := Reader.Procs[ProcIdx];
+  Reader := SharedRsmReader(ResolveExePath(AUse64Bit));
+  ProcIdx := Reader.FindProcByName('LocalsProcedure');
+  Assert.IsTrue(ProcIdx >= 0, 'LocalsProcedure not found');
+  Proc := Reader.Procs[ProcIdx];
 
-    Assert.IsTrue(Proc.SegmentOffset > 0,
-      'LocalsProcedure must have a decoded SegmentOffset (RSM-only, no map patch)');
+  Assert.IsTrue(Proc.SegmentOffset > 0,
+    'LocalsProcedure must have a decoded SegmentOffset (RSM-only, no map patch)');
 
-    Assert.AreEqual(ProcIdx,
-      Reader.FindProcContaining(Proc.SegmentOffset + Proc.Size div 2));
-    Assert.AreEqual(ProcIdx,
-      Reader.FindProcContaining(Proc.SegmentOffset));
-    Assert.AreNotEqual(ProcIdx,
-      Reader.FindProcContaining(Proc.SegmentOffset + Proc.Size));
-  finally
-    Reader.Free;
-  end;
+  Assert.AreEqual(ProcIdx,
+    Reader.FindProcContaining(Proc.SegmentOffset + Proc.Size div 2));
+  Assert.AreEqual(ProcIdx,
+    Reader.FindProcContaining(Proc.SegmentOffset));
+  Assert.AreNotEqual(ProcIdx,
+    Reader.FindProcContaining(Proc.SegmentOffset + Proc.Size));
 end;
 
 procedure TRsmReaderLegacyTests.TestFindProcContaining32;                begin DoTestFindProcContaining(False);               end;
@@ -676,29 +632,24 @@ var
   Member     : TRsmClassMember;
   ExpectedPtr: UInt32;
 begin
-  Reader := TRsmReader.Create;
-  try
-    Reader.LoadFromFile(ResolveExePath(AUse64Bit));
+  Reader := SharedRsmReader(ResolveExePath(AUse64Bit));
 
-    Assert.IsTrue(Reader.FindClassByName('TDerived') >= 0,
-      'TDerived must be discovered as a class');
+  Assert.IsTrue(Reader.FindClassByName('TDerived') >= 0,
+    'TDerived must be discovered as a class');
 
-    // Pointer width determines the slot the first own field sits in:
-    // class instance layout is <VMT-ptr> followed by parent fields,
-    // then own fields. TDerived inherits FInnerInt (offset Ptr) and
-    // FInnerStr (offset Ptr*2), so its own fields start at Ptr*3.
-    if AUse64Bit then ExpectedPtr := 8 else ExpectedPtr := 4;
+  // Pointer width determines the slot the first own field sits in:
+  // class instance layout is <VMT-ptr> followed by parent fields,
+  // then own fields. TDerived inherits FInnerInt (offset Ptr) and
+  // FInnerStr (offset Ptr*2), so its own fields start at Ptr*3.
+  if AUse64Bit then ExpectedPtr := 8 else ExpectedPtr := 4;
 
-    Assert.IsTrue(Reader.FindClassMember('TDerived', 'FDerivedExtra', Member),
-      'TDerived.FDerivedExtra (own field) must be parsed');
-    Assert.AreEqual(ExpectedPtr * 3, Member.Offset);
+  Assert.IsTrue(Reader.FindClassMember('TDerived', 'FDerivedExtra', Member),
+    'TDerived.FDerivedExtra (own field) must be parsed');
+  Assert.AreEqual(ExpectedPtr * 3, Member.Offset);
 
-    Assert.IsTrue(Reader.FindClassMember('TDerived', 'FDerivedLabel', Member),
-      'TDerived.FDerivedLabel (own field) must be parsed');
-    Assert.AreEqual(ExpectedPtr * 4, Member.Offset);
-  finally
-    Reader.Free;
-  end;
+  Assert.IsTrue(Reader.FindClassMember('TDerived', 'FDerivedLabel', Member),
+    'TDerived.FDerivedLabel (own field) must be parsed');
+  Assert.AreEqual(ExpectedPtr * 4, Member.Offset);
 end;
 
 procedure TRsmReaderLegacyTests.DoTestDerivedInheritsBaseFields(AUse64Bit: Boolean);
@@ -707,25 +658,20 @@ var
   Member     : TRsmClassMember;
   ExpectedPtr: UInt32;
 begin
-  Reader := TRsmReader.Create;
-  try
-    Reader.LoadFromFile(ResolveExePath(AUse64Bit));
+  Reader := SharedRsmReader(ResolveExePath(AUse64Bit));
 
-    if AUse64Bit then ExpectedPtr := 8 else ExpectedPtr := 4;
+  if AUse64Bit then ExpectedPtr := 8 else ExpectedPtr := 4;
 
-    // The inherited TInner fields must be reachable through the
-    // derived class -- otherwise expressions like
-    // GGlobalDerived.FInnerInt can't be evaluated.
-    Assert.IsTrue(Reader.FindClassMember('TDerived', 'FInnerInt', Member),
-      'TDerived must inherit FInnerInt from TInner');
-    Assert.AreEqual(ExpectedPtr, Member.Offset);
+  // The inherited TInner fields must be reachable through the
+  // derived class -- otherwise expressions like
+  // GGlobalDerived.FInnerInt can't be evaluated.
+  Assert.IsTrue(Reader.FindClassMember('TDerived', 'FInnerInt', Member),
+    'TDerived must inherit FInnerInt from TInner');
+  Assert.AreEqual(ExpectedPtr, Member.Offset);
 
-    Assert.IsTrue(Reader.FindClassMember('TDerived', 'FInnerStr', Member),
-      'TDerived must inherit FInnerStr from TInner');
-    Assert.AreEqual(ExpectedPtr * 2, Member.Offset);
-  finally
-    Reader.Free;
-  end;
+  Assert.IsTrue(Reader.FindClassMember('TDerived', 'FInnerStr', Member),
+    'TDerived must inherit FInnerStr from TInner');
+  Assert.AreEqual(ExpectedPtr * 2, Member.Offset);
 end;
 
 /// <summary>
@@ -744,37 +690,32 @@ var
   Member     : TRsmClassMember;
   ExpectedPtr: UInt32;
 begin
-  Reader := TRsmReader.Create;
-  try
-    Reader.LoadFromFile(ResolveExePath(AUse64Bit));
+  Reader := SharedRsmReader(ResolveExePath(AUse64Bit));
 
-    if AUse64Bit then ExpectedPtr := 8 else ExpectedPtr := 4;
+  if AUse64Bit then ExpectedPtr := 8 else ExpectedPtr := 4;
 
-    // Own field of TDeepDerived: no walk required.
-    Assert.IsTrue(Reader.FindClassMember('TDeepDerived', 'FDeepFlag', Member),
-      'TDeepDerived.FDeepFlag (own field) must be parsed');
-    Assert.AreEqual(ExpectedPtr * 5, Member.Offset);
+  // Own field of TDeepDerived: no walk required.
+  Assert.IsTrue(Reader.FindClassMember('TDeepDerived', 'FDeepFlag', Member),
+    'TDeepDerived.FDeepFlag (own field) must be parsed');
+  Assert.AreEqual(ExpectedPtr * 5, Member.Offset);
 
-    // One hop up to TDerived.
-    Assert.IsTrue(Reader.FindClassMember('TDeepDerived', 'FDerivedExtra', Member),
-      'TDeepDerived must inherit FDerivedExtra from TDerived (one hop up)');
-    Assert.AreEqual(ExpectedPtr * 3, Member.Offset);
+  // One hop up to TDerived.
+  Assert.IsTrue(Reader.FindClassMember('TDeepDerived', 'FDerivedExtra', Member),
+    'TDeepDerived must inherit FDerivedExtra from TDerived (one hop up)');
+  Assert.AreEqual(ExpectedPtr * 3, Member.Offset);
 
-    Assert.IsTrue(Reader.FindClassMember('TDeepDerived', 'FDerivedLabel', Member),
-      'TDeepDerived must inherit FDerivedLabel from TDerived (one hop up)');
-    Assert.AreEqual(ExpectedPtr * 4, Member.Offset);
+  Assert.IsTrue(Reader.FindClassMember('TDeepDerived', 'FDerivedLabel', Member),
+    'TDeepDerived must inherit FDerivedLabel from TDerived (one hop up)');
+  Assert.AreEqual(ExpectedPtr * 4, Member.Offset);
 
-    // Two hops up to TInner.
-    Assert.IsTrue(Reader.FindClassMember('TDeepDerived', 'FInnerInt', Member),
-      'TDeepDerived must inherit FInnerInt from TInner (two hops up)');
-    Assert.AreEqual(ExpectedPtr, Member.Offset);
+  // Two hops up to TInner.
+  Assert.IsTrue(Reader.FindClassMember('TDeepDerived', 'FInnerInt', Member),
+    'TDeepDerived must inherit FInnerInt from TInner (two hops up)');
+  Assert.AreEqual(ExpectedPtr, Member.Offset);
 
-    Assert.IsTrue(Reader.FindClassMember('TDeepDerived', 'FInnerStr', Member),
-      'TDeepDerived must inherit FInnerStr from TInner (two hops up)');
-    Assert.AreEqual(ExpectedPtr * 2, Member.Offset);
-  finally
-    Reader.Free;
-  end;
+  Assert.IsTrue(Reader.FindClassMember('TDeepDerived', 'FInnerStr', Member),
+    'TDeepDerived must inherit FInnerStr from TInner (two hops up)');
+  Assert.AreEqual(ExpectedPtr * 2, Member.Offset);
 end;
 
 /// <summary>
@@ -795,28 +736,23 @@ var
   Member   : TRsmClassMember;
   StrIdx   : Integer;
 begin
-  Reader := TRsmReader.Create;
-  try
-    Reader.LoadFromFile(ResolveExePath(AUse64Bit));
+  Reader := SharedRsmReader(ResolveExePath(AUse64Bit));
 
-    Assert.IsTrue(Reader.FindClassByName('TStringList') >= 0,
-      'TStringList must be discovered as a class');
-    StrIdx := Reader.FindClassByName('TStrings');
-    Assert.IsTrue(StrIdx >= 0,
-      'TStrings must be discovered as a class (general discovery, ' +
-      'not TComponent-specific)');
+  Assert.IsTrue(Reader.FindClassByName('TStringList') >= 0,
+    'TStringList must be discovered as a class');
+  StrIdx := Reader.FindClassByName('TStrings');
+  Assert.IsTrue(StrIdx >= 0,
+    'TStrings must be discovered as a class (general discovery, ' +
+    'not TComponent-specific)');
 
-    Assert.IsTrue(
-      Reader.FindClassMember('TStringList', 'FCount', Member),
-      'TStringList.FCount (own field) must resolve');
-    Assert.IsTrue(Reader.FindClassMember(StrIdx, 'FUpdateCount', Member), 'TStrings.FUpdateCount (own field)');
-    Assert.IsTrue(Reader.FindClassMember('TStringList', 'FUpdateCount', Member),
-      'TStringList.FUpdateCount (a field of TStrings) must resolve');
-    Assert.IsFalse(Reader.FindClassMember(StrIdx, 'FCount', Member),
-      'TStrings has no FCount: that is a field of TStringList');
-  finally
-    Reader.Free;
-  end;
+  Assert.IsTrue(
+    Reader.FindClassMember('TStringList', 'FCount', Member),
+    'TStringList.FCount (own field) must resolve');
+  Assert.IsTrue(Reader.FindClassMember(StrIdx, 'FUpdateCount', Member), 'TStrings.FUpdateCount (own field)');
+  Assert.IsTrue(Reader.FindClassMember('TStringList', 'FUpdateCount', Member),
+    'TStringList.FUpdateCount (a field of TStrings) must resolve');
+  Assert.IsFalse(Reader.FindClassMember(StrIdx, 'FCount', Member),
+    'TStrings has no FCount: that is a field of TStringList');
 end;
 
 procedure TRsmReaderLegacyTests.DoTestEdgeCaseLocalsAllDecoded(AUse64Bit: Boolean);
@@ -835,36 +771,31 @@ var
   Synth  : Integer;
   Names  : String;
 begin
-  Reader := TRsmReader.Create;
-  try
-    Reader.LoadFromFile(ResolveExePath(AUse64Bit));
-    ProcIdx := Reader.FindProcByName('EdgeCaseLocalsProcedure');
-    Assert.IsTrue(ProcIdx >= 0, 'EdgeCaseLocalsProcedure not found');
-    Proc := Reader.Procs[ProcIdx];
+  Reader := SharedRsmReader(ResolveExePath(AUse64Bit));
+  ProcIdx := Reader.FindProcByName('EdgeCaseLocalsProcedure');
+  Assert.IsTrue(ProcIdx >= 0, 'EdgeCaseLocalsProcedure not found');
+  Proc := Reader.Procs[ProcIdx];
 
-    Assert.IsTrue(Proc.Locals.Count >= 5,
-      Format('EdgeCaseLocalsProcedure should expose multiple locals; got %d',
-        [Proc.Locals.Count]));
+  Assert.IsTrue(Proc.Locals.Count >= 5,
+    Format('EdgeCaseLocalsProcedure should expose multiple locals; got %d',
+      [Proc.Locals.Count]));
 
-    Synth := 0;
-    Names := '';
-    for I := 0 to Proc.Locals.Count - 1 do
-      if Pos('Local', Proc.Locals[I].Name) = 1 then
+  Synth := 0;
+  Names := '';
+  for I := 0 to Proc.Locals.Count - 1 do
+    if Pos('Local', Proc.Locals[I].Name) = 1 then
+    begin
+      if Proc.Locals[I].BpOffset <= -5000 then
       begin
-        if Proc.Locals[I].BpOffset <= -5000 then
-        begin
-          Inc(Synth);
-          if Names <> '' then Names := Names + ', ';
-          Names := Names + Proc.Locals[I].Name;
-        end;
+        Inc(Synth);
+        if Names <> '' then Names := Names + ', ';
+        Names := Names + Proc.Locals[I].Name;
       end;
-    Assert.AreEqual(0, Synth,
-      Format('%d edge-case locals fell back to a synthesized BpOffset ' +
-             '(unrecognized encoding): %s',
-        [Synth, Names]));
-  finally
-    Reader.Free;
-  end;
+    end;
+  Assert.AreEqual(0, Synth,
+    Format('%d edge-case locals fell back to a synthesized BpOffset ' +
+           '(unrecognized encoding): %s',
+      [Synth, Names]));
 end;
 
 /// <summary>
@@ -889,27 +820,22 @@ var
   Proc       : TRsmProc;
   Found      : Boolean;
 begin
-  Reader := TRsmReader.Create;
-  try
-    Reader.LoadFromFile(ResolveExePath(AUse64Bit));
-    ProcIdx := Reader.FindProcByName('OpenArrayStringProcedure');
-    Assert.IsTrue(ProcIdx >= 0, 'OpenArrayStringProcedure not found');
-    Proc := Reader.Procs[ProcIdx];
+  Reader := SharedRsmReader(ResolveExePath(AUse64Bit));
+  ProcIdx := Reader.FindProcByName('OpenArrayStringProcedure');
+  Assert.IsTrue(ProcIdx >= 0, 'OpenArrayStringProcedure not found');
+  Proc := Reader.Procs[ProcIdx];
 
-    Found := False;
-    for I := 0 to Proc.Locals.Count - 1 do
-      if SameText(Proc.Locals[I].Name, 'AItems') then
-      begin
-        Found := True;
-        Assert.IsTrue(Proc.Locals[I].Kind = lkRegister,
-          'AItems must be flagged as a register parameter');
-        Assert.AreEqual(Byte(0), Proc.Locals[I].RegParamIdx,
-          'AItems is the first declared param, so RegParamIdx = 0');
-      end;
-    Assert.IsTrue(Found, 'AItems parameter missing from OpenArrayStringProcedure');
-  finally
-    Reader.Free;
-  end;
+  Found := False;
+  for I := 0 to Proc.Locals.Count - 1 do
+    if SameText(Proc.Locals[I].Name, 'AItems') then
+    begin
+      Found := True;
+      Assert.IsTrue(Proc.Locals[I].Kind = lkRegister,
+        'AItems must be flagged as a register parameter');
+      Assert.AreEqual(Byte(0), Proc.Locals[I].RegParamIdx,
+        'AItems is the first declared param, so RegParamIdx = 0');
+    end;
+  Assert.IsTrue(Found, 'AItems parameter missing from OpenArrayStringProcedure');
 end;
 
 // §6.30 helper: find a named local's BPRel offset within a proc.
@@ -952,57 +878,52 @@ var
   BigOfs  : Int32;
   Offsets : array[0..5] of Int32;
 begin
-  Reader := TRsmReader.Create;
-  try
-    Reader.LoadFromFile(ResolveExePath(AUse64Bit));
-    ProcIdx := Reader.FindProcByName('InlineVarLocalsProcedure');
-    Assert.IsTrue(ProcIdx >= 0, 'InlineVarLocalsProcedure not found');
-    Proc := Reader.Procs[ProcIdx];
+  Reader := SharedRsmReader(ResolveExePath(AUse64Bit));
+  ProcIdx := Reader.FindProcByName('InlineVarLocalsProcedure');
+  Assert.IsTrue(ProcIdx >= 0, 'InlineVarLocalsProcedure not found');
+  Proc := Reader.Procs[ProcIdx];
 
-    for I := 0 to High(IV) do
-    begin
-      Assert.IsTrue(TryGetLocalOffset(Proc, IV[I], Ofs),
-        Format('inline var %s missing from InlineVarLocalsProcedure', [IV[I]]));
-      Offsets[I] := Ofs;
-      // Sane BP-relative window: below EBP, not a ~128x misfire, not the
-      // -10000-based synthesized fallback.
-      Assert.IsTrue((Ofs < 0) and (Ofs > -4096),
-        Format('inline var %s decoded to implausible BpOffset %d ' +
-               '(pre-fix misfire or fallback)', [IV[I], Ofs]));
-    end;
-    // Distinct slots.
-    for I := 0 to High(IV) do
-      for J := I + 1 to High(IV) do
-        Assert.AreNotEqual(Offsets[I], Offsets[J],
-          Format('inline vars %s and %s share BpOffset %d',
-            [IV[I], IV[J], Offsets[I]]));
-
-    // LocalIVBig is the 512-byte array -> WIDE offset form, far below the
-    // scalars (all of which sit within EBP-64). This specifically pins
-    // the (2-byte type, wide offset) decode.
-    Assert.IsTrue(TryGetLocalOffset(Proc, 'LocalIVBig', BigOfs), 'LocalIVBig missing');
-    Assert.IsTrue(BigOfs < -100,
-      Format('LocalIVBig (512-byte array) should use the wide offset form ' +
-             'well below EBP; got %d', [BigOfs]));
-    for I := 0 to High(IV) do
-      if not SameText(IV[I], 'LocalIVBig') then
-        Assert.IsTrue(Offsets[I] > BigOfs,
-          Format('scalar inline var %s (%d) should sit above the array ' +
-                 'LocalIVBig (%d)', [IV[I], Offsets[I], BigOfs]));
-
-    // Leakage guard: the classic $66 $00 $00 form is untouched.
-    ProcIdx := Reader.FindProcByName('LocalsProcedure');
-    Assert.IsTrue(ProcIdx >= 0, 'LocalsProcedure not found');
-    Proc := Reader.Procs[ProcIdx];
-    Assert.IsTrue(TryGetLocalOffset(Proc, 'LocalA', Ofs) and (Ofs < 0) and (Ofs > -4096),
-      Format('classic LocalA regressed: %d', [Ofs]));
-    Assert.IsTrue(TryGetLocalOffset(Proc, 'LocalB', Ofs) and (Ofs < 0) and (Ofs > -4096),
-      Format('classic LocalB regressed: %d', [Ofs]));
-    Assert.IsTrue(TryGetLocalOffset(Proc, 'LocalC', Ofs) and (Ofs < 0) and (Ofs > -4096),
-      Format('classic LocalC regressed: %d', [Ofs]));
-  finally
-    Reader.Free;
+  for I := 0 to High(IV) do
+  begin
+    Assert.IsTrue(TryGetLocalOffset(Proc, IV[I], Ofs),
+      Format('inline var %s missing from InlineVarLocalsProcedure', [IV[I]]));
+    Offsets[I] := Ofs;
+    // Sane BP-relative window: below EBP, not a ~128x misfire, not the
+    // -10000-based synthesized fallback.
+    Assert.IsTrue((Ofs < 0) and (Ofs > -4096),
+      Format('inline var %s decoded to implausible BpOffset %d ' +
+             '(pre-fix misfire or fallback)', [IV[I], Ofs]));
   end;
+  // Distinct slots.
+  for I := 0 to High(IV) do
+    for J := I + 1 to High(IV) do
+      Assert.AreNotEqual(Offsets[I], Offsets[J],
+        Format('inline vars %s and %s share BpOffset %d',
+          [IV[I], IV[J], Offsets[I]]));
+
+  // LocalIVBig is the 512-byte array -> WIDE offset form, far below the
+  // scalars (all of which sit within EBP-64). This specifically pins
+  // the (2-byte type, wide offset) decode.
+  Assert.IsTrue(TryGetLocalOffset(Proc, 'LocalIVBig', BigOfs), 'LocalIVBig missing');
+  Assert.IsTrue(BigOfs < -100,
+    Format('LocalIVBig (512-byte array) should use the wide offset form ' +
+           'well below EBP; got %d', [BigOfs]));
+  for I := 0 to High(IV) do
+    if not SameText(IV[I], 'LocalIVBig') then
+      Assert.IsTrue(Offsets[I] > BigOfs,
+        Format('scalar inline var %s (%d) should sit above the array ' +
+               'LocalIVBig (%d)', [IV[I], Offsets[I], BigOfs]));
+
+  // Leakage guard: the classic $66 $00 $00 form is untouched.
+  ProcIdx := Reader.FindProcByName('LocalsProcedure');
+  Assert.IsTrue(ProcIdx >= 0, 'LocalsProcedure not found');
+  Proc := Reader.Procs[ProcIdx];
+  Assert.IsTrue(TryGetLocalOffset(Proc, 'LocalA', Ofs) and (Ofs < 0) and (Ofs > -4096),
+    Format('classic LocalA regressed: %d', [Ofs]));
+  Assert.IsTrue(TryGetLocalOffset(Proc, 'LocalB', Ofs) and (Ofs < 0) and (Ofs > -4096),
+    Format('classic LocalB regressed: %d', [Ofs]));
+  Assert.IsTrue(TryGetLocalOffset(Proc, 'LocalC', Ofs) and (Ofs < 0) and (Ofs > -4096),
+    Format('classic LocalC regressed: %d', [Ofs]));
 end;
 
 procedure TRsmReaderLegacyTests.DoTestInlineVarWideOffsetMonotonic(AUse64Bit: Boolean);
@@ -1021,33 +942,28 @@ var
   Vals    : array[1..24] of Int32;
   Step    : Int32;
 begin
-  Reader := TRsmReader.Create;
-  try
-    Reader.LoadFromFile(ResolveExePath(AUse64Bit));
-    ProcIdx := Reader.FindProcByName('InlineVarManyIntsProcedure');
-    Assert.IsTrue(ProcIdx >= 0, 'InlineVarManyIntsProcedure not found');
-    Proc := Reader.Procs[ProcIdx];
+  Reader := SharedRsmReader(ResolveExePath(AUse64Bit));
+  ProcIdx := Reader.FindProcByName('InlineVarManyIntsProcedure');
+  Assert.IsTrue(ProcIdx >= 0, 'InlineVarManyIntsProcedure not found');
+  Proc := Reader.Procs[ProcIdx];
 
-    for I := 1 to 24 do
-    begin
-      Assert.IsTrue(TryGetLocalOffset(Proc, Format('IV%.2d', [I]), Ofs),
-        Format('inline int IV%.2d missing', [I]));
-      Vals[I] := Ofs;
-      Assert.IsTrue((Ofs < 0) and (Ofs > -4096),
-        Format('IV%.2d decoded to implausible BpOffset %d', [I, Ofs]));
-    end;
-
-    Step := Vals[2] - Vals[1];
-    Assert.IsTrue((Step < 0) and (Step >= -16),
-      Format('inline int slot step %d is not a sane scalar stride', [Step]));
-    for I := 2 to 24 do
-      Assert.AreEqual(Step, Vals[I] - Vals[I - 1],
-        Format('IV%.2d breaks the constant -%d stride (got %d -> %d): the ' +
-               'wide 1-byte-type offset form mis-decoded',
-          [I, -Step, Vals[I - 1], Vals[I]]));
-  finally
-    Reader.Free;
+  for I := 1 to 24 do
+  begin
+    Assert.IsTrue(TryGetLocalOffset(Proc, Format('IV%.2d', [I]), Ofs),
+      Format('inline int IV%.2d missing', [I]));
+    Vals[I] := Ofs;
+    Assert.IsTrue((Ofs < 0) and (Ofs > -4096),
+      Format('IV%.2d decoded to implausible BpOffset %d', [I, Ofs]));
   end;
+
+  Step := Vals[2] - Vals[1];
+  Assert.IsTrue((Step < 0) and (Step >= -16),
+    Format('inline int slot step %d is not a sane scalar stride', [Step]));
+  for I := 2 to 24 do
+    Assert.AreEqual(Step, Vals[I] - Vals[I - 1],
+      Format('IV%.2d breaks the constant -%d stride (got %d -> %d): the ' +
+             'wide 1-byte-type offset form mis-decoded',
+        [I, -Step, Vals[I - 1], Vals[I]]));
 end;
 
 procedure TRsmReaderLegacyTests.DoTestNonTPrefixClassDiscovered(AUse64Bit: Boolean);
@@ -1064,34 +980,29 @@ var
   Member     : TRsmClassMember;
   ExpectedPtr: UInt32;
 begin
-  Reader := TRsmReader.Create;
-  try
-    Reader.LoadFromFile(ResolveExePath(AUse64Bit));
-    if AUse64Bit then ExpectedPtr := 8 else ExpectedPtr := 4;
+  Reader := SharedRsmReader(ResolveExePath(AUse64Bit));
+  if AUse64Bit then ExpectedPtr := 8 else ExpectedPtr := 4;
 
-    Assert.IsTrue(Reader.FindClassByName('CNonTPrefixHost') >= 0,
-      'CNonTPrefixHost (C-prefixed) must be discovered now the T-only ' +
-      'name gate is gone');
+  Assert.IsTrue(Reader.FindClassByName('CNonTPrefixHost') >= 0,
+    'CNonTPrefixHost (C-prefixed) must be discovered now the T-only ' +
+    'name gate is gone');
 
-    Assert.IsTrue(Reader.FindClassMember('CNonTPrefixHost', 'FNonTInt', Member),
-      'CNonTPrefixHost.FNonTInt must be parsed');
-    Assert.AreEqual<UInt32>(ExpectedPtr * 1, Member.Offset,
-      'FNonTInt is the first own field, right after the VMT pointer');
+  Assert.IsTrue(Reader.FindClassMember('CNonTPrefixHost', 'FNonTInt', Member),
+    'CNonTPrefixHost.FNonTInt must be parsed');
+  Assert.AreEqual<UInt32>(ExpectedPtr * 1, Member.Offset,
+    'FNonTInt is the first own field, right after the VMT pointer');
 
-    Assert.IsTrue(Reader.FindClassMember('CNonTPrefixHost', 'FNonTStr', Member),
-      'CNonTPrefixHost.FNonTStr must be parsed');
-    Assert.AreEqual<UInt32>(ExpectedPtr * 2, Member.Offset);
+  Assert.IsTrue(Reader.FindClassMember('CNonTPrefixHost', 'FNonTStr', Member),
+    'CNonTPrefixHost.FNonTStr must be parsed');
+  Assert.AreEqual<UInt32>(ExpectedPtr * 2, Member.Offset);
 
-    Assert.IsTrue(Reader.FindClassMember('CNonTPrefixHost', 'FNonTObj', Member),
-      'CNonTPrefixHost.FNonTObj must be parsed');
-    Assert.AreEqual<UInt32>(ExpectedPtr * 3, Member.Offset);
+  Assert.IsTrue(Reader.FindClassMember('CNonTPrefixHost', 'FNonTObj', Member),
+    'CNonTPrefixHost.FNonTObj must be parsed');
+  Assert.AreEqual<UInt32>(ExpectedPtr * 3, Member.Offset);
 
-    // Leakage guard: the common 'T'-prefixed path is unaffected.
-    Assert.IsTrue(Reader.FindClassByName('TInner') >= 0,
-      'TInner (T-prefixed) must still be discovered after the gate widened');
-  finally
-    Reader.Free;
-  end;
+  // Leakage guard: the common 'T'-prefixed path is unaffected.
+  Assert.IsTrue(Reader.FindClassByName('TInner') >= 0,
+    'TInner (T-prefixed) must still be discovered after the gate widened');
 end;
 
 procedure TRsmReaderLegacyTests.DoTestGuidLocalNotEnum(AUse64Bit: Boolean);
@@ -1103,41 +1014,36 @@ var
   Found      : Boolean;
   Diag       : String;
 begin
-  Reader := TRsmReader.Create;
-  try
-    Reader.LoadFromFile(ResolveExePath(AUse64Bit));
-    ProcIdx := Reader.FindProcByName('GuidLocalProbe');
-    Assert.IsTrue(ProcIdx >= 0, 'GuidLocalProbe not found in parsed procs');
-    Proc := Reader.Procs[ProcIdx];
+  Reader := SharedRsmReader(ResolveExePath(AUse64Bit));
+  ProcIdx := Reader.FindProcByName('GuidLocalProbe');
+  Assert.IsTrue(ProcIdx >= 0, 'GuidLocalProbe not found in parsed procs');
+  Proc := Reader.Procs[ProcIdx];
 
-    GuidTypeIdx := 0;
-    Found       := False;
-    Diag        := '';
-    for I := 0 to Proc.Locals.Count - 1 do
+  GuidTypeIdx := 0;
+  Found       := False;
+  Diag        := '';
+  for I := 0 to Proc.Locals.Count - 1 do
+  begin
+    // Diagnostic context surfaced in the failure message: each local's
+    // decoded TypeIdx and whether it is classified as an enum.
+    Diag := Diag + Format('[%s typeIdx=$%x isEnum=%s] ',
+      [Proc.Locals[I].Name, Proc.Locals[I].TypeIdx,
+       BoolToStr(Reader.ClassifyEnumTypeIndex(Proc.SourceFileIdx,
+         Proc.Locals[I].TypeIdx) = eaEnum, True)]);
+    if SameText(Proc.Locals[I].Name, 'GuidLocal') then
     begin
-      // Diagnostic context surfaced in the failure message: each local's
-      // decoded TypeIdx and whether it is classified as an enum.
-      Diag := Diag + Format('[%s typeIdx=$%x isEnum=%s] ',
-        [Proc.Locals[I].Name, Proc.Locals[I].TypeIdx,
-         BoolToStr(Reader.ClassifyEnumTypeIndex(Proc.SourceFileIdx,
-           Proc.Locals[I].TypeIdx) = eaEnum, True)]);
-      if SameText(Proc.Locals[I].Name, 'GuidLocal') then
-      begin
-        GuidTypeIdx := Proc.Locals[I].TypeIdx;
-        Found       := True;
-      end;
+      GuidTypeIdx := Proc.Locals[I].TypeIdx;
+      Found       := True;
     end;
-
-    Assert.IsTrue(Found, 'GuidLocal local missing from GuidLocalProbe. ' +
-      'Locals: ' + Diag);
-    // The defect: the TGUID local's type index is classified as an enum,
-    // so AutoDetectFormatterName Path-3 picks the 'enum' formatter.
-    Assert.IsFalse(Reader.ClassifyEnumTypeIndex(Proc.SourceFileIdx, GuidTypeIdx) = eaEnum,
-      Format('TGUID local TypeIdx $%x must NOT be an enum. Locals: %s',
-        [GuidTypeIdx, Diag]));
-  finally
-    Reader.Free;
   end;
+
+  Assert.IsTrue(Found, 'GuidLocal local missing from GuidLocalProbe. ' +
+    'Locals: ' + Diag);
+  // The defect: the TGUID local's type index is classified as an enum,
+  // so AutoDetectFormatterName Path-3 picks the 'enum' formatter.
+  Assert.IsFalse(Reader.ClassifyEnumTypeIndex(Proc.SourceFileIdx, GuidTypeIdx) = eaEnum,
+    Format('TGUID local TypeIdx $%x must NOT be an enum. Locals: %s',
+      [GuidTypeIdx, Diag]));
 end;
 
 procedure TRsmReaderLegacyTests.TestGuidLocalNotEnum32;                  begin DoTestGuidLocalNotEnum(False);                 end;
@@ -1207,14 +1113,9 @@ procedure TRsmReaderLegacyTests.TestFindGlobalTypeIdx32;
 var
   Reader: TRsmReader;
 begin
-  Reader := TRsmReader.Create;
-  try
-    Reader.LoadFromFile(ResolveExePath(False));
-    CheckGlobalResolvesTo(Reader, 'GGlobalMixed', 'TMixedRec');
-    CheckGlobalResolvesTo(Reader, 'GGlobalP3D',   'TPoint3D');
-  finally
-    Reader.Free;
-  end;
+  Reader := SharedRsmReader(ResolveExePath(False));
+  CheckGlobalResolvesTo(Reader, 'GGlobalMixed', 'TMixedRec');
+  CheckGlobalResolvesTo(Reader, 'GGlobalP3D',   'TPoint3D');
 end;
 
 {$IFDEF CPUX64}
@@ -1298,15 +1199,10 @@ var
   end;
 
 begin
-  Reader := TRsmReader.Create;
-  try
-    Reader.LoadFromFile(ResolveExePath(True));
-    AssertResolves(Control, True);
-    for I := Low(Victims) to High(Victims) do
-      AssertResolves(Victims[I], False);
-  finally
-    Reader.Free;
-  end;
+  Reader := SharedRsmReader(ResolveExePath(True));
+  AssertResolves(Control, True);
+  for I := Low(Victims) to High(Victims) do
+    AssertResolves(Victims[I], False);
 end;
 procedure TRsmReaderLegacyTests.TestParsesClassMembers64;               begin DoTestParsesClassMembers(True);                end;
 procedure TRsmReaderLegacyTests.TestParsesRecordMembers64;              begin DoTestParsesRecordMembers(True);               end;
@@ -1333,27 +1229,22 @@ var
   Reader  : TRsmReader;
   TypeName: String;
 begin
-  Reader := TRsmReader.Create;
-  try
-    Reader.LoadFromFile(ResolveExePath(False));
-    Assert.IsTrue(Reader.FindClassMember('TThPriHost', 'FThreadPriority', Member),
-      'TThPriHost.FThreadPriority must be discovered');
-    Assert.IsTrue(Member.UnitTypeIdx <> 0,
-      'the field must carry the type index of its $2C record');
-    Assert.IsTrue(Reader.ResolveUnitTypeIndex(Member.SourceFileIdx, Member.UnitTypeIdx,
-      TypeName) = tioImported, 'TThreadPriority is imported by the program');
-    Assert.AreEqual('TThreadPriority', TypeName);
-    Assert.IsTrue(Reader.ClassifyEnumTypeIndex(Member.SourceFileIdx, Member.UnitTypeIdx) = eaEnum,
-      'the field''s type must be an enumeration by the tables of its declaring unit');
-    for I := Low(Expected) to High(Expected) do
-    begin
-      Assert.IsTrue(Reader.TryGetEnumElementName(Member.SourceFileIdx, Member.UnitTypeIdx,
-        Expected[I].Ordinal, Name),
-        Format('ordinal %d of TThreadPriority must have a name', [Expected[I].Ordinal]));
-      Assert.AreEqual(Expected[I].Name, Name);
-    end;
-  finally
-    Reader.Free;
+  Reader := SharedRsmReader(ResolveExePath(False));
+  Assert.IsTrue(Reader.FindClassMember('TThPriHost', 'FThreadPriority', Member),
+    'TThPriHost.FThreadPriority must be discovered');
+  Assert.IsTrue(Member.UnitTypeIdx <> 0,
+    'the field must carry the type index of its $2C record');
+  Assert.IsTrue(Reader.ResolveUnitTypeIndex(Member.SourceFileIdx, Member.UnitTypeIdx,
+    TypeName) = tioImported, 'TThreadPriority is imported by the program');
+  Assert.AreEqual('TThreadPriority', TypeName);
+  Assert.IsTrue(Reader.ClassifyEnumTypeIndex(Member.SourceFileIdx, Member.UnitTypeIdx) = eaEnum,
+    'the field''s type must be an enumeration by the tables of its declaring unit');
+  for I := Low(Expected) to High(Expected) do
+  begin
+    Assert.IsTrue(Reader.TryGetEnumElementName(Member.SourceFileIdx, Member.UnitTypeIdx,
+      Expected[I].Ordinal, Name),
+      Format('ordinal %d of TThreadPriority must have a name', [Expected[I].Ordinal]));
+    Assert.AreEqual(Expected[I].Name, Name);
   end;
 end;
 
@@ -1365,40 +1256,35 @@ var
   Reader  : TRsmReader;
   TypeName: String;
 begin
-  Reader := TRsmReader.Create;
-  try
-    Reader.LoadFromFile(ResolveExePath(False));
-    ClsIdx := Reader.FindClassByName('TPropHost');
-    Assert.IsTrue(ClsIdx >= 0, 'TPropHost is a listed class');
-    Assert.IsTrue((Reader.Classes[ClsIdx].Properties <> nil) and
-      (Reader.Classes[ClsIdx].Properties.Count >= 3), 'TPropHost has at least three properties');
+  Reader := SharedRsmReader(ResolveExePath(False));
+  ClsIdx := Reader.FindClassByName('TPropHost');
+  Assert.IsTrue(ClsIdx >= 0, 'TPropHost is a listed class');
+  Assert.IsTrue((Reader.Classes[ClsIdx].Properties <> nil) and
+    (Reader.Classes[ClsIdx].Properties.Count >= 3), 'TPropHost has at least three properties');
 
-    Assert.IsTrue(Reader.FindClassProperty('TPropHost', 'PlainProp', Prop), 'PlainProp');
-    Assert.AreEqual('PlainProp', Prop.Name);
-    Assert.AreEqual(Ord(prField), Ord(Prop.Read), 'PlainProp reads a field');
-    Assert.AreEqual('FPlainInt', Prop.UnderlyingField, 'PlainProp reads FPlainInt');
-    Assert.IsTrue(Reader.FindClassMember('TPropHost', 'FPlainInt', Field), 'FPlainInt');
-    Assert.AreEqual(Integer(Field.Offset), Integer(Prop.FieldOffset), 'PlainProp stands where FPlainInt stands');
-    Reader.ResolveUnitTypeIndex(Prop.SourceFileIdx, Prop.UnitTypeIdx, TypeName);
-    Assert.AreEqual('Integer', TypeName, 'type of PlainProp');
+  Assert.IsTrue(Reader.FindClassProperty('TPropHost', 'PlainProp', Prop), 'PlainProp');
+  Assert.AreEqual('PlainProp', Prop.Name);
+  Assert.AreEqual(Ord(prField), Ord(Prop.Read), 'PlainProp reads a field');
+  Assert.AreEqual('FPlainInt', Prop.UnderlyingField, 'PlainProp reads FPlainInt');
+  Assert.IsTrue(Reader.FindClassMember('TPropHost', 'FPlainInt', Field), 'FPlainInt');
+  Assert.AreEqual(Integer(Field.Offset), Integer(Prop.FieldOffset), 'PlainProp stands where FPlainInt stands');
+  Reader.ResolveUnitTypeIndex(Prop.SourceFileIdx, Prop.UnitTypeIdx, TypeName);
+  Assert.AreEqual('Integer', TypeName, 'type of PlainProp');
 
-    Assert.IsTrue(Reader.FindClassProperty('TPropHost', 'CalcProp', Prop), 'CalcProp');
-    Assert.AreEqual(Ord(prStaticMethod), Ord(Prop.Read), 'CalcProp reads a method');
-    Assert.AreEqual('', Prop.UnderlyingField, 'CalcProp names no field');
-    Reader.ResolveUnitTypeIndex(Prop.SourceFileIdx, Prop.UnitTypeIdx, TypeName);
-    Assert.AreEqual('Integer', TypeName, 'type of CalcProp');
+  Assert.IsTrue(Reader.FindClassProperty('TPropHost', 'CalcProp', Prop), 'CalcProp');
+  Assert.AreEqual(Ord(prStaticMethod), Ord(Prop.Read), 'CalcProp reads a method');
+  Assert.AreEqual('', Prop.UnderlyingField, 'CalcProp names no field');
+  Reader.ResolveUnitTypeIndex(Prop.SourceFileIdx, Prop.UnitTypeIdx, TypeName);
+  Assert.AreEqual('Integer', TypeName, 'type of CalcProp');
 
-    Assert.IsTrue(Reader.FindClassProperty('TPropHost', 'Greeting', Prop), 'Greeting');
-    Assert.AreEqual(Ord(prStaticMethod), Ord(Prop.Read), 'Greeting reads a method');
-    Assert.AreEqual('', Prop.UnderlyingField, 'Greeting names no field');
-    Reader.ResolveUnitTypeIndex(Prop.SourceFileIdx, Prop.UnitTypeIdx, TypeName);
-    Assert.AreEqual('UnicodeString', TypeName, 'type of Greeting');
+  Assert.IsTrue(Reader.FindClassProperty('TPropHost', 'Greeting', Prop), 'Greeting');
+  Assert.AreEqual(Ord(prStaticMethod), Ord(Prop.Read), 'Greeting reads a method');
+  Assert.AreEqual('', Prop.UnderlyingField, 'Greeting names no field');
+  Reader.ResolveUnitTypeIndex(Prop.SourceFileIdx, Prop.UnitTypeIdx, TypeName);
+  Assert.AreEqual('UnicodeString', TypeName, 'type of Greeting');
 
-    Assert.IsFalse(Reader.FindClassProperty('TPropHost', 'NoSuchProp', Prop), 'no property of that name');
-    Assert.IsFalse(Reader.FindClassProperty('TNoSuchClass', 'PlainProp', Prop), 'no class of that name');
-  finally
-    Reader.Free;
-  end;
+  Assert.IsFalse(Reader.FindClassProperty('TPropHost', 'NoSuchProp', Prop), 'no property of that name');
+  Assert.IsFalse(Reader.FindClassProperty('TNoSuchClass', 'PlainProp', Prop), 'no class of that name');
 end;
 
 procedure TRsmReaderLegacyTests.TestRecordProperties32;
@@ -1409,37 +1295,32 @@ var
   RecIdx  : Integer;
   TypeName: String;
 begin
-  Reader := TRsmReader.Create;
-  try
-    Reader.LoadFromFile(ResolveExePath(False));
-    RecIdx := Reader.FindClassByName('TPropRec');
-    Assert.IsTrue(RecIdx >= 0, 'TPropRec is a listed record');
-    Assert.AreEqual(Ord(skRecord), Ord(Reader.Classes[RecIdx].Kind), 'TPropRec is a record');
+  Reader := SharedRsmReader(ResolveExePath(False));
+  RecIdx := Reader.FindClassByName('TPropRec');
+  Assert.IsTrue(RecIdx >= 0, 'TPropRec is a listed record');
+  Assert.AreEqual(Ord(skRecord), Ord(Reader.Classes[RecIdx].Kind), 'TPropRec is a record');
 
-    Assert.IsTrue(Reader.FindClassProperty('TPropRec', 'RecPlainProp', Prop), 'RecPlainProp');
-    Assert.AreEqual(Ord(prField), Ord(Prop.Read), 'RecPlainProp reads a field');
-    Assert.AreEqual('FRecPlain', Prop.UnderlyingField, 'RecPlainProp reads FRecPlain');
-    Assert.IsTrue(Reader.FindClassMember('TPropRec', 'FRecPlain', Field), 'FRecPlain');
-    Assert.AreEqual(Integer(Field.Offset), Integer(Prop.FieldOffset), 'RecPlainProp stands where FRecPlain stands');
-    Reader.ResolveUnitTypeIndex(Prop.SourceFileIdx, Prop.UnitTypeIdx, TypeName);
-    Assert.AreEqual('Integer', TypeName, 'type of RecPlainProp');
+  Assert.IsTrue(Reader.FindClassProperty('TPropRec', 'RecPlainProp', Prop), 'RecPlainProp');
+  Assert.AreEqual(Ord(prField), Ord(Prop.Read), 'RecPlainProp reads a field');
+  Assert.AreEqual('FRecPlain', Prop.UnderlyingField, 'RecPlainProp reads FRecPlain');
+  Assert.IsTrue(Reader.FindClassMember('TPropRec', 'FRecPlain', Field), 'FRecPlain');
+  Assert.AreEqual(Integer(Field.Offset), Integer(Prop.FieldOffset), 'RecPlainProp stands where FRecPlain stands');
+  Reader.ResolveUnitTypeIndex(Prop.SourceFileIdx, Prop.UnitTypeIdx, TypeName);
+  Assert.AreEqual('Integer', TypeName, 'type of RecPlainProp');
 
-    Assert.IsTrue(Reader.FindClassProperty('TPropRec', 'RecCalcProp', Prop), 'RecCalcProp');
-    Assert.AreEqual(Ord(prStaticMethod), Ord(Prop.Read), 'RecCalcProp reads a method');
-    Assert.AreEqual('GetRecCalc', Prop.GetterName, 'getter of RecCalcProp');
-    Assert.AreEqual('TPropRec', Prop.GetterClass, 'the record declares the getter');
-    Assert.AreEqual('', Prop.UnderlyingField, 'RecCalcProp names no field');
-    Assert.IsTrue(Reader.FindMethodProc(Prop.GetterClass, Prop.GetterUnit, Prop.GetterName) >= 0,
-      'the routine of the getter of RecCalcProp');
+  Assert.IsTrue(Reader.FindClassProperty('TPropRec', 'RecCalcProp', Prop), 'RecCalcProp');
+  Assert.AreEqual(Ord(prStaticMethod), Ord(Prop.Read), 'RecCalcProp reads a method');
+  Assert.AreEqual('GetRecCalc', Prop.GetterName, 'getter of RecCalcProp');
+  Assert.AreEqual('TPropRec', Prop.GetterClass, 'the record declares the getter');
+  Assert.AreEqual('', Prop.UnderlyingField, 'RecCalcProp names no field');
+  Assert.IsTrue(Reader.FindMethodProc(Prop.GetterClass, Prop.GetterUnit, Prop.GetterName) >= 0,
+    'the routine of the getter of RecCalcProp');
 
-    Assert.IsTrue(Reader.FindClassProperty('TPropRec', 'RecLabel', Prop), 'RecLabel');
-    Assert.AreEqual(Ord(prStaticMethod), Ord(Prop.Read), 'RecLabel reads a method');
-    Assert.AreEqual('', Prop.UnderlyingField, 'RecLabel names no field');
-    Reader.ResolveUnitTypeIndex(Prop.SourceFileIdx, Prop.UnitTypeIdx, TypeName);
-    Assert.AreEqual('UnicodeString', TypeName, 'type of RecLabel');
-  finally
-    Reader.Free;
-  end;
+  Assert.IsTrue(Reader.FindClassProperty('TPropRec', 'RecLabel', Prop), 'RecLabel');
+  Assert.AreEqual(Ord(prStaticMethod), Ord(Prop.Read), 'RecLabel reads a method');
+  Assert.AreEqual('', Prop.UnderlyingField, 'RecLabel names no field');
+  Reader.ResolveUnitTypeIndex(Prop.SourceFileIdx, Prop.UnitTypeIdx, TypeName);
+  Assert.AreEqual('UnicodeString', TypeName, 'type of RecLabel');
 end;
 
 procedure TRsmReaderLegacyTests.TestPropertyGetterNameRecovered32;
@@ -1448,28 +1329,23 @@ var
   ProcIdx: Integer;
   Reader : TRsmReader;
 begin
-  Reader := TRsmReader.Create;
-  try
-    Reader.LoadFromFile(ResolveExePath(False));
+  Reader := SharedRsmReader(ResolveExePath(False));
 
-    Assert.IsTrue(Reader.FindClassProperty('TPropHost', 'CalcProp', Prop), 'CalcProp');
-    Assert.AreEqual('GetCalcInt', Prop.GetterName, 'getter of CalcProp');
-    Assert.AreEqual('TPropHost', Prop.GetterClass, 'the class that declares the getter');
-    Assert.AreEqual('', Prop.UnderlyingField, 'CalcProp names no field');
-    ProcIdx := Reader.FindMethodProc(Prop.GetterClass, Prop.GetterUnit, Prop.GetterName);
-    Assert.IsTrue(ProcIdx >= 0, 'the routine of the getter of CalcProp');
-    Assert.AreEqual('TPropHost.GetCalcInt', Reader.Procs[ProcIdx].Name);
+  Assert.IsTrue(Reader.FindClassProperty('TPropHost', 'CalcProp', Prop), 'CalcProp');
+  Assert.AreEqual('GetCalcInt', Prop.GetterName, 'getter of CalcProp');
+  Assert.AreEqual('TPropHost', Prop.GetterClass, 'the class that declares the getter');
+  Assert.AreEqual('', Prop.UnderlyingField, 'CalcProp names no field');
+  ProcIdx := Reader.FindMethodProc(Prop.GetterClass, Prop.GetterUnit, Prop.GetterName);
+  Assert.IsTrue(ProcIdx >= 0, 'the routine of the getter of CalcProp');
+  Assert.AreEqual('TPropHost.GetCalcInt', Reader.Procs[ProcIdx].Name);
 
-    Assert.IsTrue(Reader.FindClassProperty('TPropHost', 'Greeting', Prop), 'Greeting');
-    Assert.AreEqual('GetGreeting', Prop.GetterName, 'getter of Greeting');
+  Assert.IsTrue(Reader.FindClassProperty('TPropHost', 'Greeting', Prop), 'Greeting');
+  Assert.AreEqual('GetGreeting', Prop.GetterName, 'getter of Greeting');
 
-    // A property that reads a field names no method.
-    Assert.IsTrue(Reader.FindClassProperty('TPropHost', 'PlainProp', Prop), 'PlainProp');
-    Assert.AreEqual('FPlainInt', Prop.UnderlyingField, 'PlainProp reads FPlainInt');
-    Assert.AreEqual('', Prop.GetterName, 'PlainProp names no getter');
-  finally
-    Reader.Free;
-  end;
+  // A property that reads a field names no method.
+  Assert.IsTrue(Reader.FindClassProperty('TPropHost', 'PlainProp', Prop), 'PlainProp');
+  Assert.AreEqual('FPlainInt', Prop.UnderlyingField, 'PlainProp reads FPlainInt');
+  Assert.AreEqual('', Prop.GetterName, 'PlainProp names no getter');
 end;
 
 function TRsmReaderLegacyTests_FindSelfTypeIdx(const AProc: TRsmProc;
@@ -1509,44 +1385,39 @@ var
   end;
 
 begin
-  Reader := TRsmReader.Create;
-  try
-    Reader.LoadFromFile(ResolveExePath(AUse64Bit));
+  Reader := SharedRsmReader(ResolveExePath(AUse64Bit));
 
-    // Clean regime: Self's $21 TypeIdx slot carries TDerived's real
-    // $2A registry primary, so it both EQUALS FindTypeIdByName AND
-    // round-trips through FindClassIdxByRsmTypeId to the right class.
-    ProcIdx := Reader.FindProcByName('TDerived.TouchSelf');
-    Assert.IsTrue(ProcIdx >= 0, 'TDerived.TouchSelf not found');
-    Assert.IsTrue(TRsmReaderLegacyTests_FindSelfTypeIdx(Reader.Procs[ProcIdx], SelfIdx),
-      'TDerived.TouchSelf has no Self register-param');
+  // Clean regime: Self's $21 TypeIdx slot carries TDerived's real
+  // $2A registry primary, so it both EQUALS FindTypeIdByName AND
+  // round-trips through FindClassIdxByRsmTypeId to the right class.
+  ProcIdx := Reader.FindProcByName('TDerived.TouchSelf');
+  Assert.IsTrue(ProcIdx >= 0, 'TDerived.TouchSelf not found');
+  Assert.IsTrue(TRsmReaderLegacyTests_FindSelfTypeIdx(Reader.Procs[ProcIdx], SelfIdx),
+    'TDerived.TouchSelf has no Self register-param');
 
-    Assert.AreEqual<UInt32>(Reader.FindTypeIdByName('TDerived'), SelfIdx,
-      'Clean regime: Self.TypeIdx must EQUAL TDerived''s $2A registry ' +
-      'primary on the small DebugTarget binary (both are the class''s ' +
-      'type number in the program unit).');
+  Assert.AreEqual<UInt32>(Reader.FindTypeIdByName('TDerived'), SelfIdx,
+    'Clean regime: Self.TypeIdx must EQUAL TDerived''s $2A registry ' +
+    'primary on the small DebugTarget binary (both are the class''s ' +
+    'type number in the program unit).');
 
-    ClsIdx := Reader.FindClassIdxByRsmTypeId(SelfIdx);
-    Assert.AreEqual(Reader.FindClassByName('TDerived'), ClsIdx,
-      'Clean regime: FindClassIdxByRsmTypeId(Self.TypeIdx) must resolve ' +
-      'to the TDerived class index here (unlike the TFW large-binary ' +
-      'regime, where the same call mis-resolves to an unrelated class).');
+  ClsIdx := Reader.FindClassIdxByRsmTypeId(SelfIdx);
+  Assert.AreEqual(Reader.FindClassByName('TDerived'), ClsIdx,
+    'Clean regime: FindClassIdxByRsmTypeId(Self.TypeIdx) must resolve ' +
+    'to the TDerived class index here (unlike the TFW large-binary ' +
+    'regime, where the same call mis-resolves to an unrelated class).');
 
-    // Reliable path (works on BOTH regimes): proc-name split for Self.
-    Assert.IsTrue(Reader.FindClassByName('TDerived') >= 0,
-      'Proc-name-split target class TDerived must be present');
+  // Reliable path (works on BOTH regimes): proc-name split for Self.
+  Assert.IsTrue(Reader.FindClassByName('TDerived') >= 0,
+    'Proc-name-split target class TDerived must be present');
 
-    // Type-stable within a class: both TPropHost methods share one Self id.
-    CreateId := SelfIdxOf('TPropHost.Create');
-    GetterId := SelfIdxOf('TPropHost.GetCalcInt');
-    Assert.AreEqual<UInt32>(CreateId, GetterId,
-      'Self.TypeIdx must be identical across two methods of the same ' +
-      'class (TPropHost.Create vs TPropHost.GetCalcInt) in the clean regime.');
-    Assert.AreEqual<UInt32>(Reader.FindTypeIdByName('TPropHost'), CreateId,
-      'TPropHost methods'' Self id must equal TPropHost''s registry primary.');
-  finally
-    Reader.Free;
-  end;
+  // Type-stable within a class: both TPropHost methods share one Self id.
+  CreateId := SelfIdxOf('TPropHost.Create');
+  GetterId := SelfIdxOf('TPropHost.GetCalcInt');
+  Assert.AreEqual<UInt32>(CreateId, GetterId,
+    'Self.TypeIdx must be identical across two methods of the same ' +
+    'class (TPropHost.Create vs TPropHost.GetCalcInt) in the clean regime.');
+  Assert.AreEqual<UInt32>(Reader.FindTypeIdByName('TPropHost'), CreateId,
+    'TPropHost methods'' Self id must equal TPropHost''s registry primary.');
 end;
 
 procedure TRsmReaderLegacyTests.TestSelfTypeIdxResolvesInCleanRegime32;

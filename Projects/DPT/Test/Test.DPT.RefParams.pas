@@ -40,7 +40,8 @@ uses
   DPT.Debugger.Types,
   DPT.Rsm.Model,
   DPT.Rsm.Reader,
-  DPT.Rsm.Scanner;
+  DPT.Rsm.Scanner,
+  Test.DPT.SharedDebugInfo;
 
 type
 
@@ -702,64 +703,59 @@ var
   OutParams : Integer;
 begin
   FUse64Bit := AUse64Bit;
-  Reader := TRsmReader.Create;
-  try
-    Reader.LoadFromFile(ExePath(AUse64Bit));
-    UnitIdx := Reader.Scanner.FindSourceFileByUnitName(FixtureUnit);
-    Assert.IsTrue(UnitIdx >= 0, 'unit ' + FixtureUnit);
+  Reader := SharedRsmReader(ExePath(AUse64Bit));
+  UnitIdx := Reader.Scanner.FindSourceFileByUnitName(FixtureUnit);
+  Assert.IsTrue(UnitIdx >= 0, 'unit ' + FixtureUnit);
 
-    ExpectParams('RpScalars', ['AByte', 'ACount', 'ABig', 'ARatio', 'AFlag', 'AColor', 'ACard', 'ASmall'], True);
-    ExpectParams('RpTexts', ['AText', 'AAnsi', 'AShort', 'AChar', 'AOut'], True);
-    // The hidden length of the open string AShort.
-    ExpectParams('RpTexts', ['.'], False);
-    ExpectParams('RpStructs', ['APoint', 'ABox', 'AColors', 'AFar', 'ARef', 'AMade'], True);
-    ExpectParams('RpValues', ['ABox', 'ARef', 'ACount', 'AText', 'AColors'], False);
-    ExpectParams('RpUntyped', ['AAny', 'AAnyOut', 'AAnyConst'], True);
-    ExpectParams('RpConstRef', ['ACount', 'APoint', 'AText'], True);
-    ExpectParams('RpArrays', ['AItems', 'AFixed'], True);
-    // The hidden high indexes of the two open arrays, and the value
-    // parameter behind them.
-    ExpectParams('RpArrays', ['.', 'AFactor'], False);
-    ExpectParams('RpOptimized', ['ACount', 'APoint'], True);
-    ExpectParams('RpNamed', ['ACount', 'ALabel'], True);
-    ExpectParams('Inner', ['AStep'], True);
-    ExpectParams('Inner', ['AAdd'], False);
-    ExpectParams('TRpCounter.Advance', ['Self', 'ATotal'], True);
-    ExpectParams('TRpHost.Take', ['Self'], False);
-    ExpectParams('TRpHost.Take', ['ACount', 'AText', 'APoint', 'ABox'], True);
-    ExpectParams('RpNowhere', ['ACount', 'APoint'], True);
-    ExpectParams('RpNowhere', ['AUse'], False);
-    ExpectNoMismatch('the records of ' + FixtureUnit);
+  ExpectParams('RpScalars', ['AByte', 'ACount', 'ABig', 'ARatio', 'AFlag', 'AColor', 'ACard', 'ASmall'], True);
+  ExpectParams('RpTexts', ['AText', 'AAnsi', 'AShort', 'AChar', 'AOut'], True);
+  // The hidden length of the open string AShort.
+  ExpectParams('RpTexts', ['.'], False);
+  ExpectParams('RpStructs', ['APoint', 'ABox', 'AColors', 'AFar', 'ARef', 'AMade'], True);
+  ExpectParams('RpValues', ['ABox', 'ARef', 'ACount', 'AText', 'AColors'], False);
+  ExpectParams('RpUntyped', ['AAny', 'AAnyOut', 'AAnyConst'], True);
+  ExpectParams('RpConstRef', ['ACount', 'APoint', 'AText'], True);
+  ExpectParams('RpArrays', ['AItems', 'AFixed'], True);
+  // The hidden high indexes of the two open arrays, and the value
+  // parameter behind them.
+  ExpectParams('RpArrays', ['.', 'AFactor'], False);
+  ExpectParams('RpOptimized', ['ACount', 'APoint'], True);
+  ExpectParams('RpNamed', ['ACount', 'ALabel'], True);
+  ExpectParams('Inner', ['AStep'], True);
+  ExpectParams('Inner', ['AAdd'], False);
+  ExpectParams('TRpCounter.Advance', ['Self', 'ATotal'], True);
+  ExpectParams('TRpHost.Take', ['Self'], False);
+  ExpectParams('TRpHost.Take', ['ACount', 'AText', 'APoint', 'ABox'], True);
+  ExpectParams('RpNowhere', ['ACount', 'APoint'], True);
+  ExpectParams('RpNowhere', ['AUse'], False);
+  ExpectNoMismatch('the records of ' + FixtureUnit);
 
-    ByRef := 0;
-    NotParam := 0;
-    OutParams := 0;
-    OutNotRef := 0;
-    for var P: Integer := 0 to Reader.Procs.Count - 1 do
-      for var K: Integer := 0 to Reader.Procs[P].Locals.Count - 1 do
+  ByRef := 0;
+  NotParam := 0;
+  OutParams := 0;
+  OutNotRef := 0;
+  for var P: Integer := 0 to Reader.Procs.Count - 1 do
+    for var K: Integer := 0 to Reader.Procs[P].Locals.Count - 1 do
+    begin
+      L := Reader.Procs[P].Locals[K];
+      if L.ByReference then
       begin
-        L := Reader.Procs[P].Locals[K];
-        if L.ByReference then
-        begin
-          Inc(ByRef);
-          if not (L.Kind in [lkRegister, lkStackParam]) then
-            Inc(NotParam);
-        end;
-        if (L.Form and TRsmLocalForm.OUT_PARAM) <> 0 then
-        begin
-          Inc(OutParams);
-          if not L.ByReference then
-            Inc(OutNotRef);
-        end;
+        Inc(ByRef);
+        if not (L.Kind in [lkRegister, lkStackParam]) then
+          Inc(NotParam);
       end;
-    Writeln(Format('  by reference: %d parameters, %d of them out', [ByRef, OutParams]));
-    Assert.IsTrue(ByRef > 1000, Format('only %d parameters by reference in the whole file', [ByRef]));
-    Assert.AreEqual(0, NotParam, 'locals marked as passed by reference that are no parameters');
-    Assert.IsTrue(OutParams > 100, Format('only %d out parameters in the whole file', [OutParams]));
-    Assert.AreEqual(0, OutNotRef, 'out parameters not marked as passed by reference');
-  finally
-    Reader.Free;
-  end;
+      if (L.Form and TRsmLocalForm.OUT_PARAM) <> 0 then
+      begin
+        Inc(OutParams);
+        if not L.ByReference then
+          Inc(OutNotRef);
+      end;
+    end;
+  Writeln(Format('  by reference: %d parameters, %d of them out', [ByRef, OutParams]));
+  Assert.IsTrue(ByRef > 1000, Format('only %d parameters by reference in the whole file', [ByRef]));
+  Assert.AreEqual(0, NotParam, 'locals marked as passed by reference that are no parameters');
+  Assert.IsTrue(OutParams > 100, Format('only %d out parameters in the whole file', [OutParams]));
+  Assert.AreEqual(0, OutNotRef, 'out parameters not marked as passed by reference');
 end;
 
 /// <summary>
@@ -1228,61 +1224,56 @@ var
   Scanner  : TRsmScanner;
 begin
   FUse64Bit := AUse64Bit;
-  Reader := TRsmReader.Create;
-  try
-    Reader.LoadFromFile(ExePath(AUse64Bit));
-    UnitIdx := Reader.Scanner.FindSourceFileByUnitName(ResultsUnit);
-    Assert.IsTrue(UnitIdx >= 0, 'unit ' + ResultsUnit);
+  Reader := SharedRsmReader(ExePath(AUse64Bit));
+  UnitIdx := Reader.Scanner.FindSourceFileByUnitName(ResultsUnit);
+  Assert.IsTrue(UnitIdx >= 0, 'unit ' + ResultsUnit);
 
-    ExpectResult('RsText', True);
-    ExpectResult('RsAnsi', True);
-    ExpectResult('RsShort', True);
-    ExpectResult('RsWide', True);
-    // No declared parameter: the record is the first of the routine.
-    ExpectResult('RsNone', True);
-    // Behind a parameter whose record is followed by an attribute record.
-    ExpectResult('RsChars', True);
-    ExpectResult('RsOdd', True);
-    ExpectResult('RsTriple', True);
-    ExpectResult('RsFar', True);
-    ExpectResult('RsItems', True);
-    ExpectResult('RsFixed', True);
-    ExpectResult('RsThree', True);
-    ExpectResult('Inner', True);
-    ExpectResult('RsOptimized', True);
-    ExpectResult('RsLeaf', True);
-    ExpectResult('TRsHost.Corner', True);
-    ExpectResult('RsIntf', True);
-    ExpectResult('RsVariant', True);
-    ExpectResult('RsEvent', True);
-    ExpectResult('TRsHost.Name', True);
-    ExpectResult('TRsHost.Describe', True);
-    ExpectResult('TRsHost.Make', True);
-    // Eight bytes fit the result register of a 64-bit program.
-    ExpectResult('RsPair', not AUse64Bit);
-    ExpectResult('RsPlain', False);
-    ExpectResult('RsSafe', True);
-    ExpectResult('RsOuter', False);
-    ExpectNoMismatch('the records of ' + ResultsUnit);
+  ExpectResult('RsText', True);
+  ExpectResult('RsAnsi', True);
+  ExpectResult('RsShort', True);
+  ExpectResult('RsWide', True);
+  // No declared parameter: the record is the first of the routine.
+  ExpectResult('RsNone', True);
+  // Behind a parameter whose record is followed by an attribute record.
+  ExpectResult('RsChars', True);
+  ExpectResult('RsOdd', True);
+  ExpectResult('RsTriple', True);
+  ExpectResult('RsFar', True);
+  ExpectResult('RsItems', True);
+  ExpectResult('RsFixed', True);
+  ExpectResult('RsThree', True);
+  ExpectResult('Inner', True);
+  ExpectResult('RsOptimized', True);
+  ExpectResult('RsLeaf', True);
+  ExpectResult('TRsHost.Corner', True);
+  ExpectResult('RsIntf', True);
+  ExpectResult('RsVariant', True);
+  ExpectResult('RsEvent', True);
+  ExpectResult('TRsHost.Name', True);
+  ExpectResult('TRsHost.Describe', True);
+  ExpectResult('TRsHost.Make', True);
+  // Eight bytes fit the result register of a 64-bit program.
+  ExpectResult('RsPair', not AUse64Bit);
+  ExpectResult('RsPlain', False);
+  ExpectResult('RsSafe', True);
+  ExpectResult('RsOuter', False);
+  ExpectNoMismatch('the records of ' + ResultsUnit);
 
-    Scanner := Reader.Scanner;
-    Records := 0;
-    NotResult := 0;
-    for var P: Integer := 0 to Reader.Procs.Count - 1 do
-      for var K: Integer := 0 to Reader.Procs[P].Locals.Count - 1 do
-      begin
-        L := Reader.Procs[P].Locals[K];
-        if Scanner.ByteAt(NativeInt(L.StreamOffset)) <> ResultTag then Continue;
-        Inc(Records);
-        if (L.Name <> 'Result') or (not L.ByReference) or not (L.Kind in [lkRegister, lkStackParam]) then
-          Inc(NotResult);
-      end;
-    Writeln(Format('  result records: %d', [Records]));
-    Assert.IsTrue(Records > 1000, Format('only %d result records in the whole file', [Records]));
-    Assert.AreEqual(0, NotResult, 'result records that are not a by-reference parameter named Result');
-  finally
-    Reader.Free;
-  end;
+  Scanner := Reader.Scanner;
+  Records := 0;
+  NotResult := 0;
+  for var P: Integer := 0 to Reader.Procs.Count - 1 do
+    for var K: Integer := 0 to Reader.Procs[P].Locals.Count - 1 do
+    begin
+      L := Reader.Procs[P].Locals[K];
+      if Scanner.ByteAt(NativeInt(L.StreamOffset)) <> ResultTag then Continue;
+      Inc(Records);
+      if (L.Name <> 'Result') or (not L.ByReference) or not (L.Kind in [lkRegister, lkStackParam]) then
+        Inc(NotResult);
+    end;
+  Writeln(Format('  result records: %d', [Records]));
+  Assert.IsTrue(Records > 1000, Format('only %d result records in the whole file', [Records]));
+  Assert.AreEqual(0, NotResult, 'result records that are not a by-reference parameter named Result');
 end;
 
 /// <summary>
@@ -2085,47 +2076,42 @@ const
   Win64SecondHome = 24;
 begin
   FUse64Bit := AUse64Bit;
-  Reader := TRsmReader.Create;
-  try
-    Reader.LoadFromFile(ExePath(AUse64Bit));
-    UnitIdx := Reader.Scanner.FindSourceFileByUnitName(ParamSlotsUnit);
-    Assert.IsTrue(UnitIdx >= 0, 'unit ' + ParamSlotsUnit);
+  Reader := SharedRsmReader(ExePath(AUse64Bit));
+  UnitIdx := Reader.Scanner.FindSourceFileByUnitName(ParamSlotsUnit);
+  Assert.IsTrue(UnitIdx >= 0, 'unit ' + ParamSlotsUnit);
 
-    if AUse64Bit then
-    begin
-      ExpectSlot('PsAddressed', 'AValue', Win64FirstHome);
-      ExpectSlot('PsAddressed', 'ASeed', Win64SecondHome);
-      ExpectSlot('PsAddressedOpt', 'AValue', Win64FirstHome);
-      ExpectSlot('PsEmptyFirst', 'ATwin', Win64FirstHome);
-      ExpectSlot('PsCopied', 'ASeed', Win64SecondHome);
-      ExpectSlot('PsFrameless', 'ASeed', Win64SecondHome);
-      ExpectSlot('PsFrameless', 'AStep', Win64SecondHome + SizeOf(Int64));
-      ExpectOwnSlot('PsFramelessMany', 'AOne', SizeOf(Integer));
-      ExpectOwnSlot('PsFramelessMany', 'ATwo', SizeOf(Integer));
-    end
-    else
-    begin
-      ExpectSlot('PsAddressed', 'AValue', Win32LastPushed);
-      ExpectOwnSlot('PsAddressed', 'ASeed', SizeOf(Integer));
-      ExpectSlot('PsAddressedOpt', 'AValue', Win32LastPushed);
-      ExpectOwnSlot('PsEmptyFirst', 'ATwin', SizeOf(Integer));
-      ExpectOwnSlot('PsCopied', 'ASeed', SizeOf(Integer));
-      ExpectRegister('PsFrameless', 'ASkip');
-      ExpectSlot('PsFrameless', 'ASeed', 0);
-      ExpectSlot('PsFrameless', 'AStep', SizeOf(Integer));
-      ExpectRegisterNumber('PsFramelessMany', 'LFour', Win32Ebp);
-      ExpectSlot('PsFramelessThree', 'AOne', 0);
-      ExpectSlot('PsFramelessThree', 'ATwo', SizeOf(Integer));
-      ExpectSlot('PsFramelessThree', 'AThree', Win32LastPushed);
-    end;
-    ExpectRegister('PsAddressedOpt', 'ASeed');
-    ExpectOwnSlot('PsCopied', 'ASpan', SizeOf(Int64));
-    ExpectOwnSlot('PsCopiedWide', 'AWide', 6 * SizeOf(Integer));
-    ExpectOwnSlot('PsCopiedOpt', 'ASpan', SizeOf(Int64));
-    ExpectOwnSlot('PsCopiedWideOpt', 'AWide', 6 * SizeOf(Integer));
-  finally
-    Reader.Free;
+  if AUse64Bit then
+  begin
+    ExpectSlot('PsAddressed', 'AValue', Win64FirstHome);
+    ExpectSlot('PsAddressed', 'ASeed', Win64SecondHome);
+    ExpectSlot('PsAddressedOpt', 'AValue', Win64FirstHome);
+    ExpectSlot('PsEmptyFirst', 'ATwin', Win64FirstHome);
+    ExpectSlot('PsCopied', 'ASeed', Win64SecondHome);
+    ExpectSlot('PsFrameless', 'ASeed', Win64SecondHome);
+    ExpectSlot('PsFrameless', 'AStep', Win64SecondHome + SizeOf(Int64));
+    ExpectOwnSlot('PsFramelessMany', 'AOne', SizeOf(Integer));
+    ExpectOwnSlot('PsFramelessMany', 'ATwo', SizeOf(Integer));
+  end
+  else
+  begin
+    ExpectSlot('PsAddressed', 'AValue', Win32LastPushed);
+    ExpectOwnSlot('PsAddressed', 'ASeed', SizeOf(Integer));
+    ExpectSlot('PsAddressedOpt', 'AValue', Win32LastPushed);
+    ExpectOwnSlot('PsEmptyFirst', 'ATwin', SizeOf(Integer));
+    ExpectOwnSlot('PsCopied', 'ASeed', SizeOf(Integer));
+    ExpectRegister('PsFrameless', 'ASkip');
+    ExpectSlot('PsFrameless', 'ASeed', 0);
+    ExpectSlot('PsFrameless', 'AStep', SizeOf(Integer));
+    ExpectRegisterNumber('PsFramelessMany', 'LFour', Win32Ebp);
+    ExpectSlot('PsFramelessThree', 'AOne', 0);
+    ExpectSlot('PsFramelessThree', 'ATwo', SizeOf(Integer));
+    ExpectSlot('PsFramelessThree', 'AThree', Win32LastPushed);
   end;
+  ExpectRegister('PsAddressedOpt', 'ASeed');
+  ExpectOwnSlot('PsCopied', 'ASpan', SizeOf(Int64));
+  ExpectOwnSlot('PsCopiedWide', 'AWide', 6 * SizeOf(Integer));
+  ExpectOwnSlot('PsCopiedOpt', 'ASpan', SizeOf(Int64));
+  ExpectOwnSlot('PsCopiedWideOpt', 'AWide', 6 * SizeOf(Integer));
   ExpectNoMismatch(ParamSlotsUnit);
 end;
 

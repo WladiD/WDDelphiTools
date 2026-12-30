@@ -41,7 +41,8 @@ uses
   DPT.Rsm.Reader,
   DPT.Rsm.Scanner,
 
-  Test.DPT.RefParams;
+  Test.DPT.RefParams,
+  Test.DPT.SharedDebugInfo;
 
 type
 
@@ -672,17 +673,15 @@ var
   end;
 
 begin
-  Reader := TRsmReader.Create;
+  Reader := SharedRsmReader(ExePath(AUse64Bit));
   Wrong := TStringList.Create;
   try
-    Reader.LoadFromFile(ExePath(AUse64Bit));
     for var I: Integer := 0 to High(Names) do
       Check(Names[I], Conventions[I]);
     Check(CdeclHelper[AUse64Bit], ccCdecl);
     Assert.AreEqual('', Wrong.Text.Trim, 'calling conventions');
   finally
     Wrong.Free;
-    Reader.Free;
   end;
 end;
 
@@ -913,11 +912,10 @@ var
   WithCopy : Integer;
   Wrong    : TStringList;
 begin
-  Reader := TRsmReader.Create;
+  Reader := SharedRsmReader(ExePath(False));
   Passing := TParamPassing.Create(Reader);
   Wrong := TStringList.Create;
   try
-    Reader.LoadFromFile(ExePath(False));
     Code.Load(ExePath(False));
     FillChar(Checked, SizeOf(Checked), 0);
     WithCopy := 0;
@@ -967,7 +965,6 @@ begin
   finally
     Wrong.Free;
     Passing.Free;
-    Reader.Free;
   end;
 end;
 
@@ -1010,10 +1007,9 @@ var
   WithResult  : Integer;
   Wrong       : TStringList;
 begin
-  Reader := TRsmReader.Create;
+  Reader := SharedRsmReader(ExePath(False));
   Wrong := TStringList.Create;
   try
-    Reader.LoadFromFile(ExePath(False));
     BehindPushed := 0;
     Checked := 0;
     Nested := 0;
@@ -1057,7 +1053,6 @@ begin
       Format('only %d parameters behind a pushed one at +16 or above', [BehindPushed]));
   finally
     Wrong.Free;
-    Reader.Free;
   end;
 end;
 
@@ -1123,11 +1118,10 @@ var
   end;
 
 begin
-  Reader := TRsmReader.Create;
+  Reader := SharedRsmReader(ExePath(AUse64Bit));
   Passing := TParamPassing.Create(Reader);
   Wrong := TStringList.Create;
   try
-    Reader.LoadFromFile(ExePath(AUse64Bit));
     if not AUse64Bit then
       Code.Load(ExePath(False));
     Checked := 0;
@@ -1180,7 +1174,6 @@ begin
   finally
     Wrong.Free;
     Passing.Free;
-    Reader.Free;
   end;
 end;
 
@@ -2084,11 +2077,10 @@ var
   Reader : TRsmReader;
   Wrong  : TStringList;
 begin
-  Reader := TRsmReader.Create;
+  Reader := SharedRsmReader(ExePath(True));
   Passing := TParamPassing.Create(Reader);
   Wrong := TStringList.Create;
   try
-    Reader.LoadFromFile(ExePath(True));
     Checked := 0;
     for var P: Integer := 0 to Reader.Procs.Count - 1 do
     begin
@@ -2108,7 +2100,6 @@ begin
   finally
     Wrong.Free;
     Passing.Free;
-    Reader.Free;
   end;
 end;
 
@@ -2154,11 +2145,10 @@ var
   end;
 
 begin
-  Reader := TRsmReader.Create;
+  Reader := SharedRsmReader(ExePath(True));
   Passing := TParamPassing.Create(Reader);
   Wrong := TStringList.Create;
   try
-    Reader.LoadFromFile(ExePath(True));
     Checked := 0;
     BehindResult := 0;
     for var P: Integer := 0 to Reader.Procs.Count - 1 do
@@ -2196,7 +2186,6 @@ begin
   finally
     Wrong.Free;
     Passing.Free;
-    Reader.Free;
   end;
 end;
 
@@ -2285,11 +2274,10 @@ var
   end;
 
 begin
-  Reader := TRsmReader.Create;
+  Reader := SharedRsmReader(ExePath(True));
   Passing := TParamPassing.Create(Reader);
   Wrong := TStringList.Create;
   try
-    Reader.LoadFromFile(ExePath(True));
     Anchors := 0;
     BehindPtr := 0;
     Checked := 0;
@@ -2360,7 +2348,6 @@ begin
   finally
     Wrong.Free;
     Passing.Free;
-    Reader.Free;
   end;
 end;
 
@@ -2400,10 +2387,9 @@ var
   end;
 
 begin
-  Reader := TRsmReader.Create;
+  Reader := SharedRsmReader(ExePath(True));
   Passing := TParamPassing.Create(Reader);
   try
-    Reader.LoadFromFile(ExePath(True));
     Expect('EpOptText', ['Result', 'AFirst', 'ASecond'], [0, 1, 2]);
     Expect('TEpHost.OptName', ['Self', 'Result', 'AFirst', 'ASecond'], [0, 1, 2, 3]);
     Expect('EpOptInner', ['AFirst', 'ASecond'], [1, 2]);
@@ -2420,7 +2406,6 @@ begin
     Expect('EpEmptyFar', ['AOne', 'AFour', 'AWide'], [0, 3, 4]);
   finally
     Passing.Free;
-    Reader.Free;
   end;
 end;
 
