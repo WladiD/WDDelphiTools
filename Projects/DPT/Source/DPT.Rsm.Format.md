@@ -451,7 +451,7 @@ which only part of the records carry: `I21Scale`'s
 `20 00 00 83 B8 A5 44 04 09 20 04 00 …` has no `$2E` there. Such
 routines came out with `SegmentOffset = 0` and were given an address
 only by the consumer's .map **name** patch
-(`TDebugger.PatchRsmProcAddressesFromMap`), which cannot tell two
+(`TExeDebugInfo.CompleteProcAddresses`), which cannot tell two
 routines of one name apart. The `$60` / `$E0` forms and the Win64 `$41`
 form were not decoded at all.
 
@@ -691,10 +691,13 @@ to `FProcs[FScanProcIdx]` and drops the record when the index is `-1`.
 
 #### Consumer notes (`DPT.Debugger`)
 
-* [`TDebugger.PatchRsmProcAddressesFromMap`](DPT.Debugger.pas) still
-  copies a .map address into entries without one, by name — but only
-  into the entry the name index points at, so an address-less twin
-  cannot be given the address of the routine that owns the name.
+* [`TExeDebugInfo.CompleteProcAddresses`](DPT.Debugger.DebugInfoCache.pas)
+  still copies a .map address into entries without one, by name — but
+  only into the entry the name index points at, so an address-less twin
+  cannot be given the address of the routine that owns the name. It
+  runs once, when the reader is loaded together with a .map file, and
+  is the only change a loaded reader ever sees (§7, "Shared between
+  debuggers").
 * [`TDebugger.MapCorrectedProcIdx`](DPT.Debugger.pas) (the §6.39 .map
   cross-check behind `get_locals`, `evaluate` and the current-procedure
   name) now also compares **start addresses**. When the proc found by
@@ -7700,8 +7703,8 @@ When TD32 information is loaded,
 runs before the walk over the `.rsm` tables, which stays as it is and
 is the fallback.
 
-* **Loading.** [`TDebugger.LoadTd32IfAvailable`](DPT.Debugger.pas),
-  called by `LoadDebugInfoFromExe`: `<exe>.tds` when it exists, else
+* **Loading.** [`TExeDebugInfo.LoadTd32`](DPT.Debugger.DebugInfoCache.pas),
+  on behalf of `TDebugger.LoadDebugInfoFromExe`: `<exe>.tds` when it exists, else
   TD32 information embedded in the executable. The reader is kept only
   when it has structs, and a file that cannot be read is no error.
   `Td32Reader = nil` means the session has the `.rsm` alone. The struct
@@ -10321,8 +10324,6 @@ helper), as do the two `$1A …` routines of §6.50.
 
 ---
 
-## 7. Loader contract (caller perspective)---
-
 ## 7. Loader contract (caller perspective)
 
 `TRsmReader.LoadFromFile(AExePath)`:
@@ -10358,6 +10359,53 @@ Failure modes are **silent** by design:
 The collections always come back in a usable state (initialised
 mORMot `IList<T>` / `IKeyValue<K,V>`), so callers can treat `Count = 0`
 uniformly without nil checks.
+
+### Shared between debuggers
+
+A debugger does not load a reader of its own.
+[`TDebugger.LoadDebugInfoFromExe`](DPT.Debugger.pas) and
+[`TDebugger.LoadMapFile`](DPT.Debugger.pas) ask
+[`TDebugInfoCache`](DPT.Debugger.DebugInfoCache.pas) for the parse of
+the files, and hold what it hands out for as long as they need it:
+
+* `AcquireMap` — the parsed `.map` file.
+* `AcquireExe` — the `TRsmReader` of the program together with its TD32
+  reader. The routines that the `.rsm` leaves without an address get the
+  one from the `.map` file here (`TExeDebugInfo.CompleteProcAddresses`),
+  once, when the reader is loaded. That is a change to the reader, so
+  the same program is a different parse for every `.map` file it was
+  completed from, and for none: a debugger that loads no `.map` file
+  never sees addresses another debugger had filled in. A `.map` file
+  loaded after the debug information makes the debugger ask again.
+
+A parse is named by its files with their sizes and times of last
+change, so a file that was written again is a different one. For a
+program these are the program itself, its `.rsm` and a `.tds` next to
+it. Whoever asks while a parse is being loaded waits for it, so that
+requests for the same files from several threads end in one parse.
+
+What the cache keeps beyond the debugger that asked is set by
+`TDebugInfoCache.Capacity`, and it is **0 unless a program sets it**:
+every debugger then loads its own, as before. The reason is step 2
+above. A kept reader keeps the `.rsm` mapped, and a mapped file cannot
+be written: the linker ends with `F2039` on the next build. `DPT.exe`
+builds the program it debugs, so it keeps nothing; a program that sets
+a capacity has to call `TDebugInfoCache.Forget` for a program before it
+is built or removed. The test program sets a capacity
+([Test.DptDebugger.dpr](../Test/Test.DptDebugger.dpr)): it starts
+hundreds of debuggers on the same two fixture programs.
+
+Nothing in a loaded reader changes afterwards, with one exception: its
+lookup tables are filled on first use. A shared reader is therefore no
+more safe for use from several threads at once than a reader that a
+single debugger owns.
+
+The tests that only look something up use a reader of their own
+sharing, outside the cache:
+[`SharedRsmReader` / `SharedRsmScanner`](../Test/Test.DPT.SharedDebugInfo.pas)
+hand out one reader, or one scanner before the reader's passes, per
+fixture program. They are borrowed: a test must not free them or change
+anything in them. A test about loading itself creates its own.
 
 ---
 
@@ -10405,6 +10453,9 @@ uniformly without nil checks.
 | Public facade, parents and properties of the classes | [DPT.Rsm.Reader.pas](DPT.Rsm.Reader.pas) |
 | Frames of a Win64 image from its unwind information (not from the `.rsm`) | [DPT.Win64.Unwind.pas](DPT.Win64.Unwind.pas) |
 | How the caller passes a parameter: as its address or not, and the register or slot it is in before the first instruction (consumer of the reader, used by the debugger) | [DPT.Debugger.ParamPassing.pas](DPT.Debugger.ParamPassing.pas) |
+| The parsed debug information of a program as debuggers share it, and the cache that keeps it (consumer of the reader, used by the debugger) | [DPT.Debugger.DebugInfoCache.pas](DPT.Debugger.DebugInfoCache.pas) |
+| What debuggers share, what the cache keeps and forgets, the reader completed from a .map file | [Test.DPT.DebugInfoCache.pas](../Test/Test.DPT.DebugInfoCache.pas) |
+| One reader and one scanner per fixture program for the tests that only look something up | [Test.DPT.SharedDebugInfo.pas](../Test/Test.DPT.SharedDebugInfo.pas) |
 | Scanner-only contract tests        | [Test.DPT.Rsm.Scanner.pas](../Test/Test.DPT.Rsm.Scanner.pas) |
 | Reader facade contract tests       | [Test.DPT.Rsm.Reader.pas](../Test/Test.DPT.Rsm.Reader.pas) |
 | Wider behavioural tests + perf     | [Test.DPT.Rsm.LocalsReader.pas](../Test/Test.DPT.Rsm.LocalsReader.pas) |

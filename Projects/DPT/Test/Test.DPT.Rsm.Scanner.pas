@@ -18,7 +18,8 @@ interface
 uses
   DUnitX.TestFramework,
 
-  DPT.Rsm.Scanner;
+  DPT.Rsm.Scanner,
+  Test.DPT.SharedDebugInfo;
 
 type
 
@@ -863,58 +864,53 @@ var
   Elem, ConstMr, ConstCr, ConstVk: TBody;
 begin
   if AUse64Bit then Plat := 'Win64' else Plat := 'Win32';
-  S := TRsmScanner.Create;
-  try
-    S.LoadFromFile(ResolveExePath(AUse64Bit));
-    Assert.IsTrue(S.Sz > 8, 'RSM buffer empty -- need DebugTarget.rsm (' + Plat + ')');
+  S := SharedRsmScanner(ResolveExePath(AUse64Bit));
+  Assert.IsTrue(S.Sz > 8, 'RSM buffer empty -- need DebugTarget.rsm (' + Plat + ')');
 
-    // One genuine enum element + three named consts from used RTL/VCL
-    // units, all in the same-comp $8A $25 form.
-    Assert.IsTrue(FindBody25('saReady',   Elem),    'saReady $25 ($8A form) not found (' + Plat + ')');
-    Assert.IsTrue(FindBody25('mrOk',      ConstMr), 'mrOk $25 ($8A form) not found (' + Plat + ')');
-    Assert.IsTrue(FindBody25('crDefault', ConstCr), 'crDefault $25 ($8A form) not found (' + Plat + ')');
-    Assert.IsTrue(FindBody25('vkReturn',  ConstVk), 'vkReturn $25 ($8A form) not found (' + Plat + ')');
+  // One genuine enum element + three named consts from used RTL/VCL
+  // units, all in the same-comp $8A $25 form.
+  Assert.IsTrue(FindBody25('saReady',   Elem),    'saReady $25 ($8A form) not found (' + Plat + ')');
+  Assert.IsTrue(FindBody25('mrOk',      ConstMr), 'mrOk $25 ($8A form) not found (' + Plat + ')');
+  Assert.IsTrue(FindBody25('crDefault', ConstCr), 'crDefault $25 ($8A form) not found (' + Plat + ')');
+  Assert.IsTrue(FindBody25('vkReturn',  ConstVk), 'vkReturn $25 ($8A form) not found (' + Plat + ')');
 
-    // (1) The element AND the consts all decode through the SAME
-    //     same-comp body path: same anchor, HiByte(+8)=$00, pad(+9)=$00.
-    //     No fixed structural offset carries a const-vs-element value.
-    AssertSameCompForm(Elem,    'saReady(elem)');
-    AssertSameCompForm(ConstMr, 'mrOk(const)');
-    AssertSameCompForm(ConstCr, 'crDefault(const)');
-    AssertSameCompForm(ConstVk, 'vkReturn(const)');
+  // (1) The element AND the consts all decode through the SAME
+  //     same-comp body path: same anchor, HiByte(+8)=$00, pad(+9)=$00.
+  //     No fixed structural offset carries a const-vs-element value.
+  AssertSameCompForm(Elem,    'saReady(elem)');
+  AssertSameCompForm(ConstMr, 'mrOk(const)');
+  AssertSameCompForm(ConstCr, 'crDefault(const)');
+  AssertSameCompForm(ConstVk, 'vkReturn(const)');
 
-    // (2) The enum element and a const are byte-identical at every fixed
-    //     structural offset (+0,+1,+2,+8,+9). Only the opaque token
-    //     (+3..+6) and the secId (+7) vary.
-    Assert.AreEqual<Byte>(Elem[0], ConstMr[0], 'elem vs const +0');
-    Assert.AreEqual<Byte>(Elem[8], ConstMr[8], 'elem vs const +8');
-    Assert.AreEqual<Byte>(Elem[9], ConstMr[9], 'elem vs const +9');
+  // (2) The enum element and a const are byte-identical at every fixed
+  //     structural offset (+0,+1,+2,+8,+9). Only the opaque token
+  //     (+3..+6) and the secId (+7) vary.
+  Assert.AreEqual<Byte>(Elem[0], ConstMr[0], 'elem vs const +0');
+  Assert.AreEqual<Byte>(Elem[8], ConstMr[8], 'elem vs const +8');
+  Assert.AreEqual<Byte>(Elem[9], ConstMr[9], 'elem vs const +9');
 
-    // (3) The secId (+7) is a TYPE identity, not a kind flag:
-    //     - differs between the enum element and a const,
-    //     - differs between TWO const families (mrOk vs crDefault) -> no
-    //       single value marks "const",
-    //     - COLLIDES across distinct types (vkReturn shares mrOk's secId)
-    //       -> no single value marks a type either.
-    Assert.AreNotEqual<Byte>(Elem[7], ConstMr[7],
-      'secId: enum element vs const must differ (' + Plat + ')');
-    Assert.AreNotEqual<Byte>(ConstMr[7], ConstCr[7],
-      'secId: mrOk vs crDefault (both consts) must differ -- not a const flag (' + Plat + ')');
-    Assert.AreEqual<Byte>(ConstMr[7], ConstVk[7],
-      'secId: mrOk == vkReturn (cross-type collision -- not a type kind) (' + Plat + ')');
+  // (3) The secId (+7) is a TYPE identity, not a kind flag:
+  //     - differs between the enum element and a const,
+  //     - differs between TWO const families (mrOk vs crDefault) -> no
+  //       single value marks "const",
+  //     - COLLIDES across distinct types (vkReturn shares mrOk's secId)
+  //       -> no single value marks a type either.
+  Assert.AreNotEqual<Byte>(Elem[7], ConstMr[7],
+    'secId: enum element vs const must differ (' + Plat + ')');
+  Assert.AreNotEqual<Byte>(ConstMr[7], ConstCr[7],
+    'secId: mrOk vs crDefault (both consts) must differ -- not a const flag (' + Plat + ')');
+  Assert.AreEqual<Byte>(ConstMr[7], ConstVk[7],
+    'secId: mrOk == vkReturn (cross-type collision -- not a type kind) (' + Plat + ')');
 
-    // (4) The ACTUAL discriminator is type-level: the enum element's type
-    //     has a $03 ENUM_DEF; the consts' subrange types do not. This is
-    //     the signal FilterPhantomEnumDefs (§6.25) exploits downstream.
-    Assert.IsTrue(HasEnumDef03('TStatus'),
-      'TStatus (saReady''s enum) must have a $03 ENUM_DEF (' + Plat + ')');
-    Assert.IsFalse(HasEnumDef03('TModalResult'),
-      'TModalResult (mr* consts) must have NO $03 ENUM_DEF (' + Plat + ')');
-    Assert.IsFalse(HasEnumDef03('TCursor'),
-      'TCursor (cr* consts) must have NO $03 ENUM_DEF (' + Plat + ')');
-  finally
-    S.Free;
-  end;
+  // (4) The ACTUAL discriminator is type-level: the enum element's type
+  //     has a $03 ENUM_DEF; the consts' subrange types do not. This is
+  //     the signal FilterPhantomEnumDefs (§6.25) exploits downstream.
+  Assert.IsTrue(HasEnumDef03('TStatus'),
+    'TStatus (saReady''s enum) must have a $03 ENUM_DEF (' + Plat + ')');
+  Assert.IsFalse(HasEnumDef03('TModalResult'),
+    'TModalResult (mr* consts) must have NO $03 ENUM_DEF (' + Plat + ')');
+  Assert.IsFalse(HasEnumDef03('TCursor'),
+    'TCursor (cr* consts) must have NO $03 ENUM_DEF (' + Plat + ')');
 end;
 
 procedure TRsmScannerTests.Test25NoConstVsEnumElementDiscriminator32;
@@ -955,88 +951,83 @@ var
   StatusUnit : String;
   HasCr, HasVk: Boolean;
 begin
-  S := TRsmScanner.Create;
-  try
-    S.LoadFromFile(ResolveExePath(False));
-    Assert.IsTrue(S.EnumDefs.Count > 0, 'no EnumDefs from DebugTarget');
+  S := SharedRsmScanner(ResolveExePath(False));
+  Assert.IsTrue(S.EnumDefs.Count > 0, 'no EnumDefs from DebugTarget');
 
-    HasTTypeKind := False; HasLight := False; HasStatus := False;
-    StatusUnit := '';
-    for I := 0 to S.EnumDefs.Count - 1 do
+  HasTTypeKind := False; HasLight := False; HasStatus := False;
+  StatusUnit := '';
+  for I := 0 to S.EnumDefs.Count - 1 do
+  begin
+    Def := S.EnumDefs[I];
+    if Def.Elements = nil then Continue;
+
+    // Unit-name invariant (§6.25): a synthesised EnumDef's UnitName is
+    // a UNIT, never a "TClass.Method". Since the §6.25 R2 closure the
+    // unit comes from the §4.18 `$70` source-file introducer the scan is
+    // inside (FCurrentSourceFileIdx) -- a real unit name, never a method
+    // -- replacing the former 1 MB forward name-search that could grab a
+    // class method ("TDcuDiff.ListEntries") and leaned on a T/E/I naming
+    // convention to reject them.
+    Assert.IsFalse(FirstSegLooksLikeType(Def.UnitName),
+      Format('EnumDef "%s" UnitName "%s" is a TClass.Method, not a unit',
+        [Def.TypeName, Def.UnitName]));
+
+    // Core invariant: ordinals must be UNIQUE within a single enum.
+    // A real Delphi enum cannot have two elements sharing an ordinal;
+    // the over-collected pending buffer did (ord 0 = crDefault AND
+    // mrNone AND sgiNoGesture). The duplicate-ordinal synthesis guard
+    // suppresses those bogus defs.
+    for J := 0 to Def.Elements.Count - 1 do
+      for K := J + 1 to Def.Elements.Count - 1 do
+        Assert.AreNotEqual<Integer>(Def.Elements[J].Ordinal,
+          Def.Elements[K].Ordinal,
+          Format('EnumDef "%s" (%s) has duplicate ordinal %d ' +
+            '(elements "%s" and "%s") -- over-collected pending buffer',
+            [Def.TypeName, Def.UnitName, Def.Elements[J].Ordinal,
+             Def.Elements[J].Name, Def.Elements[K].Name]));
+
+    // Concrete signature of the TColorRef over-collection: cr* and vk*
+    // const families merged into one def.
+    HasCr := False; HasVk := False;
+    for J := 0 to Def.Elements.Count - 1 do
     begin
-      Def := S.EnumDefs[I];
-      if Def.Elements = nil then Continue;
-
-      // Unit-name invariant (§6.25): a synthesised EnumDef's UnitName is
-      // a UNIT, never a "TClass.Method". Since the §6.25 R2 closure the
-      // unit comes from the §4.18 `$70` source-file introducer the scan is
-      // inside (FCurrentSourceFileIdx) -- a real unit name, never a method
-      // -- replacing the former 1 MB forward name-search that could grab a
-      // class method ("TDcuDiff.ListEntries") and leaned on a T/E/I naming
-      // convention to reject them.
-      Assert.IsFalse(FirstSegLooksLikeType(Def.UnitName),
-        Format('EnumDef "%s" UnitName "%s" is a TClass.Method, not a unit',
-          [Def.TypeName, Def.UnitName]));
-
-      // Core invariant: ordinals must be UNIQUE within a single enum.
-      // A real Delphi enum cannot have two elements sharing an ordinal;
-      // the over-collected pending buffer did (ord 0 = crDefault AND
-      // mrNone AND sgiNoGesture). The duplicate-ordinal synthesis guard
-      // suppresses those bogus defs.
-      for J := 0 to Def.Elements.Count - 1 do
-        for K := J + 1 to Def.Elements.Count - 1 do
-          Assert.AreNotEqual<Integer>(Def.Elements[J].Ordinal,
-            Def.Elements[K].Ordinal,
-            Format('EnumDef "%s" (%s) has duplicate ordinal %d ' +
-              '(elements "%s" and "%s") -- over-collected pending buffer',
-              [Def.TypeName, Def.UnitName, Def.Elements[J].Ordinal,
-               Def.Elements[J].Name, Def.Elements[K].Name]));
-
-      // Concrete signature of the TColorRef over-collection: cr* and vk*
-      // const families merged into one def.
-      HasCr := False; HasVk := False;
-      for J := 0 to Def.Elements.Count - 1 do
-      begin
-        if SameText(Def.Elements[J].Name, 'crDefault') then HasCr := True;
-        if SameText(Def.Elements[J].Name, 'vkLButton') then HasVk := True;
-      end;
-      Assert.IsFalse(HasCr and HasVk,
-        Format('EnumDef "%s" merges cr* and vk* const families', [Def.TypeName]));
-
-      // Leakage guard: the legit $03-sourced / same-comp enums survive.
-      if SameText(Def.TypeName, 'TTypeKind') and (Def.Elements.Count = 23) then
-        HasTTypeKind := True;
-      if SameText(Def.TypeName, 'TLightStatus') then HasLight := True;
-      if SameText(Def.TypeName, 'TStatus') then
-      begin
-        HasStatus := True;
-        StatusUnit := Def.UnitName;
-      end;
+      if SameText(Def.Elements[J].Name, 'crDefault') then HasCr := True;
+      if SameText(Def.Elements[J].Name, 'vkLButton') then HasVk := True;
     end;
+    Assert.IsFalse(HasCr and HasVk,
+      Format('EnumDef "%s" merges cr* and vk* const families', [Def.TypeName]));
 
-    Assert.IsTrue(HasTTypeKind, 'legit TTypeKind (23 elements) lost');
-    Assert.IsTrue(HasLight, 'legit TLightStatus lost');
-    Assert.IsTrue(HasStatus, 'legit same-comp TStatus lost');
-    // Concrete unit-name resolution on a controlled same-comp enum:
-    // DebugTarget's sibling-unit TStatus must resolve to its DebugTarget
-    // unit, not a method of some class.
-    Assert.IsTrue(StatusUnit.StartsWith('DebugTarget'),
-      Format('TStatus UnitName "%s" did not resolve to a DebugTarget unit',
-        [StatusUnit]));
-    // Over-removal regression guard. The fix must drop only the handful
-    // of duplicate-ordinal over-collections, NOT a large slice of the
-    // EnumDef list. (The first fix attempt also rejected any synthesised
-    // def whose forward-scanned unit name looked like a TClass.Method --
-    // which on a real binary nukes legit same-comp enums whose unit-init
-    // proc the forward-scan missed; DebugTarget alone didn't reveal it,
-    // DPT.rsm collapsed 95 -> 22. Guard against that direction here.)
-    Assert.IsTrue(S.EnumDefs.Count >= 120,
-      Format('EnumDef count %d too low -- the over-collection fix is ' +
-        'removing legit enums, not just duplicate-ordinal garbage',
-        [S.EnumDefs.Count]));
-  finally
-    S.Free;
+    // Leakage guard: the legit $03-sourced / same-comp enums survive.
+    if SameText(Def.TypeName, 'TTypeKind') and (Def.Elements.Count = 23) then
+      HasTTypeKind := True;
+    if SameText(Def.TypeName, 'TLightStatus') then HasLight := True;
+    if SameText(Def.TypeName, 'TStatus') then
+    begin
+      HasStatus := True;
+      StatusUnit := Def.UnitName;
+    end;
   end;
+
+  Assert.IsTrue(HasTTypeKind, 'legit TTypeKind (23 elements) lost');
+  Assert.IsTrue(HasLight, 'legit TLightStatus lost');
+  Assert.IsTrue(HasStatus, 'legit same-comp TStatus lost');
+  // Concrete unit-name resolution on a controlled same-comp enum:
+  // DebugTarget's sibling-unit TStatus must resolve to its DebugTarget
+  // unit, not a method of some class.
+  Assert.IsTrue(StatusUnit.StartsWith('DebugTarget'),
+    Format('TStatus UnitName "%s" did not resolve to a DebugTarget unit',
+      [StatusUnit]));
+  // Over-removal regression guard. The fix must drop only the handful
+  // of duplicate-ordinal over-collections, NOT a large slice of the
+  // EnumDef list. (The first fix attempt also rejected any synthesised
+  // def whose forward-scanned unit name looked like a TClass.Method --
+  // which on a real binary nukes legit same-comp enums whose unit-init
+  // proc the forward-scan missed; DebugTarget alone didn't reveal it,
+  // DPT.rsm collapsed 95 -> 22. Guard against that direction here.)
+  Assert.IsTrue(S.EnumDefs.Count >= 120,
+    Format('EnumDef count %d too low -- the over-collection fix is ' +
+      'removing legit enums, not just duplicate-ordinal garbage',
+      [S.EnumDefs.Count]));
 end;
 
 procedure TRsmScannerTests.TestLoadFromMissingFileLeavesEmpty;
@@ -1075,16 +1066,11 @@ procedure TRsmScannerTests.TestProcsCollected32;
 var
   S: TRsmScanner;
 begin
-  S := TRsmScanner.Create;
-  try
-    S.LoadFromFile(ResolveExePath(False));
-    Assert.IsTrue(S.Procs.Count > 0, 'expected procs from DebugTarget');
-    Assert.IsTrue(S.ProcByName.ContainsKey('locallaprocedure') or
-                  S.ProcByName.ContainsKey('localsprocedure'),
-      'expected a known fixture proc in ProcByName index');
-  finally
-    S.Free;
-  end;
+  S := SharedRsmScanner(ResolveExePath(False));
+  Assert.IsTrue(S.Procs.Count > 0, 'expected procs from DebugTarget');
+  Assert.IsTrue(S.ProcByName.ContainsKey('locallaprocedure') or
+                S.ProcByName.ContainsKey('localsprocedure'),
+    'expected a known fixture proc in ProcByName index');
 end;
 
 procedure TRsmScannerTests.TestRegisterResidentLocalUsesDistinctForm32;
@@ -1118,29 +1104,24 @@ var
 var
   FormReg, FormStackInt, FormStackI64: Byte;
 begin
-  S := TRsmScanner.Create;
-  try
-    S.LoadFromFile(ResolveExePath(False));
-    Assert.IsTrue(LocalFormByte('LExtra', FormReg),
-      'LExtra LOCAL_TAG record not found');
-    Assert.IsTrue(LocalFormByte('LScratch', FormStackInt),
-      'LScratch LOCAL_TAG record not found');
-    Assert.IsTrue(LocalFormByte('LB6', FormStackI64),
-      'LB6 LOCAL_TAG record not found');
+  S := SharedRsmScanner(ResolveExePath(False));
+  Assert.IsTrue(LocalFormByte('LExtra', FormReg),
+    'LExtra LOCAL_TAG record not found');
+  Assert.IsTrue(LocalFormByte('LScratch', FormStackInt),
+    'LScratch LOCAL_TAG record not found');
+  Assert.IsTrue(LocalFormByte('LB6', FormStackI64),
+    'LB6 LOCAL_TAG record not found');
 
-    // Register-resident local (LExtra, Integer in EDI under {$O+}) uses the
-    // $16 form; the stack Integer LScratch and stack Int64 LB6 use $66. So
-    // the form marks frame-vs-register residency, NOT the type (LExtra and
-    // LScratch share type $02). This is the §6.35 discriminator.
-    Assert.AreEqual($16, Integer(FormReg),
-      'register-resident LExtra must use the $16 LOCAL form');
-    Assert.AreEqual($66, Integer(FormStackInt),
-      'stack-resident Integer LScratch must use the $66 LOCAL form');
-    Assert.AreEqual($66, Integer(FormStackI64),
-      'stack-resident Int64 LB6 must use the $66 LOCAL form');
-  finally
-    S.Free;
-  end;
+  // Register-resident local (LExtra, Integer in EDI under {$O+}) uses the
+  // $16 form; the stack Integer LScratch and stack Int64 LB6 use $66. So
+  // the form marks frame-vs-register residency, NOT the type (LExtra and
+  // LScratch share type $02). This is the §6.35 discriminator.
+  Assert.AreEqual($16, Integer(FormReg),
+    'register-resident LExtra must use the $16 LOCAL form');
+  Assert.AreEqual($66, Integer(FormStackInt),
+    'stack-resident Integer LScratch must use the $66 LOCAL form');
+  Assert.AreEqual($66, Integer(FormStackI64),
+    'stack-resident Int64 LB6 must use the $66 LOCAL form');
 end;
 
 procedure TRsmScannerTests.TestClassFieldBlockOwnFieldCount32;
@@ -1185,27 +1166,22 @@ var
 var
   CntInner, CntHost, CntWithRec: Integer;
 begin
-  S := TRsmScanner.Create;
-  try
-    S.LoadFromFile(ResolveExePath(False));
-    // §4.14: a class's backward field block is introduced by a u16 count of
-    // the class's OWN fields. Verified against distinct counts so the value
-    // can't be a coincidence: TInner has 2 own fields (FInnerInt @ offset 4,
-    // FInnerStr), TClassFieldHost 3 (FHostNested/FHostInt/FHostRtlList),
-    // TWithRec 5 (FOrigin/FBounds/FPair/FNestedObj/FName).
-    Assert.IsTrue(FirstFieldOwnCount('FInnerInt', CntInner),
-      'TInner first-field block intro not found');
-    Assert.IsTrue(FirstFieldOwnCount('FHostNested', CntHost),
-      'TClassFieldHost first-field block intro not found');
-    Assert.IsTrue(FirstFieldOwnCount('FOrigin', CntWithRec),
-      'TWithRec first-field block intro not found');
+  S := SharedRsmScanner(ResolveExePath(False));
+  // §4.14: a class's backward field block is introduced by a u16 count of
+  // the class's OWN fields. Verified against distinct counts so the value
+  // can't be a coincidence: TInner has 2 own fields (FInnerInt @ offset 4,
+  // FInnerStr), TClassFieldHost 3 (FHostNested/FHostInt/FHostRtlList),
+  // TWithRec 5 (FOrigin/FBounds/FPair/FNestedObj/FName).
+  Assert.IsTrue(FirstFieldOwnCount('FInnerInt', CntInner),
+    'TInner first-field block intro not found');
+  Assert.IsTrue(FirstFieldOwnCount('FHostNested', CntHost),
+    'TClassFieldHost first-field block intro not found');
+  Assert.IsTrue(FirstFieldOwnCount('FOrigin', CntWithRec),
+    'TWithRec first-field block intro not found');
 
-    Assert.AreEqual(2, CntInner,  'TInner own-field count header must be 2');
-    Assert.AreEqual(3, CntHost,   'TClassFieldHost own-field count header must be 3');
-    Assert.AreEqual(5, CntWithRec, 'TWithRec own-field count header must be 5');
-  finally
-    S.Free;
-  end;
+  Assert.AreEqual(2, CntInner,  'TInner own-field count header must be 2');
+  Assert.AreEqual(3, CntHost,   'TClassFieldHost own-field count header must be 3');
+  Assert.AreEqual(5, CntWithRec, 'TWithRec own-field count header must be 5');
 end;
 
 procedure TRsmScannerTests.TestStructsCollected32;
@@ -1214,22 +1190,17 @@ var
   HasClass, HasRecord: Boolean;
   I   : Integer;
 begin
-  S := TRsmScanner.Create;
-  try
-    S.LoadFromFile(ResolveExePath(False));
-    HasClass  := False;
-    HasRecord := False;
-    for I := 0 to S.Classes.Count - 1 do
-    begin
-      if S.Classes[I].Kind = skClass  then HasClass  := True;
-      if S.Classes[I].Kind = skRecord then HasRecord := True;
-      if HasClass and HasRecord then Break;
-    end;
-    Assert.IsTrue(HasClass, 'expected at least one class in DebugTarget');
-    Assert.IsTrue(HasRecord, 'expected at least one record in DebugTarget');
-  finally
-    S.Free;
+  S := SharedRsmScanner(ResolveExePath(False));
+  HasClass  := False;
+  HasRecord := False;
+  for I := 0 to S.Classes.Count - 1 do
+  begin
+    if S.Classes[I].Kind = skClass  then HasClass  := True;
+    if S.Classes[I].Kind = skRecord then HasRecord := True;
+    if HasClass and HasRecord then Break;
   end;
+  Assert.IsTrue(HasClass, 'expected at least one class in DebugTarget');
+  Assert.IsTrue(HasRecord, 'expected at least one record in DebugTarget');
 end;
 
 procedure TRsmScannerTests.TestGlobalsRegistered32;
@@ -1237,18 +1208,13 @@ var
   S      : TRsmScanner;
   TypeId : UInt32;
 begin
-  S := TRsmScanner.Create;
-  try
-    S.LoadFromFile(ResolveExePath(False));
-    // GGlobalLight: TLightStatus -- typed enum global emitted via
-    // the $20 form. Must appear in GlobalByName with a non-zero
-    // type id.
-    Assert.IsTrue(S.GlobalByName.TryGetValue('ggloballight', TypeId),
-      'GGlobalLight missing from GlobalByName');
-    Assert.IsTrue(TypeId <> 0, 'GGlobalLight type id is zero');
-  finally
-    S.Free;
-  end;
+  S := SharedRsmScanner(ResolveExePath(False));
+  // GGlobalLight: TLightStatus -- typed enum global emitted via
+  // the $20 form. Must appear in GlobalByName with a non-zero
+  // type id.
+  Assert.IsTrue(S.GlobalByName.TryGetValue('ggloballight', TypeId),
+    'GGlobalLight missing from GlobalByName');
+  Assert.IsTrue(TypeId <> 0, 'GGlobalLight type id is zero');
 end;
 
 procedure TRsmScannerTests.TestProgramLocalEnumConstantsRegistered32;
@@ -1257,23 +1223,18 @@ var
   Pair      : TPair<String, String>;
   FoundGreen: Boolean;
 begin
-  S := TRsmScanner.Create;
-  try
-    S.LoadFromFile(ResolveExePath(False));
-    // We don't know TLightStatus's secondary id up front; iterate
-    // and confirm at least one $25-registered constant decoded as
-    // "lsGreen" (TLightStatus's element-0 element).
-    FoundGreen := False;
-    for Pair in S.EnumConstNames do
-      if SameText(Pair.Value, 'lsGreen') then
-      begin
-        FoundGreen := True;
-        Break;
-      end;
-    Assert.IsTrue(FoundGreen, 'lsGreen not registered as an enum constant');
-  finally
-    S.Free;
-  end;
+  S := SharedRsmScanner(ResolveExePath(False));
+  // We don't know TLightStatus's secondary id up front; iterate
+  // and confirm at least one $25-registered constant decoded as
+  // "lsGreen" (TLightStatus's element-0 element).
+  FoundGreen := False;
+  for Pair in S.EnumConstNames do
+    if SameText(Pair.Value, 'lsGreen') then
+    begin
+      FoundGreen := True;
+      Break;
+    end;
+  Assert.IsTrue(FoundGreen, 'lsGreen not registered as an enum constant');
 end;
 
 procedure TRsmScannerTests.TestCrossUnitEnumIdRegistered32;
@@ -1282,25 +1243,20 @@ var
   Pair      : TPair<String, String>;
   FoundCross: Boolean;
 begin
-  S := TRsmScanner.Create;
-  try
-    S.LoadFromFile(ResolveExePath(False));
-    // tpHigher (TThreadPriority, System.Classes) is emitted via
-    // the $25 $8A-prefix form; the scanner must capture it and
-    // record the cross-unit secondary id.
-    FoundCross := False;
-    for Pair in S.EnumConstNames do
-      if SameText(Pair.Value, 'tpHigher') then
-      begin
-        FoundCross := True;
-        Break;
-      end;
-    Assert.IsTrue(FoundCross, 'tpHigher not registered as an enum constant');
-    Assert.IsTrue(S.CrossUnitEnumIds.Count > 0,
-      'CrossUnitEnumIds empty -- $25 $8A-prefix form not detected');
-  finally
-    S.Free;
-  end;
+  S := SharedRsmScanner(ResolveExePath(False));
+  // tpHigher (TThreadPriority, System.Classes) is emitted via
+  // the $25 $8A-prefix form; the scanner must capture it and
+  // record the cross-unit secondary id.
+  FoundCross := False;
+  for Pair in S.EnumConstNames do
+    if SameText(Pair.Value, 'tpHigher') then
+    begin
+      FoundCross := True;
+      Break;
+    end;
+  Assert.IsTrue(FoundCross, 'tpHigher not registered as an enum constant');
+  Assert.IsTrue(S.CrossUnitEnumIds.Count > 0,
+    'CrossUnitEnumIds empty -- $25 $8A-prefix form not detected');
 end;
 
 /// <summary>
@@ -1378,53 +1334,48 @@ var
 var
   ClassEntry, EnumEntry, RecordEntry: TFound;
 begin
-  S := TRsmScanner.Create;
-  try
-    S.LoadFromFile(ResolveExePath(False));
-    Assert.IsTrue(S.Sz > 8, 'RSM buffer empty -- need DebugTarget.rsm');
+  S := SharedRsmScanner(ResolveExePath(False));
+  Assert.IsTrue(S.Sz > 8, 'RSM buffer empty -- need DebugTarget.rsm');
 
-    Hits := Collections.NewPlainKeyValue<String, TFound>;
-    Expect('TInner');
-    Expect('TLightStatus');
-    Expect('TEnumHostRec');
+  Hits := Collections.NewPlainKeyValue<String, TFound>;
+  Expect('TInner');
+  Expect('TLightStatus');
+  Expect('TEnumHostRec');
 
-    ClassEntry  := Hits['TInner'];
-    EnumEntry   := Hits['TLightStatus'];
-    RecordEntry := Hits['TEnumHostRec'];
+  ClassEntry  := Hits['TInner'];
+  EnumEntry   := Hits['TLightStatus'];
+  RecordEntry := Hits['TEnumHostRec'];
 
-    // The decoded finding: enum and class disagree on Flag, but
-    // enum and record AGREE. So Flag does NOT mark the type kind.
-    Assert.AreNotEqual<Byte>(ClassEntry.Flag, EnumEntry.Flag,
-      'class TInner and enum TLightStatus share the same Flag -- ' +
-      'no longer disprovable as a kind discriminator');
-    Assert.AreEqual<Byte>(EnumEntry.Flag, RecordEntry.Flag,
-      'enum TLightStatus and record TEnumHostRec disagree on Flag -- ' +
-      'kind-hypothesis would have required them to agree (both not ' +
-      'class) -- need to revisit finding');
+  // The decoded finding: enum and class disagree on Flag, but
+  // enum and record AGREE. So Flag does NOT mark the type kind.
+  Assert.AreNotEqual<Byte>(ClassEntry.Flag, EnumEntry.Flag,
+    'class TInner and enum TLightStatus share the same Flag -- ' +
+    'no longer disprovable as a kind discriminator');
+  Assert.AreEqual<Byte>(EnumEntry.Flag, RecordEntry.Flag,
+    'enum TLightStatus and record TEnumHostRec disagree on Flag -- ' +
+    'kind-hypothesis would have required them to agree (both not ' +
+    'class) -- need to revisit finding');
 
-    // Pinned values for DebugTarget (program-local cluster). If the
-    // linker changes its emission shape these will trip and the
-    // doc/§4.8 needs revisiting.
-    Assert.AreEqual<Byte>($20, ClassEntry.Flag,
-      'TInner Flag drifted from $20');
-    Assert.AreEqual<Byte>($00, EnumEntry.Flag,
-      'TLightStatus Flag drifted from $00');
-    Assert.AreEqual<Byte>($00, RecordEntry.Flag,
-      'TEnumHostRec Flag drifted from $00');
+  // Pinned values for DebugTarget (program-local cluster). If the
+  // linker changes its emission shape these will trip and the
+  // doc/§4.8 needs revisiting.
+  Assert.AreEqual<Byte>($20, ClassEntry.Flag,
+    'TInner Flag drifted from $20');
+  Assert.AreEqual<Byte>($00, EnumEntry.Flag,
+    'TLightStatus Flag drifted from $00');
+  Assert.AreEqual<Byte>($00, RecordEntry.Flag,
+    'TEnumHostRec Flag drifted from $00');
 
-    // Body-shape correlate: Flag=$00 entries have a single $00 pad
-    // byte at body[5]; Flag=$20 entries open the wide payload at
-    // body[5] with a non-zero byte (a secondary candidate the
-    // existing scanner already reads at +7,+8).
-    Assert.AreNotEqual<Byte>($00, ClassEntry.B5,
-      'TInner is a wide-body entry but body[5] is $00');
-    Assert.AreEqual<Byte>($00, EnumEntry.B5,
-      'TLightStatus is a narrow-body entry but body[5] is non-zero');
-    Assert.AreEqual<Byte>($00, RecordEntry.B5,
-      'TEnumHostRec is a narrow-body entry but body[5] is non-zero');
-  finally
-    S.Free;
-  end;
+  // Body-shape correlate: Flag=$00 entries have a single $00 pad
+  // byte at body[5]; Flag=$20 entries open the wide payload at
+  // body[5] with a non-zero byte (a secondary candidate the
+  // existing scanner already reads at +7,+8).
+  Assert.AreNotEqual<Byte>($00, ClassEntry.B5,
+    'TInner is a wide-body entry but body[5] is $00');
+  Assert.AreEqual<Byte>($00, EnumEntry.B5,
+    'TLightStatus is a narrow-body entry but body[5] is non-zero');
+  Assert.AreEqual<Byte>($00, RecordEntry.B5,
+    'TEnumHostRec is a narrow-body entry but body[5] is non-zero');
 end;
 
 procedure TRsmScannerTests.DoTestGlobalVADecodedFromGlobalRecord(
@@ -1478,10 +1429,9 @@ var
   end;
 
 begin
-  S := TRsmScanner.Create;
+  S := SharedRsmScanner(ResolveExePath(AUse64Bit));
   Map := TMapFileParser.Create(ChangeFileExt(ResolveExePath(AUse64Bit), '.map'));
   try
-    S.LoadFromFile(ResolveExePath(AUse64Bit));
     Assert.IsTrue(S.Sz > 8, 'RSM buffer empty');
 
     // GGlobalInt ($27 Integer primitive): the anchor that fixes the shared
@@ -1501,7 +1451,6 @@ begin
     AssertSameDelta('gfieldhost', 'GFieldHost');
   finally
     Map.Free;
-    S.Free;
   end;
 end;
 
@@ -1555,43 +1504,38 @@ var
   end;
 
 begin
-  R := TRsmReader.Create;
-  try
-    R.LoadFromFile(ResolveExePath(AUse64Bit));
-    S := R.Scanner;
-    Assert.IsTrue(S.Sz > 8, 'RSM buffer empty');
+  R := SharedRsmReader(ResolveExePath(AUse64Bit));
+  S := R.Scanner;
+  Assert.IsTrue(S.Sz > 8, 'RSM buffer empty');
 
-    if not S.ClassByName.TryGetValue('tnofprefixhost', HostIdx) then
-      HostIdx := -1;
-    if not S.ClassByName.TryGetValue('tderived', DerIdx) then
-      DerIdx := -1;
-    if not S.ClassByName.TryGetValue('tclassfieldhost', CFHIdx) then
-      CFHIdx := -1;
+  if not S.ClassByName.TryGetValue('tnofprefixhost', HostIdx) then
+    HostIdx := -1;
+  if not S.ClassByName.TryGetValue('tderived', DerIdx) then
+    DerIdx := -1;
+  if not S.ClassByName.TryGetValue('tclassfieldhost', CFHIdx) then
+    CFHIdx := -1;
 
-    Assert.IsTrue(HostIdx >= 0,
-      'TNoFPrefixHost not discovered -- StructDiscoverer.Run missed ' +
-      'the class anchor entirely');
+  Assert.IsTrue(HostIdx >= 0,
+    'TNoFPrefixHost not discovered -- StructDiscoverer.Run missed ' +
+    'the class anchor entirely');
 
-    Assert.IsTrue(HasMember(HostIdx, 'PlainInt'),
-      'TNoFPrefixHost.PlainInt is not listed -- a field without an F in front');
-    Assert.IsTrue(HasMember(HostIdx, 'PlainLabel'),
-      'TNoFPrefixHost.PlainLabel is not listed -- the last field without an F in front');
+  Assert.IsTrue(HasMember(HostIdx, 'PlainInt'),
+    'TNoFPrefixHost.PlainInt is not listed -- a field without an F in front');
+  Assert.IsTrue(HasMember(HostIdx, 'PlainLabel'),
+    'TNoFPrefixHost.PlainLabel is not listed -- the last field without an F in front');
 
-    // "Self" is no field: the implicit Self of every method stands
-    // near the class and was once taken for an entry of the field table.
-    Assert.IsFalse(HasMember(HostIdx, 'Self'), 'TNoFPrefixHost lists a "Self"');
-    Assert.IsTrue(DerIdx >= 0, 'TDerived is listed');
-    Assert.IsTrue(CFHIdx >= 0, 'TClassFieldHost is listed');
-    Assert.IsFalse(HasMember(DerIdx, 'Self'), 'TDerived lists a "Self"');
+  // "Self" is no field: the implicit Self of every method stands
+  // near the class and was once taken for an entry of the field table.
+  Assert.IsFalse(HasMember(HostIdx, 'Self'), 'TNoFPrefixHost lists a "Self"');
+  Assert.IsTrue(DerIdx >= 0, 'TDerived is listed');
+  Assert.IsTrue(CFHIdx >= 0, 'TClassFieldHost is listed');
+  Assert.IsFalse(HasMember(DerIdx, 'Self'), 'TDerived lists a "Self"');
 
-    // The last field of a class that declares methods.
-    Assert.IsTrue(HasMember(DerIdx, 'FDerivedLabel'),
-      'TDerived.FDerivedLabel is not listed -- the last field of a class with methods');
-    Assert.IsTrue(HasMember(CFHIdx, 'FHostRtlList'),
-      'TClassFieldHost.FHostRtlList is not listed -- the last field of a class with methods');
-  finally
-    R.Free;
-  end;
+  // The last field of a class that declares methods.
+  Assert.IsTrue(HasMember(DerIdx, 'FDerivedLabel'),
+    'TDerived.FDerivedLabel is not listed -- the last field of a class with methods');
+  Assert.IsTrue(HasMember(CFHIdx, 'FHostRtlList'),
+    'TClassFieldHost.FHostRtlList is not listed -- the last field of a class with methods');
 end;
 
 
@@ -1654,50 +1598,45 @@ begin
     K := 16
   else
     K := 8;
-  S := TRsmScanner.Create;
-  try
-    S.LoadFromFile(ResolveExePath(AUse64Bit));
-    Assert.IsTrue(S.Sz > 8, 'RSM buffer empty -- need DebugTarget.rsm');
+  S := SharedRsmScanner(ResolveExePath(AUse64Bit));
+  Assert.IsTrue(S.Sz > 8, 'RSM buffer empty -- need DebugTarget.rsm');
 
-    for I := 0 to High(Expectations) do
+  for I := 0 to High(Expectations) do
+  begin
+    Exp := Expectations[I];
+    Found := False;
+    // Walk the byte stream for the $0E record sentinel followed by
+    // a length-prefixed name that matches Exp.Name. Take the first
+    // hit -- the linker emits the canonical record-name record only
+    // once.
+    P := 1;
+    while P < S.Sz - 8 do
     begin
-      Exp := Expectations[I];
-      Found := False;
-      // Walk the byte stream for the $0E record sentinel followed by
-      // a length-prefixed name that matches Exp.Name. Take the first
-      // hit -- the linker emits the canonical record-name record only
-      // once.
-      P := 1;
-      while P < S.Sz - 8 do
+      if (S.ByteAt(P - 1) = $0E) then
       begin
-        if (S.ByteAt(P - 1) = $0E) then
+        NL := S.ByteAt(P);
+        if (NL = Length(Exp.Name)) and
+           (P + 1 + NL + 4 < S.Sz) and
+           S.ReadIdentifier(P, Name) and
+           SameText(Name, Exp.Name) then
         begin
-          NL := S.ByteAt(P);
-          if (NL = Length(Exp.Name)) and
-             (P + 1 + NL + 4 < S.Sz) and
-             S.ReadIdentifier(P, Name) and
-             SameText(Name, Exp.Name) then
-          begin
-            PStart := P + 1 + NL + 4;
-            ManagedByte := S.ByteAt(PStart);
-            J := PStart + 5 + NativeInt(ManagedByte) * K;
-            if J >= S.Sz then Break;
-            FCByte := S.ByteAt(J);
-            Assert.AreEqual<Byte>(Exp.ManagedCount, ManagedByte,
-              Exp.Name + ': header byte 0 (managed count) mismatch');
-            Assert.AreEqual<Byte>(Exp.FieldCount, FCByte,
-              Exp.Name + ': header byte (5 + N*K) (field count) mismatch');
-            Found := True;
-            Break;
-          end;
+          PStart := P + 1 + NL + 4;
+          ManagedByte := S.ByteAt(PStart);
+          J := PStart + 5 + NativeInt(ManagedByte) * K;
+          if J >= S.Sz then Break;
+          FCByte := S.ByteAt(J);
+          Assert.AreEqual<Byte>(Exp.ManagedCount, ManagedByte,
+            Exp.Name + ': header byte 0 (managed count) mismatch');
+          Assert.AreEqual<Byte>(Exp.FieldCount, FCByte,
+            Exp.Name + ': header byte (5 + N*K) (field count) mismatch');
+          Found := True;
+          Break;
         end;
-        Inc(P);
       end;
-      Assert.IsTrue(Found,
-        Exp.Name + ': no $0E-anchored record-name record found in RSM');
+      Inc(P);
     end;
-  finally
-    S.Free;
+    Assert.IsTrue(Found,
+      Exp.Name + ': no $0E-anchored record-name record found in RSM');
   end;
 end;
 
@@ -1787,45 +1726,40 @@ var
   ActualMarker: Byte;
   ActualOwn   : Byte;
 begin
-  R := TRsmReader.Create;
-  try
-    R.LoadFromFile(ResolveExePath(False));
-    S := R.Scanner;
-    Assert.IsTrue(S.Sz > 8, 'RSM buffer empty');
+  R := SharedRsmReader(ResolveExePath(False));
+  S := R.Scanner;
+  Assert.IsTrue(S.Sz > 8, 'RSM buffer empty');
 
-    Assert.IsTrue(S.ClassByName.TryGetValue('tnofprefixhost', ClassIdx),
-      'TNoFPrefixHost not discovered -- general structural-anchor ' +
-      'discovery regressed');
-    Members := S.Classes[ClassIdx].Members;
+  Assert.IsTrue(S.ClassByName.TryGetValue('tnofprefixhost', ClassIdx),
+    'TNoFPrefixHost not discovered -- general structural-anchor ' +
+    'discovery regressed');
+  Members := S.Classes[ClassIdx].Members;
 
-    for I := Low(Probes) to High(Probes) do
-    begin
-      Has := False;
-      for M := 0 to Members.Count - 1 do
-        if SameText(Members[M].Name, Probes[I].Name) then
-        begin
-          Has := True;
-          Break;
-        end;
-      Assert.IsTrue(Has,
-        Format('Probe %s (%s) not in TNoFPrefixHost.Members',
-          [Probes[I].Name, Probes[I].SectionKind]));
+  for I := Low(Probes) to High(Probes) do
+  begin
+    Has := False;
+    for M := 0 to Members.Count - 1 do
+      if SameText(Members[M].Name, Probes[I].Name) then
+      begin
+        Has := True;
+        Break;
+      end;
+    Assert.IsTrue(Has,
+      Format('Probe %s (%s) not in TNoFPrefixHost.Members',
+        [Probes[I].Name, Probes[I].SectionKind]));
 
-      Assert.IsTrue(ProbeMarkerInByteStream(Probes[I].Name, ActualMarker, ActualOwn),
-        Format('Probe %s field-record not found in byte stream',
-          [Probes[I].Name]));
-      Assert.AreEqual<Byte>(Probes[I].OwnVisibility, ActualOwn,
-        Format('Probe %s (%s): visibility byte in front of the entry',
-          [Probes[I].Name, Probes[I].SectionKind]));
-      Assert.AreEqual<Byte>(Probes[I].ExpectedMarker, ActualMarker,
-        Format('Probe %s (%s) marker mismatch: expected $%.2X, got $%.2X. ' +
-               'A change here means the Delphi linker re-numbered ' +
-               'visibility encodings; update the §6.14 taxonomy.',
-          [Probes[I].Name, Probes[I].SectionKind,
-           Probes[I].ExpectedMarker, ActualMarker]));
-    end;
-  finally
-    R.Free;
+    Assert.IsTrue(ProbeMarkerInByteStream(Probes[I].Name, ActualMarker, ActualOwn),
+      Format('Probe %s field-record not found in byte stream',
+        [Probes[I].Name]));
+    Assert.AreEqual<Byte>(Probes[I].OwnVisibility, ActualOwn,
+      Format('Probe %s (%s): visibility byte in front of the entry',
+        [Probes[I].Name, Probes[I].SectionKind]));
+    Assert.AreEqual<Byte>(Probes[I].ExpectedMarker, ActualMarker,
+      Format('Probe %s (%s) marker mismatch: expected $%.2X, got $%.2X. ' +
+             'A change here means the Delphi linker re-numbered ' +
+             'visibility encodings; update the §6.14 taxonomy.',
+        [Probes[I].Name, Probes[I].SectionKind,
+         Probes[I].ExpectedMarker, ActualMarker]));
   end;
 end;
 
@@ -1868,32 +1802,27 @@ var
   Flag     : Byte;
   Found    : Boolean;
 begin
-  S := TRsmScanner.Create;
-  try
-    S.LoadFromFile(ResolveExePath(False));
-    Assert.IsTrue(S.Sz > 8, 'RSM buffer empty');
+  S := SharedRsmScanner(ResolveExePath(False));
+  Assert.IsTrue(S.Sz > 8, 'RSM buffer empty');
 
-    for I := Low(Probes) to High(Probes) do
-    begin
-      Flag := 0;
-      Found := ProgramTypeEntry(S, Probes[I].Name, Body, NumLen);
-      if Found then
-        Flag := S.ByteAt(Body);
-      Assert.IsTrue(Found,
-        Format('Probe %s: no program-local $2A registry entry found',
-          [Probes[I].Name]));
-      Assert.AreEqual<Byte>(Probes[I].ExpectedFlag, Flag,
-        Format('Probe %s: $2A body flag mismatch (%s). Expected $%.2X, ' +
-               'got $%.2X. A change here means either the source ' +
-               'fixture introduced a new field-reference / managed ' +
-               'field, OR the Delphi compiler changed its record-' +
-               'RTTI-emission rule -- re-derive the §6.6.2 ' +
-               'discriminator from the new fixture and update §4.8.',
-          [Probes[I].Name, Probes[I].Why,
-           Probes[I].ExpectedFlag, Flag]));
-    end;
-  finally
-    S.Free;
+  for I := Low(Probes) to High(Probes) do
+  begin
+    Flag := 0;
+    Found := ProgramTypeEntry(S, Probes[I].Name, Body, NumLen);
+    if Found then
+      Flag := S.ByteAt(Body);
+    Assert.IsTrue(Found,
+      Format('Probe %s: no program-local $2A registry entry found',
+        [Probes[I].Name]));
+    Assert.AreEqual<Byte>(Probes[I].ExpectedFlag, Flag,
+      Format('Probe %s: $2A body flag mismatch (%s). Expected $%.2X, ' +
+             'got $%.2X. A change here means either the source ' +
+             'fixture introduced a new field-reference / managed ' +
+             'field, OR the Delphi compiler changed its record-' +
+             'RTTI-emission rule -- re-derive the §6.6.2 ' +
+             'discriminator from the new fixture and update §4.8.',
+        [Probes[I].Name, Probes[I].Why,
+         Probes[I].ExpectedFlag, Flag]));
   end;
 end;
 
@@ -1924,30 +1853,25 @@ var
   Members : IList<TRsmClassMember>;
   Last    : TRsmClassMember;
 begin
-  S := TRsmScanner.Create;
-  try
-    S.LoadFromFile(ResolveExePath(False));
-    Assert.IsTrue(S.Sz > 8, 'RSM buffer empty');
+  S := SharedRsmScanner(ResolveExePath(False));
+  Assert.IsTrue(S.Sz > 8, 'RSM buffer empty');
 
-    for I := Low(Probes) to High(Probes) do
-    begin
-      Assert.IsTrue(S.ClassByName.TryGetValue(
-        LowerCase(Probes[I].Recname), ClassIdx),
-        Format('Probe %s not discovered', [Probes[I].Recname]));
-      Members := S.Classes[ClassIdx].Members;
-      Assert.IsTrue(Members.Count >= 1,
-        Format('Probe %s has no members', [Probes[I].Recname]));
-      Last := Members[Members.Count - 1];
-      Assert.AreEqual(Probes[I].LastName, Last.Name,
-        Format('Probe %s last-member name mismatch', [Probes[I].Recname]));
-      Assert.AreEqual<UInt32>(Probes[I].LastSize, UInt32(Last.Size),
-        Format('Probe %s last-member %s Size: expected %d, got %d. ' +
-               'A regression to Size=0 means the §6.13 terminal-' +
-               'field recovery via record-size DWORD broke.',
-          [Probes[I].Recname, Probes[I].LastName, Probes[I].LastSize, Last.Size]));
-    end;
-  finally
-    S.Free;
+  for I := Low(Probes) to High(Probes) do
+  begin
+    Assert.IsTrue(S.ClassByName.TryGetValue(
+      LowerCase(Probes[I].Recname), ClassIdx),
+      Format('Probe %s not discovered', [Probes[I].Recname]));
+    Members := S.Classes[ClassIdx].Members;
+    Assert.IsTrue(Members.Count >= 1,
+      Format('Probe %s has no members', [Probes[I].Recname]));
+    Last := Members[Members.Count - 1];
+    Assert.AreEqual(Probes[I].LastName, Last.Name,
+      Format('Probe %s last-member name mismatch', [Probes[I].Recname]));
+    Assert.AreEqual<UInt32>(Probes[I].LastSize, UInt32(Last.Size),
+      Format('Probe %s last-member %s Size: expected %d, got %d. ' +
+             'A regression to Size=0 means the §6.13 terminal-' +
+             'field recovery via record-size DWORD broke.',
+        [Probes[I].Recname, Probes[I].LastName, Probes[I].LastSize, Last.Size]));
   end;
 end;
 
@@ -1979,53 +1903,48 @@ var
   Found   : array of Boolean;
   VAs     : array of UInt32;
 begin
-  S := TRsmScanner.Create;
-  try
-    S.LoadFromFile(ResolveExePath(False));
-    Assert.IsTrue(S.Sz > 8, 'RSM buffer empty');
+  S := SharedRsmScanner(ResolveExePath(False));
+  Assert.IsTrue(S.Sz > 8, 'RSM buffer empty');
 
-    SetLength(Found, Length(Probes));
-    SetLength(VAs,   Length(Probes));
+  SetLength(Found, Length(Probes));
+  SetLength(VAs,   Length(Probes));
 
-    for J := Low(Probes) to High(Probes) do
-    begin
-      if not ProgramTypeEntry(S, Probes[J], Body, NumLen) or (S.ByteAt(Body) <> $20) then
-        Continue;
-      Slot := Body + 3 + NumLen;
-      DW := UInt32(S.ByteAt(Slot)) or
-            (UInt32(S.ByteAt(Slot + 1)) shl 8) or
-            (UInt32(S.ByteAt(Slot + 2)) shl 16) or
-            (UInt32(S.ByteAt(Slot + 3)) shl 24);
-      // Win32 wire format: low nibble must be $07.
-      Assert.AreEqual<UInt32>(UInt32($07), DW and UInt32($0F),
-        Format('Probe %s: the slot behind the type number of a $20 entry ' +
-               'must have the low nibble $07 (Win32 (VA shl 4) | $07 ' +
-               'format); got DW=$%x', [Probes[J], DW]));
-      VA := DW shr 4;
-      Assert.IsTrue((VA >= $401000) and (VA < $00800000),
-        Format('Probe %s: decoded RTTI-VA $%x is outside the ' +
-               'plausible DebugTarget .text window ' +
-               '[$401000, $800000)', [Probes[J], VA]));
-      Found[J] := True;
-      VAs[J]   := VA;
-    end;
-
-    for I := Low(Probes) to High(Probes) do
-      Assert.IsTrue(Found[I],
-        Format('Probe %s: no $20-flagged $2A entry in the program',
-          [Probes[I]]));
-
-    // Monotonic RTTI-VA increase across declaration-ordered probes.
-    for I := Low(Probes) + 1 to High(Probes) do
-      Assert.IsTrue(VAs[I] > VAs[I - 1],
-        Format('Probe %s: RTTI-VA $%x is not greater than predecessor ' +
-               '%s VA $%x. The linker emits per-type RTTI in declaration ' +
-               'order, so a regression here means the slot is no longer ' +
-               'the RTTI-pointer documented in §4.8 / §6.6.1.',
-          [Probes[I], VAs[I], Probes[I - 1], VAs[I - 1]]));
-  finally
-    S.Free;
+  for J := Low(Probes) to High(Probes) do
+  begin
+    if not ProgramTypeEntry(S, Probes[J], Body, NumLen) or (S.ByteAt(Body) <> $20) then
+      Continue;
+    Slot := Body + 3 + NumLen;
+    DW := UInt32(S.ByteAt(Slot)) or
+          (UInt32(S.ByteAt(Slot + 1)) shl 8) or
+          (UInt32(S.ByteAt(Slot + 2)) shl 16) or
+          (UInt32(S.ByteAt(Slot + 3)) shl 24);
+    // Win32 wire format: low nibble must be $07.
+    Assert.AreEqual<UInt32>(UInt32($07), DW and UInt32($0F),
+      Format('Probe %s: the slot behind the type number of a $20 entry ' +
+             'must have the low nibble $07 (Win32 (VA shl 4) | $07 ' +
+             'format); got DW=$%x', [Probes[J], DW]));
+    VA := DW shr 4;
+    Assert.IsTrue((VA >= $401000) and (VA < $00800000),
+      Format('Probe %s: decoded RTTI-VA $%x is outside the ' +
+             'plausible DebugTarget .text window ' +
+             '[$401000, $800000)', [Probes[J], VA]));
+    Found[J] := True;
+    VAs[J]   := VA;
   end;
+
+  for I := Low(Probes) to High(Probes) do
+    Assert.IsTrue(Found[I],
+      Format('Probe %s: no $20-flagged $2A entry in the program',
+        [Probes[I]]));
+
+  // Monotonic RTTI-VA increase across declaration-ordered probes.
+  for I := Low(Probes) + 1 to High(Probes) do
+    Assert.IsTrue(VAs[I] > VAs[I - 1],
+      Format('Probe %s: RTTI-VA $%x is not greater than predecessor ' +
+             '%s VA $%x. The linker emits per-type RTTI in declaration ' +
+             'order, so a regression here means the slot is no longer ' +
+             'the RTTI-pointer documented in §4.8 / §6.6.1.',
+        [Probes[I], VAs[I], Probes[I - 1], VAs[I - 1]]));
 end;
 
 procedure TRsmScannerTests.TestCrossUnitRtlLinkerTokenIsLinearStride32;
@@ -2066,75 +1985,70 @@ var
   Found    : array of Boolean;
   Tokens   : array of UInt32;
 begin
-  S := TRsmScanner.Create;
-  try
-    S.LoadFromFile(ResolveExePath(False));
-    Assert.IsTrue(S.Sz > 8, 'RSM buffer empty');
+  S := SharedRsmScanner(ResolveExePath(False));
+  Assert.IsTrue(S.Sz > 8, 'RSM buffer empty');
 
-    SetLength(Found,  Length(Probes));
-    SetLength(Tokens, Length(Probes));
+  SetLength(Found,  Length(Probes));
+  SetLength(Tokens, Length(Probes));
 
-    // Walk the byte stream for $25 records with the cross-unit RTL
-    // anchor `$8A $00 $00` after the name.
-    P := 4;
-    while P < S.Sz - 16 do
+  // Walk the byte stream for $25 records with the cross-unit RTL
+  // anchor `$8A $00 $00` after the name.
+  P := 4;
+  while P < S.Sz - 16 do
+  begin
+    if (S.ByteAt(P) = $25) then
     begin
-      if (S.ByteAt(P) = $25) then
+      NL := S.ByteAt(P + 1);
+      if (NL >= 1) and (NL <= 64) and
+         (P + 2 + NL + 11 < S.Sz) and
+         (S.ByteAt(P + 2 + NL)     = $8A) and
+         (S.ByteAt(P + 2 + NL + 1) = $00) and
+         (S.ByteAt(P + 2 + NL + 2) = $00) and
+         S.ReadIdentifier(P + 1, Name) then
       begin
-        NL := S.ByteAt(P + 1);
-        if (NL >= 1) and (NL <= 64) and
-           (P + 2 + NL + 11 < S.Sz) and
-           (S.ByteAt(P + 2 + NL)     = $8A) and
-           (S.ByteAt(P + 2 + NL + 1) = $00) and
-           (S.ByteAt(P + 2 + NL + 2) = $00) and
-           S.ReadIdentifier(P + 1, Name) then
-        begin
-          ProbeIdx := -1;
-          for I := Low(Probes) to High(Probes) do
-            if SameText(Probes[I].Name, Name) then
-            begin
-              ProbeIdx := I;
-              Break;
-            end;
-          if ProbeIdx >= 0 then
+        ProbeIdx := -1;
+        for I := Low(Probes) to High(Probes) do
+          if SameText(Probes[I].Name, Name) then
           begin
-            Body := P + 2 + NL;
-            Token := UInt32(S.ByteAt(Body + 3)) or
-                     (UInt32(S.ByteAt(Body + 4)) shl 8) or
-                     (UInt32(S.ByteAt(Body + 5)) shl 16) or
-                     (UInt32(S.ByteAt(Body + 6)) shl 24);
-            Found[ProbeIdx]  := True;
-            Tokens[ProbeIdx] := Token;
+            ProbeIdx := I;
+            Break;
           end;
+        if ProbeIdx >= 0 then
+        begin
+          Body := P + 2 + NL;
+          Token := UInt32(S.ByteAt(Body + 3)) or
+                   (UInt32(S.ByteAt(Body + 4)) shl 8) or
+                   (UInt32(S.ByteAt(Body + 5)) shl 16) or
+                   (UInt32(S.ByteAt(Body + 6)) shl 24);
+          Found[ProbeIdx]  := True;
+          Tokens[ProbeIdx] := Token;
         end;
       end;
-      Inc(P);
     end;
+    Inc(P);
+  end;
 
-    // Require every probe to have appeared.
-    for I := Low(Probes) to High(Probes) do
-      Assert.IsTrue(Found[I],
-        Format('Probe %s not found in .rsm; the test fixture must keep ' +
-               'a reference to System.Classes.TThreadPriority alive ' +
-               '(see DebugTarget.dpr GGlobalThPriHost).', [Probes[I].Name]));
+  // Require every probe to have appeared.
+  for I := Low(Probes) to High(Probes) do
+    Assert.IsTrue(Found[I],
+      Format('Probe %s not found in .rsm; the test fixture must keep ' +
+             'a reference to System.Classes.TThreadPriority alive ' +
+             '(see DebugTarget.dpr GGlobalThPriHost).', [Probes[I].Name]));
 
-    // Linear-stride invariant: Tokens[I] - Base == Ordinal * 3 for
-    // some constant Base (the enum's first-element token). Anchor
-    // Base = Tokens[0] (= tpIdle = ord 0).
-    Base := Tokens[0];
-    for I := Low(Probes) to High(Probes) do
-    begin
-      Probe := Probes[I];
-      var Expected: UInt32 := Base + UInt32(Probe.Ordinal) * 3;
-      Assert.AreEqual<UInt32>(Expected, Tokens[I],
-        Format('Probe %s (ord=%d): linker-token $%x does not match the ' +
-               'predicted linear-stride value $%x (= base $%x + ord * 3). ' +
-               'A change in stride means the slot is no longer the opaque ' +
-               '`base + ord * 3` token §6.5 documented -- re-investigate.',
-          [Probe.Name, Probe.Ordinal, Tokens[I], Expected, Base]));
-    end;
-  finally
-    S.Free;
+  // Linear-stride invariant: Tokens[I] - Base == Ordinal * 3 for
+  // some constant Base (the enum's first-element token). Anchor
+  // Base = Tokens[0] (= tpIdle = ord 0).
+  Base := Tokens[0];
+  for I := Low(Probes) to High(Probes) do
+  begin
+    Probe := Probes[I];
+    var Expected: UInt32 := Base + UInt32(Probe.Ordinal) * 3;
+    Assert.AreEqual<UInt32>(Expected, Tokens[I],
+      Format('Probe %s (ord=%d): linker-token $%x does not match the ' +
+             'predicted linear-stride value $%x (= base $%x + ord * 3). ' +
+             'A change in stride means the slot is no longer the opaque ' +
+             '`base + ord * 3` token §6.5 documented -- re-investigate.',
+        [Probe.Name, Probe.Ordinal, Tokens[I], Expected, Base]));
   end;
 end;
 
@@ -2176,46 +2090,41 @@ var
   end;
 
 begin
-  S := TRsmScanner.Create;
-  try
-    S.LoadFromFile(ResolveExePath(False));
-    Assert.IsTrue(S.Sz > 8, 'RSM buffer empty -- need DebugTarget.rsm');
+  S := SharedRsmScanner(ResolveExePath(False));
+  Assert.IsTrue(S.Sz > 8, 'RSM buffer empty -- need DebugTarget.rsm');
 
-    // (a) Sparse enums get NO $03 ENUM_DEF record.
-    HasDef := FindEnumDefByName('TSparseEnum');
-    Assert.IsFalse(HasDef,
-      'Linker emitted a $03 ENUM_DEF for TSparseEnum -- §6.1 ' +
-      'finding needs revisiting; sparse enums were previously ' +
-      'observed to be absent from the $03 channel');
+  // (a) Sparse enums get NO $03 ENUM_DEF record.
+  HasDef := FindEnumDefByName('TSparseEnum');
+  Assert.IsFalse(HasDef,
+    'Linker emitted a $03 ENUM_DEF for TSparseEnum -- §6.1 ' +
+    'finding needs revisiting; sparse enums were previously ' +
+    'observed to be absent from the $03 channel');
 
-    // (b) But the $25 channel DID emit one constant per element
-    // with the explicit ordinal as the value. We can't predict
-    // TSparseEnum's typeId statically (linker-assigned), so iterate
-    // EnumConstNames and pick out the ordinals by the constant name.
-    for var I := 1 to 11 do HitVals[I] := '';
-    for var Pair in S.EnumConstNames do
-    begin
-      var ColonPos := Pos(':', Pair.Key);
-      if ColonPos = 0 then Continue;
-      var OrdinalStr := Copy(Pair.Key, ColonPos + 1, MaxInt);
-      var Ord: Integer;
-      if not TryStrToInt(OrdinalStr, Ord) then Continue;
-      if (Ord < 1) or (Ord > 11) then Continue;
-      if SameText(Pair.Value, 'seAlpha') or
-         SameText(Pair.Value, 'seBeta')  or
-         SameText(Pair.Value, 'seGamma') then
-        HitVals[Ord] := Pair.Value;
-    end;
-
-    Assert.AreEqual('seAlpha', HitVals[1],
-      'seAlpha did not surface at ordinal 1');
-    Assert.AreEqual('seBeta', HitVals[5],
-      'seBeta did not surface at ordinal 5');
-    Assert.AreEqual('seGamma', HitVals[11],
-      'seGamma did not surface at ordinal 11');
-  finally
-    S.Free;
+  // (b) But the $25 channel DID emit one constant per element
+  // with the explicit ordinal as the value. We can't predict
+  // TSparseEnum's typeId statically (linker-assigned), so iterate
+  // EnumConstNames and pick out the ordinals by the constant name.
+  for var I := 1 to 11 do HitVals[I] := '';
+  for var Pair in S.EnumConstNames do
+  begin
+    var ColonPos := Pos(':', Pair.Key);
+    if ColonPos = 0 then Continue;
+    var OrdinalStr := Copy(Pair.Key, ColonPos + 1, MaxInt);
+    var Ord: Integer;
+    if not TryStrToInt(OrdinalStr, Ord) then Continue;
+    if (Ord < 1) or (Ord > 11) then Continue;
+    if SameText(Pair.Value, 'seAlpha') or
+       SameText(Pair.Value, 'seBeta')  or
+       SameText(Pair.Value, 'seGamma') then
+      HitVals[Ord] := Pair.Value;
   end;
+
+  Assert.AreEqual('seAlpha', HitVals[1],
+    'seAlpha did not surface at ordinal 1');
+  Assert.AreEqual('seBeta', HitVals[5],
+    'seBeta did not surface at ordinal 5');
+  Assert.AreEqual('seGamma', HitVals[11],
+    'seGamma did not surface at ordinal 11');
 end;
 
 {$IFDEF CPUX64}
@@ -2223,26 +2132,16 @@ procedure TRsmScannerTests.TestProcsCollected64;
 var
   S: TRsmScanner;
 begin
-  S := TRsmScanner.Create;
-  try
-    S.LoadFromFile(ResolveExePath(True));
-    Assert.IsTrue(S.Procs.Count > 0, 'expected procs from Win64 DebugTarget');
-  finally
-    S.Free;
-  end;
+  S := SharedRsmScanner(ResolveExePath(True));
+  Assert.IsTrue(S.Procs.Count > 0, 'expected procs from Win64 DebugTarget');
 end;
 
 procedure TRsmScannerTests.TestStructsCollected64;
 var
   S: TRsmScanner;
 begin
-  S := TRsmScanner.Create;
-  try
-    S.LoadFromFile(ResolveExePath(True));
-    Assert.IsTrue(S.Classes.Count > 0, 'expected classes from Win64');
-  finally
-    S.Free;
-  end;
+  S := SharedRsmScanner(ResolveExePath(True));
+  Assert.IsTrue(S.Classes.Count > 0, 'expected classes from Win64');
 end;
 
 procedure TRsmScannerTests.TestGlobalsRegistered64;
@@ -2250,14 +2149,9 @@ var
   S     : TRsmScanner;
   TypeId: UInt32;
 begin
-  S := TRsmScanner.Create;
-  try
-    S.LoadFromFile(ResolveExePath(True));
-    Assert.IsTrue(S.GlobalByName.TryGetValue('ggloballight', TypeId),
-      'GGlobalLight missing in Win64 fixture');
-  finally
-    S.Free;
-  end;
+  S := SharedRsmScanner(ResolveExePath(True));
+  Assert.IsTrue(S.GlobalByName.TryGetValue('ggloballight', TypeId),
+    'GGlobalLight missing in Win64 fixture');
 end;
 {$ENDIF}
 
@@ -2282,61 +2176,56 @@ var
   PriId      : UInt32;
   LightExpect: UInt32;
 begin
-  R := TRsmReader.Create;
-  try
-    R.LoadFromFile(ResolveExePath(False));
-    Assert.IsTrue(R.Scanner.ProcByName.TryGetValue('touchregenumparam', ProcIdx),
-      'TouchRegEnumParam must be in ProcByName -- DebugTarget.dpr ' +
-      '§6.15 fixture missing? Rebuild DebugTarget.exe.');
-    Proc := R.Procs[ProcIdx];
-    LightFound := False; PriFound := False;
-    LightId := 0; PriId := 0;
-    for I := 0 to Proc.Locals.Count - 1 do
+  R := SharedRsmReader(ResolveExePath(False));
+  Assert.IsTrue(R.Scanner.ProcByName.TryGetValue('touchregenumparam', ProcIdx),
+    'TouchRegEnumParam must be in ProcByName -- DebugTarget.dpr ' +
+    '§6.15 fixture missing? Rebuild DebugTarget.exe.');
+  Proc := R.Procs[ProcIdx];
+  LightFound := False; PriFound := False;
+  LightId := 0; PriId := 0;
+  for I := 0 to Proc.Locals.Count - 1 do
+  begin
+    if SameText(Proc.Locals[I].Name, 'AStatusLight') then
     begin
-      if SameText(Proc.Locals[I].Name, 'AStatusLight') then
-      begin
-        LightFound := True;
-        LightId := Proc.Locals[I].TypeIdx;
-      end
-      else if SameText(Proc.Locals[I].Name, 'AStatusPriority') then
-      begin
-        PriFound := True;
-        PriId := Proc.Locals[I].TypeIdx;
-      end;
+      LightFound := True;
+      LightId := Proc.Locals[I].TypeIdx;
+    end
+    else if SameText(Proc.Locals[I].Name, 'AStatusPriority') then
+    begin
+      PriFound := True;
+      PriId := Proc.Locals[I].TypeIdx;
     end;
-    Assert.IsTrue(LightFound,
-      'AStatusLight must be present as a Local on TouchRegEnumParam');
-    Assert.IsTrue(PriFound,
-      'AStatusPriority must be present as a Local on TouchRegEnumParam');
-    // Fast path ($2E/$2F gate): the program-local enum keeps its real
-    // type id. SELF-DERIVING -- the local's TypeIdx must equal
-    // TLightStatus's own $2A registry id (both the enum primary), looked
-    // up from the same binary rather than pinned as a drift-prone literal.
-    LightExpect := R.FindTypeIdByName('TLightStatus');
-    Assert.AreNotEqual<UInt32>(UInt32(0), LightExpect,
-      'TLightStatus must have a $2A registry id (FindTypeIdByName); got 0.');
-    Assert.AreEqual<UInt32>(LightExpect, LightId,
-      Format('AStatusLight (TLightStatus) TypeIdx must equal TLightStatus''s ' +
-             '$2A registry id $%x. Got $%x -- did the $2E/$2F fast path ' +
-             'regress, or do the REGVAR local and the registry disagree?',
-             [LightExpect, LightId]));
-    // The bug fix: cross-unit RTL alias now reads as a full 2-byte
-    // value instead of the 1-byte truncation $71 that previously
-    // collided with random foreign types.
-    Assert.AreNotEqual<UInt32>(UInt32($71), PriId,
-      'AStatusPriority TypeIdx must NOT equal $71 (the pre-§6.15 ' +
-      '1-byte truncation of the cross-unit RTL alias). Hitting $71 ' +
-      'means the structural-lookahead disambiguator regressed.');
-    Assert.AreEqual<UInt32>(TThreadPriorityAlias, PriId,
-      Format('AStatusPriority (TThreadPriority) TypeIdx must be ' +
-             'the per-binary alias $%x (2-byte structural read). Got ' +
-             '$%x -- either the disambiguator missed the +6=$63 ' +
-             '(SCOPE_END) continuation tag, or the linker shifted the ' +
-             'alias and the fixture needs re-pinning.',
-             [TThreadPriorityAlias, PriId]));
-  finally
-    R.Free;
   end;
+  Assert.IsTrue(LightFound,
+    'AStatusLight must be present as a Local on TouchRegEnumParam');
+  Assert.IsTrue(PriFound,
+    'AStatusPriority must be present as a Local on TouchRegEnumParam');
+  // Fast path ($2E/$2F gate): the program-local enum keeps its real
+  // type id. SELF-DERIVING -- the local's TypeIdx must equal
+  // TLightStatus's own $2A registry id (both the enum primary), looked
+  // up from the same binary rather than pinned as a drift-prone literal.
+  LightExpect := R.FindTypeIdByName('TLightStatus');
+  Assert.AreNotEqual<UInt32>(UInt32(0), LightExpect,
+    'TLightStatus must have a $2A registry id (FindTypeIdByName); got 0.');
+  Assert.AreEqual<UInt32>(LightExpect, LightId,
+    Format('AStatusLight (TLightStatus) TypeIdx must equal TLightStatus''s ' +
+           '$2A registry id $%x. Got $%x -- did the $2E/$2F fast path ' +
+           'regress, or do the REGVAR local and the registry disagree?',
+           [LightExpect, LightId]));
+  // The bug fix: cross-unit RTL alias now reads as a full 2-byte
+  // value instead of the 1-byte truncation $71 that previously
+  // collided with random foreign types.
+  Assert.AreNotEqual<UInt32>(UInt32($71), PriId,
+    'AStatusPriority TypeIdx must NOT equal $71 (the pre-§6.15 ' +
+    '1-byte truncation of the cross-unit RTL alias). Hitting $71 ' +
+    'means the structural-lookahead disambiguator regressed.');
+  Assert.AreEqual<UInt32>(TThreadPriorityAlias, PriId,
+    Format('AStatusPriority (TThreadPriority) TypeIdx must be ' +
+           'the per-binary alias $%x (2-byte structural read). Got ' +
+           '$%x -- either the disambiguator missed the +6=$63 ' +
+           '(SCOPE_END) continuation tag, or the linker shifted the ' +
+           'alias and the fixture needs re-pinning.',
+           [TThreadPriorityAlias, PriId]));
 end;
 
 procedure TRsmScannerTests.TestUnitUseSegmentSystemIsDecoded;
@@ -2362,46 +2251,41 @@ var
   Ref     : TRsmUnitUseRef;
   Found   : Boolean;
 begin
-  S := TRsmScanner.Create;
-  try
-    S.LoadFromFile(ResolveExePath(False));
-    Assert.IsTrue(S.UnitUseSegments.Count > 0,
-      'UnitUseSegments empty -- $64 introducer never decoded');
-    Found := False;
-    for I := 0 to S.UnitUseSegments.Count - 1 do
+  S := SharedRsmScanner(ResolveExePath(False));
+  Assert.IsTrue(S.UnitUseSegments.Count > 0,
+    'UnitUseSegments empty -- $64 introducer never decoded');
+  Found := False;
+  for I := 0 to S.UnitUseSegments.Count - 1 do
+  begin
+    Seg := S.UnitUseSegments[I];
+    if not SameText(Seg.UnitName, 'System') then Continue;
+    if Seg.Refs = nil then Continue;
+    for J := 0 to Seg.Refs.Count - 1 do
     begin
-      Seg := S.UnitUseSegments[I];
-      if not SameText(Seg.UnitName, 'System') then Continue;
-      if Seg.Refs = nil then Continue;
-      for J := 0 to Seg.Refs.Count - 1 do
+      Ref := Seg.Refs[J];
+      if (Ref.Kind = uukType) and SameText(Ref.Name, 'Boolean') then
       begin
-        Ref := Seg.Refs[J];
-        if (Ref.Kind = uukType) and SameText(Ref.Name, 'Boolean') then
-        begin
-          Assert.AreEqual<UInt32>(ExpectedToken, Ref.LinkToken,
-            Format('System.Boolean $66 payload must be the canonical ' +
-                   'LinkToken $%x; got $%x. A drift here means either the ' +
-                   'linker re-shuffled the imported RTL slot, or the ' +
-                   'scanner mis-aligned the 4-byte payload read.',
-                   [ExpectedToken, Ref.LinkToken]));
-          Assert.IsTrue(Ref.LinkToken > ImageRvaCeiling,
-            Format('The $66 payload ($%x) must exceed any in-image RVA ' +
-                   'ceiling -- it is an opaque linker token, NOT an RVA ' +
-                   '(§6.29 side-item closure). A value below $%x would ' +
-                   'mean the relabel regressed to an address reading.',
-                   [Ref.LinkToken, ImageRvaCeiling]));
-          Found := True;
-          Break;
-        end;
+        Assert.AreEqual<UInt32>(ExpectedToken, Ref.LinkToken,
+          Format('System.Boolean $66 payload must be the canonical ' +
+                 'LinkToken $%x; got $%x. A drift here means either the ' +
+                 'linker re-shuffled the imported RTL slot, or the ' +
+                 'scanner mis-aligned the 4-byte payload read.',
+                 [ExpectedToken, Ref.LinkToken]));
+        Assert.IsTrue(Ref.LinkToken > ImageRvaCeiling,
+          Format('The $66 payload ($%x) must exceed any in-image RVA ' +
+                 'ceiling -- it is an opaque linker token, NOT an RVA ' +
+                 '(§6.29 side-item closure). A value below $%x would ' +
+                 'mean the relabel regressed to an address reading.',
+                 [Ref.LinkToken, ImageRvaCeiling]));
+        Found := True;
+        Break;
       end;
-      if Found then Break;
     end;
-    Assert.IsTrue(Found,
-      'No $64 ''System'' segment with a $66 ''Boolean'' reference -- ' +
-      'either the segment anchor failed, or the entry walk bailed early.');
-  finally
-    S.Free;
+    if Found then Break;
   end;
+  Assert.IsTrue(Found,
+    'No $64 ''System'' segment with a $66 ''Boolean'' reference -- ' +
+    'either the segment anchor failed, or the entry walk bailed early.');
 end;
 
 procedure TRsmScannerTests.TestUnitUseSymbolReferencePayloadHasPlusThreeStride;
@@ -2426,46 +2310,41 @@ var
   GotLButton, GotRButton, GotCancel: Boolean;
   TokL, TokR, TokC: UInt32;
 begin
-  S := TRsmScanner.Create;
-  try
-    S.LoadFromFile(ResolveExePath(False));
-    GotLButton := False; GotRButton := False; GotCancel := False;
-    TokL := 0; TokR := 0; TokC := 0;
-    for I := 0 to S.UnitUseSegments.Count - 1 do
+  S := SharedRsmScanner(ResolveExePath(False));
+  GotLButton := False; GotRButton := False; GotCancel := False;
+  TokL := 0; TokR := 0; TokC := 0;
+  for I := 0 to S.UnitUseSegments.Count - 1 do
+  begin
+    Seg := S.UnitUseSegments[I];
+    if Seg.Refs = nil then Continue;
+    for J := 0 to Seg.Refs.Count - 1 do
     begin
-      Seg := S.UnitUseSegments[I];
-      if Seg.Refs = nil then Continue;
-      for J := 0 to Seg.Refs.Count - 1 do
-      begin
-        Ref := Seg.Refs[J];
-        if Ref.Kind <> uukSymbol then Continue;
-        if SameText(Ref.Name, 'vkLButton') then begin GotLButton := True; TokL := Ref.LinkToken; end
-        else if SameText(Ref.Name, 'vkRButton') then begin GotRButton := True; TokR := Ref.LinkToken; end
-        else if SameText(Ref.Name, 'vkCancel')  then begin GotCancel  := True; TokC := Ref.LinkToken; end;
-      end;
+      Ref := Seg.Refs[J];
+      if Ref.Kind <> uukSymbol then Continue;
+      if SameText(Ref.Name, 'vkLButton') then begin GotLButton := True; TokL := Ref.LinkToken; end
+      else if SameText(Ref.Name, 'vkRButton') then begin GotRButton := True; TokR := Ref.LinkToken; end
+      else if SameText(Ref.Name, 'vkCancel')  then begin GotCancel  := True; TokC := Ref.LinkToken; end;
     end;
-    Assert.IsTrue(GotLButton and GotRButton and GotCancel,
-      Format('Missing $67 entries: vkLButton=%s vkRButton=%s vkCancel=%s',
-        [BoolToStr(GotLButton, True), BoolToStr(GotRButton, True),
-         BoolToStr(GotCancel, True)]));
-    Assert.AreEqual<UInt32>(ExpectedVkLButton, TokL,
-      Format('vkLButton LinkToken mismatch: expected $%x, got $%x',
-        [ExpectedVkLButton, TokL]));
-    Assert.AreEqual<UInt32>(ExpectedVkRButton, TokR,
-      Format('vkRButton LinkToken mismatch: expected $%x, got $%x',
-        [ExpectedVkRButton, TokR]));
-    Assert.AreEqual<UInt32>(ExpectedVkCancel, TokC,
-      Format('vkCancel LinkToken mismatch: expected $%x, got $%x',
-        [ExpectedVkCancel, TokC]));
-    // The +3 stride is the structural finding the decoder is built
-    // on; pin it. (It also proves the payload is a token, not an RVA.)
-    Assert.AreEqual<UInt32>(UInt32(3), TokR - TokL,
-      'vkRButton - vkLButton must be +3 (enum-element LSB stride)');
-    Assert.AreEqual<UInt32>(UInt32(3), TokC - TokR,
-      'vkCancel - vkRButton must be +3 (enum-element LSB stride)');
-  finally
-    S.Free;
   end;
+  Assert.IsTrue(GotLButton and GotRButton and GotCancel,
+    Format('Missing $67 entries: vkLButton=%s vkRButton=%s vkCancel=%s',
+      [BoolToStr(GotLButton, True), BoolToStr(GotRButton, True),
+       BoolToStr(GotCancel, True)]));
+  Assert.AreEqual<UInt32>(ExpectedVkLButton, TokL,
+    Format('vkLButton LinkToken mismatch: expected $%x, got $%x',
+      [ExpectedVkLButton, TokL]));
+  Assert.AreEqual<UInt32>(ExpectedVkRButton, TokR,
+    Format('vkRButton LinkToken mismatch: expected $%x, got $%x',
+      [ExpectedVkRButton, TokR]));
+  Assert.AreEqual<UInt32>(ExpectedVkCancel, TokC,
+    Format('vkCancel LinkToken mismatch: expected $%x, got $%x',
+      [ExpectedVkCancel, TokC]));
+  // The +3 stride is the structural finding the decoder is built
+  // on; pin it. (It also proves the payload is a token, not an RVA.)
+  Assert.AreEqual<UInt32>(UInt32(3), TokR - TokL,
+    'vkRButton - vkLButton must be +3 (enum-element LSB stride)');
+  Assert.AreEqual<UInt32>(UInt32(3), TokC - TokR,
+    'vkCancel - vkRButton must be +3 (enum-element LSB stride)');
 end;
 
 procedure TRsmScannerTests.TestUnitUseFalsePositiveRejection;
@@ -2605,39 +2484,34 @@ var
   end;
 
 begin
-  R := TRsmReader.Create;
-  try
-    R.LoadFromFile(ResolveExePath(AUse64Bit));
-    ProgramIdx := R.Scanner.FindSourceFileByUnitName('DebugTarget');
-    Assert.IsTrue(ProgramIdx >= 0, 'the program file has no source-file record');
+  R := SharedRsmReader(ResolveExePath(AUse64Bit));
+  ProgramIdx := R.Scanner.FindSourceFileByUnitName('DebugTarget');
+  Assert.IsTrue(ProgramIdx >= 0, 'the program file has no source-file record');
 
-    // 1. Plain proc: no owner.
-    Assert.AreEqual<UInt32>(0, OwnerNumberByName('TargetProcedure'),
-      Format('TargetProcedure (plain proc) must have the owner 0. $%x means no record of that name ' +
-             'has an address slot.', [NoDefinition]));
+  // 1. Plain proc: no owner.
+  Assert.AreEqual<UInt32>(0, OwnerNumberByName('TargetProcedure'),
+    Format('TargetProcedure (plain proc) must have the owner 0. $%x means no record of that name ' +
+           'has an address slot.', [NoDefinition]));
 
-    // 2. Instance method on TDerived: the owner is TDerived's number (the
-    // $28 PROC record and the $2A entry agree).
-    Assert.AreEqual<UInt32>(ClassNumber('TDerived'), OwnerNumberByName('TDerived.TouchSelf'),
-      'TDerived.TouchSelf: the owner must be the type number of TDerived.');
+  // 2. Instance method on TDerived: the owner is TDerived's number (the
+  // $28 PROC record and the $2A entry agree).
+  Assert.AreEqual<UInt32>(ClassNumber('TDerived'), OwnerNumberByName('TDerived.TouchSelf'),
+    'TDerived.TouchSelf: the owner must be the type number of TDerived.');
 
-    // 3. A constructor (attributes of two bytes) and a function (result
-    // type Integer instead of the procedure's) of one class: the blocks
-    // differ in length, the owner is the same.
-    Assert.AreEqual<UInt32>(ClassNumber('TPropHost'), OwnerNumberByName('TPropHost.Create'),
-      'TPropHost.Create: the owner must be the type number of TPropHost.');
-    Assert.AreEqual<UInt32>(ClassNumber('TPropHost'), OwnerNumberByName('TPropHost.GetCalcInt'),
-      'TPropHost.GetCalcInt: the owner must be the type number of TPropHost.');
+  // 3. A constructor (attributes of two bytes) and a function (result
+  // type Integer instead of the procedure's) of one class: the blocks
+  // differ in length, the owner is the same.
+  Assert.AreEqual<UInt32>(ClassNumber('TPropHost'), OwnerNumberByName('TPropHost.Create'),
+    'TPropHost.Create: the owner must be the type number of TPropHost.');
+  Assert.AreEqual<UInt32>(ClassNumber('TPropHost'), OwnerNumberByName('TPropHost.GetCalcInt'),
+    'TPropHost.GetCalcInt: the owner must be the type number of TPropHost.');
 
-    // 4. Another class has its own number, and NOT TDerived's (leakage
-    // guard -- distinct classes must not share an owner).
-    Assert.AreEqual<UInt32>(ClassNumber('TStaleSelfHost'), OwnerNumberByName('TStaleSelfHost.Probe'),
-      'TStaleSelfHost.Probe: the owner must be the type number of TStaleSelfHost.');
-    Assert.AreNotEqual<UInt32>(OwnerNumberByName('TDerived.TouchSelf'), OwnerNumberByName('TStaleSelfHost.Probe'),
-      'TStaleSelfHost.Probe and TDerived.TouchSelf must NOT have the same owner (different classes).');
-  finally
-    R.Free;
-  end;
+  // 4. Another class has its own number, and NOT TDerived's (leakage
+  // guard -- distinct classes must not share an owner).
+  Assert.AreEqual<UInt32>(ClassNumber('TStaleSelfHost'), OwnerNumberByName('TStaleSelfHost.Probe'),
+    'TStaleSelfHost.Probe: the owner must be the type number of TStaleSelfHost.');
+  Assert.AreNotEqual<UInt32>(OwnerNumberByName('TDerived.TouchSelf'), OwnerNumberByName('TStaleSelfHost.Probe'),
+    'TStaleSelfHost.Probe and TDerived.TouchSelf must NOT have the same owner (different classes).');
 end;
 
 procedure TRsmScannerTests.TestProcMarkerOwnerRefDecodes32;
@@ -2668,42 +2542,37 @@ var
   I       : Integer;
   Probe   : String;
 begin
-  R := TRsmReader.Create;
-  try
-    R.LoadFromFile(ResolveExePath(AUse64Bit));
-    if R.Scanner.Sz = 0 then
-      Assert.Pass('RSM fixture missing -- skipped.');
+  R := SharedRsmReader(ResolveExePath(AUse64Bit));
+  if R.Scanner.Sz = 0 then
+    Assert.Pass('RSM fixture missing -- skipped.');
 
-    Probe := 'TargetProcedure';      // declared in DebugTarget.dpr
-    Unit_ := R.DeclaringUnitOfProcNamed(Probe);
+  Probe := 'TargetProcedure';      // declared in DebugTarget.dpr
+  Unit_ := R.DeclaringUnitOfProcNamed(Probe);
 
-    Assert.AreEqual('DebugTarget', Unit_,
-      Probe + ' must resolve to its real declaring unit DebugTarget ' +
-      '(the .dpr program main file), via the $70/$65 full-path ' +
-      'introducer §4.18 now accepts.');
-    Assert.AreNotEqual('DebugTarget.EnumGamma', Unit_,
-      'Must NOT be the trailing uses-introducer DebugTarget.EnumGamma -- ' +
-      'that was the confident-wrong former §6.28 result.');
+  Assert.AreEqual('DebugTarget', Unit_,
+    Probe + ' must resolve to its real declaring unit DebugTarget ' +
+    '(the .dpr program main file), via the $70/$65 full-path ' +
+    'introducer §4.18 now accepts.');
+  Assert.AreNotEqual('DebugTarget.EnumGamma', Unit_,
+    'Must NOT be the trailing uses-introducer DebugTarget.EnumGamma -- ' +
+    'that was the confident-wrong former §6.28 result.');
 
-    // Leakage guard: ANY proc with SourceFileIdx < 0 (e.g. an import
-    // thunk that precedes the first $70 introducer) must resolve to ''
-    // -- the widening must never attribute such a proc to a unit. We
-    // do not require one to exist (DebugTarget may have none); we
-    // require that wherever one exists it resolves empty.
-    Procs := R.Procs;
-    for I := 0 to Procs.Count - 1 do
-      if Procs[I].SourceFileIdx < 0 then
-        Assert.AreEqual('', R.DeclaringUnitOfProc(I),
-          'A proc with SourceFileIdx < 0 must resolve to the empty ' +
-          'string, not be attributed to a unit.');
-    // Out-of-range index must also be empty (API robustness).
-    Assert.AreEqual('', R.DeclaringUnitOfProc(-1),
-      'DeclaringUnitOfProc(-1) must be empty.');
-    Assert.AreEqual('', R.DeclaringUnitOfProc(Procs.Count + 1000),
-      'DeclaringUnitOfProc(out-of-range) must be empty.');
-  finally
-    R.Free;
-  end;
+  // Leakage guard: ANY proc with SourceFileIdx < 0 (e.g. an import
+  // thunk that precedes the first $70 introducer) must resolve to ''
+  // -- the widening must never attribute such a proc to a unit. We
+  // do not require one to exist (DebugTarget may have none); we
+  // require that wherever one exists it resolves empty.
+  Procs := R.Procs;
+  for I := 0 to Procs.Count - 1 do
+    if Procs[I].SourceFileIdx < 0 then
+      Assert.AreEqual('', R.DeclaringUnitOfProc(I),
+        'A proc with SourceFileIdx < 0 must resolve to the empty ' +
+        'string, not be attributed to a unit.');
+  // Out-of-range index must also be empty (API robustness).
+  Assert.AreEqual('', R.DeclaringUnitOfProc(-1),
+    'DeclaringUnitOfProc(-1) must be empty.');
+  Assert.AreEqual('', R.DeclaringUnitOfProc(Procs.Count + 1000),
+    'DeclaringUnitOfProc(out-of-range) must be empty.');
 end;
 
 procedure TRsmScannerTests.TestProcDeclaringUnitResolves32;
@@ -2803,35 +2672,30 @@ var
   end;
 
 begin
-  S := TRsmScanner.Create;
-  try
-    S.LoadFromFile(ResolveExePath(False));
-    if S.Sz = 0 then
-      Assert.Pass('RSM fixture missing -- skipped.');
+  S := SharedRsmScanner(ResolveExePath(False));
+  if S.Sz = 0 then
+    Assert.Pass('RSM fixture missing -- skipped.');
 
-    // Entry offset + per-statement line offsets derived from the .map
-    // (no hardcoded addresses -- they track fixture drift).
-    Stmts := TargetProcLineOffsets(EntryOffset);
+  // Entry offset + per-statement line offsets derived from the .map
+  // (no hardcoded addresses -- they track fixture drift).
+  Stmts := TargetProcLineOffsets(EntryOffset);
 
-    // The proc-ENTRY RVA IS in the .rsm (the $28 record's address slot).
-    Assert.IsTrue(EncodedFound(EntryOffset),
-      Format('TargetProcedure entry RVA $%x must be present in the .rsm ' +
-        '(it is the $28 proc record address payload).', [EntryOffset]));
+  // The proc-ENTRY RVA IS in the .rsm (the $28 record's address slot).
+  Assert.IsTrue(EncodedFound(EntryOffset),
+    Format('TargetProcedure entry RVA $%x must be present in the .rsm ' +
+      '(it is the $28 proc record address payload).', [EntryOffset]));
 
-    // The per-statement line RVAs are NOT stored in the proc-entry address
-    // wire form. This pins a NARROW fact (§6.29): the line table, if present,
-    // is NOT a run of (VA shl 4) or $07 proc-entry tokens -- it would be
-    // delta/RLE-encoded in a dedicated section. Absence in THIS encoding is
-    // not absence in the file. (The proc -> declaring-unit edge IS recovered;
-    // see §4.18 and the sibling positive pin.)
-    for SOff in Stmts do
-      Assert.IsFalse(EncodedFound(SOff),
-        Format('per-statement line RVA $%x must NOT appear in the proc-entry ' +
-          'address wire form -- a line table is delta-encoded, not a token ' +
-          'run. See §6.29.', [SOff]));
-  finally
-    S.Free;
-  end;
+  // The per-statement line RVAs are NOT stored in the proc-entry address
+  // wire form. This pins a NARROW fact (§6.29): the line table, if present,
+  // is NOT a run of (VA shl 4) or $07 proc-entry tokens -- it would be
+  // delta/RLE-encoded in a dedicated section. Absence in THIS encoding is
+  // not absence in the file. (The proc -> declaring-unit edge IS recovered;
+  // see §4.18 and the sibling positive pin.)
+  for SOff in Stmts do
+    Assert.IsFalse(EncodedFound(SOff),
+      Format('per-statement line RVA $%x must NOT appear in the proc-entry ' +
+        'address wire form -- a line table is delta-encoded, not a token ' +
+        'run. See §6.29.', [SOff]));
 end;
 
 procedure TRsmScannerTests.TestRoutineNameParenthesesComeInPairs;
@@ -2953,51 +2817,46 @@ var
   end;
 
 begin
-  S := TRsmScanner.Create;
-  try
-    S.LoadFromFile(ResolveExePath(False));
-    if S.Sz = 0 then
-      Assert.Pass('RSM fixture missing -- skipped.');
+  S := SharedRsmScanner(ResolveExePath(False));
+  if S.Sz = 0 then
+    Assert.Pass('RSM fixture missing -- skipped.');
 
-    // Entry offset + per-statement line offsets derived from the .map line
-    // table (no hardcoded addresses -- they track fixture drift).
-    Stmts := TargetProcLineOffsets(EntryOffset);
+  // Entry offset + per-statement line offsets derived from the .map line
+  // table (no hardcoded addresses -- they track fixture drift).
+  Stmts := TargetProcLineOffsets(EntryOffset);
 
-    // CONTROL: the proc ENTRY appears in the `$28` record's token form.
-    Assert.IsTrue(TokenForm(EntryOffset),
-      Format('TargetProcedure entry $%x token must be present (its $28 ' +
-        'address slot) -- finder sanity / control', [EntryOffset]));
+  // CONTROL: the proc ENTRY appears in the `$28` record's token form.
+  Assert.IsTrue(TokenForm(EntryOffset),
+    Format('TargetProcedure entry $%x token must be present (its $28 ' +
+      'address slot) -- finder sanity / control', [EntryOffset]));
 
-    // Mid-statement line addresses: absent in the token form.
-    for SOff in Stmts do
-      Assert.IsFalse(TokenForm(SOff), Format('line offset $%x: token form present (§6.29)', [SOff]));
+  // Mid-statement line addresses: absent in the token form.
+  for SOff in Stmts do
+    Assert.IsFalse(TokenForm(SOff), Format('line offset $%x: token form present (§6.29)', [SOff]));
 
-    // The abs-VA form is a 4-byte needle like the raw offsets below, and
-    // with the same weakness: the address of the statement at $F1100 is
-    // $004F2100, two bytes between zeros, and it went red by chance after
-    // a fixture rebuild. A table of addresses would hold those of two
-    // neighbouring lines close together and in ascending order.
-    Assert.IsFalse(RawPairNearby(EntryOffset + TextBase, Stmts[0] + TextBase, 4),
-      'entry and first statement address both present as abs-VA values within one window (§6.29)');
+  // The abs-VA form is a 4-byte needle like the raw offsets below, and
+  // with the same weakness: the address of the statement at $F1100 is
+  // $004F2100, two bytes between zeros, and it went red by chance after
+  // a fixture rebuild. A table of addresses would hold those of two
+  // neighbouring lines close together and in ascending order.
+  Assert.IsFalse(RawPairNearby(EntryOffset + TextBase, Stmts[0] + TextBase, 4),
+    'entry and first statement address both present as abs-VA values within one window (§6.29)');
+  for I := 0 to High(Stmts) - 1 do
+    Assert.IsFalse(RawPairNearby(Stmts[I] + TextBase, Stmts[I + 1] + TextBase, 4),
+      Format('line offsets $%x and $%x both present as abs-VA values within one window -- an address table? ' +
+        '(§6.29)', [Stmts[I], Stmts[I + 1]]));
+
+  // Raw offset forms: no two neighbouring line offsets sit close together.
+  for var Width: Integer := 3 to 4 do
+  begin
+    Assert.IsFalse(RawPairNearby(EntryOffset, Stmts[0], Width),
+      Format('entry and first statement offset both present as raw %d-byte values ' +
+        'within one window -- a raw line table? (§6.29)', [Width]));
     for I := 0 to High(Stmts) - 1 do
-      Assert.IsFalse(RawPairNearby(Stmts[I] + TextBase, Stmts[I + 1] + TextBase, 4),
-        Format('line offsets $%x and $%x both present as abs-VA values within one window -- an address table? ' +
-          '(§6.29)', [Stmts[I], Stmts[I + 1]]));
-
-    // Raw offset forms: no two neighbouring line offsets sit close together.
-    for var Width: Integer := 3 to 4 do
-    begin
-      Assert.IsFalse(RawPairNearby(EntryOffset, Stmts[0], Width),
-        Format('entry and first statement offset both present as raw %d-byte values ' +
-          'within one window -- a raw line table? (§6.29)', [Width]));
-      for I := 0 to High(Stmts) - 1 do
-        Assert.IsFalse(RawPairNearby(Stmts[I], Stmts[I + 1], Width),
-          Format('line offsets $%x and $%x both present as raw %d-byte values ' +
-            'within one window -- a raw line table? (§6.29)',
-            [Stmts[I], Stmts[I + 1], Width]));
-    end;
-  finally
-    S.Free;
+      Assert.IsFalse(RawPairNearby(Stmts[I], Stmts[I + 1], Width),
+        Format('line offsets $%x and $%x both present as raw %d-byte values ' +
+          'within one window -- a raw line table? (§6.29)',
+          [Stmts[I], Stmts[I + 1], Width]));
   end;
 end;
 
@@ -3022,70 +2881,65 @@ var
 var
   ExpectedBaseLo, ExpectedBaseHi, ExpectedMachineByte: UInt32;
 begin
-  S := TRsmScanner.Create;
-  try
-    S.LoadFromFile(ResolveExePath(AUse64Bit));
-    if S.Sz = 0 then
-      Assert.Pass('RSM fixture missing -- skipped.');
-    Assert.IsTrue(S.Sz >= $20, 'RSM smaller than the 32-byte header');
+  S := SharedRsmScanner(ResolveExePath(AUse64Bit));
+  if S.Sz = 0 then
+    Assert.Pass('RSM fixture missing -- skipped.');
+  Assert.IsTrue(S.Sz >= $20, 'RSM smaller than the 32-byte header');
 
-    // +0 magic 'CSH7'
-    Assert.AreEqual<Byte>(Ord('C'), S.ByteAt(0), 'magic[0]');
-    Assert.AreEqual<Byte>(Ord('S'), S.ByteAt(1), 'magic[1]');
-    Assert.AreEqual<Byte>(Ord('H'), S.ByteAt(2), 'magic[2]');
-    Assert.AreEqual<Byte>(Ord('7'), S.ByteAt(3), 'magic[3]');
+  // +0 magic 'CSH7'
+  Assert.AreEqual<Byte>(Ord('C'), S.ByteAt(0), 'magic[0]');
+  Assert.AreEqual<Byte>(Ord('S'), S.ByteAt(1), 'magic[1]');
+  Assert.AreEqual<Byte>(Ord('H'), S.ByteAt(2), 'magic[2]');
+  Assert.AreEqual<Byte>(Ord('7'), S.ByteAt(3), 'magic[3]');
 
-    // +4 directory offset, +8 unit count, +C version
-    Assert.AreEqual<UInt32>($420, U32At($4),
-      'directory offset (+4) must be $420');
-    // +8 is a count, not a header size: it tracks the
-    // module/unit population and increments as DebugTarget gains units
-    // (observed $20 -> $21 for the §6.37 TRttiPropHost unit, $21 -> $22
-    // for the §6.36 DebugTarget.IfaceProbe unit). Instead of re-pinning a
-    // literal on every fixture change, assert it RELATIVELY against the
-    // scanner's own discovery: +8 is the count of MODULE records, which is
-    // the number of distinct source-file ($70) records -- System included
-    // (while its introducer was not recorded, the count was one ahead and
-    // the difference was taken for a "root module"). Both move together on
-    // a unit addition, so this invariant survives fixture growth.
-    Assert.AreEqual<UInt32>(UInt32(S.SourceFiles.Count), U32At($8),
-      Format('header module-count (+8) = $%x must equal the scanner''s ' +
-        'discovered source-file population (%d)',
-        [U32At($8), S.SourceFiles.Count]));
-    Assert.AreEqual<UInt32>($1, U32At($C),
-      'version (+C) must be 1');
+  // +4 directory offset, +8 unit count, +C version
+  Assert.AreEqual<UInt32>($420, U32At($4),
+    'directory offset (+4) must be $420');
+  // +8 is a count, not a header size: it tracks the
+  // module/unit population and increments as DebugTarget gains units
+  // (observed $20 -> $21 for the §6.37 TRttiPropHost unit, $21 -> $22
+  // for the §6.36 DebugTarget.IfaceProbe unit). Instead of re-pinning a
+  // literal on every fixture change, assert it RELATIVELY against the
+  // scanner's own discovery: +8 is the count of MODULE records, which is
+  // the number of distinct source-file ($70) records -- System included
+  // (while its introducer was not recorded, the count was one ahead and
+  // the difference was taken for a "root module"). Both move together on
+  // a unit addition, so this invariant survives fixture growth.
+  Assert.AreEqual<UInt32>(UInt32(S.SourceFiles.Count), U32At($8),
+    Format('header module-count (+8) = $%x must equal the scanner''s ' +
+      'discovered source-file population (%d)',
+      [U32At($8), S.SourceFiles.Count]));
+  Assert.AreEqual<UInt32>($1, U32At($C),
+    'version (+C) must be 1');
 
-    // +10 link timestamp -- a Unix-epoch link stamp that CHANGES on
-    // every fixture rebuild (the prebuild re-links DebugTarget), so we
-    // assert only that the field is present and non-zero, never a
-    // literal value. (Was observed as $5CC3424A on one build, $5CC372B0
-    // on the next -- proof it drifts; do not pin it.)
-    Assert.AreNotEqual<UInt32>(0, U32At($10),
-      'link timestamp (+10) must be present (non-zero)');
+  // +10 link timestamp -- a Unix-epoch link stamp that CHANGES on
+  // every fixture rebuild (the prebuild re-links DebugTarget), so we
+  // assert only that the field is present and non-zero, never a
+  // literal value. (Was observed as $5CC3424A on one build, $5CC372B0
+  // on the next -- proof it drifts; do not pin it.)
+  Assert.AreNotEqual<UInt32>(0, U32At($10),
+    'link timestamp (+10) must be present (non-zero)');
 
-    // +14 machine / flags: byte +15 is the platform-distinguishing
-    // marker ($03 Win32 / $23 Win64); meaning UNCERTAIN, pinned as
-    // observed so a future linker/build change surfaces here.
-    if AUse64Bit then ExpectedMachineByte := $23 else ExpectedMachineByte := $03;
-    Assert.AreEqual<Byte>(Byte(ExpectedMachineByte), S.ByteAt($15),
-      'machine/flags marker (+15) mismatch (UNCERTAIN field)');
+  // +14 machine / flags: byte +15 is the platform-distinguishing
+  // marker ($03 Win32 / $23 Win64); meaning UNCERTAIN, pinned as
+  // observed so a future linker/build change surfaces here.
+  if AUse64Bit then ExpectedMachineByte := $23 else ExpectedMachineByte := $03;
+  Assert.AreEqual<Byte>(Byte(ExpectedMachineByte), S.ByteAt($15),
+    'machine/flags marker (+15) mismatch (UNCERTAIN field)');
 
-    // +18 image base, 8-byte LE: $00400000 Win32 / $140000000 Win64.
-    if AUse64Bit then
-    begin
-      ExpectedBaseLo := $40000000; ExpectedBaseHi := $1;     // $140000000
-    end
-    else
-    begin
-      ExpectedBaseLo := $00400000; ExpectedBaseHi := $0;     // $00400000
-    end;
-    Assert.AreEqual<UInt32>(ExpectedBaseLo, U32At($18),
-      'image base low DWORD (+18) mismatch vs .map base');
-    Assert.AreEqual<UInt32>(ExpectedBaseHi, U32At($1C),
-      'image base high DWORD (+1C) mismatch vs .map base');
-  finally
-    S.Free;
+  // +18 image base, 8-byte LE: $00400000 Win32 / $140000000 Win64.
+  if AUse64Bit then
+  begin
+    ExpectedBaseLo := $40000000; ExpectedBaseHi := $1;     // $140000000
+  end
+  else
+  begin
+    ExpectedBaseLo := $00400000; ExpectedBaseHi := $0;     // $00400000
   end;
+  Assert.AreEqual<UInt32>(ExpectedBaseLo, U32At($18),
+    'image base low DWORD (+18) mismatch vs .map base');
+  Assert.AreEqual<UInt32>(ExpectedBaseHi, U32At($1C),
+    'image base high DWORD (+1C) mismatch vs .map base');
 end;
 
 function TModuleChainAudit.Summary: String;
@@ -3215,52 +3069,47 @@ var
   S       : TRsmScanner;
   Span    : Integer;
 begin
-  S := TRsmScanner.Create;
-  try
-    S.LoadFromFile(ResolveExePath(AUse64Bit));
-    if S.Sz = 0 then
-      Assert.Pass('RSM fixture missing -- skipped.');
+  S := SharedRsmScanner(ResolveExePath(AUse64Bit));
+  if S.Sz = 0 then
+    Assert.Pass('RSM fixture missing -- skipped.');
 
-    if AUse64Bit then PlatByte := $23 else PlatByte := $03;
-    Assert.AreEqual<Byte>($4D, S.ByteAt($14), 'header +$14');
-    Assert.AreEqual<Byte>(PlatByte, S.ByteAt($15), 'header +$15, the platform byte');
-    Assert.AreEqual<Byte>($00, S.ByteAt($16), 'header +$16');
-    Assert.AreEqual<Byte>(Byte(Trunc(CompilerVersion)), S.ByteAt($17),
-      'header +$17, the version of the compiler that built the fixture');
+  if AUse64Bit then PlatByte := $23 else PlatByte := $03;
+  Assert.AreEqual<Byte>($4D, S.ByteAt($14), 'header +$14');
+  Assert.AreEqual<Byte>(PlatByte, S.ByteAt($15), 'header +$15, the platform byte');
+  Assert.AreEqual<Byte>($00, S.ByteAt($16), 'header +$16');
+  Assert.AreEqual<Byte>(Byte(Trunc(CompilerVersion)), S.ByteAt($17),
+    'header +$17, the version of the compiler that built the fixture');
 
-    Audit := AuditModuleChain(S);
-    Writeln(Format('  [%s] %s', [IfThen(AUse64Bit, 'Win64', 'Win32'), Audit.Summary]));
-    Assert.AreEqual('', Audit.Broken, 'the walk over the unit boundaries');
-    Assert.AreEqual<UInt32>(UInt32(S.SourceFiles.Count), Audit.HeaderCount, 'units in the header');
-    Assert.AreEqual<Integer>(Integer(Audit.HeaderCount) - 1, Audit.Steps,
-      'one boundary per unit behind the first');
-    Assert.AreEqual<NativeInt>(S.Sz - 1, Audit.EndPos, 'the walk ends on the last byte of the file');
-    Assert.AreEqual<Byte>($61, S.ByteAt(S.Sz - 1), 'the last byte of the file closes the last unit');
-    Assert.IsTrue(Audit.Over64K > 0, 'the fixture has no unit over 64 KB');
-    Assert.AreEqual<Integer>(0, Audit.OddSpans, 'spans without exactly one source file: ' + Audit.FirstOddSpan);
+  Audit := AuditModuleChain(S);
+  Writeln(Format('  [%s] %s', [IfThen(AUse64Bit, 'Win64', 'Win32'), Audit.Summary]));
+  Assert.AreEqual('', Audit.Broken, 'the walk over the unit boundaries');
+  Assert.AreEqual<UInt32>(UInt32(S.SourceFiles.Count), Audit.HeaderCount, 'units in the header');
+  Assert.AreEqual<Integer>(Integer(Audit.HeaderCount) - 1, Audit.Steps,
+    'one boundary per unit behind the first');
+  Assert.AreEqual<NativeInt>(S.Sz - 1, Audit.EndPos, 'the walk ends on the last byte of the file');
+  Assert.AreEqual<Byte>($61, S.ByteAt(S.Sz - 1), 'the last byte of the file closes the last unit');
+  Assert.IsTrue(Audit.Over64K > 0, 'the fixture has no unit over 64 KB');
+  Assert.AreEqual<Integer>(0, Audit.OddSpans, 'spans without exactly one source file: ' + Audit.FirstOddSpan);
 
-    // Every source file of the program lies in the span whose boundary
-    // has the file name right behind it.
-    for var Name: String in Names do
+  // Every source file of the program lies in the span whose boundary
+  // has the file name right behind it.
+  for var Name: String in Names do
+  begin
+    Found := False;
+    for var I: Integer := 0 to S.SourceFiles.Count - 1 do
     begin
-      Found := False;
-      for var I: Integer := 0 to S.SourceFiles.Count - 1 do
-      begin
-        if not SameText(ExtractFileName(S.SourceFiles[I].SourceFile), Name) then Continue;
-        Found := True;
-        Span := -1;
-        for var B: Integer := 0 to Audit.Steps - 1 do
-          if Audit.Boundaries[B] <= NativeInt(S.SourceFiles[I].StartOffset) then
-            Span := B;
-        Assert.IsTrue(Span >= 0, Name + ' lies in front of the first boundary');
-        Assert.IsTrue(NativeInt(S.SourceFiles[I].StartOffset) - Audit.Boundaries[Span] < $100,
-          Format('%s starts %d bytes behind its boundary',
-            [Name, NativeInt(S.SourceFiles[I].StartOffset) - Audit.Boundaries[Span]]));
-      end;
-      Assert.IsTrue(Found, 'no source file ' + Name);
+      if not SameText(ExtractFileName(S.SourceFiles[I].SourceFile), Name) then Continue;
+      Found := True;
+      Span := -1;
+      for var B: Integer := 0 to Audit.Steps - 1 do
+        if Audit.Boundaries[B] <= NativeInt(S.SourceFiles[I].StartOffset) then
+          Span := B;
+      Assert.IsTrue(Span >= 0, Name + ' lies in front of the first boundary');
+      Assert.IsTrue(NativeInt(S.SourceFiles[I].StartOffset) - Audit.Boundaries[Span] < $100,
+        Format('%s starts %d bytes behind its boundary',
+          [Name, NativeInt(S.SourceFiles[I].StartOffset) - Audit.Boundaries[Span]]));
     end;
-  finally
-    S.Free;
+    Assert.IsTrue(Found, 'no source file ' + Name);
   end;
 end;
 

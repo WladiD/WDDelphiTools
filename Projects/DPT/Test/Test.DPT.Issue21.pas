@@ -42,6 +42,7 @@ uses
 
   DPT.Build.Task,
   DPT.Debugger,
+  DPT.Debugger.DebugInfoCache,
   DPT.Logger,
   DPT.MapFileParser,
   DPT.MCP.Server,
@@ -49,7 +50,8 @@ uses
   DPT.Rsm.Model,
   DPT.Rsm.Reader,
 
-  Test.DPT.McpFixture;
+  Test.DPT.McpFixture,
+  Test.DPT.SharedDebugInfo;
 
 type
 
@@ -867,28 +869,23 @@ var
   ProcIdx: Integer;
   Reader : TRsmReader;
 begin
-  Reader := TRsmReader.Create;
-  try
-    Reader.LoadFromFile(ResolveExePath(AUse64Bit));
-    ProcIdx := Reader.FindProcByName('I21PlaceNextTo');
-    Assert.IsTrue(ProcIdx >= 0, 'I21PlaceNextTo not found in the .rsm');
-    Proc := Reader.Procs[ProcIdx];
+  Reader := SharedRsmReader(ResolveExePath(AUse64Bit));
+  ProcIdx := Reader.FindProcByName('I21PlaceNextTo');
+  Assert.IsTrue(ProcIdx >= 0, 'I21PlaceNextTo not found in the .rsm');
+  Proc := Reader.Procs[ProcIdx];
 
-    Names := '';
-    for I := 0 to Proc.Locals.Count - 1 do
-      Names := Names + Proc.Locals[I].Name + ';';
-    Assert.AreEqual('AObj;ARef;LI21Top;LI21Width;', Names,
-      'I21PlaceNextTo must list its two parameters and its two inline variables');
+  Names := '';
+  for I := 0 to Proc.Locals.Count - 1 do
+    Names := Names + Proc.Locals[I].Name + ';';
+  Assert.AreEqual('AObj;ARef;LI21Top;LI21Width;', Names,
+    'I21PlaceNextTo must list its two parameters and its two inline variables');
 
-    for I := 2 to 3 do
-    begin
-      Local := Proc.Locals[I];
-      Assert.AreEqual(Ord(lkBpRel), Ord(Local.Kind), Local.Name + ' must be a frame local');
-      Assert.IsTrue((Local.BpOffset < 0) and (Local.BpOffset > -10000),
-        Format('%s must carry a decoded frame offset, got %d', [Local.Name, Local.BpOffset]));
-    end;
-  finally
-    Reader.Free;
+  for I := 2 to 3 do
+  begin
+    Local := Proc.Locals[I];
+    Assert.AreEqual(Ord(lkBpRel), Ord(Local.Kind), Local.Name + ' must be a frame local');
+    Assert.IsTrue((Local.BpOffset < 0) and (Local.BpOffset > -10000),
+      Format('%s must carry a decoded frame offset, got %d', [Local.Name, Local.BpOffset]));
   end;
 end;
 
@@ -947,37 +944,32 @@ var
   Proc  : TRsmProc;
   Reader: TRsmReader;
 begin
-  Reader := TRsmReader.Create;
-  try
-    Reader.LoadFromFile(ResolveExePath(AUse64Bit));
-    Count := 0;
-    IdxA := -1;
-    IdxB := -1;
-    for I := 0 to Reader.Procs.Count - 1 do
-    begin
-      Proc := Reader.Procs[I];
-      if not SameText(Proc.Name, 'FitToScroll') then
-        Continue;
-      Inc(Count);
-      if HasLocal(Proc, 'LI21HeightA') then
-        IdxA := I;
-      if HasLocal(Proc, 'LI21HeightB') then
-        IdxB := I;
-    end;
-
-    Assert.AreEqual(2, Count, 'Both FitToScroll routines must be registered');
-    Assert.IsTrue(IdxA >= 0, 'The FitToScroll of TI21LayoutA.Arrange lost its locals');
-    Assert.IsTrue(IdxB >= 0, 'The FitToScroll of TI21LayoutB.Arrange lost its locals');
-    Assert.AreNotEqual(IdxA, IdxB, 'The two FitToScroll routines must be separate procs');
-    Assert.IsTrue(HasLocal(Reader.Procs[IdxB], 'LI21PadB'), 'LI21PadB belongs to the second FitToScroll');
-    Assert.IsFalse(HasLocal(Reader.Procs[IdxA], 'LI21PadB'), 'LI21PadB leaked into the first FitToScroll');
-    Assert.IsTrue(Reader.Procs[IdxA].SegmentOffset <> 0, 'First FitToScroll has no address');
-    Assert.IsTrue(Reader.Procs[IdxB].SegmentOffset <> 0, 'Second FitToScroll has no address');
-    Assert.IsTrue(Reader.Procs[IdxA].SegmentOffset <> Reader.Procs[IdxB].SegmentOffset,
-      'The two FitToScroll routines must sit at different addresses');
-  finally
-    Reader.Free;
+  Reader := SharedRsmReader(ResolveExePath(AUse64Bit));
+  Count := 0;
+  IdxA := -1;
+  IdxB := -1;
+  for I := 0 to Reader.Procs.Count - 1 do
+  begin
+    Proc := Reader.Procs[I];
+    if not SameText(Proc.Name, 'FitToScroll') then
+      Continue;
+    Inc(Count);
+    if HasLocal(Proc, 'LI21HeightA') then
+      IdxA := I;
+    if HasLocal(Proc, 'LI21HeightB') then
+      IdxB := I;
   end;
+
+  Assert.AreEqual(2, Count, 'Both FitToScroll routines must be registered');
+  Assert.IsTrue(IdxA >= 0, 'The FitToScroll of TI21LayoutA.Arrange lost its locals');
+  Assert.IsTrue(IdxB >= 0, 'The FitToScroll of TI21LayoutB.Arrange lost its locals');
+  Assert.AreNotEqual(IdxA, IdxB, 'The two FitToScroll routines must be separate procs');
+  Assert.IsTrue(HasLocal(Reader.Procs[IdxB], 'LI21PadB'), 'LI21PadB belongs to the second FitToScroll');
+  Assert.IsFalse(HasLocal(Reader.Procs[IdxA], 'LI21PadB'), 'LI21PadB leaked into the first FitToScroll');
+  Assert.IsTrue(Reader.Procs[IdxA].SegmentOffset <> 0, 'First FitToScroll has no address');
+  Assert.IsTrue(Reader.Procs[IdxB].SegmentOffset <> 0, 'Second FitToScroll has no address');
+  Assert.IsTrue(Reader.Procs[IdxA].SegmentOffset <> Reader.Procs[IdxB].SegmentOffset,
+    'The two FitToScroll routines must sit at different addresses');
 end;
 
 /// <summary>
@@ -1041,21 +1033,16 @@ var
   Reader : TRsmReader;
 begin
   Assert.IsTrue(Length(LongProcName) > 64, 'The fixture name must exceed the former 64-character cap');
-  Reader := TRsmReader.Create;
-  try
-    Reader.LoadFromFile(ResolveExePath(AUse64Bit));
-    ProcIdx := Reader.FindProcByName(LongProcName);
-    Assert.IsTrue(ProcIdx >= 0, 'Proc with a qualified name > 64 characters is missing: ' + LongProcName);
-    Proc := Reader.Procs[ProcIdx];
-    Assert.IsTrue(Proc.SegmentOffset <> 0, 'The long-named proc has no address');
-    Names := '';
-    for I := 0 to Proc.Locals.Count - 1 do
-      Names := Names + Proc.Locals[I].Name + ';';
-    Assert.AreEqual('Self;AFlag;LI21LongLocal;', Names,
-      'The long-named proc must list exactly its own locals');
-  finally
-    Reader.Free;
-  end;
+  Reader := SharedRsmReader(ResolveExePath(AUse64Bit));
+  ProcIdx := Reader.FindProcByName(LongProcName);
+  Assert.IsTrue(ProcIdx >= 0, 'Proc with a qualified name > 64 characters is missing: ' + LongProcName);
+  Proc := Reader.Procs[ProcIdx];
+  Assert.IsTrue(Proc.SegmentOffset <> 0, 'The long-named proc has no address');
+  Names := '';
+  for I := 0 to Proc.Locals.Count - 1 do
+    Names := Names + Proc.Locals[I].Name + ';';
+  Assert.AreEqual('Self;AFlag;LI21LongLocal;', Names,
+    'The long-named proc must list exactly its own locals');
 end;
 
 /// <summary>
@@ -1148,6 +1135,9 @@ begin
       Debugger.Free;
     end;
   finally
+    // The debug information of the copy is kept for the next session on
+    // it and holds the .rsm file until it is forgotten.
+    TDebugInfoCache.Forget(CopyBase + '.exe');
     Sleep(100); // let the OS release the terminated target's image
     for Ext in TArray<String>.Create('.exe', '.map', '.rsm') do
       try
@@ -1590,48 +1580,43 @@ var
   ProcIdx: Integer;
   Reader : TRsmReader;
 begin
-  Reader := TRsmReader.Create;
-  try
-    Reader.LoadFromFile(ResolveExePath(AUse64Bit));
+  Reader := SharedRsmReader(ResolveExePath(AUse64Bit));
 
-    ProcIdx := Reader.FindProcByName('TI21Derived.SetBounds');
-    Assert.IsTrue(ProcIdx >= 0, 'TI21Derived.SetBounds not found in the .rsm');
-    Proc := Reader.Procs[ProcIdx];
-    Assert.AreEqual('Self;ALeft;ATop;AWidth;AHeight;', ProcLocalNames(Proc));
-    Assert.AreEqual(Ord(lkRegister), Ord(LocalOf(Proc, 'Self').Kind), 'Self');
-    Assert.AreEqual(0, Integer(LocalOf(Proc, 'Self').RegParamIdx), 'Self register index');
-    Assert.AreEqual(Ord(lkRegister), Ord(LocalOf(Proc, 'ATop').Kind), 'ATop');
-    Assert.AreEqual(2, Integer(LocalOf(Proc, 'ATop').RegParamIdx), 'ATop register index');
-    Local := LocalOf(Proc, 'AHeight');
-    Assert.AreEqual(Ord(lkStackParam), Ord(Local.Kind), 'AHeight must be a stack parameter');
-    if AUse64Bit then
-      Assert.AreEqual(16 + 4 * 8, Local.BpOffset, 'AHeight offset')
-    else
-    begin
-      Assert.AreEqual(2 * 4, Local.BpOffset, 'AHeight offset');
-      Local := LocalOf(Proc, 'AWidth');
-      Assert.AreEqual(Ord(lkStackParam), Ord(Local.Kind), 'AWidth must be a stack parameter');
-      Assert.AreEqual(3 * 4, Local.BpOffset, 'AWidth offset');
-    end;
+  ProcIdx := Reader.FindProcByName('TI21Derived.SetBounds');
+  Assert.IsTrue(ProcIdx >= 0, 'TI21Derived.SetBounds not found in the .rsm');
+  Proc := Reader.Procs[ProcIdx];
+  Assert.AreEqual('Self;ALeft;ATop;AWidth;AHeight;', ProcLocalNames(Proc));
+  Assert.AreEqual(Ord(lkRegister), Ord(LocalOf(Proc, 'Self').Kind), 'Self');
+  Assert.AreEqual(0, Integer(LocalOf(Proc, 'Self').RegParamIdx), 'Self register index');
+  Assert.AreEqual(Ord(lkRegister), Ord(LocalOf(Proc, 'ATop').Kind), 'ATop');
+  Assert.AreEqual(2, Integer(LocalOf(Proc, 'ATop').RegParamIdx), 'ATop register index');
+  Local := LocalOf(Proc, 'AHeight');
+  Assert.AreEqual(Ord(lkStackParam), Ord(Local.Kind), 'AHeight must be a stack parameter');
+  if AUse64Bit then
+    Assert.AreEqual(16 + 4 * 8, Local.BpOffset, 'AHeight offset')
+  else
+  begin
+    Assert.AreEqual(2 * 4, Local.BpOffset, 'AHeight offset');
+    Local := LocalOf(Proc, 'AWidth');
+    Assert.AreEqual(Ord(lkStackParam), Ord(Local.Kind), 'AWidth must be a stack parameter');
+    Assert.AreEqual(3 * 4, Local.BpOffset, 'AWidth offset');
+  end;
 
-    ProcIdx := Reader.FindProcByName('I21MixedParams');
-    Assert.IsTrue(ProcIdx >= 0, 'I21MixedParams not found in the .rsm');
-    Proc := Reader.Procs[ProcIdx];
-    Local := LocalOf(Proc, 'ACount');
-    Assert.AreEqual(Ord(lkRegister), Ord(Local.Kind), 'ACount');
-    if AUse64Bit then
-      // Win64 assigns registers by position: second parameter, RDX.
-      Assert.AreEqual(1, Integer(Local.RegParamIdx), 'ACount register index')
-    else
-    begin
-      // Win32: the Double travels on the stack and takes no register.
-      Assert.AreEqual(0, Integer(Local.RegParamIdx), 'ACount register index');
-      Local := LocalOf(Proc, 'ARatio');
-      Assert.AreEqual(Ord(lkStackParam), Ord(Local.Kind), 'ARatio must be a stack parameter');
-      Assert.AreEqual(2 * 4, Local.BpOffset, 'ARatio offset');
-    end;
-  finally
-    Reader.Free;
+  ProcIdx := Reader.FindProcByName('I21MixedParams');
+  Assert.IsTrue(ProcIdx >= 0, 'I21MixedParams not found in the .rsm');
+  Proc := Reader.Procs[ProcIdx];
+  Local := LocalOf(Proc, 'ACount');
+  Assert.AreEqual(Ord(lkRegister), Ord(Local.Kind), 'ACount');
+  if AUse64Bit then
+    // Win64 assigns registers by position: second parameter, RDX.
+    Assert.AreEqual(1, Integer(Local.RegParamIdx), 'ACount register index')
+  else
+  begin
+    // Win32: the Double travels on the stack and takes no register.
+    Assert.AreEqual(0, Integer(Local.RegParamIdx), 'ACount register index');
+    Local := LocalOf(Proc, 'ARatio');
+    Assert.AreEqual(Ord(lkStackParam), Ord(Local.Kind), 'ARatio must be a stack parameter');
+    Assert.AreEqual(2 * 4, Local.BpOffset, 'ARatio offset');
   end;
 end;
 
@@ -1822,57 +1807,52 @@ var
   TypeName     : String;
   UnitIntIdx   : UInt32;
 begin
-  Reader := TRsmReader.Create;
-  try
-    Reader.LoadFromFile(ResolveExePath(AUse64Bit));
+  Reader := SharedRsmReader(ResolveExePath(AUse64Bit));
 
-    // The fixture unit.
-    ExpectImport('TI21Window.Arrange', 'AChangeWidth', ['Boolean']);
-    ExpectImport('TI21Window.Arrange', 'AExtraRuns', ['Integer']);
-    ExpectImport('TI21Window.Arrange', 'LI21Size', ['TPoint']);
-    ExpectImport('TI21Window.Arrange', 'LI21Run', ['Integer']);
-    ExpectImport('I21MixedParams', 'ARatio', ['Double']);
-    ExpectImport('I21MixedParams', 'Result', ['Integer']);
-    ExpectImport('I21InlineTypes', 'LI21Small', ['ShortInt']);
-    ExpectImport('I21InlineTypes', 'LI21Word', ['Word']);
-    ExpectImport('I21InlineTypes', 'LI21Count', ['Cardinal']);
-    ExpectImport('I21InlineTypes', 'LI21Big', ['Int64']);
-    ExpectImport('I21InlineTypes', 'LI21Text', ['string', 'UnicodeString']);
-    // Self is a class of the unit itself: above the import list. Its name
-    // comes from the unit's own type-registry entry, not from an import.
-    Assert.AreEqual(Ord(tioUnitOwn), Ord(TypeOf('TI21Window.Arrange', 'Self', UnitIntIdx, TypeName)),
-      'Self of TI21Window.Arrange is a type the unit declares');
-    Assert.AreEqual('TI21Window', TypeName, 'A unit-own type index is named by the unit''s own entry');
+  // The fixture unit.
+  ExpectImport('TI21Window.Arrange', 'AChangeWidth', ['Boolean']);
+  ExpectImport('TI21Window.Arrange', 'AExtraRuns', ['Integer']);
+  ExpectImport('TI21Window.Arrange', 'LI21Size', ['TPoint']);
+  ExpectImport('TI21Window.Arrange', 'LI21Run', ['Integer']);
+  ExpectImport('I21MixedParams', 'ARatio', ['Double']);
+  ExpectImport('I21MixedParams', 'Result', ['Integer']);
+  ExpectImport('I21InlineTypes', 'LI21Small', ['ShortInt']);
+  ExpectImport('I21InlineTypes', 'LI21Word', ['Word']);
+  ExpectImport('I21InlineTypes', 'LI21Count', ['Cardinal']);
+  ExpectImport('I21InlineTypes', 'LI21Big', ['Int64']);
+  ExpectImport('I21InlineTypes', 'LI21Text', ['string', 'UnicodeString']);
+  // Self is a class of the unit itself: above the import list. Its name
+  // comes from the unit's own type-registry entry, not from an import.
+  Assert.AreEqual(Ord(tioUnitOwn), Ord(TypeOf('TI21Window.Arrange', 'Self', UnitIntIdx, TypeName)),
+    'Self of TI21Window.Arrange is a type the unit declares');
+  Assert.AreEqual('TI21Window', TypeName, 'A unit-own type index is named by the unit''s own entry');
 
-    // The program: same types, its own numbering.
-    ExpectImport('LocalsProcedure', 'LocalA', ['Integer']);
-    ExpectImport('LocalsProcedure', 'LocalB', ['Int64']);
-    ExpectImport('LocalsProcedure', 'LocalC', ['Cardinal']);
-    ExpectImport('LocalsProcedure', 'LocalString', ['string', 'UnicodeString']);
-    ExpectImport('LocalsProcedure', 'LocalShort', ['ShortString']);
-    TypeOf('TI21Window.Arrange', 'AExtraRuns', UnitIntIdx, TypeName);
-    TypeOf('LocalsProcedure', 'LocalA', ProgramIntIdx, TypeName);
-    Assert.AreNotEqual(UnitIntIdx, ProgramIntIdx,
-      'Integer is expected under different indices in the fixture unit and in the program');
+  // The program: same types, its own numbering.
+  ExpectImport('LocalsProcedure', 'LocalA', ['Integer']);
+  ExpectImport('LocalsProcedure', 'LocalB', ['Int64']);
+  ExpectImport('LocalsProcedure', 'LocalC', ['Cardinal']);
+  ExpectImport('LocalsProcedure', 'LocalString', ['string', 'UnicodeString']);
+  ExpectImport('LocalsProcedure', 'LocalShort', ['ShortString']);
+  TypeOf('TI21Window.Arrange', 'AExtraRuns', UnitIntIdx, TypeName);
+  TypeOf('LocalsProcedure', 'LocalA', ProgramIntIdx, TypeName);
+  Assert.AreNotEqual(UnitIntIdx, ProgramIntIdx,
+    'Integer is expected under different indices in the fixture unit and in the program');
 
-    // Guards.
-    ProcIdx := Reader.FindProcByName('TI21Window.Arrange');
-    Assert.AreEqual(Ord(tioUnknown), Ord(Reader.ResolveProcTypeIndex(-1, UnitIntIdx, TypeName)),
-      'No routine, no resolution');
-    Assert.AreEqual(Ord(tioUnknown), Ord(Reader.ResolveProcTypeIndex(Reader.Procs.Count, UnitIntIdx, TypeName)),
-      'Routine index out of range');
-    Assert.AreEqual(Ord(tioUnknown), Ord(Reader.ResolveProcTypeIndex(ProcIdx, 0, TypeName)),
-      'Type index 0');
-    // $B1 $00 claims two bytes for a value that fits one: a mis-read width.
-    Assert.AreEqual(Ord(tioUnknown), Ord(Reader.ResolveProcTypeIndex(ProcIdx, $00B1, TypeName)),
-      'A varint that is not in its shortest form');
-    // $B1 alone announces a second byte that is not there.
-    Assert.AreEqual(Ord(tioUnknown), Ord(Reader.ResolveProcTypeIndex(ProcIdx, $B1, TypeName)),
-      'A truncated varint');
-    Assert.AreEqual('', TypeName);
-  finally
-    Reader.Free;
-  end;
+  // Guards.
+  ProcIdx := Reader.FindProcByName('TI21Window.Arrange');
+  Assert.AreEqual(Ord(tioUnknown), Ord(Reader.ResolveProcTypeIndex(-1, UnitIntIdx, TypeName)),
+    'No routine, no resolution');
+  Assert.AreEqual(Ord(tioUnknown), Ord(Reader.ResolveProcTypeIndex(Reader.Procs.Count, UnitIntIdx, TypeName)),
+    'Routine index out of range');
+  Assert.AreEqual(Ord(tioUnknown), Ord(Reader.ResolveProcTypeIndex(ProcIdx, 0, TypeName)),
+    'Type index 0');
+  // $B1 $00 claims two bytes for a value that fits one: a mis-read width.
+  Assert.AreEqual(Ord(tioUnknown), Ord(Reader.ResolveProcTypeIndex(ProcIdx, $00B1, TypeName)),
+    'A varint that is not in its shortest form');
+  // $B1 alone announces a second byte that is not there.
+  Assert.AreEqual(Ord(tioUnknown), Ord(Reader.ResolveProcTypeIndex(ProcIdx, $B1, TypeName)),
+    'A truncated varint');
+  Assert.AreEqual('', TypeName);
 end;
 
 /// <summary>

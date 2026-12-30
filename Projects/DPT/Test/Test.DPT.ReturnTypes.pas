@@ -43,7 +43,8 @@ uses
   DPT.Rsm.Scanner,
   DPT.Rsm.TypeDefs,
 
-  Test.DPT.RefParams;
+  Test.DPT.RefParams,
+  Test.DPT.SharedDebugInfo;
 
 type
 
@@ -333,36 +334,31 @@ begin
   Checked := 0;
   Silent := 0;
   WithPointer := 0;
-  Reader := TRsmReader.Create;
+  Reader := SharedRsmReader(ExePath(AUse64Bit));
+  Passing := TParamPassing.Create(Reader);
   try
-    Reader.LoadFromFile(ExePath(AUse64Bit));
-    Passing := TParamPassing.Create(Reader);
-    try
-      for var P: Integer := 0 to Reader.Procs.Count - 1 do
+    for var P: Integer := 0 to Reader.Procs.Count - 1 do
+    begin
+      Proc := Reader.Procs[P];
+      if (Proc.SegmentOffset = 0) or Proc.ReferenceOnly or Passing.HasNoBody(Proc) then Continue;
+      HasRecord := False;
+      for var I: Integer := 0 to Proc.Locals.Count - 1 do
+        if Reader.Scanner.ByteAt(NativeInt(Proc.Locals[I].StreamOffset)) = TRsmTag.RESULT_TAG then
+          HasRecord := True;
+      if Passing.ReturnsThroughPointer(Proc) = HasRecord then
       begin
-        Proc := Reader.Procs[P];
-        if (Proc.SegmentOffset = 0) or Proc.ReferenceOnly or Passing.HasNoBody(Proc) then Continue;
-        HasRecord := False;
-        for var I: Integer := 0 to Proc.Locals.Count - 1 do
-          if Reader.Scanner.ByteAt(NativeInt(Proc.Locals[I].StreamOffset)) = TRsmTag.RESULT_TAG then
-            HasRecord := True;
-        if Passing.ReturnsThroughPointer(Proc) = HasRecord then
-        begin
-          Inc(Checked);
-          if HasRecord then
-            Inc(WithPointer);
-        end
-        else if Proc.Locals.Count = 0 then
-          Inc(Silent)
-        else
-          FMismatches.Add(Format('%s: a record for the pointer %s, the rule says %s', [Proc.Name,
-            BoolToStr(HasRecord, True), BoolToStr(not HasRecord, True)]));
-      end;
-    finally
-      Passing.Free;
+        Inc(Checked);
+        if HasRecord then
+          Inc(WithPointer);
+      end
+      else if Proc.Locals.Count = 0 then
+        Inc(Silent)
+      else
+        FMismatches.Add(Format('%s: a record for the pointer %s, the rule says %s', [Proc.Name,
+          BoolToStr(HasRecord, True), BoolToStr(not HasRecord, True)]));
     end;
   finally
-    Reader.Free;
+    Passing.Free;
   end;
   ExpectNoMismatch('the routines with a body');
   Assert.IsTrue(Checked >= LeastChecked, Format('only %d routines compared', [Checked]));
@@ -419,20 +415,15 @@ var
   end;
 
 begin
-  Reader := TRsmReader.Create;
+  Reader := SharedRsmReader(ExePath(AUse64Bit));
+  Passing := TParamPassing.Create(Reader);
   try
-    Reader.LoadFromFile(ExePath(AUse64Bit));
-    Passing := TParamPassing.Create(Reader);
-    try
-      Check(ThroughPointer, True);
-      Check(InRegister, False);
-      Check(PointerOnWin32, not AUse64Bit);
-      Check(PointerOnWin64, AUse64Bit);
-    finally
-      Passing.Free;
-    end;
+    Check(ThroughPointer, True);
+    Check(InRegister, False);
+    Check(PointerOnWin32, not AUse64Bit);
+    Check(PointerOnWin64, AUse64Bit);
   finally
-    Reader.Free;
+    Passing.Free;
   end;
   ExpectNoMismatch('the functions of the fixture');
 end;
@@ -456,20 +447,15 @@ var
   Proc  : TRsmProc;
   Reader: TRsmReader;
 begin
-  Reader := TRsmReader.Create;
-  try
-    Reader.LoadFromFile(ExePath(AUse64Bit));
-    for var Name: String in Finalised do
-      if ResultTypeOf(Reader, 'RtRet' + Name, Proc) and
-         not Reader.TypeNeedsFinalization(Proc.SourceFileIdx, Proc.ResultTypeIdx) then
-        FMismatches.Add('RtRet' + Name + ': its type is said to need no finalisation');
-    for var Name: String in Plain do
-      if ResultTypeOf(Reader, 'RtRet' + Name, Proc) and
-         Reader.TypeNeedsFinalization(Proc.SourceFileIdx, Proc.ResultTypeIdx) then
-        FMismatches.Add('RtRet' + Name + ': its type is said to need finalisation');
-  finally
-    Reader.Free;
-  end;
+  Reader := SharedRsmReader(ExePath(AUse64Bit));
+  for var Name: String in Finalised do
+    if ResultTypeOf(Reader, 'RtRet' + Name, Proc) and
+       not Reader.TypeNeedsFinalization(Proc.SourceFileIdx, Proc.ResultTypeIdx) then
+      FMismatches.Add('RtRet' + Name + ': its type is said to need no finalisation');
+  for var Name: String in Plain do
+    if ResultTypeOf(Reader, 'RtRet' + Name, Proc) and
+       Reader.TypeNeedsFinalization(Proc.SourceFileIdx, Proc.ResultTypeIdx) then
+      FMismatches.Add('RtRet' + Name + ': its type is said to need finalisation');
   ExpectNoMismatch('the result types of the fixture');
 end;
 
@@ -505,31 +491,26 @@ var
   end;
 
 begin
-  Reader := TRsmReader.Create;
-  try
-    Reader.LoadFromFile(ExePath(AUse64Bit));
-    Check('Rec4', 0);
-    Check('DoubleRec', 0);
-    Check('VariantRec', 0);
-    Check('EqualRec', 0);
-    Check('MethodRec', 0);
-    Check('BoxInt', 0);
-    Check('TextRec', TRsmRecordFlag.MANAGED_FIELDS);
-    Check('AnsiRec', TRsmRecordFlag.MANAGED_FIELDS);
-    Check('WideRec', TRsmRecordFlag.MANAGED_FIELDS);
-    Check('IntfRec', TRsmRecordFlag.MANAGED_FIELDS);
-    Check('ItemsRec', TRsmRecordFlag.MANAGED_FIELDS);
-    Check('NestRec', TRsmRecordFlag.MANAGED_FIELDS);
-    Check('TextsRec', TRsmRecordFlag.MANAGED_FIELDS);
-    Check('HolderRec', TRsmRecordFlag.MANAGED_FIELDS);
-    Check('BoxText', TRsmRecordFlag.MANAGED_FIELDS);
-    Check('InitRec', TRsmRecordFlag.INITIALIZE);
-    Check('FinalRec', TRsmRecordFlag.FINALIZE);
-    Check('ManagedRec', TRsmRecordFlag.INITIALIZE or TRsmRecordFlag.FINALIZE);
-    Check('AssignRec', TRsmRecordFlag.ASSIGN);
-  finally
-    Reader.Free;
-  end;
+  Reader := SharedRsmReader(ExePath(AUse64Bit));
+  Check('Rec4', 0);
+  Check('DoubleRec', 0);
+  Check('VariantRec', 0);
+  Check('EqualRec', 0);
+  Check('MethodRec', 0);
+  Check('BoxInt', 0);
+  Check('TextRec', TRsmRecordFlag.MANAGED_FIELDS);
+  Check('AnsiRec', TRsmRecordFlag.MANAGED_FIELDS);
+  Check('WideRec', TRsmRecordFlag.MANAGED_FIELDS);
+  Check('IntfRec', TRsmRecordFlag.MANAGED_FIELDS);
+  Check('ItemsRec', TRsmRecordFlag.MANAGED_FIELDS);
+  Check('NestRec', TRsmRecordFlag.MANAGED_FIELDS);
+  Check('TextsRec', TRsmRecordFlag.MANAGED_FIELDS);
+  Check('HolderRec', TRsmRecordFlag.MANAGED_FIELDS);
+  Check('BoxText', TRsmRecordFlag.MANAGED_FIELDS);
+  Check('InitRec', TRsmRecordFlag.INITIALIZE);
+  Check('FinalRec', TRsmRecordFlag.FINALIZE);
+  Check('ManagedRec', TRsmRecordFlag.INITIALIZE or TRsmRecordFlag.FINALIZE);
+  Check('AssignRec', TRsmRecordFlag.ASSIGN);
   ExpectNoMismatch('the records of the fixture');
 end;
 
@@ -578,39 +559,34 @@ begin
   Header := PInteger(@Image[$3C])^;
   // The file offset of the first section, the code.
   TextRaw := PInteger(@Image[Header + 24 + PWord(@Image[Header + 20])^ + 20])^;
-  Reader := TRsmReader.Create;
+  Reader := SharedRsmReader(ExePath(AUse64Bit));
+  Passing := TParamPassing.Create(Reader);
   try
-    Reader.LoadFromFile(ExePath(AUse64Bit));
-    Passing := TParamPassing.Create(Reader);
-    try
-      Reporter := Reader.FindProcByName('@AbstractError');
-      Assert.IsTrue(Reporter >= 0, 'No proc record of @AbstractError');
-      Target := Reader.Procs[Reporter].SegmentOffset;
-      for var I: Integer := 0 to Reader.Procs.Count - 1 do
+    Reporter := Reader.FindProcByName('@AbstractError');
+    Assert.IsTrue(Reporter >= 0, 'No proc record of @AbstractError');
+    Target := Reader.Procs[Reporter].SegmentOffset;
+    for var I: Integer := 0 to Reader.Procs.Count - 1 do
+    begin
+      Proc := Reader.Procs[I];
+      if (Proc.SegmentOffset = 0) or Proc.ReferenceOnly then Continue;
+      P := TextRaw + Integer(Proc.SegmentOffset);
+      if (P < 0) or (P + JumpSize > Length(Image)) then Continue;
+      IsJump := (Image[P] = JumpNear) and
+        (Int64(Proc.SegmentOffset) + JumpSize + PInteger(@Image[P + 1])^ = Target);
+      if Passing.HasNoBody(Proc) = IsJump then
       begin
-        Proc := Reader.Procs[I];
-        if (Proc.SegmentOffset = 0) or Proc.ReferenceOnly then Continue;
-        P := TextRaw + Integer(Proc.SegmentOffset);
-        if (P < 0) or (P + JumpSize > Length(Image)) then Continue;
-        IsJump := (Image[P] = JumpNear) and
-          (Int64(Proc.SegmentOffset) + JumpSize + PInteger(@Image[P + 1])^ = Target);
-        if Passing.HasNoBody(Proc) = IsJump then
-        begin
-          Inc(Checked);
-          if IsJump then
-            Inc(Abstracts);
-        end
-        else if (not IsJump) and (Proc.Locals.Count = 0) then
-          Inc(Silent)
-        else
-          FMismatches.Add(Format('%s: attributes %x, its code a jump to @AbstractError: %s', [Proc.Name,
-            Proc.Attributes, BoolToStr(IsJump, True)]));
-      end;
-    finally
-      Passing.Free;
+        Inc(Checked);
+        if IsJump then
+          Inc(Abstracts);
+      end
+      else if (not IsJump) and (Proc.Locals.Count = 0) then
+        Inc(Silent)
+      else
+        FMismatches.Add(Format('%s: attributes %x, its code a jump to @AbstractError: %s', [Proc.Name,
+          Proc.Attributes, BoolToStr(IsJump, True)]));
     end;
   finally
-    Reader.Free;
+    Passing.Free;
   end;
   ExpectNoMismatch('the routines of the file');
   Assert.IsTrue(Checked >= LeastChecked, Format('only %d routines compared', [Checked]));
@@ -698,28 +674,23 @@ var
   end;
 
 begin
-  Reader := TRsmReader.Create;
+  Reader := SharedRsmReader(ExePath(True));
+  Passing := TParamPassing.Create(Reader);
   try
-    Reader.LoadFromFile(ExePath(True));
-    Passing := TParamPassing.Create(Reader);
-    try
-      Check(AbsText, [0, 2, 3]);
-      Check(AbsFar, [0, 2, 3, 4, 5]);
-      Check(AbsInt, [0, 1, 2, 3]);
-      Check(AbsWide, [0, 2, 3]);
-      Check(AbsSafe, [0, 1, 2]);
-      Check(AbsProc, [0, 1, 2, 3]);
-      Check(AbsClass, [0, 2, 3]);
-      Check(AbsOpen, [0, 2, 3, 4]);
-      Check(AbsRec8, [0, 1, 2]);
-      Check(AbsManaged, [0, 2, 3]);
-      Check(AbsStd, [0, 2, 3]);
-      Check(AbsDynamic, [0, 2, 3]);
-    finally
-      Passing.Free;
-    end;
+    Check(AbsText, [0, 2, 3]);
+    Check(AbsFar, [0, 2, 3, 4, 5]);
+    Check(AbsInt, [0, 1, 2, 3]);
+    Check(AbsWide, [0, 2, 3]);
+    Check(AbsSafe, [0, 1, 2]);
+    Check(AbsProc, [0, 1, 2, 3]);
+    Check(AbsClass, [0, 2, 3]);
+    Check(AbsOpen, [0, 2, 3, 4]);
+    Check(AbsRec8, [0, 1, 2]);
+    Check(AbsManaged, [0, 2, 3]);
+    Check(AbsStd, [0, 2, 3]);
+    Check(AbsDynamic, [0, 2, 3]);
   finally
-    Reader.Free;
+    Passing.Free;
   end;
   ExpectNoMismatch('the abstract methods of the fixture');
 end;

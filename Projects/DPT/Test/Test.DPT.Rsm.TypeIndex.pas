@@ -34,7 +34,8 @@ uses
   DPT.MapFileParser,
   DPT.Rsm.Model,
   DPT.Rsm.Reader,
-  DPT.Rsm.TypeDefs;
+  DPT.Rsm.TypeDefs,
+  Test.DPT.SharedDebugInfo;
 
 type
 
@@ -899,10 +900,9 @@ var
   Rest   : String;
   VarPart: String;
 begin
-  Reader := TRsmReader.Create;
+  Reader := SharedRsmReader(ResolveExePath(AUse64Bit));
   Map := TMapFileParser.Create(ChangeFileExt(ResolveExePath(AUse64Bit), '.map'));
   try
-    Reader.LoadFromFile(ResolveExePath(AUse64Bit));
     SharedKnown := False;
     // The unit's own declaration.
     ExpectFound('GTiShared', FixtureUnit, FixtureUnit, 'Integer');
@@ -953,7 +953,6 @@ begin
       'a qualified variable without a field behind it has no prefix to split');
   finally
     Map.Free;
-    Reader.Free;
   end;
 end;
 
@@ -1016,74 +1015,69 @@ var
   Second  : TRsmUnitVariable;
   Variable: TRsmUnitVariable;
 begin
-  Reader := TRsmReader.Create;
-  try
-    Reader.LoadFromFile(ResolveExePath(AUse64Bit));
+  Reader := SharedRsmReader(ResolveExePath(AUse64Bit));
 
-    First := Lookup('TiKept', FixtureUnit, 'TiConstFirst');
-    Second := Lookup('TiKept', FixtureUnit, 'TiConstSecond');
-    Assert.IsTrue(First.OwnerNumber <> 0, 'TiKept of TiConstFirst is declared inside something');
-    Assert.IsTrue(Second.OwnerNumber <> 0, 'TiKept of TiConstSecond is declared inside something');
-    Assert.AreEqual(UInt64(ProcOffset(FixtureUnit, 'TiConstFirst')), UInt64(First.ScopeProcOffset),
-      'routine of the first TiKept');
-    Assert.AreEqual(UInt64(ProcOffset(FixtureUnit, 'TiConstSecond')), UInt64(Second.ScopeProcOffset),
-      'routine of the second TiKept');
-    Assert.AreNotEqual(First.Address, Second.Address, 'the two TiKept are two variables');
-    Assert.AreNotEqual(First.OwnerNumber, Second.OwnerNumber, 'the two TiKept have two owners');
-    // Declared one after the other, each four bytes.
-    Assert.AreEqual(First.Address + 4, Second.Address, 'TiKept of TiConstSecond follows the first one');
-    // From another routine of the unit, and qualified from outside: the
-    // first one, for want of anything that says which.
-    Variable := Lookup('TiKept', FixtureUnit, 'TiLocals');
-    Assert.AreEqual(First.Address, Variable.Address, 'TiKept seen from TiLocals');
-    Variable := Lookup(FixtureUnit + '.TiKept', ProgramUnit, '');
-    Assert.AreEqual(First.Address, Variable.Address, 'qualified TiKept seen from the program');
-    Variable := Lookup(FixtureUnit + '.TiKept', FixtureUnit, 'TiConstSecond');
-    Assert.AreEqual(Second.Address, Variable.Address, 'qualified TiKept seen from TiConstSecond');
+  First := Lookup('TiKept', FixtureUnit, 'TiConstFirst');
+  Second := Lookup('TiKept', FixtureUnit, 'TiConstSecond');
+  Assert.IsTrue(First.OwnerNumber <> 0, 'TiKept of TiConstFirst is declared inside something');
+  Assert.IsTrue(Second.OwnerNumber <> 0, 'TiKept of TiConstSecond is declared inside something');
+  Assert.AreEqual(UInt64(ProcOffset(FixtureUnit, 'TiConstFirst')), UInt64(First.ScopeProcOffset),
+    'routine of the first TiKept');
+  Assert.AreEqual(UInt64(ProcOffset(FixtureUnit, 'TiConstSecond')), UInt64(Second.ScopeProcOffset),
+    'routine of the second TiKept');
+  Assert.AreNotEqual(First.Address, Second.Address, 'the two TiKept are two variables');
+  Assert.AreNotEqual(First.OwnerNumber, Second.OwnerNumber, 'the two TiKept have two owners');
+  // Declared one after the other, each four bytes.
+  Assert.AreEqual(First.Address + 4, Second.Address, 'TiKept of TiConstSecond follows the first one');
+  // From another routine of the unit, and qualified from outside: the
+  // first one, for want of anything that says which.
+  Variable := Lookup('TiKept', FixtureUnit, 'TiLocals');
+  Assert.AreEqual(First.Address, Variable.Address, 'TiKept seen from TiLocals');
+  Variable := Lookup(FixtureUnit + '.TiKept', ProgramUnit, '');
+  Assert.AreEqual(First.Address, Variable.Address, 'qualified TiKept seen from the program');
+  Variable := Lookup(FixtureUnit + '.TiKept', FixtureUnit, 'TiConstSecond');
+  Assert.AreEqual(Second.Address, Variable.Address, 'qualified TiKept seen from TiConstSecond');
 
-    // A routine and the routine nested in it: each constant goes to the
-    // routine that declares it, not to the next proc record behind it.
-    Variable := Lookup('TiOuterKept', FixtureUnit, 'TiConstOuter');
-    Assert.AreEqual(UInt64(ProcOffset(FixtureUnit, 'TiConstOuter')), UInt64(Variable.ScopeProcOffset),
-      'routine of TiOuterKept');
-    Assert.AreNotEqual(UInt64(ProcOffset(FixtureUnit, 'TiConstNested')), UInt64(Variable.ScopeProcOffset),
-      'TiOuterKept is not a constant of the nested routine');
-    Variable := Lookup('TiNestedKept', FixtureUnit, 'TiConstNested');
-    Assert.AreEqual(UInt64(ProcOffset(FixtureUnit, 'TiConstNested')), UInt64(Variable.ScopeProcOffset),
-      'routine of TiNestedKept');
-    // The nested routine names the outer routine's constant too.
-    Variable := Lookup('TiOuterKept', FixtureUnit, 'TiConstNested');
-    Assert.AreEqual(UInt64(ProcOffset(FixtureUnit, 'TiConstOuter')), UInt64(Variable.ScopeProcOffset),
-      'TiOuterKept seen from the nested routine');
+  // A routine and the routine nested in it: each constant goes to the
+  // routine that declares it, not to the next proc record behind it.
+  Variable := Lookup('TiOuterKept', FixtureUnit, 'TiConstOuter');
+  Assert.AreEqual(UInt64(ProcOffset(FixtureUnit, 'TiConstOuter')), UInt64(Variable.ScopeProcOffset),
+    'routine of TiOuterKept');
+  Assert.AreNotEqual(UInt64(ProcOffset(FixtureUnit, 'TiConstNested')), UInt64(Variable.ScopeProcOffset),
+    'TiOuterKept is not a constant of the nested routine');
+  Variable := Lookup('TiNestedKept', FixtureUnit, 'TiConstNested');
+  Assert.AreEqual(UInt64(ProcOffset(FixtureUnit, 'TiConstNested')), UInt64(Variable.ScopeProcOffset),
+    'routine of TiNestedKept');
+  // The nested routine names the outer routine's constant too.
+  Variable := Lookup('TiOuterKept', FixtureUnit, 'TiConstNested');
+  Assert.AreEqual(UInt64(ProcOffset(FixtureUnit, 'TiConstOuter')), UInt64(Variable.ScopeProcOffset),
+    'TiOuterKept seen from the nested routine');
 
-    // Leakage guard: unit-level variables stay unit-level, also the ones
-    // right in front of the unit's first routine.
-    for var Name: String in TArray<String>.Create('GTiHidden', 'GTiSink', 'GTiPair', 'GTiShared') do
-    begin
-      Variable := Lookup(Name, FixtureUnit, 'TiInit');
-      Assert.AreEqual(UInt32(0), Variable.OwnerNumber, Name + ' is declared at unit level');
-      Assert.AreEqual(UInt64(0), UInt64(Variable.ScopeProcOffset), Name + ' belongs to no routine');
-    end;
-
-    // A constant local to a routine of the third unit, named like a
-    // unit-level variable of the other unit.
-    Variable := Lookup('GTiOnlyOther', FixtureThirdUnit, 'TypeIndexThirdProbe');
-    Assert.AreEqual(UnitIdx(FixtureThirdUnit), Variable.SourceFileIdx, 'GTiOnlyOther inside TypeIndexThirdProbe');
-    Assert.AreEqual(UInt64(ProcOffset(FixtureThirdUnit, 'TypeIndexThirdProbe')), UInt64(Variable.ScopeProcOffset),
-      'routine of the local GTiOnlyOther');
-    Variable := Lookup('GTiOnlyOther', FixtureUnit, 'TiGlobals');
-    Assert.AreEqual(UnitIdx(FixtureOtherUnit), Variable.SourceFileIdx, 'GTiOnlyOther inside TiGlobals');
-    Assert.AreEqual(UInt32(0), Variable.OwnerNumber, 'GTiOnlyOther of the other unit is declared at unit level');
-    Variable := Lookup('GTiOnlyOther', '', '');
-    Assert.AreEqual(UnitIdx(FixtureOtherUnit), Variable.SourceFileIdx, 'GTiOnlyOther from nowhere in particular');
-    Variable := Lookup('GTiOnlyOther', ProgramUnit, '');
-    Assert.AreEqual(UnitIdx(FixtureOtherUnit), Variable.SourceFileIdx, 'GTiOnlyOther from the program');
-    Variable := Lookup(FixtureThirdUnit + '.GTiOnlyOther', ProgramUnit, '');
-    Assert.AreEqual(UnitIdx(FixtureThirdUnit), Variable.SourceFileIdx, 'GTiOnlyOther qualified with the third unit');
-    Assert.IsTrue(Variable.OwnerNumber <> 0, 'the third unit has the name only as a local constant');
-  finally
-    Reader.Free;
+  // Leakage guard: unit-level variables stay unit-level, also the ones
+  // right in front of the unit's first routine.
+  for var Name: String in TArray<String>.Create('GTiHidden', 'GTiSink', 'GTiPair', 'GTiShared') do
+  begin
+    Variable := Lookup(Name, FixtureUnit, 'TiInit');
+    Assert.AreEqual(UInt32(0), Variable.OwnerNumber, Name + ' is declared at unit level');
+    Assert.AreEqual(UInt64(0), UInt64(Variable.ScopeProcOffset), Name + ' belongs to no routine');
   end;
+
+  // A constant local to a routine of the third unit, named like a
+  // unit-level variable of the other unit.
+  Variable := Lookup('GTiOnlyOther', FixtureThirdUnit, 'TypeIndexThirdProbe');
+  Assert.AreEqual(UnitIdx(FixtureThirdUnit), Variable.SourceFileIdx, 'GTiOnlyOther inside TypeIndexThirdProbe');
+  Assert.AreEqual(UInt64(ProcOffset(FixtureThirdUnit, 'TypeIndexThirdProbe')), UInt64(Variable.ScopeProcOffset),
+    'routine of the local GTiOnlyOther');
+  Variable := Lookup('GTiOnlyOther', FixtureUnit, 'TiGlobals');
+  Assert.AreEqual(UnitIdx(FixtureOtherUnit), Variable.SourceFileIdx, 'GTiOnlyOther inside TiGlobals');
+  Assert.AreEqual(UInt32(0), Variable.OwnerNumber, 'GTiOnlyOther of the other unit is declared at unit level');
+  Variable := Lookup('GTiOnlyOther', '', '');
+  Assert.AreEqual(UnitIdx(FixtureOtherUnit), Variable.SourceFileIdx, 'GTiOnlyOther from nowhere in particular');
+  Variable := Lookup('GTiOnlyOther', ProgramUnit, '');
+  Assert.AreEqual(UnitIdx(FixtureOtherUnit), Variable.SourceFileIdx, 'GTiOnlyOther from the program');
+  Variable := Lookup(FixtureThirdUnit + '.GTiOnlyOther', ProgramUnit, '');
+  Assert.AreEqual(UnitIdx(FixtureThirdUnit), Variable.SourceFileIdx, 'GTiOnlyOther qualified with the third unit');
+  Assert.IsTrue(Variable.OwnerNumber <> 0, 'the third unit has the name only as a local constant');
 end;
 
 /// <summary>
@@ -1164,28 +1158,23 @@ var
   end;
 
 begin
-  Reader := TRsmReader.Create;
-  try
-    Reader.LoadFromFile(ResolveExePath(AUse64Bit));
-    ExpectStruct('TiLocals', 'LTiPoint', 'TTioPoint', skRecord);
-    ExpectStruct('TiLocals', 'LTiPair', 'TTiPair', skRecord);
-    ExpectStruct('TiLocals', 'LTiHolder', 'TTiHolder', skRecord);
-    ExpectStruct('TiLocals', 'LTiShape', 'TTioShape', skClass);
-    ExpectStruct('', 'GTiPoint', 'TTioPoint', skRecord);
-    ExpectStruct('', 'GTiPair', 'TTiPair', skRecord);
-    ExpectStruct('', 'GTiShape', 'TTioShape', skClass);
-    ExpectStruct('', 'GTioWide', 'TTioWide', skRecord);
-    ExpectPointerTo('TiLocals', 'LTiPtr', 'PTioPoint', 'TTioPoint');
-    ExpectPointerTo('', 'GTiPtr', 'PTioPoint', 'TTioPoint');
-    ExpectPointerTo('TiLocals', 'LTiRef', 'TTioPointRef', 'TTioPoint');
-    // Guards: an enum or a built-in type is no struct and has no target.
-    ExpectNoStruct('TiLocals', 'LTiColor', 'TTioColor');
-    ExpectNoStruct('TiLocals', 'ASeed', 'Integer');
-    ExpectNoStruct('', 'GTiOnlyOther', 'TTioColor');
-    ExpectNoStruct('', 'TiCounter', 'Integer');
-  finally
-    Reader.Free;
-  end;
+  Reader := SharedRsmReader(ResolveExePath(AUse64Bit));
+  ExpectStruct('TiLocals', 'LTiPoint', 'TTioPoint', skRecord);
+  ExpectStruct('TiLocals', 'LTiPair', 'TTiPair', skRecord);
+  ExpectStruct('TiLocals', 'LTiHolder', 'TTiHolder', skRecord);
+  ExpectStruct('TiLocals', 'LTiShape', 'TTioShape', skClass);
+  ExpectStruct('', 'GTiPoint', 'TTioPoint', skRecord);
+  ExpectStruct('', 'GTiPair', 'TTiPair', skRecord);
+  ExpectStruct('', 'GTiShape', 'TTioShape', skClass);
+  ExpectStruct('', 'GTioWide', 'TTioWide', skRecord);
+  ExpectPointerTo('TiLocals', 'LTiPtr', 'PTioPoint', 'TTioPoint');
+  ExpectPointerTo('', 'GTiPtr', 'PTioPoint', 'TTioPoint');
+  ExpectPointerTo('TiLocals', 'LTiRef', 'TTioPointRef', 'TTioPoint');
+  // Guards: an enum or a built-in type is no struct and has no target.
+  ExpectNoStruct('TiLocals', 'LTiColor', 'TTioColor');
+  ExpectNoStruct('TiLocals', 'ASeed', 'Integer');
+  ExpectNoStruct('', 'GTiOnlyOther', 'TTioColor');
+  ExpectNoStruct('', 'TiCounter', 'Integer');
 end;
 
 /// <summary>
@@ -1208,10 +1197,9 @@ begin
     Tag := 'DebugTarget Win64'
   else
     Tag := 'DebugTarget Win32';
-  Reader := TRsmReader.Create;
+  Reader := SharedRsmReader(ResolveExePath(AUse64Bit));
   Map := TMapFileParser.Create(ChangeFileExt(ResolveExePath(AUse64Bit), '.map'));
   try
-    Reader.LoadFromFile(ResolveExePath(AUse64Bit));
     Audit := AuditTypeIndexConsumers(Reader, Map);
     Writeln(Format('  [%s] %s', [Tag, Audit.Summary]));
     Assert.IsTrue(Audit.UnitVars > 100, Format('%s: only %d unit-level variables', [Tag, Audit.UnitVars]));
@@ -1248,7 +1236,6 @@ begin
       Format('%s: %d routine constants whose name the .map lists more than once', [Tag, Audit.ConstMapRepeated]));
   finally
     Map.Free;
-    Reader.Free;
   end;
 end;
 

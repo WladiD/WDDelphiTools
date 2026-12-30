@@ -32,7 +32,8 @@ uses
   DPT.Rsm.Reader,
   DPT.Rsm.TypeDefs,
 
-  Test.DPT.Rsm.TypeDefs;
+  Test.DPT.Rsm.TypeDefs,
+  Test.DPT.SharedDebugInfo;
 
 type
 
@@ -539,57 +540,52 @@ var
   Info : TRsmSetTypeInfo;
   M    : TRsmClassMember;
 begin
-  R := TRsmReader.Create;
-  try
-    R.LoadFromFile(ExePath(AUse64Bit));
-    // One: the type of the constant SeStepPicks = [st09, st11, st13], the
-    // second byte of a TSeSteps alone. The set written in an "in" test
-    // ([st16, st18], the third byte) has no definition.
-    Assert.AreEqual(' 1@1', UnnamedSetsOfSteps,
-      'sets without a symbol whose elements are of TSeStep, as bytes@first byte');
-    // Every set of the fixture, those of the run-time library included.
-    Audit := AuditTypeDefinitions(R);
-    Assert.AreEqual(Audit.Sets, Audit.SetsFollowed + Audit.SetsNoElement,
-      'every set that names an element type is followed to the definition of an ordinal type');
-    Assert.AreEqual(0, Audit.SetsNoElementOdd,
-      'a set without an element type has 32 bytes from the first one on and no symbol');
-    Assert.IsTrue(Audit.SetsNamed > 50, Format('only %d sets with a symbol whose element type was followed (of %d)',
-      [Audit.SetsNamed, Audit.Sets]));
-    Assert.IsTrue(Audit.SetsShort > 30, Format('only %d sets with fewer bytes than their element type spans',
-      [Audit.SetsShort]));
-    Assert.AreEqual(0, Audit.SetsNamedOffRule + Audit.SetsOutside, Format('sets with a symbol that do not have ' +
-      'the bytes from their lowest to their highest element (%d), sets with a byte outside (%d):%s',
-      [Audit.SetsNamedOffRule, Audit.SetsOutside, Audit.FirstSetOffRule]));
-    Writeln('  ' + Audit.Summary);
-    ExpectSet('FSeColors', 1, 0, TRsmTypeDefTag.ENUMERATION, 0, 4);
-    ExpectSet('FSeTones', 1, 0, TRsmTypeDefTag.ENUMERATION, 1, 3);
-    ExpectSet('FSeSteps', 4, 0, TRsmTypeDefTag.ENUMERATION, 0, 19);
-    ExpectSet('FSeModes', 1, 0, TRsmTypeDefTag.ENUMERATION, 0, 2);
-    ExpectSet('FSeGaps', 4, 0, TRsmTypeDefTag.ENUMERATION, 2, 17);
-    if AUse64Bit then
-      ExpectSet('FSeForty', 8, 0, TRsmTypeDefTag.INTEGER_RANGE, 0, 39)
-    else
-      ExpectSet('FSeForty', 5, 0, TRsmTypeDefTag.INTEGER_RANGE, 0, 39);
-    ExpectSet('FSeHighBits', 1, 8, TRsmTypeDefTag.INTEGER_RANGE, 8, 15);
-    ExpectSet('FSeFar', 14, 96, TRsmTypeDefTag.INTEGER_RANGE, 100, 200);
-    ExpectSet('FSeBytes', 32, 0, TRsmTypeDefTag.INTEGER_RANGE, 0, 255);
-    ExpectSet('FSeChars', 32, 0, TRsmTypeDefTag.CHAR_RANGE, 0, 255);
-    ExpectSet('FSeLetters', 4, 96, TRsmTypeDefTag.CHAR_RANGE, Ord('a'), Ord('z'));
-    ExpectSet('FSeWideLetters', 32, 0, TRsmTypeDefTag.CHAR_RANGE, 0, 255);
-    ExpectSet('FSeBools', 1, 0, TRsmTypeDefTag.BOOLEAN_RANGE, 0, 1);
-    ExpectSet('FSeAnon', 1, 0, TRsmTypeDefTag.ENUMERATION, 0, 2);
-    ExpectSet('FSeKinds', 1, 0, TRsmTypeDefTag.ENUMERATION, 0, 3);
-    ExpectSet('FSeOwnKinds', 1, 0, TRsmTypeDefTag.ENUMERATION, 0, 3);
-    ExpectSet('FSeOtherColors', 1, 0, TRsmTypeDefTag.ENUMERATION, 0, 2);
-    // Leakage guard: a field that is no set.
-    if not R.FindClassMember(Holder, 'FSeBefore', M) then
-      FMismatches.Add('FSeBefore: not a field of ' + Holder)
-    else if R.TryGetSetType(M.SourceFileIdx, M.UnitTypeIdx, Info) then
-      FMismatches.Add('FSeBefore: a Byte is read as a set');
-    ExpectNoMismatch('the definitions of the set types');
-  finally
-    R.Free;
-  end;
+  R := SharedRsmReader(ExePath(AUse64Bit));
+  // One: the type of the constant SeStepPicks = [st09, st11, st13], the
+  // second byte of a TSeSteps alone. The set written in an "in" test
+  // ([st16, st18], the third byte) has no definition.
+  Assert.AreEqual(' 1@1', UnnamedSetsOfSteps,
+    'sets without a symbol whose elements are of TSeStep, as bytes@first byte');
+  // Every set of the fixture, those of the run-time library included.
+  Audit := AuditTypeDefinitions(R);
+  Assert.AreEqual(Audit.Sets, Audit.SetsFollowed + Audit.SetsNoElement,
+    'every set that names an element type is followed to the definition of an ordinal type');
+  Assert.AreEqual(0, Audit.SetsNoElementOdd,
+    'a set without an element type has 32 bytes from the first one on and no symbol');
+  Assert.IsTrue(Audit.SetsNamed > 50, Format('only %d sets with a symbol whose element type was followed (of %d)',
+    [Audit.SetsNamed, Audit.Sets]));
+  Assert.IsTrue(Audit.SetsShort > 30, Format('only %d sets with fewer bytes than their element type spans',
+    [Audit.SetsShort]));
+  Assert.AreEqual(0, Audit.SetsNamedOffRule + Audit.SetsOutside, Format('sets with a symbol that do not have ' +
+    'the bytes from their lowest to their highest element (%d), sets with a byte outside (%d):%s',
+    [Audit.SetsNamedOffRule, Audit.SetsOutside, Audit.FirstSetOffRule]));
+  Writeln('  ' + Audit.Summary);
+  ExpectSet('FSeColors', 1, 0, TRsmTypeDefTag.ENUMERATION, 0, 4);
+  ExpectSet('FSeTones', 1, 0, TRsmTypeDefTag.ENUMERATION, 1, 3);
+  ExpectSet('FSeSteps', 4, 0, TRsmTypeDefTag.ENUMERATION, 0, 19);
+  ExpectSet('FSeModes', 1, 0, TRsmTypeDefTag.ENUMERATION, 0, 2);
+  ExpectSet('FSeGaps', 4, 0, TRsmTypeDefTag.ENUMERATION, 2, 17);
+  if AUse64Bit then
+    ExpectSet('FSeForty', 8, 0, TRsmTypeDefTag.INTEGER_RANGE, 0, 39)
+  else
+    ExpectSet('FSeForty', 5, 0, TRsmTypeDefTag.INTEGER_RANGE, 0, 39);
+  ExpectSet('FSeHighBits', 1, 8, TRsmTypeDefTag.INTEGER_RANGE, 8, 15);
+  ExpectSet('FSeFar', 14, 96, TRsmTypeDefTag.INTEGER_RANGE, 100, 200);
+  ExpectSet('FSeBytes', 32, 0, TRsmTypeDefTag.INTEGER_RANGE, 0, 255);
+  ExpectSet('FSeChars', 32, 0, TRsmTypeDefTag.CHAR_RANGE, 0, 255);
+  ExpectSet('FSeLetters', 4, 96, TRsmTypeDefTag.CHAR_RANGE, Ord('a'), Ord('z'));
+  ExpectSet('FSeWideLetters', 32, 0, TRsmTypeDefTag.CHAR_RANGE, 0, 255);
+  ExpectSet('FSeBools', 1, 0, TRsmTypeDefTag.BOOLEAN_RANGE, 0, 1);
+  ExpectSet('FSeAnon', 1, 0, TRsmTypeDefTag.ENUMERATION, 0, 2);
+  ExpectSet('FSeKinds', 1, 0, TRsmTypeDefTag.ENUMERATION, 0, 3);
+  ExpectSet('FSeOwnKinds', 1, 0, TRsmTypeDefTag.ENUMERATION, 0, 3);
+  ExpectSet('FSeOtherColors', 1, 0, TRsmTypeDefTag.ENUMERATION, 0, 2);
+  // Leakage guard: a field that is no set.
+  if not R.FindClassMember(Holder, 'FSeBefore', M) then
+    FMismatches.Add('FSeBefore: not a field of ' + Holder)
+  else if R.TryGetSetType(M.SourceFileIdx, M.UnitTypeIdx, Info) then
+    FMismatches.Add('FSeBefore: a Byte is read as a set');
+  ExpectNoMismatch('the definitions of the set types');
 end;
 
 /// <summary>

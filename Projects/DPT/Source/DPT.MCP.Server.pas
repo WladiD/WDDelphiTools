@@ -1897,8 +1897,12 @@ begin
   // state response. Without this, every pause would re-deliver all
   // historical output.
   FOutputCursorAtLastResume := FDebugger.GetCapturedOutputCount;
-  FDebugger.ResumeExecution;
+  // "Running" has to be set before the program goes on: its next pause or
+  // its end is reported by the debug loop, on another thread, and that
+  // may happen before the call below returns. Set afterwards, "running"
+  // would overwrite that report and stay for good.
   FState := dsRunning;
+  FDebugger.ResumeExecution;
   Result := MakeTextResult('Execution resumed. Waiting for breakpoint or process exit.');
 end;
 
@@ -1908,8 +1912,9 @@ begin
     Exit;
 
   FOutputCursorAtLastResume := FDebugger.GetCapturedOutputCount;
-  FDebugger.StepInto;
+  // Before the step, see HandleContinue: a step can be over at once.
   FState := dsRunning;
+  FDebugger.StepInto;
   Result := MakeTextResult('Stepping into. Waiting for step to complete.');
 end;
 
@@ -1919,8 +1924,9 @@ begin
     Exit;
 
   FOutputCursorAtLastResume := FDebugger.GetCapturedOutputCount;
-  FDebugger.StepOver;
+  // Before the step, see HandleContinue: a step can be over at once.
   FState := dsRunning;
+  FDebugger.StepOver;
   Result := MakeTextResult('Stepping over. Waiting for step to complete.');
 end;
 

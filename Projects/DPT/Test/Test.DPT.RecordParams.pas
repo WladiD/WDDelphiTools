@@ -43,7 +43,8 @@ uses
   DPT.Rsm.Scanner,
   DPT.Rsm.TypeDefs,
 
-  Test.DPT.RefParams;
+  Test.DPT.RefParams,
+  Test.DPT.SharedDebugInfo;
 
 type
 
@@ -1334,12 +1335,11 @@ var
   Values   : Integer;
   Wrong    : TStringList;
 begin
-  Reader := TRsmReader.Create;
+  Reader := SharedRsmReader(ExePath(False));
   Wrong := TStringList.Create;
   Offs := TList<Integer>.Create;
   Slots := TDictionary<Integer, Integer>.Create;
   try
-    Reader.LoadFromFile(ExePath(False));
     Addresses := 0;
     Values := 0;
     Whole := 0;
@@ -1405,7 +1405,6 @@ begin
     Slots.Free;
     Offs.Free;
     Wrong.Free;
-    Reader.Free;
   end;
 end;
 

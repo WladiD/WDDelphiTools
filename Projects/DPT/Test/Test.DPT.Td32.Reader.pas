@@ -35,7 +35,8 @@ uses
 
   DPT.Rsm.Model,
   DPT.Rsm.Reader,
-  DPT.Td32.Reader;
+  DPT.Td32.Reader,
+  Test.DPT.SharedDebugInfo;
 
 type
 
@@ -951,10 +952,9 @@ begin
     Exit;
   end;
   Td32 := TTd32Reader.Create;
-  Rsm := TRsmReader.Create;
+  Rsm := SharedRsmReader(ExePath);
   try
     Td32.LoadFromFile(ExePath);
-    Rsm.LoadFromFile(ExePath);
     Assert.IsTrue(Td32.Classes.Count > 0, 'no structs in the TD32 information of ' + ExePath);
     Census := CompareFieldStructTypes(Rsm, Td32);
     System.Writeln('  ' + Census.Summary);
@@ -978,7 +978,6 @@ begin
       Format('%d of %d fields of TD32 are not listed:%s',
         [Census.LayoutMissing, Census.LayoutFields, Census.LayoutExamples]));
   finally
-    Rsm.Free;
     Td32.Free;
   end;
 end;

@@ -23,6 +23,8 @@ type
     FOtherExceptions: string;
     FWasTestExceptionCaught: Boolean;
     FCapturedLocals: TArray<TLocalVar>;
+    FProcessExited: Boolean;
+    procedure OnProcessExit(Sender: TObject; ExitCode: Cardinal);
     procedure OnBreakpoint(Sender: TObject; Breakpoint: TBreakpoint);
     procedure OnBreakpointForStack(Sender: TObject; Breakpoint: TBreakpoint);
     procedure OnBreakpointForLocals(Sender: TObject; Breakpoint: TBreakpoint);
@@ -263,6 +265,11 @@ begin
   Debugger.ResumeExecution;
 end;
 
+procedure TDebuggerTests.OnProcessExit(Sender: TObject; ExitCode: Cardinal);
+begin
+  FProcessExited := True;
+end;
+
 procedure TDebuggerTests.DoTestIgnoredException(AUse64Bit: Boolean);
 var
   Debugger: TDebugger;
@@ -274,9 +281,11 @@ begin
   FExceptionHitCount := 0;
   FOtherExceptions := '';
   FWasTestExceptionCaught := False;
+  FProcessExited := False;
   Debugger := TDebugger.Create;
   try
     Debugger.OnException := OnException;
+    Debugger.OnProcessExit := OnProcessExit;
     Debugger.LoadMapFile(MapFile);
     // EAbort is ignored by default; native first-chance exceptions are
     // not broken on by default (benign startup noise like an env-injected
@@ -288,11 +297,10 @@ begin
 
     // Wait for the target to finish (it should finish naturally)
     var StartTime := GetTickCount;
-    while (GetTickCount - StartTime < 5000) do
-    begin
-      Sleep(100);
-    end;
+    while (GetTickCount - StartTime < 5000) and not FProcessExited do
+      Sleep(10);
 
+    Assert.IsTrue(FProcessExited, 'The target should have run to its end');
     Assert.IsTrue(FWasTestExceptionCaught, 'The test Exception was not caught by the debugger');
     Assert.AreEqual('', FOtherExceptions,
       'EAbort should have been ignored, so only exceptions of the class Exception should have been caught');

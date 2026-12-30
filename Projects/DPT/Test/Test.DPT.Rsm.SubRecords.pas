@@ -41,7 +41,8 @@ uses
   DPT.Rsm.Model,
   DPT.Rsm.Reader,
   DPT.Rsm.Scanner,
-  DPT.Rsm.TypeDefs;
+  DPT.Rsm.TypeDefs,
+  Test.DPT.SharedDebugInfo;
 
 type
 
@@ -830,61 +831,56 @@ var
   Audit : TSubRecordAudit;
   Reader: TRsmReader;
 begin
-  Reader := TRsmReader.Create;
-  try
-    Reader.LoadFromFile(ResolveExePath(AUse64Bit));
-    Audit := AuditSubRecords(Reader);
-    Writeln('  ' + Audit.ReferenceSummary);
-    Assert.IsTrue(Audit.Checked > 20000,
-      Format('only %d records audited (%d not readable)', [Audit.Checked, Audit.Unreadable]));
-    // The grammar covers every form: a local that does not go back to
-    // such a record was made up from other bytes.
-    Assert.AreEqual(0, Audit.Unreadable,
-      Format('%d of %d parameters and locals do not go back to a record of the grammar, e.g.%s',
-        [Audit.Unreadable, Audit.Checked, Audit.UnreadableExamples]));
-    Assert.AreEqual(0, Audit.Mismatches,
-      Format('%d of %d parameters and locals differ from their record, e.g.%s',
-        [Audit.Mismatches, Audit.Checked, Audit.Examples]));
-    // By reference: the tag $22, which every out parameter has, and which
-    // the Self of a method has by what its type is.
-    Assert.IsTrue(Audit.ByReference > 1000, Format('only %d parameters by reference', [Audit.ByReference]));
-    Assert.IsTrue(Audit.OutParams > 100, Format('only %d out parameters', [Audit.OutParams]));
-    Assert.AreEqual(0, Audit.OutNotByReference, 'out bits on a record with the tag $20 or $21');
-    // The result of a safecall function (RsSafe of DebugTarget.Results).
-    Assert.IsTrue(Audit.OutResults > 0, 'no result record with the out bit');
-    Assert.IsTrue(Audit.SelfByDef[TRsmTypeDefTag.CLASS_TYPE] > 1000, 'Self parameters of a class');
-    Assert.IsTrue(Audit.SelfByDef[TRsmTypeDefTag.RECORD_TYPE] > 100, 'Self parameters of a record');
-    Assert.IsTrue(Audit.SelfByDef[TRsmTypeDefTag.INTEGER_RANGE] > 10, 'Self parameters of a helper for a number');
-    Assert.AreEqual(0, Audit.SelfAgainstRule,
-      Format('%d Self parameters are passed against the rule, e.g.%s',
-        [Audit.SelfAgainstRule, Audit.SelfExamples]));
-    // The hidden parameter a function returns through: its record is
-    // read wherever the parameters in front of it are.
-    Assert.IsTrue(Audit.ResultRecords > 1000, Format('only %d result records', [Audit.ResultRecords]));
-    Assert.AreEqual(0, Audit.ResultsNamedOtherwise, 'result records that are not named Result');
-    // 64-bit: a parameter in memory is in the slot of its argument, from
-    // +16 on, or -- with a negative offset -- in a slot of the routine.
-    if AUse64Bit then
-    begin
-      Assert.IsTrue(Audit.ParamOffsetsNegative > 1000,
-        Format('only %d parameters in a slot of the routine', [Audit.ParamOffsetsNegative]));
-      Assert.AreEqual(0, Audit.ParamOffsetsBelow16, 'parameters with an offset from 0 to 15');
-    end;
-    // The records of a routine go on behind an attribute record, whatever
-    // bytes it holds.
-    Assert.IsTrue(Audit.Trailers > 1000, Format('only %d attribute records behind a record', [Audit.Trailers]));
-    Assert.AreEqual(0, Audit.TrailersUnread, 'attribute records behind a record that the grammar does not read');
-    Assert.IsTrue(Audit.TrailersWithScopeEnd > 50,
-      Format('only %d attribute records hold the byte $63', [Audit.TrailersWithScopeEnd]));
-    Assert.AreEqual(0, Audit.ParamsLeftOut,
-      Format('%d parameter records behind a record of a routine are not among its locals, e.g.%s',
-        [Audit.ParamsLeftOut, Audit.LeftOutExamples]));
-    Assert.AreEqual(0, Audit.LocalsLeftOut,
-      Format('%d local records behind a record of a routine are not among its locals, e.g.%s',
-        [Audit.LocalsLeftOut, Audit.LeftOutExamples]));
-  finally
-    Reader.Free;
+  Reader := SharedRsmReader(ResolveExePath(AUse64Bit));
+  Audit := AuditSubRecords(Reader);
+  Writeln('  ' + Audit.ReferenceSummary);
+  Assert.IsTrue(Audit.Checked > 20000,
+    Format('only %d records audited (%d not readable)', [Audit.Checked, Audit.Unreadable]));
+  // The grammar covers every form: a local that does not go back to
+  // such a record was made up from other bytes.
+  Assert.AreEqual(0, Audit.Unreadable,
+    Format('%d of %d parameters and locals do not go back to a record of the grammar, e.g.%s',
+      [Audit.Unreadable, Audit.Checked, Audit.UnreadableExamples]));
+  Assert.AreEqual(0, Audit.Mismatches,
+    Format('%d of %d parameters and locals differ from their record, e.g.%s',
+      [Audit.Mismatches, Audit.Checked, Audit.Examples]));
+  // By reference: the tag $22, which every out parameter has, and which
+  // the Self of a method has by what its type is.
+  Assert.IsTrue(Audit.ByReference > 1000, Format('only %d parameters by reference', [Audit.ByReference]));
+  Assert.IsTrue(Audit.OutParams > 100, Format('only %d out parameters', [Audit.OutParams]));
+  Assert.AreEqual(0, Audit.OutNotByReference, 'out bits on a record with the tag $20 or $21');
+  // The result of a safecall function (RsSafe of DebugTarget.Results).
+  Assert.IsTrue(Audit.OutResults > 0, 'no result record with the out bit');
+  Assert.IsTrue(Audit.SelfByDef[TRsmTypeDefTag.CLASS_TYPE] > 1000, 'Self parameters of a class');
+  Assert.IsTrue(Audit.SelfByDef[TRsmTypeDefTag.RECORD_TYPE] > 100, 'Self parameters of a record');
+  Assert.IsTrue(Audit.SelfByDef[TRsmTypeDefTag.INTEGER_RANGE] > 10, 'Self parameters of a helper for a number');
+  Assert.AreEqual(0, Audit.SelfAgainstRule,
+    Format('%d Self parameters are passed against the rule, e.g.%s',
+      [Audit.SelfAgainstRule, Audit.SelfExamples]));
+  // The hidden parameter a function returns through: its record is
+  // read wherever the parameters in front of it are.
+  Assert.IsTrue(Audit.ResultRecords > 1000, Format('only %d result records', [Audit.ResultRecords]));
+  Assert.AreEqual(0, Audit.ResultsNamedOtherwise, 'result records that are not named Result');
+  // 64-bit: a parameter in memory is in the slot of its argument, from
+  // +16 on, or -- with a negative offset -- in a slot of the routine.
+  if AUse64Bit then
+  begin
+    Assert.IsTrue(Audit.ParamOffsetsNegative > 1000,
+      Format('only %d parameters in a slot of the routine', [Audit.ParamOffsetsNegative]));
+    Assert.AreEqual(0, Audit.ParamOffsetsBelow16, 'parameters with an offset from 0 to 15');
   end;
+  // The records of a routine go on behind an attribute record, whatever
+  // bytes it holds.
+  Assert.IsTrue(Audit.Trailers > 1000, Format('only %d attribute records behind a record', [Audit.Trailers]));
+  Assert.AreEqual(0, Audit.TrailersUnread, 'attribute records behind a record that the grammar does not read');
+  Assert.IsTrue(Audit.TrailersWithScopeEnd > 50,
+    Format('only %d attribute records hold the byte $63', [Audit.TrailersWithScopeEnd]));
+  Assert.AreEqual(0, Audit.ParamsLeftOut,
+    Format('%d parameter records behind a record of a routine are not among its locals, e.g.%s',
+      [Audit.ParamsLeftOut, Audit.LeftOutExamples]));
+  Assert.AreEqual(0, Audit.LocalsLeftOut,
+    Format('%d local records behind a record of a routine are not among its locals, e.g.%s',
+      [Audit.LocalsLeftOut, Audit.LeftOutExamples]));
 end;
 
 /// <summary>
@@ -939,58 +935,53 @@ var
   Reading  : TSubRecordReading;
   ShapeType: UInt32;
 begin
-  Reader := TRsmReader.Create;
-  try
-    Reader.LoadFromFile(ResolveExePath(AUse64Bit));
+  Reader := SharedRsmReader(ResolveExePath(AUse64Bit));
 
-    // The fixture must produce the case this test is about: the record of
-    // a local of the unit's own record type has a 2-byte type number whose
-    // second byte is odd. Read from the record itself.
-    Assert.IsTrue(ReadSubRecordAt(Reader.Scanner,
-      NativeInt(FindScannedLocal(Reader, 'TSrShape.MoveBy', 'LSrFrom', ProcIdx).StreamOffset), Reading),
-      'the record of TSrShape.MoveBy.LSrFrom is not readable');
-    Assert.IsTrue((Reading.TypeIdx > $FF) and (Reading.TypeIdx <= $FFFF) and Odd(Reading.TypeIdx shr 8),
-      Format('fixture: the type number of TSrPoint ($%x) is no longer a 2-byte number with ' +
-             'an odd second byte; adjust the padding types', [Reading.TypeIdx]));
+  // The fixture must produce the case this test is about: the record of
+  // a local of the unit's own record type has a 2-byte type number whose
+  // second byte is odd. Read from the record itself.
+  Assert.IsTrue(ReadSubRecordAt(Reader.Scanner,
+    NativeInt(FindScannedLocal(Reader, 'TSrShape.MoveBy', 'LSrFrom', ProcIdx).StreamOffset), Reading),
+    'the record of TSrShape.MoveBy.LSrFrom is not readable');
+  Assert.IsTrue((Reading.TypeIdx > $FF) and (Reading.TypeIdx <= $FFFF) and Odd(Reading.TypeIdx shr 8),
+    Format('fixture: the type number of TSrPoint ($%x) is no longer a 2-byte number with ' +
+           'an odd second byte; adjust the padding types', [Reading.TypeIdx]));
 
-    // TSrShape.MoveBy(const ADelta: TSrPoint; ASteps: Integer)
-    ShapeType := ExpectUnitOwn('TSrShape.MoveBy', 'Self');
-    PointType := ExpectUnitOwn('TSrShape.MoveBy', 'ADelta');
-    Assert.AreNotEqual(Integer(ShapeType), Integer(PointType), 'TSrShape and TSrPoint share a type number');
-    ExpectImported('TSrShape.MoveBy', 'ASteps', ['Integer']);
-    Assert.AreEqual(PointType, ExpectUnitOwn('TSrShape.MoveBy', 'LSrFrom'), 'LSrFrom is a TSrPoint');
-    Assert.AreEqual(PointType, ExpectUnitOwn('TSrShape.MoveBy', 'LSrTo'), 'LSrTo is a TSrPoint');
-    // TSrCount = type Integer: listed among the imports under its base.
-    ExpectImported('TSrShape.MoveBy', 'LSrTotal', ['Integer']);
+  // TSrShape.MoveBy(const ADelta: TSrPoint; ASteps: Integer)
+  ShapeType := ExpectUnitOwn('TSrShape.MoveBy', 'Self');
+  PointType := ExpectUnitOwn('TSrShape.MoveBy', 'ADelta');
+  Assert.AreNotEqual(Integer(ShapeType), Integer(PointType), 'TSrShape and TSrPoint share a type number');
+  ExpectImported('TSrShape.MoveBy', 'ASteps', ['Integer']);
+  Assert.AreEqual(PointType, ExpectUnitOwn('TSrShape.MoveBy', 'LSrFrom'), 'LSrFrom is a TSrPoint');
+  Assert.AreEqual(PointType, ExpectUnitOwn('TSrShape.MoveBy', 'LSrTo'), 'LSrTo is a TSrPoint');
+  // TSrCount = type Integer: listed among the imports under its base.
+  ExpectImported('TSrShape.MoveBy', 'LSrTotal', ['Integer']);
 
-    // SrConstParams(const ACount: Integer; const ARatio: Double; const AText: string)
-    ExpectImported('SrConstParams', 'ACount', ['Integer']);
-    ExpectImported('SrConstParams', 'ARatio', ['Double']);
-    ExpectImported('SrConstParams', 'AText', ['string', 'UnicodeString']);
+  // SrConstParams(const ACount: Integer; const ARatio: Double; const AText: string)
+  ExpectImported('SrConstParams', 'ACount', ['Integer']);
+  ExpectImported('SrConstParams', 'ARatio', ['Double']);
+  ExpectImported('SrConstParams', 'AText', ['string', 'UnicodeString']);
 
-    // SrVarParams(var ACount: Integer; var APoint: TSrPoint; out AText: string)
-    ExpectImported('SrVarParams', 'ACount', ['Integer']);
-    Assert.AreEqual(PointType, ExpectUnitOwn('SrVarParams', 'APoint'), 'APoint is a TSrPoint');
-    ExpectImported('SrVarParams', 'AText', ['string', 'UnicodeString']);
+  // SrVarParams(var ACount: Integer; var APoint: TSrPoint; out AText: string)
+  ExpectImported('SrVarParams', 'ACount', ['Integer']);
+  Assert.AreEqual(PointType, ExpectUnitOwn('SrVarParams', 'APoint'), 'APoint is a TSrPoint');
+  ExpectImported('SrVarParams', 'AText', ['string', 'UnicodeString']);
 
-    // SrSum(const AItems: array of TSrPoint; AFactor: Integer): Integer
-    ExpectUnitOwn('SrSum', 'AItems');
-    ExpectImported('SrSum', 'AFactor', ['Integer']);
-    ExpectImported('SrSum', 'LSrIdx', ['Integer']);
+  // SrSum(const AItems: array of TSrPoint; AFactor: Integer): Integer
+  ExpectUnitOwn('SrSum', 'AItems');
+  ExpectImported('SrSum', 'AFactor', ['Integer']);
+  ExpectImported('SrSum', 'LSrIdx', ['Integer']);
 
-    // SrOptimized(ASeed: Integer): Integer -- register forms
-    ExpectImported('SrOptimized', 'ASeed', ['Integer']);
-    ExpectImported('SrOptimized', 'LSrCount', ['Integer']);
-    ExpectImported('SrOptimized', 'LSrInline', ['Integer']);
-    Assert.AreEqual(PointType, ExpectUnitOwn('SrOptimized', 'LSrBoxA'), 'LSrBoxA is a TSrPoint');
-    Assert.AreEqual(PointType, ExpectUnitOwn('SrOptimized', 'LSrBoxB'), 'LSrBoxB is a TSrPoint');
+  // SrOptimized(ASeed: Integer): Integer -- register forms
+  ExpectImported('SrOptimized', 'ASeed', ['Integer']);
+  ExpectImported('SrOptimized', 'LSrCount', ['Integer']);
+  ExpectImported('SrOptimized', 'LSrInline', ['Integer']);
+  Assert.AreEqual(PointType, ExpectUnitOwn('SrOptimized', 'LSrBoxA'), 'LSrBoxA is a TSrPoint');
+  Assert.AreEqual(PointType, ExpectUnitOwn('SrOptimized', 'LSrBoxB'), 'LSrBoxB is a TSrPoint');
 
-    // SubRecordsProbe: a class and a string local behind the padding.
-    Assert.AreEqual(ShapeType, ExpectUnitOwn('SubRecordsProbe', 'Shape'), 'Shape is a TSrShape');
-    ExpectImported('SubRecordsProbe', 'Text', ['string', 'UnicodeString']);
-  finally
-    Reader.Free;
-  end;
+  // SubRecordsProbe: a class and a string local behind the padding.
+  Assert.AreEqual(ShapeType, ExpectUnitOwn('SubRecordsProbe', 'Shape'), 'Shape is a TSrShape');
+  ExpectImported('SubRecordsProbe', 'Text', ['string', 'UnicodeString']);
 end;
 
 /// <summary>
@@ -1026,47 +1017,42 @@ var
 var
   Count, Inl, Seed: TRsmLocal;
 begin
-  Reader := TRsmReader.Create;
-  try
-    Reader.LoadFromFile(ResolveExePath(AUse64Bit));
+  Reader := SharedRsmReader(ResolveExePath(AUse64Bit));
 
-    // Locals of 2-byte type numbers in a frame of a few dozen bytes.
-    ExpectFrameLocal('TSrShape.MoveBy', 'LSrFrom');
-    ExpectFrameLocal('TSrShape.MoveBy', 'LSrTo');
-    ExpectFrameLocal('TSrShape.MoveBy', 'LSrTotal');
-    Assert.AreEqual(8, Abs(Loc('TSrShape.MoveBy', 'LSrFrom').BpOffset - Loc('TSrShape.MoveBy', 'LSrTo').BpOffset),
-      'LSrFrom and LSrTo are two adjacent 8-byte records');
-    ExpectFrameLocal('SubRecordsProbe', 'Delta');
-    ExpectFrameLocal('SubRecordsProbe', 'Point');
-    ExpectFrameLocal('SubRecordsProbe', 'Shape');
-    ExpectFrameLocal('SubRecordsProbe', 'Text');
+  // Locals of 2-byte type numbers in a frame of a few dozen bytes.
+  ExpectFrameLocal('TSrShape.MoveBy', 'LSrFrom');
+  ExpectFrameLocal('TSrShape.MoveBy', 'LSrTo');
+  ExpectFrameLocal('TSrShape.MoveBy', 'LSrTotal');
+  Assert.AreEqual(8, Abs(Loc('TSrShape.MoveBy', 'LSrFrom').BpOffset - Loc('TSrShape.MoveBy', 'LSrTo').BpOffset),
+    'LSrFrom and LSrTo are two adjacent 8-byte records');
+  ExpectFrameLocal('SubRecordsProbe', 'Delta');
+  ExpectFrameLocal('SubRecordsProbe', 'Point');
+  ExpectFrameLocal('SubRecordsProbe', 'Shape');
+  ExpectFrameLocal('SubRecordsProbe', 'Text');
 
-    // Open array, its hidden high index, then the scalar.
-    Assert.AreEqual(0, Integer(Loc('SrSum', 'AItems').RegParamIdx), 'AItems register slot');
-    Assert.AreEqual(1, Integer(Loc('SrSum', '.').RegParamIdx), 'hidden high index register slot');
-    Assert.AreEqual(2, Integer(Loc('SrSum', 'AFactor').RegParamIdx), 'AFactor register slot');
+  // Open array, its hidden high index, then the scalar.
+  Assert.AreEqual(0, Integer(Loc('SrSum', 'AItems').RegParamIdx), 'AItems register slot');
+  Assert.AreEqual(1, Integer(Loc('SrSum', '.').RegParamIdx), 'hidden high index register slot');
+  Assert.AreEqual(2, Integer(Loc('SrSum', 'AFactor').RegParamIdx), 'AFactor register slot');
 
-    // Optimised routine: three values live at the same time in three
-    // registers; the records, whose address is taken, stay in memory.
-    Seed := Loc('SrOptimized', 'ASeed');
-    Count := Loc('SrOptimized', 'LSrCount');
-    Inl := Loc('SrOptimized', 'LSrInline');
-    Assert.AreEqual(Ord(lkRegister), Ord(Seed.Kind), 'ASeed kind');
-    Assert.AreEqual(Ord(lkRegisterResident), Ord(Count.Kind), 'LSrCount kind');
-    Assert.AreEqual(Ord(lkRegisterResident), Ord(Inl.Kind), 'LSrInline kind');
-    Assert.IsTrue((Seed.CpuRegIndex < 16) and (Count.CpuRegIndex < 16) and (Inl.CpuRegIndex < 16),
-      Format('register numbers %d / %d / %d', [Seed.CpuRegIndex, Count.CpuRegIndex, Inl.CpuRegIndex]));
-    Assert.IsTrue((Seed.CpuRegIndex <> Count.CpuRegIndex) and (Seed.CpuRegIndex <> Inl.CpuRegIndex) and
-      (Count.CpuRegIndex <> Inl.CpuRegIndex),
-      Format('ASeed, LSrCount and LSrInline must sit in three registers, got %d / %d / %d',
-        [Seed.CpuRegIndex, Count.CpuRegIndex, Inl.CpuRegIndex]));
-    Assert.AreEqual(Ord(lkBpRel), Ord(Loc('SrOptimized', 'LSrBoxA').Kind), 'LSrBoxA kind');
-    Assert.AreEqual(Ord(lkBpRel), Ord(Loc('SrOptimized', 'LSrBoxB').Kind), 'LSrBoxB kind');
-    Assert.AreEqual(8, Abs(Loc('SrOptimized', 'LSrBoxA').BpOffset - Loc('SrOptimized', 'LSrBoxB').BpOffset),
-      'LSrBoxA and LSrBoxB are two adjacent 8-byte records');
-  finally
-    Reader.Free;
-  end;
+  // Optimised routine: three values live at the same time in three
+  // registers; the records, whose address is taken, stay in memory.
+  Seed := Loc('SrOptimized', 'ASeed');
+  Count := Loc('SrOptimized', 'LSrCount');
+  Inl := Loc('SrOptimized', 'LSrInline');
+  Assert.AreEqual(Ord(lkRegister), Ord(Seed.Kind), 'ASeed kind');
+  Assert.AreEqual(Ord(lkRegisterResident), Ord(Count.Kind), 'LSrCount kind');
+  Assert.AreEqual(Ord(lkRegisterResident), Ord(Inl.Kind), 'LSrInline kind');
+  Assert.IsTrue((Seed.CpuRegIndex < 16) and (Count.CpuRegIndex < 16) and (Inl.CpuRegIndex < 16),
+    Format('register numbers %d / %d / %d', [Seed.CpuRegIndex, Count.CpuRegIndex, Inl.CpuRegIndex]));
+  Assert.IsTrue((Seed.CpuRegIndex <> Count.CpuRegIndex) and (Seed.CpuRegIndex <> Inl.CpuRegIndex) and
+    (Count.CpuRegIndex <> Inl.CpuRegIndex),
+    Format('ASeed, LSrCount and LSrInline must sit in three registers, got %d / %d / %d',
+      [Seed.CpuRegIndex, Count.CpuRegIndex, Inl.CpuRegIndex]));
+  Assert.AreEqual(Ord(lkBpRel), Ord(Loc('SrOptimized', 'LSrBoxA').Kind), 'LSrBoxA kind');
+  Assert.AreEqual(Ord(lkBpRel), Ord(Loc('SrOptimized', 'LSrBoxB').Kind), 'LSrBoxB kind');
+  Assert.AreEqual(8, Abs(Loc('SrOptimized', 'LSrBoxA').BpOffset - Loc('SrOptimized', 'LSrBoxB').BpOffset),
+    'LSrBoxA and LSrBoxB are two adjacent 8-byte records');
 end;
 
 /// <summary>
@@ -1096,16 +1082,14 @@ var
 var
   Shared: Int64;
 begin
-  Reader := TRsmReader.Create;
+  Reader := SharedRsmReader(ResolveExePath(AUse64Bit));
   Map := TMapFileParser.Create(ChangeFileExt(ResolveExePath(AUse64Bit), '.map'));
   try
-    Reader.LoadFromFile(ResolveExePath(AUse64Bit));
     Shared := Delta('GGlobalInt');
     Assert.AreEqual<Int64>(Shared, Delta('GSrSink'), 'GSrSink ($20, 1-byte type number)');
     Assert.AreEqual<Int64>(Shared, Delta('GSrOrigin'), 'GSrOrigin ($27, 2-byte type number)');
   finally
     Map.Free;
-    Reader.Free;
   end;
 end;
 
@@ -1139,24 +1123,19 @@ var
   end;
 
 begin
-  Reader := TRsmReader.Create;
-  try
-    Reader.LoadFromFile(ResolveExePath(AUse64Bit));
-    // SrConstParams(const ACount: Integer; const ARatio: Double; const AText: string)
-    Expect('SrConstParams', 'ACount', False, False);
-    Expect('SrConstParams', 'ARatio', False, False);
-    Expect('SrConstParams', 'AText', False, False);
-    // SrVarParams(var ACount: Integer; var APoint: TSrPoint; out AText: string)
-    Expect('SrVarParams', 'ACount', True, False);
-    Expect('SrVarParams', 'APoint', True, False);
-    Expect('SrVarParams', 'AText', True, True);
-    // TSrShape.MoveBy(const ADelta: TSrPoint; ASteps: Integer)
-    Expect('TSrShape.MoveBy', 'ADelta', False, False);
-    Expect('TSrShape.MoveBy', 'ASteps', True, False);
-    Expect('TSrShape.MoveBy', 'LSrTotal', True, False);
-  finally
-    Reader.Free;
-  end;
+  Reader := SharedRsmReader(ResolveExePath(AUse64Bit));
+  // SrConstParams(const ACount: Integer; const ARatio: Double; const AText: string)
+  Expect('SrConstParams', 'ACount', False, False);
+  Expect('SrConstParams', 'ARatio', False, False);
+  Expect('SrConstParams', 'AText', False, False);
+  // SrVarParams(var ACount: Integer; var APoint: TSrPoint; out AText: string)
+  Expect('SrVarParams', 'ACount', True, False);
+  Expect('SrVarParams', 'APoint', True, False);
+  Expect('SrVarParams', 'AText', True, True);
+  // TSrShape.MoveBy(const ADelta: TSrPoint; ASteps: Integer)
+  Expect('TSrShape.MoveBy', 'ADelta', False, False);
+  Expect('TSrShape.MoveBy', 'ASteps', True, False);
+  Expect('TSrShape.MoveBy', 'LSrTotal', True, False);
 end;
 
 /// <summary>
@@ -1226,82 +1205,77 @@ var
   Total        : Integer;
   XmmTotal     : Integer;
 begin
-  Reader := TRsmReader.Create;
-  try
-    Reader.LoadFromFile(ResolveExePath(AUse64Bit));
-    Total := 0;
-    Matching := 0;
-    XmmTotal := 0;
-    ScanTotal := 0;
-    ScanMatching := 0;
-    Examples := '';
-    ScanExamples := '';
-    for var P := 0 to Reader.Procs.Count - 1 do
+  Reader := SharedRsmReader(ResolveExePath(AUse64Bit));
+  Total := 0;
+  Matching := 0;
+  XmmTotal := 0;
+  ScanTotal := 0;
+  ScanMatching := 0;
+  Examples := '';
+  ScanExamples := '';
+  for var P := 0 to Reader.Procs.Count - 1 do
+  begin
+    Proc := Reader.Procs[P];
+    if Proc.Locals = nil then Continue;
+    // Only routines whose parameters all have the register form: a
+    // parameter on the stack, or one without a location, would shift
+    // the positions behind it.
+    AllRegister := True;
+    for var L := 0 to Proc.Locals.Count - 1 do
     begin
-      Proc := Reader.Procs[P];
-      if Proc.Locals = nil then Continue;
-      // Only routines whose parameters all have the register form: a
-      // parameter on the stack, or one without a location, would shift
-      // the positions behind it.
-      AllRegister := True;
-      for var L := 0 to Proc.Locals.Count - 1 do
+      Local := Proc.Locals[L];
+      if (Local.Kind in [lkRegister, lkStackParam]) and
+         ((Local.Form and TRsmLocalForm.IN_REGISTER) = 0) then
+        AllRegister := False;
+    end;
+    if not AllRegister then Continue;
+    Position := -1;
+    for var L := 0 to Proc.Locals.Count - 1 do
+    begin
+      Local := Proc.Locals[L];
+      if Local.Kind <> lkRegister then Continue;
+      Inc(Position);
+      // A parameter the optimiser moved to another register says
+      // nothing about the numbering.
+      DeclaredPos := PositionOfRegister(Local.CpuRegIndex);
+      if DeclaredPos < 0 then Continue;
+      Inc(Total);
+      if AUse64Bit and (Local.CpuRegIndex >= Win64FirstXmm) then
+        Inc(XmmTotal);
+      if DeclaredPos = Position then
+        Inc(Matching)
+      else if Length(Examples) < 600 then
+        Examples := Examples + Format(' %s.%s(position %d: register %d)',
+          [Proc.Name, Local.Name, Position, Local.CpuRegIndex]);
+      if AUse64Bit and (DeclaredPos > Position) then
       begin
-        Local := Proc.Locals[L];
-        if (Local.Kind in [lkRegister, lkStackParam]) and
-           ((Local.Form and TRsmLocalForm.IN_REGISTER) = 0) then
-          AllRegister := False;
-      end;
-      if not AllRegister then Continue;
-      Position := -1;
-      for var L := 0 to Proc.Locals.Count - 1 do
-      begin
-        Local := Proc.Locals[L];
-        if Local.Kind <> lkRegister then Continue;
-        Inc(Position);
-        // A parameter the optimiser moved to another register says
-        // nothing about the numbering.
-        DeclaredPos := PositionOfRegister(Local.CpuRegIndex);
-        if DeclaredPos < 0 then Continue;
-        Inc(Total);
-        if AUse64Bit and (Local.CpuRegIndex >= Win64FirstXmm) then
-          Inc(XmmTotal);
-        if DeclaredPos = Position then
-          Inc(Matching)
-        else if Length(Examples) < 600 then
-          Examples := Examples + Format(' %s.%s(position %d: register %d)',
-            [Proc.Name, Local.Name, Position, Local.CpuRegIndex]);
-        if AUse64Bit and (DeclaredPos > Position) then
-        begin
-          // Behind a hidden parameter, which the scanner laid out in
-          // front of it.
-          Inc(ScanTotal);
-          if Local.RegParamIdx = DeclaredPos then
-            Inc(ScanMatching)
-          else if Length(ScanExamples) < 600 then
-            ScanExamples := ScanExamples + Format(' %s.%s(register %d: RegParamIdx %d)',
-              [Proc.Name, Local.Name, Local.CpuRegIndex, Local.RegParamIdx]);
-        end;
+        // Behind a hidden parameter, which the scanner laid out in
+        // front of it.
+        Inc(ScanTotal);
+        if Local.RegParamIdx = DeclaredPos then
+          Inc(ScanMatching)
+        else if Length(ScanExamples) < 600 then
+          ScanExamples := ScanExamples + Format(' %s.%s(register %d: RegParamIdx %d)',
+            [Proc.Name, Local.Name, Local.CpuRegIndex, Local.RegParamIdx]);
       end;
     end;
-    Assert.IsTrue(Total > 2000, Format('only %d parameters in parameter registers', [Total]));
-    if AUse64Bit then
-      MinShare := 90
-    else
-      MinShare := 97;
-    Assert.IsTrue(Int64(Matching) * 100 >= Int64(Total) * MinShare,
-      Format('%d of %d parameters in a parameter register are in the one of their position; others:%s',
-        [Matching, Total, Examples]));
-    if AUse64Bit then
-    begin
-      Assert.IsTrue(XmmTotal > 100, Format('only %d parameters in XMM0..XMM3', [XmmTotal]));
-      Assert.IsTrue(ScanTotal > 100,
-        Format('fixture: only %d parameters behind a hidden parameter', [ScanTotal]));
-      Assert.IsTrue(ScanTotal - ScanMatching <= MostMoved,
-        Format('%d of %d parameters in a parameter register further on have another RegParamIdx:%s',
-          [ScanTotal - ScanMatching, ScanTotal, ScanExamples]));
-    end;
-  finally
-    Reader.Free;
+  end;
+  Assert.IsTrue(Total > 2000, Format('only %d parameters in parameter registers', [Total]));
+  if AUse64Bit then
+    MinShare := 90
+  else
+    MinShare := 97;
+  Assert.IsTrue(Int64(Matching) * 100 >= Int64(Total) * MinShare,
+    Format('%d of %d parameters in a parameter register are in the one of their position; others:%s',
+      [Matching, Total, Examples]));
+  if AUse64Bit then
+  begin
+    Assert.IsTrue(XmmTotal > 100, Format('only %d parameters in XMM0..XMM3', [XmmTotal]));
+    Assert.IsTrue(ScanTotal > 100,
+      Format('fixture: only %d parameters behind a hidden parameter', [ScanTotal]));
+    Assert.IsTrue(ScanTotal - ScanMatching <= MostMoved,
+      Format('%d of %d parameters in a parameter register further on have another RegParamIdx:%s',
+        [ScanTotal - ScanMatching, ScanTotal, ScanExamples]));
   end;
 end;
 
@@ -1321,14 +1295,9 @@ var
   ProcIdx : Integer;
   Reader  : TRsmReader;
 begin
-  Reader := TRsmReader.Create;
-  try
-    Reader.LoadFromFile(ResolveExePath(AUse64Bit));
-    A := FindScannedLocal(Reader, 'SrLeaf', 'LSrLeafA', ProcIdx);
-    B := FindScannedLocal(Reader, 'SrLeaf', 'LSrLeafB', ProcIdx);
-  finally
-    Reader.Free;
-  end;
+  Reader := SharedRsmReader(ResolveExePath(AUse64Bit));
+  A := FindScannedLocal(Reader, 'SrLeaf', 'LSrLeafA', ProcIdx);
+  B := FindScannedLocal(Reader, 'SrLeaf', 'LSrLeafB', ProcIdx);
   Assert.AreEqual(Ord(lkRegisterResident), Ord(A.Kind), 'fixture: LSrLeafA is not kept in a register');
   Assert.AreEqual(Ord(lkRegisterResident), Ord(B.Kind), 'fixture: LSrLeafB is not kept in a register');
   if not AUse64Bit then
@@ -1378,25 +1347,20 @@ var
   TypeIdx : UInt32;
   TypeName: String;
 begin
-  Reader := TRsmReader.Create;
-  try
-    Reader.LoadFromFile(ResolveExePath(AUse64Bit));
-    Assert.AreEqual(Ord(tioImported), Ord(Reader.ResolveGlobalTypeIndex('GSrCount', TypeIdx, TypeName)),
-      Format('GSrCount: type number $%x is not an imported type', [TypeIdx]));
-    Assert.AreEqual('Integer', TypeName, 'type of GSrCount (TSrCount = type Integer)');
-    Assert.IsTrue(TypeIdx > $FF, Format('fixture: the type number of GSrCount ($%x) is one byte long', [TypeIdx]));
-    Assert.AreEqual(Ord(tioImported), Ord(Reader.ResolveGlobalTypeIndex('GSrText', TypeIdx, TypeName)),
-      Format('GSrText: type number $%x is not an imported type', [TypeIdx]));
-    Assert.IsTrue(SameText(TypeName, 'string') or SameText(TypeName, 'UnicodeString'),
-      'type of GSrText: ' + TypeName);
-    Assert.AreEqual(Ord(tioImported), Ord(Reader.ResolveGlobalTypeIndex('GSrSmall', TypeIdx, TypeName)),
-      Format('GSrSmall: type number $%x is not an imported type', [TypeIdx]));
-    Assert.AreEqual('ShortInt', TypeName, 'type of GSrSmall');
-    Assert.AreEqual(Ord(tioUnitOwn), Ord(Reader.ResolveGlobalTypeIndex('GSrOrigin', TypeIdx, TypeName)),
-      Format('GSrOrigin: type number $%x is not a type of the unit itself', [TypeIdx]));
-  finally
-    Reader.Free;
-  end;
+  Reader := SharedRsmReader(ResolveExePath(AUse64Bit));
+  Assert.AreEqual(Ord(tioImported), Ord(Reader.ResolveGlobalTypeIndex('GSrCount', TypeIdx, TypeName)),
+    Format('GSrCount: type number $%x is not an imported type', [TypeIdx]));
+  Assert.AreEqual('Integer', TypeName, 'type of GSrCount (TSrCount = type Integer)');
+  Assert.IsTrue(TypeIdx > $FF, Format('fixture: the type number of GSrCount ($%x) is one byte long', [TypeIdx]));
+  Assert.AreEqual(Ord(tioImported), Ord(Reader.ResolveGlobalTypeIndex('GSrText', TypeIdx, TypeName)),
+    Format('GSrText: type number $%x is not an imported type', [TypeIdx]));
+  Assert.IsTrue(SameText(TypeName, 'string') or SameText(TypeName, 'UnicodeString'),
+    'type of GSrText: ' + TypeName);
+  Assert.AreEqual(Ord(tioImported), Ord(Reader.ResolveGlobalTypeIndex('GSrSmall', TypeIdx, TypeName)),
+    Format('GSrSmall: type number $%x is not an imported type', [TypeIdx]));
+  Assert.AreEqual('ShortInt', TypeName, 'type of GSrSmall');
+  Assert.AreEqual(Ord(tioUnitOwn), Ord(Reader.ResolveGlobalTypeIndex('GSrOrigin', TypeIdx, TypeName)),
+    Format('GSrOrigin: type number $%x is not a type of the unit itself', [TypeIdx]));
 
   Debugger := StartSession(AUse64Bit, ['optimized']);
   try
@@ -1671,73 +1635,68 @@ var
   UnitVar  : TRsmUnitVariable;
   WithExtra: Integer;
 begin
-  Reader := TRsmReader.Create;
-  try
-    Reader.LoadFromFile(ResolveExePath(AUse64Bit));
-    Sc := Reader.Scanner;
-    Tokens := Collections.NewPlainKeyValue<String, UInt32>;
-    Ambiguous := Collections.NewPlainKeyValue<String, Boolean>;
-    Carried := Collections.NewPlainKeyValue<String, Boolean>;
-    P := 0;
-    while P + 2 + MaxNameLen + 4 < Sc.Sz do
+  Reader := SharedRsmReader(ResolveExePath(AUse64Bit));
+  Sc := Reader.Scanner;
+  Tokens := Collections.NewPlainKeyValue<String, UInt32>;
+  Ambiguous := Collections.NewPlainKeyValue<String, Boolean>;
+  Carried := Collections.NewPlainKeyValue<String, Boolean>;
+  P := 0;
+  while P + 2 + MaxNameLen + 4 < Sc.Sz do
+  begin
+    NameLen := Sc.ByteAt(P + 1);
+    if (Sc.ByteAt(P) = ImportSymbolTag) and (NameLen >= 2) and (NameLen <= MaxNameLen) then
     begin
-      NameLen := Sc.ByteAt(P + 1);
-      if (Sc.ByteAt(P) = ImportSymbolTag) and (NameLen >= 2) and (NameLen <= MaxNameLen) then
-      begin
-        IsName := True;
-        for var K := 0 to NameLen - 1 do
-          if not IsNameChar(Sc.ByteAt(P + 2 + K)) then
-          begin
-            IsName := False;
-            Break;
-          end;
-        Token := Sc.DwordAt(P + 2 + NameLen);
-        if IsName and (Token <> 0) then
+      IsName := True;
+      for var K := 0 to NameLen - 1 do
+        if not IsNameChar(Sc.ByteAt(P + 2 + K)) then
         begin
-          SetLength(Key, NameLen);
-          for var K := 0 to NameLen - 1 do
-            Key[K + 1] := Char(Sc.ByteAt(P + 2 + K));
-          Key := LowerCase(Key);
-          if Tokens.TryGetValue(Key, Known) and (Known <> Token) then
-            Ambiguous[Key] := True;
-          Tokens[Key] := Token;
+          IsName := False;
+          Break;
         end;
+      Token := Sc.DwordAt(P + 2 + NameLen);
+      if IsName and (Token <> 0) then
+      begin
+        SetLength(Key, NameLen);
+        for var K := 0 to NameLen - 1 do
+          Key[K + 1] := Char(Sc.ByteAt(P + 2 + K));
+        Key := LowerCase(Key);
+        if Tokens.TryGetValue(Key, Known) and (Known <> Token) then
+          Ambiguous[Key] := True;
+        Tokens[Key] := Token;
       end;
-      Inc(P);
     end;
-
-    WithExtra := 0;
-    Compared := 0;
-    Equal := 0;
-    Examples := '';
-    for var I := 0 to Sc.UnitVariables.Count - 1 do
-    begin
-      UnitVar := Sc.UnitVariables[I];
-      if not ReadSubRecordAt(Sc, NativeInt(UnitVar.RecordPos), Reading) then Continue;
-      if (Reading.Form and FormHasExtra) = 0 then Continue;
-      Inc(WithExtra);
-      Key := LowerCase(UnitVar.Name);
-      if Ambiguous.ContainsKey(Key) or not Tokens.TryGetValue(Key, Known) then Continue;
-      if not Carried.TryGetValue(Key, Hit) then
-        Hit := False;
-      Carried[Key] := Hit or (Known = Reading.Extra);
-    end;
-    for Pair in Carried do
-    begin
-      Inc(Compared);
-      if Pair.Value then
-        Inc(Equal)
-      else if Length(Examples) < 600 then
-        Examples := Examples + Format(' %s(import $%.8x)', [Pair.Key, Tokens[Pair.Key]]);
-    end;
-    Assert.IsTrue(Compared > 20,
-      Format('only %d imported names among %d variables with a token', [Compared, WithExtra]));
-    Assert.AreEqual(Compared, Equal,
-      Format('%d of %d imported variable names have no record that carries the token of the import entry:%s',
-        [Compared - Equal, Compared, Examples]));
-  finally
-    Reader.Free;
+    Inc(P);
   end;
+
+  WithExtra := 0;
+  Compared := 0;
+  Equal := 0;
+  Examples := '';
+  for var I := 0 to Sc.UnitVariables.Count - 1 do
+  begin
+    UnitVar := Sc.UnitVariables[I];
+    if not ReadSubRecordAt(Sc, NativeInt(UnitVar.RecordPos), Reading) then Continue;
+    if (Reading.Form and FormHasExtra) = 0 then Continue;
+    Inc(WithExtra);
+    Key := LowerCase(UnitVar.Name);
+    if Ambiguous.ContainsKey(Key) or not Tokens.TryGetValue(Key, Known) then Continue;
+    if not Carried.TryGetValue(Key, Hit) then
+      Hit := False;
+    Carried[Key] := Hit or (Known = Reading.Extra);
+  end;
+  for Pair in Carried do
+  begin
+    Inc(Compared);
+    if Pair.Value then
+      Inc(Equal)
+    else if Length(Examples) < 600 then
+      Examples := Examples + Format(' %s(import $%.8x)', [Pair.Key, Tokens[Pair.Key]]);
+  end;
+  Assert.IsTrue(Compared > 20,
+    Format('only %d imported names among %d variables with a token', [Compared, WithExtra]));
+  Assert.AreEqual(Compared, Equal,
+    Format('%d of %d imported variable names have no record that carries the token of the import entry:%s',
+      [Compared - Equal, Compared, Examples]));
 end;
 
 /// <summary>
@@ -1762,10 +1721,9 @@ var
   Seed   : TRsmLocal;
   Walker : TRsmTypeDefWalker;
 begin
-  Reader := TRsmReader.Create;
+  Reader := SharedRsmReader(ResolveExePath(AUse64Bit));
   Walker := TRsmTypeDefWalker.Create;
   try
-    Reader.LoadFromFile(ResolveExePath(AUse64Bit));
     Walker.Init(Reader.Scanner.Buf, Reader.Scanner.Sz);
     Chars := FindScannedLocal(Reader, 'RsChars', 'AChars', ProcIdx);
     Seed := FindScannedLocal(Reader, 'RsChars', 'ASeed', ProcIdx);
@@ -1780,7 +1738,6 @@ begin
     Assert.AreEqual(NativeInt(Chars.StreamOffset), EndPos, 'position where nothing was read');
   finally
     Walker.Free;
-    Reader.Free;
   end;
 end;
 

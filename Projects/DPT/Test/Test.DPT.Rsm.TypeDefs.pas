@@ -37,7 +37,8 @@ uses
   DPT.Rsm.Reader,
   DPT.Rsm.Scanner,
   DPT.Rsm.TypeDefs,
-  DPT.Rsm.UnitTypes;
+  DPT.Rsm.UnitTypes,
+  Test.DPT.SharedDebugInfo;
 
 type
 
@@ -809,35 +810,30 @@ var
   end;
 
 begin
-  Reader := TRsmReader.Create;
-  try
-    Reader.LoadFromFile(ResolveExePath(AUse64Bit));
-    // Named after TTdoTrap, pointing to TTdoPoint.
-    ExpectPointerTo('TdLocals', 'LTdTrap', 'PTdoTrap', 'TTdoPoint');
-    ExpectPointerTo('TdoLocals', 'LTdoTrap', 'PTdoTrap', 'TTdoPoint');
-    ExpectPointerTo('', 'GTdTrap', 'PTdoTrap', 'TTdoPoint');
-    // Named after no record.
-    ExpectPointerTo('TdLocals', 'LTdRef', 'TTdoRef', 'TTdoPoint');
-    ExpectPointerTo('', 'GTdRef', 'TTdoRef', 'TTdoPoint');
-    // The record is declared by another unit than the pointer type.
-    ExpectPointerTo('TdLocals', 'LTdFar', '*', 'TTdoPoint');
-    ExpectPointerTo('TdLocals', 'LTdFarAl', '*', 'TTdoPoint');
-    ExpectPointerTo('TdLocals', 'LTdVia', 'PTdVia', 'TTdoPoint');
-    // One name, two pointer types.
-    ExpectPointerTo('TdLocals', 'LTdShared', 'PTdShared', 'TTdPair');
-    ExpectPointerTo('TdLocals', 'LTdOther', 'PTdShared', 'TTdoPoint');
-    ExpectPointerTo('TdoLocals', 'LTdoShared', 'PTdShared', 'TTdoPoint');
-    // Declared in front of its record, and without a name.
-    ExpectPointerTo('TdLocals', 'LTdNode', 'PTdNode', 'TTdNode');
-    ExpectPointerTo('TdLocals', 'LTdAnon', '', 'TTdPair');
-    // Guards: a pointer to something that is no record has no target, a
-    // record named like the pointer type notwithstanding.
-    ExpectNoTarget('TdLocals', 'LTdInt', 'PTdInt');
-    ExpectNoTarget('TdLocals', 'LTdNested', 'PPTdShared');
-    ExpectNoMismatch('pointer types');
-  finally
-    Reader.Free;
-  end;
+  Reader := SharedRsmReader(ResolveExePath(AUse64Bit));
+  // Named after TTdoTrap, pointing to TTdoPoint.
+  ExpectPointerTo('TdLocals', 'LTdTrap', 'PTdoTrap', 'TTdoPoint');
+  ExpectPointerTo('TdoLocals', 'LTdoTrap', 'PTdoTrap', 'TTdoPoint');
+  ExpectPointerTo('', 'GTdTrap', 'PTdoTrap', 'TTdoPoint');
+  // Named after no record.
+  ExpectPointerTo('TdLocals', 'LTdRef', 'TTdoRef', 'TTdoPoint');
+  ExpectPointerTo('', 'GTdRef', 'TTdoRef', 'TTdoPoint');
+  // The record is declared by another unit than the pointer type.
+  ExpectPointerTo('TdLocals', 'LTdFar', '*', 'TTdoPoint');
+  ExpectPointerTo('TdLocals', 'LTdFarAl', '*', 'TTdoPoint');
+  ExpectPointerTo('TdLocals', 'LTdVia', 'PTdVia', 'TTdoPoint');
+  // One name, two pointer types.
+  ExpectPointerTo('TdLocals', 'LTdShared', 'PTdShared', 'TTdPair');
+  ExpectPointerTo('TdLocals', 'LTdOther', 'PTdShared', 'TTdoPoint');
+  ExpectPointerTo('TdoLocals', 'LTdoShared', 'PTdShared', 'TTdoPoint');
+  // Declared in front of its record, and without a name.
+  ExpectPointerTo('TdLocals', 'LTdNode', 'PTdNode', 'TTdNode');
+  ExpectPointerTo('TdLocals', 'LTdAnon', '', 'TTdPair');
+  // Guards: a pointer to something that is no record has no target, a
+  // record named like the pointer type notwithstanding.
+  ExpectNoTarget('TdLocals', 'LTdInt', 'PTdInt');
+  ExpectNoTarget('TdLocals', 'LTdNested', 'PPTdShared');
+  ExpectNoMismatch('pointer types');
 end;
 
 /// <summary>
@@ -878,23 +874,18 @@ var
   end;
 
 begin
-  Reader := TRsmReader.Create;
-  try
-    Reader.LoadFromFile(ResolveExePath(AUse64Bit));
-    ExpectFieldTarget('TTdHost', 'FTdTrap', 'TTdoPoint');
-    ExpectFieldTarget('TTdHost', 'FTdRef', 'TTdoPoint');
-    ExpectFieldTarget('TTdHost', 'TdLink', 'TTdoPoint');
-    ExpectFieldTarget('TTdHost', 'FTdShared', 'TTdPair');
-    ExpectFieldTarget('TTdHost', 'FTdOther', 'TTdoPoint');
-    ExpectFieldTarget('TTdHost', 'FTdAnon', 'TTdPair');
-    ExpectFieldTarget('TTdNode', 'TdNext', 'TTdNode');
-    // Guard: a field of a built-in type points to nothing.
-    ExpectFieldTarget('TTdHost', 'FTdCount', '(none)');
-    ExpectFieldTarget('TTdNode', 'TdValue', '(none)');
-    ExpectNoMismatch('pointer fields');
-  finally
-    Reader.Free;
-  end;
+  Reader := SharedRsmReader(ResolveExePath(AUse64Bit));
+  ExpectFieldTarget('TTdHost', 'FTdTrap', 'TTdoPoint');
+  ExpectFieldTarget('TTdHost', 'FTdRef', 'TTdoPoint');
+  ExpectFieldTarget('TTdHost', 'TdLink', 'TTdoPoint');
+  ExpectFieldTarget('TTdHost', 'FTdShared', 'TTdPair');
+  ExpectFieldTarget('TTdHost', 'FTdOther', 'TTdoPoint');
+  ExpectFieldTarget('TTdHost', 'FTdAnon', 'TTdPair');
+  ExpectFieldTarget('TTdNode', 'TdNext', 'TTdNode');
+  // Guard: a field of a built-in type points to nothing.
+  ExpectFieldTarget('TTdHost', 'FTdCount', '(none)');
+  ExpectFieldTarget('TTdNode', 'TdValue', '(none)');
+  ExpectNoMismatch('pointer fields');
 end;
 
 /// <summary>
