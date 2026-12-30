@@ -42,6 +42,7 @@ uses
 
   DPT.Build.Task,
   DPT.Debugger,
+  DPT.Debugger.DebugInfoCache,
   DPT.Logger,
   DPT.MapFileParser,
   DPT.MCP.Server,
@@ -1134,6 +1135,9 @@ begin
       Debugger.Free;
     end;
   finally
+    // The debug information of the copy is kept for the next session on
+    // it and holds the .rsm file until it is forgotten.
+    TDebugInfoCache.Forget(CopyBase + '.exe');
     Sleep(100); // let the OS release the terminated target's image
     for Ext in TArray<String>.Create('.exe', '.map', '.rsm') do
       try

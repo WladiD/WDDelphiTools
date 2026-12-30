@@ -25,6 +25,7 @@ uses
   DPT.Rsm.UnitTypes,
   DPT.Td32.Reader,
   DPT.Debugger.Types,
+  DPT.Debugger.DebugInfoCache,
   DPT.Debugger.Evaluate,
   DPT.Debugger.ParamPassing,
   DPT.Win64.Unwind;
@@ -223,6 +224,12 @@ type
     FLastPauseWasStep        : Boolean;
     FLastThreadHit           : THandle;
     FLastThreadId            : Cardinal;
+    /// The debug information of the program FExeInfoPath as the cache of
+    /// debug information handed it out, shared with whoever else asked
+    /// for the same files; nil before LoadDebugInfoFromExe. FLocalsReader
+    /// and FTd32Reader point into it.
+    FExeInfo                 : IExeDebugInfo;
+    FExeInfoPath             : String;
     FLocalsReader            : TRsmReader;
     /// Optional TD32/CodeView symbol reader, loaded from a sidecar
     /// <c>&lt;exe&gt;.tds</c> (dcc32 -VT) or embedded TD32 (-V) when present.
@@ -231,7 +238,7 @@ type
     /// (Format.md §6.45), so the dotted-walk PREFERS it and falls back to
     /// <c>FLocalsReader</c> (RSM) when nil. Nil when no TD32 info is
     /// available; locals/frames stay RSM-driven either way (both sidecars
-    /// coexist). Owned here.
+    /// coexist). Belongs to FExeInfo.
     FTd32Reader              : TTd32Reader;
     /// See the <c>UseTd32</c> property.
     FUseTd32                 : Boolean;
@@ -239,6 +246,9 @@ type
     /// cluster). Driven through IEvalProcessAccess, which TDebugger
     /// implements; TDebugger.EvaluateVariable delegates to it.
     FEvaluator               : TVariableEvaluator;
+    /// The .map file as the cache of debug information handed it out;
+    /// nil without one. FMapScanner points into it.
+    FMapInfo                 : IMapFileInfo;
     FMapScanner              : TMapFileParser;
     FOutputBuffer            : IList<TCapturedOutputLine>;
     FOutputLock              : TCriticalSection;
@@ -361,14 +371,7 @@ type
       const ABytes: TBytes; ALength: Integer);
     procedure StartOutputReaders;
     procedure StopOutputReaders;
-    procedure PatchRsmProcAddressesFromMap;
-    /// Loads the optional TD32 reader into <c>FTd32Reader</c> from a
-    /// sidecar <c>&lt;exe&gt;.tds</c> (preferred) or embedded TD32 in the
-    /// EXE. Kept only when it parsed a non-empty member->type graph;
-    /// otherwise freed so <c>Td32Reader = nil</c> means "RSM-only".
-    /// Never raises -- TD32 is an accelerator, not a requirement.
-    procedure LoadTd32IfAvailable(const AExePath: string;
-      AOnPhase: TProc<String>);
+    procedure AttachDebugInfo(const AOnPhase: TProc<String>);
     function  Td32ProcAt(ASegmentOffset: NativeUInt): Integer;
     function  Td32LocalOf(ATd32ProcIdx: Integer; const AProc: TRsmProc; ALocalIdx: Integer): Integer;
     function  Td32LocalInScope(ATd32ProcIdx: Integer; ASegmentOffset: NativeUInt; const AName: String): Integer;
@@ -938,9 +941,6 @@ begin
   FOutputLock.Free;
   FEvaluator.Free;
   FParamPassing.Free;
-  FLocalsReader.Free;
-  FTd32Reader.Free;
-  FMapScanner.Free;
   FWin64Unwind.Free;
   if FProcessHandle <> 0 then
     CloseHandle(FProcessHandle);
@@ -1898,12 +1898,24 @@ begin
     Result := False;
 end;
 
+/// <summary>
+///   Loads the .map file AMapFileName; one that does not exist leaves the
+///   debugger without a .map file. The debug information completes its
+///   routines from the .map file, so the one of LoadDebugInfoFromExe is
+///   fetched again when it is already there. Loading the .map file first
+///   spares that.
+/// </summary>
 procedure TDebugger.LoadMapFile(const AMapFileName: string);
 begin
-  FreeAndNil(FMapScanner);
+  FMapScanner := nil;
+  FMapInfo := nil;
   if FileExists(AMapFileName) then
-    FMapScanner := TMapFileParser.Create(AMapFileName);
-  PatchRsmProcAddressesFromMap;
+  begin
+    FMapInfo := TDebugInfoCache.AcquireMap(AMapFileName);
+    FMapScanner := FMapInfo.Parser;
+  end;
+  if Assigned(FExeInfo) then
+    AttachDebugInfo(nil);
 end;
 
 /// <summary>
@@ -1956,103 +1968,43 @@ begin
   end;
 end;
 
+/// <summary>
+///   Loads the debug information of the program AExePath: its .rsm file
+///   and, where present, its TD32 information (a .tds sidecar or the part
+///   embedded in the program). A program that does not exist leaves the
+///   debugger without debug information. AOnPhase hears of the steps of
+///   the load. Raises what reading the .rsm file raises; the TD32
+///   information is optional and its absence or a failure to read it
+///   never breaks the session.
+/// </summary>
 procedure TDebugger.LoadDebugInfoFromExe(const AExePath: string;
   AOnPhase: TProc<String>);
 begin
+  FExeInfoPath := AExePath;
+  AttachDebugInfo(AOnPhase);
+  if Assigned(FExeInfo) then
+    FPreferredImageBase := ReadPreferredImageBase(AExePath);
+end;
+
+/// <summary>
+///   Takes the debug information of the program FExeInfoPath, completed
+///   from the .map file the debugger has now, from the cache of debug
+///   information and points the readers of the debugger at it. The
+///   debugger holds it together with whoever else asked for the same
+///   files and changes nothing in it.
+/// </summary>
+procedure TDebugger.AttachDebugInfo(const AOnPhase: TProc<String>);
+begin
+  FLocalsReader := nil;
+  FTd32Reader := nil;
   FreeAndNil(FParamPassing);
-  FreeAndNil(FLocalsReader);
-  FreeAndNil(FTd32Reader);
-  if not FileExists(AExePath) then
+  FExeInfo := nil;
+  if not FileExists(FExeInfoPath) then
     Exit;
-  FLocalsReader := TRsmReader.Create;
-  FLocalsReader.OnPhase := AOnPhase;
-  try
-    FLocalsReader.LoadFromFile(AExePath);
-  except
-    FreeAndNil(FLocalsReader);
-    raise;
-  end;
-  FParamPassing := TParamPassing.Create(FLocalsReader);
-  PatchRsmProcAddressesFromMap;
-  FPreferredImageBase := ReadPreferredImageBase(AExePath);
-  // Additively load the authoritative TD32 member->type graph when a
-  // .tds / embedded TD32 is present; never let its absence or a parse
-  // failure break the (RSM-backed) session.
-  LoadTd32IfAvailable(AExePath, AOnPhase);
-end;
-
-procedure TDebugger.PatchRsmProcAddressesFromMap;
-// The scanner decodes the address slot of every proc record that has
-// one (Format.md §4.1), so a proc normally arrives with a non-zero
-// SegmentOffset. This routine is the backstop for the entries that do
-// not: records whose slot is empty (the Win64 forms of Format.md
-// §6.51) and names known only from reference records. Such a proc
-// sits at SegmentOffset = 0 and is invisible to FindProcContaining.
-// The .map file lists every proc by name in the same segment-relative
-// coordinates SegmentOffset uses, so we cross-reference: for each RSM
-// proc with a missing offset, copy the .map's value into it. After
-// patching, recompute proc Sizes by gap so FindProcContaining ranges
-// become correct again.
-var
-  I       : Integer;
-  P       : TRsmProc;
-  VA      : UInt64;
-  Patched : Boolean;
-begin
-  if (FLocalsReader = nil) or (FMapScanner = nil) then Exit;
-  Patched := False;
-  for I := 0 to FLocalsReader.Procs.Count - 1 do
-  begin
-    P := FLocalsReader.Procs[I];
-    if P.SegmentOffset <> 0 then Continue;
-    if P.Name = '' then Continue;
-    // Only the name's index owner may borrow the .map address. An
-    // address-less entry whose name now resolves to another routine (a
-    // same-named twin that has code, Format.md §4.1) owns no code of its
-    // own; giving it the twin's address would shadow the twin in
-    // FindProcContaining and hand out the wrong locals.
-    if FLocalsReader.FindProcByName(P.Name) <> I then Continue;
-    VA := FMapScanner.VAFromSimpleName(P.Name);
-    if VA = 0 then Continue;
-    P.SegmentOffset := NativeUInt(VA);
-    FLocalsReader.Procs[I] := P;
-    Patched := True;
-  end;
-  if Patched then
-    FLocalsReader.RecomputeProcSizes;
-end;
-
-procedure TDebugger.LoadTd32IfAvailable(const AExePath: string;
-  AOnPhase: TProc<String>);
-var
-  Reader : TTd32Reader;
-  TdsPath: string;
-begin
-  Reader := TTd32Reader.Create;
-  try
-    TdsPath := ChangeFileExt(AExePath, '.tds');
-    if FileExists(TdsPath) then
-      Reader.LoadFromTdsFile(TdsPath)   // dcc32 -VT detached sidecar (preferred)
-    else
-      Reader.LoadFromFile(AExePath);    // embedded TD32 (-V); empty if absent
-  except
-    // TD32 is an optional accelerator: a parse/IO failure must never break
-    // the RSM-backed session. Swallow and stay RSM-only.
-    FreeAndNil(Reader);
-    Exit;
-  end;
-  // Keep the reader only when it actually carries the member->type graph;
-  // an empty parse (no .tds, no embedded TD32) leaves Td32Reader nil, which
-  // the evaluator reads as "RSM-only" and uses the .rsm heuristic fallback.
-  if Reader.Classes.Count > 0 then
-  begin
-    FTd32Reader := Reader;
-    if Assigned(AOnPhase) then
-      AOnPhase(Format('td32: loaded %d types (member->type authoritative)',
-        [Reader.Classes.Count]));
-  end
-  else
-    Reader.Free;
+  FExeInfo := TDebugInfoCache.AcquireExe(FExeInfoPath, FMapInfo, AOnPhase);
+  FParamPassing := TParamPassing.Create(FExeInfo.Reader);
+  FTd32Reader := FExeInfo.Td32;
+  FLocalsReader := FExeInfo.Reader;
 end;
 
 function TDebugger.TryGetTd32FrameLocalTypeIdx(AThreadHandle: THandle;

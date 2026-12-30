@@ -11,8 +11,10 @@ uses
   DUnitX.Loggers.Console,
   DUnitX.Loggers.Xml.NUnit,
   DUnitX.TestFramework,
+  DPT.Debugger.DebugInfoCache,
 
   Test.DPT.Debugger,
+  Test.DPT.DebugInfoCache,
   Test.DPT.Issue21,
   Test.DPT.MapFileParser,
   Test.DPT.McpFixture,
@@ -53,6 +55,11 @@ var
   logger: ITestLogger;
   nunitLogger : ITestLogger;
 begin
+  // The tests start hundreds of debuggers on the same few fixture
+  // programs. Their debug information is parsed once and kept for all of
+  // them: the two fixtures, each with and without its .map file, and
+  // room for the files that single tests bring along.
+  TDebugInfoCache.Capacity := 16;
   try
     //Check command line options, will exit if invalid
     TDUnitX.CheckCommandLine;
