@@ -2215,18 +2215,18 @@ end;
 ///     parameter (Win64EntryPosition), for every parameter in a
 ///     register.</item>
 ///   </list>
-///   <para>The rule does not say the list of a method without a body:
-///   an abstract function that returns through a pointer has no record
-///   of that pointer and none of its records in front names a place
-///   (TRttiInvokableType.Invoke; DPT.Rsm.Format.md §6.107). A home slot
-///   that disagrees is passed over there, and nowhere else.</para>
+///   <para>A method without a body has no record of the pointer for its
+///   result; whether there is one follows from the type of the result
+///   (TParamPassing.ReturnsThroughPointer). The home slots such methods
+///   name behind it are the evidence for that
+///   (TRttiInvokableType.Invoke, and the abstract methods of
+///   DebugTarget.ReturnTypes).</para>
 /// </summary>
 procedure TEntryParamTests.TestLayoutOfTheWholeFile64;
 const
   // Bit of the first byte of the payload header: a nested routine.
   NestedRoutine = $01;
   SelfName      = 'Self';
-  HasPlace      = TRsmLocalForm.IN_REGISTER or TRsmLocalForm.IN_MEMORY;
   // Fewer than the file has: parameters laid out, records among them
   // that name a home slot, nested routines, pointers for a result in
   // front of the declared parameters, and records without fields.
@@ -2235,26 +2235,29 @@ const
   LeastNested  = 150;
   LeastResults = 800;
   LeastEmpties = 5;
-  // More than the file has: methods without a body.
-  MostBodiless = 3;
+  // Fewer than the file has: methods without a body whose result goes
+  // through a pointer, and the home slots their records name behind it.
+  LeastUnrecorded    = 8;
+  LeastBehindPointer = 4;
 var
-  Anchors  : Integer;
-  Bodiless : Integer;
-  Checked  : Integer;
-  Empties  : Integer;
-  First    : Integer;
-  Header   : NativeInt;
-  L        : TRsmLocal;
-  Nested   : Integer;
-  Next     : Integer;
-  Params   : TArray<Integer>;
-  Passing  : TParamPassing;
-  Placed   : Boolean;
-  Proc     : TRsmProc;
-  Reader   : TRsmReader;
-  ResultIdx: Integer;
-  Results  : Integer;
-  Wrong    : TStringList;
+  Anchors      : Integer;
+  BehindPtr    : Integer;
+  Checked      : Integer;
+  Empties      : Integer;
+  First        : Integer;
+  Header       : NativeInt;
+  L            : TRsmLocal;
+  Nested       : Integer;
+  Next         : Integer;
+  Params       : TArray<Integer>;
+  Passing      : TParamPassing;
+  Proc         : TRsmProc;
+  Reader       : TRsmReader;
+  ResultIdx    : Integer;
+  Results      : Integer;
+  Unrecorded   : Integer;
+  WithoutRecord: Boolean;
+  Wrong        : TStringList;
 
   procedure Check(AIndex: Integer);
   var
@@ -2265,16 +2268,12 @@ var
     if Home >= 0 then
     begin
       Inc(Anchors);
+      if WithoutRecord then
+        Inc(BehindPtr);
       if Home <> Next then
-      begin
-        if (ResultIdx < 0) and not Placed then
-          Inc(Bodiless)
-        else
-          Wrong.Add(Format('%s.%s: laid out at %d, and its record names the home slot of %d',
-            [Proc.Name, Proc.Locals[AIndex].Name, Next, Home]));
-      end;
+        Wrong.Add(Format('%s.%s: laid out at %d, and its record names the home slot of %d',
+          [Proc.Name, Proc.Locals[AIndex].Name, Next, Home]));
     end;
-    Placed := Placed or ((Proc.Locals[AIndex].Form and HasPlace) <> 0);
     if Proc.Locals[AIndex].Kind = lkRegister then
     begin
       Read := Passing.Win64EntryPosition(Proc, AIndex);
@@ -2292,8 +2291,9 @@ begin
   try
     Reader.LoadFromFile(ExePath(True));
     Anchors := 0;
-    Bodiless := 0;
+    BehindPtr := 0;
     Checked := 0;
+    Unrecorded := 0;
     Empties := 0;
     Nested := 0;
     Results := 0;
@@ -2311,7 +2311,7 @@ begin
       if (Params = nil) and (ResultIdx < 0) then Continue;
       Header := NativeInt(Proc.StreamOffset);
       Header := Header + 2 + Reader.Scanner.ByteAt(Header + 1);
-      Placed := False;
+      WithoutRecord := False;
       Next := 0;
       if (Reader.Scanner.ByteAt(Header) and NestedRoutine) <> 0 then
       begin
@@ -2328,6 +2328,14 @@ begin
       begin
         Check(ResultIdx);
         Inc(Results);
+      end
+      else if (ResultIdx < 0) and Passing.HasNoBody(Proc) and (Proc.CallingConvention <> ccSafeCall) and
+              Passing.ReturnsThroughPointer(Proc) then
+      begin
+        // The pointer has no record; its position is taken all the same.
+        WithoutRecord := True;
+        Inc(Next);
+        Inc(Unrecorded);
       end;
       for var I: Integer := First to High(Params) do
       begin
@@ -2346,7 +2354,9 @@ begin
     Assert.IsTrue(Nested >= LeastNested, Format('only %d nested routines', [Nested]));
     Assert.IsTrue(Results >= LeastResults, Format('only %d pointers for a result', [Results]));
     Assert.IsTrue(Empties >= LeastEmpties, Format('only %d records without fields', [Empties]));
-    Assert.IsTrue(Bodiless <= MostBodiless, Format('%d home slots passed over', [Bodiless]));
+    Assert.IsTrue(Unrecorded >= LeastUnrecorded, Format('only %d pointers without a record', [Unrecorded]));
+    Assert.IsTrue(BehindPtr >= LeastBehindPointer,
+      Format('only %d home slots behind a pointer without a record', [BehindPtr]));
   finally
     Wrong.Free;
     Passing.Free;

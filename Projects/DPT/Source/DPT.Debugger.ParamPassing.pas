@@ -44,6 +44,8 @@ type
     function IsPushedByCaller(const ALocal: TRsmLocal; AHasFrame: Boolean): Boolean;
     function PassedAsAddress(const AProc: TRsmProc; AIndex: Integer; out ACopiedByRoutine: Boolean): Boolean;
     function HasForeignConvention(const AProc: TRsmProc): Boolean;
+    function HasNoBody(const AProc: TRsmProc): Boolean;
+    function ReturnsThroughPointer(const AProc: TRsmProc): Boolean;
     function TryGetEntrySlot(const AProc: TRsmProc; AIndex: Integer; AHasFrame: Boolean;
       out AOffset: Integer): Boolean;
     function Win32EntryRegisterPosition(const AProc: TRsmProc; AIndex: Integer; AHasFrame: Boolean): Byte;
@@ -126,6 +128,63 @@ begin
 end;
 
 /// <summary>
+///   Whether AProc is a method without a body (abstract). Its code is a
+///   jump to the routine that reports the call, and its parameter records
+///   are those of the declaration: a pushed parameter names its slot,
+///   counted from the slot below the return address, no other parameter
+///   names a place, and the pointer a result is returned through has no
+///   record.
+/// </summary>
+function TParamPassing.HasNoBody(const AProc: TRsmProc): Boolean;
+begin
+  Result := (AProc.Attributes and TRsmProcAttribute.ABSTRACT) <> 0;
+end;
+
+/// <summary>
+///   Whether the caller of AProc passes the address the result is to be
+///   written to, by the type of the result and the calling convention.
+///   A routine with a body has a record for that parameter; this is for
+///   the routine that has none (HasNoBody).
+///   <para>Under safecall every result goes that way. Otherwise: a long
+///   string, a short string, a Variant, an interface and a dynamic
+///   array; a method pointer; a record, an object, an array or a set
+///   that does not fit a register -- one whose size is none a register
+///   has (1, 2, 4 and, on Win64, 8 bytes) or whose value the compiler
+///   initialises, finalises or copies by a routine; and on Win64 a
+///   Real48, which the processor has no register for there.</para>
+/// </summary>
+function TParamPassing.ReturnsThroughPointer(const AProc: TRsmProc): Boolean;
+var
+  Def    : TRsmTypeDef;
+  DefUnit: Integer;
+  PtrSize: Cardinal;
+begin
+  Result := False;
+  if not FReader.TryGetTypeDef(AProc.SourceFileIdx, AProc.ResultTypeIdx, DefUnit, Def) then Exit;
+  if (Def.Tag = TRsmTypeDefTag.GENERIC_INSTANCE) and
+     not FReader.Scanner.ReadTypeDef(DefUnit, Def.InstanceNumber, Def) then Exit;
+  if Def.Tag = TRsmTypeDefTag.UNTYPED then Exit;
+  if AProc.CallingConvention = ccSafeCall then Exit(True);
+  if Is32Bit then
+    PtrSize := 4
+  else
+    PtrSize := 8;
+  case Def.Tag of
+    TRsmTypeDefTag.ANSI_STRING, TRsmTypeDefTag.WIDE_STRING, TRsmTypeDefTag.UNICODE_STRING,
+    TRsmTypeDefTag.SHORT_STRING, TRsmTypeDefTag.VARIANT, TRsmTypeDefTag.INTERFACE_TYPE,
+    TRsmTypeDefTag.DYNAMIC_ARRAY:
+      Result := True;
+    TRsmTypeDefTag.PROCEDURAL:
+      Result := Def.Size > PtrSize;
+    TRsmTypeDefTag.FLOAT:
+      Result := (Def.FloatKind = TRsmFloatKind.REAL48) and not Is32Bit;
+    TRsmTypeDefTag.RECORD_TYPE, TRsmTypeDefTag.OBJECT_TYPE, TRsmTypeDefTag.ARRAY_TYPE, TRsmTypeDefTag.SET_TYPE:
+      Result := not ((Def.Size = 1) or (Def.Size = 2) or (Def.Size = 4) or (Def.Size = PtrSize)) or
+        FReader.TypeNeedsFinalization(AProc.SourceFileIdx, AProc.ResultTypeIdx);
+  end;
+end;
+
+/// <summary>
 ///   Win32: the position among the parameter registers (0 = EAX, 1 = EDX,
 ///   2 = ECX) of the parameter AIndex of AProc, counted over the records
 ///   in front of it. A parameter the caller pushed takes no register
@@ -156,7 +215,11 @@ end;
 ///   it are one position earlier. A record that names a home slot says
 ///   the position, of its parameter and of those counted on from it.
 ///   The pointer for a result stands in front of the declared parameters
-///   (under safecall behind them, like one of them).
+///   (under safecall behind them, like one of them). A method without a
+///   body has no record for it, so the list was laid out without: where
+///   its result goes through a pointer, every parameter behind the first
+///   -- Self, which such a method always has -- that is not counted on
+///   from a home slot is one position later.
 /// </summary>
 function TParamPassing.Win64EntryPosition(const AProc: TRsmProc; AIndex: Integer): Integer;
 var
@@ -174,6 +237,9 @@ begin
     if (not L.ByReference) and IsEmptyRecord(AProc, L) then
       Dec(Result);
   end;
+  if HasNoBody(AProc) and (AIndex > 0) and (AProc.CallingConvention <> ccSafeCall) and
+     ReturnsThroughPointer(AProc) then
+    Inc(Result);
 end;
 
 /// <summary>

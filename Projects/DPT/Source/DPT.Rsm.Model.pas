@@ -159,6 +159,19 @@ type
   TRsmCallingConvention = (ccRegister, ccCdecl, ccPascal, ccStdCall, ccSafeCall);
 
   /// <summary>
+  ///   Bits of the attributes of a routine (<c>TRsmProc.Attributes</c>),
+  ///   as far as they are read (DPT.Rsm.Format.md §4.1 "Code size and
+  ///   tail").
+  /// </summary>
+  TRsmProcAttribute = record
+  public const
+    /// The method is declared <c>abstract</c>: it has no body, its code
+    /// is a jump to the routine that reports the call, and its
+    /// parameter records are those of the declaration.
+    ABSTRACT = $20;
+  end;
+
+  /// <summary>
   ///   A procedure scope extracted from an RSM symbol stream, with
   ///   all of its locals attached. <c>SegmentOffset</c> is the RVA
   ///   of the procedure's first instruction within the executable's
@@ -197,6 +210,15 @@ type
     /// has another signature block than that of a routine compiled
     /// from Pascal source, is left at <c>ccRegister</c>.
     CallingConvention: TRsmCallingConvention;
+    /// The type index of the result as the signature block of the
+    /// definition record has it -- the raw bytes of its varint, like
+    /// <c>TRsmLocal.TypeIdx</c>, to be resolved in the type list of the
+    /// unit (<c>SourceFileIdx</c>). A procedure has the index of a type
+    /// without a value there. 0 where no block was read.
+    ResultTypeIdx: UInt32;
+    /// The attributes of the routine as the signature block has them
+    /// (TRsmProcAttribute). 0 where no block was read.
+    Attributes: UInt32;
   end;
 
   /// <summary>

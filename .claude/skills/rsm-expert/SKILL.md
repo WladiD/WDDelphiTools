@@ -1007,7 +1007,18 @@ auto-resolve in `evaluate`" work, e.g. §6.24):
   `TestLayoutOfTheWholeFile64` lays the list out a second time in the
   test and holds it against every home slot of the file; a routine it
   reports is either a new exception to the rule (measure it, as the
-  method without a body of §6.107) or a fault in the scanner.
+  method without a body of §6.107 was: its records leave the pointer
+  for the result out, and `TParamPassing.ReturnsThroughPointer` says
+  from the result type whether there is one) or a fault in the
+  scanner.
+- **A record that describes a declaration is not one of a compiled
+  routine.** An abstract method (attribute bit `$20`,
+  `TParamPassing.HasNoBody`) has no `$23` record and names a place
+  only for what is pushed; an import names none. Before trusting a
+  rule "the record list is complete", check it on both.
+  `TRsmProc.Attributes` / `ResultTypeIdx` are garbage for the few
+  proc records without a signature block (§6.108) — they have no
+  `Locals`.
 - **A rule about parameters is checked against every record of the
   file**, not only on the fixture routines it was measured on:
   `Test.DPT.EntryParams` has `TestCopiesOfTheWholeFile32/64` (a record

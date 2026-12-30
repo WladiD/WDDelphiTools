@@ -507,7 +507,12 @@ signature block. Read as varints they are, in every sample looked at,
   measured below;
 * *attributes* — `$10` plain procedure, `$98` / `$88` instance method,
   bit `$04` set for functions (`$04`, `$14`, `$9C`), wider values for
-  constructors (`31 03`) and overloads (`09 20`, `13 40 02`);
+  constructors (`31 03`) and overloads (`09 20`, `13 40 02`). These are
+  the bytes as they stand; the number they encode has **bit `$20` for
+  an abstract method** (`TRsmProcAttribute.ABSTRACT`; `CC` → `$66`
+  where the method that overrides it has `8C` → `$46`), measured
+  against the code of every routine in §4.2 "A method without a
+  body". The other bits are not decoded;
 * *result type* — the type index of the result (`02` / `04` = Integer,
   `06` = Boolean in the units sampled); procedures carry one fixed index
   per unit and platform there (`11 2E` in DebugTarget.dpr Win32, `3D 2E`
@@ -521,13 +526,18 @@ signature block. Read as varints they are, in every sample looked at,
   (`… 00 83 B6 …`, `… 00 83 9E …`). The definition of a procedural type
   names its convention with a byte of the same range (§4.21, `$48`).
 
-**The calling convention is read.**
-[`TRsmScanner.DecodeProcCallingConvention`](DPT.Rsm.Scanner.pas) goes
-through the block as far as that byte — past the address slot and the
-code size, the alignment byte and the three varints — and
-`HandleProcRecord` keeps the result in `TRsmProc.CallingConvention`
-(`ccRegister` where the byte is missing, and for a record without an
-address slot, which has no block). The bytes of two fixture routines of
+**Attributes, result type and calling convention are read.**
+[`TRsmScanner.DecodeProcSignature`](DPT.Rsm.Scanner.pas) goes
+through the block as far as the convention byte — past the address
+slot and the code size, the alignment byte and the three varints — and
+`HandleProcRecord` keeps the attributes in `TRsmProc.Attributes` (the
+number), the result type in `TRsmProc.ResultTypeIdx` (the bytes of the
+varint, as `TRsmLocal.TypeIdx` has those of a variable, so
+`TRsmReader.TryGetTypeDef` takes it with the unit of the routine) and
+the convention in `TRsmProc.CallingConvention` (`ccRegister` where the
+byte is missing, and for a record without an address slot, which has
+no block). A few records with an address have no block either and are
+read as if they had (§6.108). The bytes of two fixture routines of
 DebugTarget.EntryParams, Win32, from the payload header on:
 
 ```
@@ -1088,7 +1098,9 @@ That the rule is the compiler's shows where a record does name a home
 slot, which says the position without it: of the 6,121 parameter
 records of the Win64 DebugTarget.rsm that name one, the rule gives all
 but one the position of the slot (`TestLayoutOfTheWholeFile64`; the one
-is the method without a body of §6.107). The scanner used to count the
+was a method without a body, whose records leave the pointer for its
+result out — "A method without a body" below —, and with that pointer
+counted the test has no exception left). The scanner used to count the
 records and correct the count by a home slot further on and by a
 register form that was a parameter register; against that, laying out
 changed the positions in 206 routines of the file when measured — 103
@@ -1367,7 +1379,10 @@ fixture's entries list no step at all, and of the 7,266 symbols the
 `.map` has in the code, the 873 without an entry are no routines — 662
 class and type records, 175 jumps to imported routines (`FF 25`), and
 36 helpers of delay-loaded imports and single jumps (`E9`) under the
-names of abstract methods. The unwind information is what Windows
+names of abstract methods. In such a jump nothing is pushed, so
+[`TDebugger.FrameAnchors`](DPT.Debugger.pas) takes RSP as the address
+of the return address for code without an entry, and the slots of the
+caller from there ("A method without a body"). The unwind information is what Windows
 needs to handle exceptions, so the compiler writes it whatever the
 options for optimisation, stack frames and debug information are; the
 fixture mixes them as it is (its units with `{$O-}` and stack frames,
@@ -2115,6 +2130,143 @@ and without TD32; the expected values follow from the argument of
   whole files.
 * `Test.DPT.MCP.Server.TestMcpGetLocalsResult` — `Result` in the answer
   of `get_locals`, and `evaluate Result.RsB`.
+
+#### A method without a body
+
+An abstract method has a proc record with parameter records, an
+address and a code size, but the compiler compiled no body for it.
+What the record says, and what it leaves out:
+
+* **The proc record says that there is no body**: bit `$20` of its
+  attributes (§4.1). The code at its address is one jump, `E9 <rel32>`,
+  to `@AbstractError` of the run-time library (code size 5, `0A`). No
+  other routine of the file is that jump, and every routine that is
+  has the bit: 40 in each DebugTarget.rsm when counted
+  (`TStrings.Get`, `TEncoding.GetPreamble`, `TRttiInvokableType.Invoke`,
+  the twelve of the fixture, …). The address of the stub stands in the
+  run-time type information of the class, not in its virtual method
+  table, which has `@AbstractError` itself: a virtual call does not
+  come by the stub, `inherited AbstractMethod(...)` in an override
+  does. The stub has no source line.
+* **The parameter records are those of a declaration.** A parameter in
+  a register names no place (`06 00 00 … 00`, `02 00 00 … 00`); one
+  the caller passes on the stack names its slot, counted from the slot
+  below the return address as in a compiled routine. Under `safecall`
+  on Win32 no record names a place.
+* **There is no `$23` record**, whatever the result is. The slots the
+  records name are counted with the pointer all the same:
+
+```
+Win64   TRtBase.AbsFar(AOne, ATwo, AThree, AFour: Integer): string; virtual; abstract;
+$21 Self    06 00 00 E6 00      no place
+$21 AOne    06 00 00 06 00      no place
+$21 ATwo    06 00 00 06 00      no place
+$21 AThree  26 00 00 06 60      +48, the home slot of position 4
+$21 AFour   26 00 00 06 70      +56, position 5
+
+Win32   TRtBase.AbsStd(AOne, ATwo: Integer): string; virtual; stdcall; abstract;
+$21 Self    26 00 00 E4 18      +12
+$21 AOne    26 00 00 06 20      +16
+$21 ATwo    26 00 00 06 28      +20     (the pointer is at +8)
+```
+
+So the argument list is `Self`, the pointer, then what is declared —
+`AThree` is the fifth argument, not the fourth —, and whether there is
+a pointer has to come from the result type of the proc record.
+
+**Which results go through a pointer.**
+[`TParamPassing.ReturnsThroughPointer`](DPT.Debugger.ParamPassing.pas)
+says it from the definition of the result type (§4.21) and the calling
+convention:
+
+| Result | Through a pointer |
+|---|---|
+| none (the type `$40` a procedure names) | no |
+| any, under `safecall` | yes — the register has the `HRESULT` |
+| long strings `$52` `$55` `$5B`, ShortString `$4B`, Variant `$53`, interface and method reference `$54`, dynamic array `$58` | yes |
+| procedural type `$48` | when it is wider than a pointer: a method pointer |
+| record `$4D`, object `$4E`, static array `$4C`, set `$4A` | unless it is of 1, 2 or 4 bytes — on Win64 of 8 as well — and nothing in it is initialised, finalised or copied by a routine |
+| `Real48` | on Win64, not on Win32 |
+| instance of a generic type `$5A` | as the definition it stands for |
+| everything else | no |
+
+A set of five to eight bytes has a definition of eight bytes on Win64
+and comes back in the register there. Under `stdcall`, `cdecl` and
+`pascal` the table holds unchanged in the fixture (records of 3, 4 and
+8 bytes, a record with a string, an `Int64`, a `Double`, a set of 8
+bytes and a method pointer under each).
+
+What "nothing in it is initialised, finalised or copied by a routine"
+means is [`TRsmReader.TypeNeedsFinalization`](DPT.Rsm.Reader.pas): a
+long string, a Variant, an interface, a dynamic array; a static array
+of such a type; an old-style object with a field of one (a property
+of such a type is no field: `TRtPropObj`); and a record whose
+definition says so in its head — the flags of §4.21 "The head of a
+record definition" (`TRsmRecordFlag.MANAGED`): a field of such a type,
+or one of the operators `Initialize`, `Finalize` and `Assign`. A
+record of four bytes with `class operator Assign` alone is returned
+through a pointer; one with `class operator Equal` or a method is not.
+
+That the rule is the compiler's shows on the routines that do have a
+body: each has a `$23` record exactly when the rule says a pointer —
+6,582 routines of the Win32 DebugTarget.rsm (767 of them with a
+pointer) and 6,860 of the Win64 one (727) when counted, without an
+exception.
+
+> **Consumer note.**
+> [`TParamPassing.Win64EntryPosition`](DPT.Debugger.ParamPassing.pas)
+> counts the pointer of a method without a body
+> ([`HasNoBody`](DPT.Debugger.ParamPassing.pas)) behind `Self` when
+> neither the record asked for nor one in front of it names a home
+> slot; under `safecall` the pointer is the last argument and moves
+> nothing. Win32 needs no such step: under `register` the pointer is
+> the last argument, and the pushed slots are in the records.
+> [`TDebugger.FrameAnchors`](DPT.Debugger.pas) gives the slots of the
+> caller at the first instruction of such a method — on Win32 the
+> stub is taken as a routine with a frame, whose first instruction has
+> the return address at ESP; on Win64 the image has no unwind
+> information for the stub, and code without any has pushed nothing:
+> RSP points to the return address ("Frames: where the offsets count
+> from" — every compiled routine has an entry, and what has none and a
+> proc record with parameters is a single jump).
+> Before this the pushed parameters of such a method were not read on
+> either platform, and on Win64 those behind the pointer were read one
+> register early.
+>
+> No pause of DPT comes by itself to the stub: it has no line for a
+> breakpoint, and a step into code without lines runs on to the return
+> (`@AbstractError` raises). The tests stop there with a breakpoint on
+> the address.
+
+Pinned by `TReturnTypeTests` in
+[Test.DPT.ReturnTypes.pas](../Test/Test.DPT.ReturnTypes.pas), each for
+Win32 and Win64 (fixture unit DebugTarget.ReturnTypes: 108 functions
+`RtRet…`, one for each kind of result, a procedure under `safecall`,
+and `TRtBase` with twelve abstract methods its descendant reaches
+through `inherited`):
+
+* `TestAbstractWithStringResult…`, `…WithRegisterResult…`,
+  `…WithRecordResult…`, `TestAbstractOfOtherKinds…` — live, with and
+  without TD32: every parameter of the twelve methods at the stub —
+  behind a string, a record of 16 bytes and a record with a string as
+  result, with an `Integer`, no result and a record of 8 bytes, a
+  class method, an open array with its high index, `safecall`,
+  `stdcall` and `dynamic`, parameters in registers and pushed ones.
+  Each value follows from the argument of `ReturnTypesProbe`.
+* `TestPositionsOfAbstractMethods64` — the positions of all of them,
+  written out.
+* `TestRuleOfTheWholeFile…` — the rule against the `$23` records of
+  every routine with a body.
+* `TestReturnCells…` — the fixture functions by name: through a
+  pointer on both platforms, in a register on both, and those that
+  differ.
+* `TestTypesToFinalise…`, `TestRecordFlags…` — what is finalised, and
+  the flags of the fixture records.
+* `TestAbstractBitOfTheWholeFile…` — the bit against the code of every
+  routine of the image.
+* `Test.DPT.EntryParams.TEntryParamTests.TestLayoutOfTheWholeFile64` —
+  the home slots the methods without a body name behind a pointer that
+  has no record.
 
 #### `$9A` items — default parameter values
 
@@ -6148,6 +6300,32 @@ the interface's own (`TTdmAliased = class(TInterfacedObject, ITdmAlias,
 IUnknown)` with `ITdmAlias = ITdmBase`): its length plus one and the
 characters; `$00` for none.
 
+**The head of a record definition** (`$4D`: `v b b v v v v`). The
+first of the four numbers behind the two bytes is a set of flags
+(`TRsmTypeDef.RecordFlags`, `TRsmRecordFlag`):
+
+| Bit | The record |
+|---|---|
+| `$10` | has a field the compiler finalises: a long string, an interface, a dynamic array, a static array of strings, a record that has such a field or the operators below |
+| `$20` | declares `class operator Initialize` |
+| `$40` | declares `class operator Finalize` |
+| `$80` | declares `class operator Assign` |
+
+Seen on the records of DebugTarget.ReturnTypes: `00` for one of plain
+bytes, with `class operator Equal` or with a method, `20` (→ `$10`)
+with a `string`, an `AnsiString`, a `WideString`, an interface, a
+dynamic array, an `array[0..0] of string`, a record with a string or a
+record with the two operators as a field, and for the instance of a
+generic record with a string; `48` (→ `$24`) with `Initialize`, `80` (→ `$40`)
+with `Finalize`, `C8` (→ `$64`) with both, `01 02` (→ `$80`) with
+`Assign`. Bit `$04` came with `Initialize` each time and stands alone
+in `TTimeSpan`; what it says is not known. The second number was
+`$FC9` (`25 3F`) in every record looked at; the others are not
+decoded. An old-style object (`$4E`) has no such flags — one with a
+string field has 0 where a record has `$10` —, so for an object the
+fields say it. Used for the question of "Which results go through a
+pointer" (§4.2).
+
 An **argument tail** (`$5A`, `$A7`) is a count and that many varints.
 The count 6 announces two names instead — the argument's type and its
 unit, each as length plus one and the characters — for a type the unit
@@ -8713,9 +8891,11 @@ leakage/non-vacuity: a cross-unit homonym still survives).
 > of its routine — is closed and stands in §4.2 "Where a parameter is
 > at the first instruction"; §6.106 — the position of a parameter of
 > an optimised Win64 routine behind a hidden argument — is closed and
-> stands in §4.2 "Win64: the record names the argument slot".) The
-> highest §6 number ever used is **§6.107**; the next
-> gap discovered MUST be numbered **§6.108**. Numbers are never reused or recycled — commit
+> stands in §4.2 "Win64: the record names the argument slot"; §6.107 —
+> the argument list of a method without a body — is closed and stands
+> in §4.2 "A method without a body".) The
+> highest §6 number ever used is **§6.108**; the next
+> gap discovered MUST be numbered **§6.109**. Numbers are never reused or recycled — commit
 > messages, code comments, and pin docstrings reference closed §6.N entries
 > by their original number long after the §6 entry itself is gone, and
 > renumbering would silently invalidate those references.
@@ -8960,10 +9140,10 @@ record are not consumed:
 
 * the **signature tail** behind the code size (§4.1 — code alignment,
   attributes, result type, owner class, calling convention, optional
-  `$B6` / `$9E` items). The calling convention is read from it
-  (`DecodeProcCallingConvention`), and the alignment byte is measured;
-  attributes and result type are read off about a dozen records and
-  not decoded as a contract, the items, the `$A5 …` of a generic method
+  `$B6` / `$9E` items). Attributes, result type and calling convention
+  are read from it (`DecodeProcSignature`), and the alignment byte is
+  measured; of the attributes one bit is decoded (abstract), the owner
+  class is not kept, the items, the `$A5 …` of a generic method
   and the `$1A …` of two routines from an object file not at all;
 * the **scope trailer** behind `$63` (§4.10);
 * whatever the linker writes for a routine whose qualified name exceeds
@@ -9243,6 +9423,14 @@ location they give is not, or not correctly, turned into a value:
   model are what they were. No test stops in such a routine, so
   neither that nor that the Win32 reading of the slot leaves these
   records alone in the body (the memory form is asked for) is pinned.
+  An imported routine has no body in the image either, and its
+  records name no place at all (`CloseHandle`: `Handle 06 00 00 … 00`;
+  the fifth parameter of `ReadFile` as well, where an abstract method
+  names the slot). The pointer for a result is counted for an abstract
+  method only (§4.2 "A method without a body"): none of the 178 / 179
+  imported routines with an address in the two fixture files returns
+  through a pointer, so what the records of one that does look like is
+  not measured, and nothing counts its pointer.
 * **Registers without a mapping.** Win32 numbers 16 .. 21 occur and are
   not identified (the floating-point stack is the candidate); Win64 16
   and above are XMM registers, which `TRegisters` does not carry. A
@@ -10096,45 +10284,40 @@ name reader for sub-records that takes the bytes from `$80` on and
 decodes UTF-8 (`RsmReadIdentifier` decodes as ANSI); and a count of the
 byte runs the wider alphabet lets in by chance (§6.103).
 
-### 6.107 Win64: the argument list of a method without a body (`GAP`)
+### 6.108 Proc records with an address and no signature block (`UNCERTAIN`)
 
-[DPT.Rsm.Scanner.pas `HandleParamRecord`](DPT.Rsm.Scanner.pas),
-[DPT.Debugger.ParamPassing.pas `Win64EntryPosition`](DPT.Debugger.ParamPassing.pas)
-— an abstract method has a proc record with parameter records, but the
-compiler never compiled a body for it: no record names a place the
-routine chose, and a function that returns through a pointer has no
-`$23` record for that pointer. The one sample of the Win64
-DebugTarget.rsm:
+[DPT.Rsm.Scanner.pas `DecodeProcSignature`](DPT.Rsm.Scanner.pas)
+— the block of §4.1 "Code size and tail" is read from every proc
+record that has an address slot. Two kinds of record have the slot,
+the code size and the alignment byte and nothing of the rest:
 
 ```
-TRttiInvokableType.Invoke(const ProcOrMeth: TValue;
-                          const Args: array of TValue): TValue; virtual; abstract;
-$21 Self        06 00 00 E5 04 00          no place
-$21 ProcOrMeth  02 00 00 A9 03 00          no place
-$22 Args        02 00 00 E9 04 00          no place
-$21 .           22 00 00 ED 04 60          +48, the home slot of position 4
+$thunk_MessageBoxA   20 80 00  87 39 05 04  1A  02  9E FE  28 0B 'MessageBoxA' …
+..                   20 00 00  87 0A 13 04  1A  02  28 02 '..' …
+                     header    address      size align
 ```
 
-The high index of `Args` names the slot of position 4, where it is
-with the pointer for the result in front: `Self` 0, pointer 1,
-`ProcOrMeth` 2, `Args` 3. The layout of §4.2 knows of no pointer and
-gives `ProcOrMeth` 1 and `Args` 2; the home slot sets only the high
-index right. It is the one record of the file whose home slot the
-layout does not give
-(`Test.DPT.EntryParams.TEntryParamTests.TestLayoutOfTheWholeFile64`
-passes such a slot over in a routine without a `$23` record where no
-record in front names a place, and holds that there are at most
-three). The proc record has an address — a stub of five bytes
-(code size `0A`) — and no line, so a thread gets there only by a step
-into a call that raises `EAbstractError`.
+* the thunk of a delayed import (`$thunk_<Name>`, five with an address
+  in each DebugTarget.rsm): behind the alignment stands `$9E $FE` (the
+  item of §6.73) and then the next record;
+* twelve records named `..` in the Win32 file, 16 bytes apart behind
+  the delay-load helper: the next record follows at once.
 
-To close it: the result type is in the signature block of the proc
-record (§4.1, `A9 03` here, the type of `TValue`); whether a value of
-that type is returned through a pointer follows from its definition
-— a rule of its own, as "Value and `const` parameters passed as an
-address" is for parameters, which nothing in the reader has yet. A
-fixture needs an abstract method that returns a string or a record,
-with an open array behind a parameter, in a class that is linked in.
+`DecodeProcSignature` takes the bytes that follow for attributes,
+result type and owner. Nothing in the header tells these records from
+the others (`20 80 00` is the header of every import, `20 00 00` that
+of a plain routine), and `9E` is the first attribute byte of real
+routines too (`TObject.ClassName`: `9E 3C 7E`). The records have no
+parameter or variable record, so the debugger asks nothing of what was
+read; a reader of `TRsmProc.Attributes` or `ResultTypeIdx` must not
+trust them where `Locals` is empty.
+`Test.DPT.ReturnTypes.TReturnTypeTests.TestRuleOfTheWholeFile32` counts
+three such records whose bytes read as a result through a pointer, and
+`TestAbstractBitOfTheWholeFile32` one whose bytes read as the abstract
+bit (a `..` in front of a `$27` record), and both hold that there are
+no more. To close it: find what says that a record ends behind the
+alignment byte — the records come from object files (the delay-load
+helper), as do the two `$1A …` routines of §6.50.
 
 ---
 
@@ -10182,7 +10365,7 @@ uniformly without nil checks.
 
 | Field on `TRsmReader` / `TRsmScanner` | Source pass                       | Key                                     | Value                          |
 |--------------------------------------|-----------------------------------|-----------------------------------------|--------------------------------|
-| `Procs: IList<TRsmProc>`             | `HandleProcRecord`; `Locals` by `HandleParamRecord` / `HandleLocalRecord` | (index)       | `TRsmProc { Name, SegmentOffset, Size, Locals, CallingConvention }`; a local is `TRsmLocal { Name, Kind, Form, BlockScoped, ByReference, TypeIdx, BpOffset, RegParamIdx, CpuRegIndex, StreamOffset }` |
+| `Procs: IList<TRsmProc>`             | `HandleProcRecord`; `Locals` by `HandleParamRecord` / `HandleLocalRecord` | (index)       | `TRsmProc { Name, SegmentOffset, Size, Locals, CallingConvention, ResultTypeIdx, Attributes }`; a local is `TRsmLocal { Name, Kind, Form, BlockScoped, ByReference, TypeIdx, BpOffset, RegParamIdx, CpuRegIndex, StreamOffset }` |
 | `Classes: IList<TRsmClassInfo>`      | `TRsmStructDiscoverer.Run`; `Members` and `Properties` by `TRsmReader.ResolveDeclaredMembers` | (index)                                 | `TRsmClassInfo { Name, UnitName, TypeIdx, Kind, Members, ParentName, Size, Properties }`; a member is `TRsmClassMember { Name, Offset, Size, TypeIdx, PointerTargetTypeIdx, PrimitiveTypeId, UnitTypeIdx, SourceFileIdx }`; a property (`ResolveDeclaredProperties`, §4.16) is `TRsmClassProperty { Name, Read, FieldOffset, UnderlyingField, GetterName, GetterClass, GetterUnit, GetterSlot, UnitTypeIdx, SourceFileIdx, HasIndex, Index, IsArray, IsDefault, IsClassProperty }` |
 | `ProcByName`                         | `HandleProcRecord`                | lower(name) + lower(stripped `@`) + lower(stripped `{Unit}`) | `Procs` index                  |
 | `ClassByName`                        | `TRsmStructDiscoverer.Run`        | lower(name)                             | `Classes` index — of the classes of one name the first, of classes of captured variables the last; by name and unit: `TRsmReader.FindClassByName(AName, AUnitName)` (§4.11) |
@@ -10201,7 +10384,7 @@ uniformly without nil checks.
 | `UnitTypes` (scanner) — type entries | `HandleUnitTypeEntry` (§4.20)     | (source file, type number); also by link token and by name | `TRsmUnitTypeEntry { Number, Token, RecordPos, Form, Flags, HasToken, IsInstance }` |
 | `UnitTypes` — ordinal constants      | `HandleEnumConstantRecord` (§4.6.1) | (source file, type number, value)     | position of the `$25` record (the name is read from there) |
 | `UnitTypes` — enumeration definitions| `HandleEnumTypeDefRecord`, kept by `TRsmUnitTypes.Seal` (§4.20) | (source file, type number) | `TRsmUnitEnumDef { OwnerNumber, MinValue, MaxValue, Size, Scoped }` |
-| `UnitTypes` — type definitions       | `TRsmTypeDefScanner.ScanUnit` (phase `ScanTypeDefinitions`, §4.21) | (source file, own type number) | position of the definition; read on demand into `TRsmTypeDef { Tag, Size, Symbol, OwnerNumber, RefNumber, IndexNumber, FirstElement, MinValue, MaxValue, CodePage, FloatKind, FirstByte, MemberOwner, InstanceNumber, ArgCount, Args }` (`TRsmScanner.ReadTypeDef`) |
+| `UnitTypes` — type definitions       | `TRsmTypeDefScanner.ScanUnit` (phase `ScanTypeDefinitions`, §4.21) | (source file, own type number) | position of the definition; read on demand into `TRsmTypeDef { Tag, Size, Symbol, OwnerNumber, RefNumber, IndexNumber, FirstElement, MinValue, MaxValue, CodePage, FloatKind, FirstByte, MemberOwner, InstanceNumber, ArgCount, Args, RecordFlags }` (`TRsmScanner.ReadTypeDef`) |
 | `UnitUseSegments`                    | `HandleUnitUseIntroRecord` (§4.17)| (index)                                 | `TRsmUnitUseSegment { UnitName, StartOffset, SourceFileIdx, Refs }` |
 | `SourceFiles`                        | `HandleSourceFileIntroRecord` (§4.17)| (index, deduped by unit name)        | `TRsmSourceFile { SourceFile, UnitName, StartOffset, LinkToken, ImportBlockOffset, TypeImportOffsets, TypeImportsComplete }` — the importing unit a segment's `SourceFileIdx` points at; the type-import offsets are the unit's type-index space (`CollectTypeImports`, §4.17 "Type index") |
 
@@ -10237,5 +10420,6 @@ uniformly without nil checks.
 | Parameters passed by reference: the tag, and the value read behind the reference (fixture unit `DebugTarget.RefParams`); the hidden result parameter of a function (fixture unit `DebugTarget.Results`); the slot a parameter record names, routines without a frame pointer, parameters before a routine's first instruction and the callers in the stack trace (fixture unit `DebugTarget.ParamSlots`) | [Test.DPT.RefParams.pas](../Test/Test.DPT.RefParams.pas) |
 | Value and `const` parameters the caller passes the address of: records, objects, sets, arrays, short strings, a Variant, method pointers, an open array, in the body of a routine and on its `begin` (fixture units `DebugTarget.RecordParams`, `DebugTarget.StructParams`) | [Test.DPT.RecordParams.pas](../Test/Test.DPT.RecordParams.pas) |
 | The calling convention of a routine, and where each parameter is on the `begin` of a routine under each convention: pushed slots, the result pointer, the positions on Win64 (fixture unit `DebugTarget.EntryParams`) | [Test.DPT.EntryParams.pas](../Test/Test.DPT.EntryParams.pas) |
+| What a function returns through a pointer, the flags of a record definition, and the parameters of an abstract method at its stub (fixture unit `DebugTarget.ReturnTypes`) | [Test.DPT.ReturnTypes.pas](../Test/Test.DPT.ReturnTypes.pas) |
 | The unwind information of a Win64 image against the system's unwinder (the fixture image, the test program's own, and made-up ones) | [Test.DPT.Win64.Unwind.pas](../Test/Test.DPT.Win64.Unwind.pas) |
 | Size and reading of a value from the definition of its type, the first definition of a unit (fixture units `DebugTarget.FieldTypes*`, `DebugTarget.UnitConsts`) | [Test.DPT.Rsm.FieldTypes.pas](../Test/Test.DPT.Rsm.FieldTypes.pas) |
