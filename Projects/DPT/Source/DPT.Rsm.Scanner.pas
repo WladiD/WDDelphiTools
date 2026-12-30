@@ -204,12 +204,10 @@ type
     FScanInProc            : Boolean;
     FScanSeenLocalSinceProc: Boolean;
     FScanRegParam          : Integer;
-    /// Win64: the position the count of the parameters was last taken
-    /// from a record at (-1: from the start of the list), and the index
-    /// in the locals of the open proc of the first parameter counted on
-    /// from there (-1: none). See HandleParamRecord.
-    FScanCountAnchor       : Integer;
-    FScanCountedFrom       : Integer;
+    /// Win64: the position of the first parameter record of the open
+    /// proc: 1 in a nested routine, whose caller passes the frame of the
+    /// routine around it first, else 0. See HandleParamRecord.
+    FScanFirstParam        : Integer;
     /// FProcs index the open proc scope collects its `$20` / `$21` /
     /// `$22` records into, or -1 for a parse-and-discard scope (a
     /// repeated reference record whose re-emitted parameters belong to
@@ -243,9 +241,7 @@ type
     function  ReadNamedSubRecord(P: NativeInt; out AName: String;
       out ARecord: TRsmSubRecord): Boolean;
     function  IsStackPassedParam(const ARecord: TRsmSubRecord): Boolean;
-    procedure MoveCountedParams(AFromPosition, ABy: Integer);
-    procedure MoveParamBackFrom(APosition: Integer);
-    function  Win64DeclaredParamPosition(const ARecord: TRsmSubRecord): Integer;
+    procedure PlaceWin64ResultPointer;
     procedure PublishUnitVariable(const AName: String; ARecordPos: NativeInt;
       const ARecord: TRsmSubRecord; AOwnerNumber: UInt32 = 0);
     function  ReadDeclaredInsideTrailer(APos: NativeInt; out AOwnerNumber: UInt32): Boolean;
@@ -288,6 +284,7 @@ type
     procedure LoadFromBytes(const ABytes: TBytes);
     procedure LoadFromBuffer(ABuf: PByte; ASize: NativeInt);
 
+    function Win64HomeSlotPosition(const ALocal: TRsmLocal): Integer;
     function ReadTypeDef(ASourceFileIdx: Integer; ANumber: UInt32; out ADef: TRsmTypeDef): Boolean;
     function ReadTypeDefMembers(ASourceFileIdx: Integer; ANumber: UInt32; out ADef: TRsmTypeDef;
       out AMembers: TArray<TRsmTypeDefMember>): Boolean;
@@ -537,12 +534,14 @@ begin
   Result := RsmIsValidFieldTypeinfoPrefix(FBuf, FSz, AOffset);
 end;
 
+/// <summary>
+///   Reads the PE header's COFF Machine field to distinguish Win32
+///   ($014C = IMAGE_FILE_MACHINE_I386) from Win64 ($8664 =
+///   IMAGE_FILE_MACHINE_AMD64). Returns False on any IO error or when
+///   the file isn't a recognisable PE -- callers treat that as "assume
+///   Win32", which matches the historical decoder behaviour.
+/// </summary>
 function DetectIs64BitExe(const AExePath: String): Boolean;
-// Reads the PE header's COFF Machine field to distinguish Win32
-// ($014C = IMAGE_FILE_MACHINE_I386) from Win64 ($8664 =
-// IMAGE_FILE_MACHINE_AMD64). Returns False on any IO error or when
-// the file isn't a recognisable PE -- callers treat that as "assume
-// Win32", which matches the historical decoder behaviour.
 var
   Stream  : TFileStream;
   PEOffset: UInt32;
@@ -722,36 +721,42 @@ begin
     Result := TRsmCallingConvention(ByteAt(Q) - NamedBase);
 end;
 
+/// <summary>
+///   Decodes the code address of a $28 PROC record's payload (Format.md
+///   §4.1). Returns the offset within the .text section, or 0 when the
+///   record carries no usable address.
+///
+///   The payload opens with a flags byte (see IsProcPayloadHeaderAt). Bits
+///   $40 / $20 announce an address slot; without them the record is an
+///   external / cross reference ($80, $00) or an address-less nested form
+///   ($01). The slot sits behind the header --
+///   <code>
+///       &lt;flags&gt; &lt;b1&gt; &lt;b2&gt;              3 bytes,  bit 0 clear
+///       &lt;flags&gt; $02 $10 $00            4 bytes,  bit 0 set (nested routine)
+///   </code>
+///   plus four more bytes (an opaque per-routine value) when bit 7 is set
+///   ($A0 / $E0 forms) -- and is ONE unsigned prefix varint (Format.md §2
+///   "Prefix varint", RsmReadVarUInt):
+///   <code>
+///       Win32   the routine's virtual address, image base included; always
+///               the 4-byte form   07 D5 DB 04  -&gt;  $4DBD50
+///               (older notes describe it as the DWORD "(VA shl 4) or $07")
+///       Win64   the routine's RVA; 3 bytes below 2 MB, 4 bytes above
+///               83 B8 A5  -&gt;  $14B710
+///               (older notes: "21-bit packed form" / "$A0 variant A / B")
+///   </code>
+///   A slot value of 0 (seen with the Win64 $40 / $C0 forms; what sets
+///   them apart is not decoded, Format.md §6.51) yields no address.
+///
+///   The varint replaces three hand-written decoders. The one for the Win64
+///   $20 form additionally required a "04 ?? ?? 2E" byte run behind the
+///   slot, which only some records carry, so most Win64 routines used to
+///   come out address-less and depended on the .map name patch -- which
+///   cannot tell same-named routines apart. Measured on DebugTarget (Win32
+///   and Win64) and Test.Lib: every record with an address slot decodes to
+///   the .map address of the routine it names.
+/// </summary>
 function TRsmScanner.DecodeProcAddrPayload(AStartOff: NativeInt): NativeUInt;
-// Decodes the code address of a $28 PROC record's payload (Format.md
-// §4.1). Returns the offset within the .text section, or 0 when the
-// record carries no usable address.
-//
-// The payload opens with a flags byte (see IsProcPayloadHeaderAt). Bits
-// $40 / $20 announce an address slot; without them the record is an
-// external / cross reference ($80, $00) or an address-less nested form
-// ($01). The slot sits behind the header --
-//     <flags> <b1> <b2>              3 bytes,  bit 0 clear
-//     <flags> $02 $10 $00            4 bytes,  bit 0 set (nested routine)
-// plus four more bytes (an opaque per-routine value) when bit 7 is set
-// ($A0 / $E0 forms) -- and is ONE unsigned prefix varint (Format.md §2
-// "Prefix varint", RsmReadVarUInt):
-//     Win32   the routine's virtual address, image base included; always
-//             the 4-byte form   07 D5 DB 04  ->  $4DBD50
-//             (older notes describe it as the DWORD "(VA shl 4) or $07")
-//     Win64   the routine's RVA; 3 bytes below 2 MB, 4 bytes above
-//             83 B8 A5  ->  $14B710
-//             (older notes: "21-bit packed form" / "$A0 variant A / B")
-// A slot value of 0 (seen with the Win64 $40 / $C0 forms; what sets
-// them apart is not decoded, Format.md §6.51) yields no address.
-//
-// The varint replaces three hand-written decoders. The one for the Win64
-// $20 form additionally required a "04 ?? ?? 2E" byte run behind the
-// slot, which only some records carry, so most Win64 routines used to
-// come out address-less and depended on the .map name patch -- which
-// cannot tell same-named routines apart. Measured on DebugTarget (Win32
-// and Win64) and Test.Lib: every record with an address slot decodes to
-// the .map address of the routine it names.
 const
   Win32CodeBase    = $401000;     // image base $400000 + .text RVA $1000
   Win64CodeBase    = $1000;       // .text RVA; the slot holds an RVA
@@ -777,23 +782,27 @@ begin
     Result := NativeUInt(Dec);
 end;
 
+/// <summary>
+///   Structural anchor of the $28 payload (Format.md §4.1). Every real proc
+///   record opens its payload with a flags byte whose bits 1..4 are clear
+///   ($80 = external reference, $40 / $20 = carries an address slot,
+///   $01 = nested routine), followed by
+///   <code>
+///     &lt;$00 | $10 | $80&gt; ...      when bit 0 is clear, or
+///     $02 $10 ...                when bit 0 is set (nested routine).
+///   </code>
+///   Measured on DebugTarget (Win32 + Win64), Test.Lib and TFW: all records
+///   with a map-confirmed address pass, and everything the check rejects is
+///   an incidental "$28 &lt;len&gt; &lt;printable run&gt;" inside another record -- text,
+///   the value / trailer byte $28 of the PRECEDING record followed by a real
+///   record's own tag + length + name, parameter-name tables, x64 code bytes.
+///   Without the anchor such a hit registered a phantom proc, re-pointed the
+///   open scope at it and advanced P past the name, swallowing the real
+///   record that started inside the phantom name (issue #21: a method whose
+///   record followed a $28 byte lost its registration, so a PC inside it
+///   resolved to the preceding nested routine).
+/// </summary>
 function TRsmScanner.IsProcPayloadHeaderAt(AOffset: NativeInt): Boolean;
-// Structural anchor of the $28 payload (Format.md §4.1). Every real proc
-// record opens its payload with a flags byte whose bits 1..4 are clear
-// ($80 = external reference, $40 / $20 = carries an address slot,
-// $01 = nested routine), followed by
-//   <$00 | $10 | $80> ...      when bit 0 is clear, or
-//   $02 $10 ...                when bit 0 is set (nested routine).
-// Measured on DebugTarget (Win32 + Win64), Test.Lib and TFW: all records
-// with a map-confirmed address pass, and everything the check rejects is
-// an incidental "$28 <len> <printable run>" inside another record -- text,
-// the value / trailer byte $28 of the PRECEDING record followed by a real
-// record's own tag + length + name, parameter-name tables, x64 code bytes.
-// Without the anchor such a hit registered a phantom proc, re-pointed the
-// open scope at it and advanced P past the name, swallowing the real
-// record that started inside the phantom name (issue #21: a method whose
-// record followed a $28 byte lost its registration, so a PC inside it
-// resolved to the preceding nested routine).
 var
   B0, B1: Byte;
 begin
@@ -808,12 +817,14 @@ begin
     Result := (B1 = $00) or (B1 = $10) or (B1 = $80);
 end;
 
+/// <summary>
+///   Appends a proc entry and returns its FProcs index. Does NOT touch
+///   FProcByName -- the caller decides whether the name index should point
+///   at this entry (first routine of a name) or keep its current owner
+///   (same-named twin).
+/// </summary>
 function TRsmScanner.AddProc(const AName: String; ARecordPos: NativeInt;
   ASegmentOffset: NativeUInt; AReferenceOnly: Boolean): Integer;
-// Appends a proc entry and returns its FProcs index. Does NOT touch
-// FProcByName -- the caller decides whether the name index should point
-// at this entry (first routine of a name) or keep its current owner
-// (same-named twin).
 var
   Proc: TRsmProc;
 begin
@@ -840,18 +851,32 @@ begin
   FProcs.Add(Proc);
 end;
 
+/// <summary>
+///   Opens the proc scope the following $20 / $21 / $22 records are
+///   collected into. AProcIdx = -1 opens a parse-and-discard scope: the
+///   records are still consumed (and module-global bookkeeping still runs),
+///   but they are attached to no proc.
+/// </summary>
 procedure TRsmScanner.BeginProcScope(AProcIdx: Integer);
-// Opens the proc scope the following $20 / $21 / $22 records are
-// collected into. AProcIdx = -1 opens a parse-and-discard scope: the
-// records are still consumed (and module-global bookkeeping still runs),
-// but they are attached to no proc.
+const
+  // Bit of the payload header's first byte (Format.md §4.1).
+  NestedRoutine = $01;
+var
+  Header: NativeInt;
 begin
   FScanProcIdx := AProcIdx;
   FScanInProc := True;
   FScanSeenLocalSinceProc := False;
-  FScanRegParam := 0;
-  FScanCountAnchor := -1;
-  FScanCountedFrom := -1;
+  FScanFirstParam := 0;
+  if FIs64Bit and (AProcIdx >= 0) then
+  begin
+    // The payload header stands behind the name.
+    Header := NativeInt(FProcs[AProcIdx].StreamOffset);
+    Header := Header + 2 + ByteAt(Header + 1);
+    if (ByteAt(Header) and NestedRoutine) <> 0 then
+      FScanFirstParam := 1;
+  end;
+  FScanRegParam := FScanFirstParam;
 end;
 
 procedure TRsmScanner.AddLocalToScope(const ALocal: TRsmLocal);
@@ -860,30 +885,34 @@ begin
     FProcs[FScanProcIdx].Locals.Add(ALocal);
 end;
 
+/// <summary>
+///   Proc record: $28 NameLen Name &lt;variable-length payload&gt;.
+///   Returns True after consuming the record (P advanced past the
+///   name); False on rejection so the outer dispatcher single-byte-
+///   advances.
+///
+///   Duplicate names (Format.md §4.1 "Duplicate-name handling"). The name
+///   alone does not identify a routine: overloads, same-named nested
+///   routines of different methods and same-named routines of different
+///   units all share one $28 name. A record therefore
+///   <list type="bullet">
+///     <item>creates the entry when the name is new;</item>
+///     <item>PROMOTES an entry that so far only came from address-less
+///     reference records ($80 / $00 forms) when it is the definition;</item>
+///     <item>registers a separate "twin" entry when the name already belongs
+///     to a routine at a different code address (or to an address-less
+///     definition form, which is a different, code-less routine);</item>
+///     <item>and never lets its sub-records fall into whatever proc happened
+///     to be registered last -- the scope follows the record's own entry
+///     (or is a discard scope for a repeated reference).</item>
+///   </list>
+///
+///   The name is more than an identifier (RsmReadRoutineName): the routine
+///   of a generic instance is named "{Unit}Type&lt;Arguments&gt;.Routine", an
+///   operator "Type.&amp;op_Addition". Such a routine is found under its whole
+///   name and, for an instance, under the name without the braces as well.
+/// </summary>
 function TRsmScanner.HandleProcRecord(var P: NativeInt): Boolean;
-// Proc record: $28 NameLen Name <variable-length payload>.
-// Returns True after consuming the record (P advanced past the
-// name); False on rejection so the outer dispatcher single-byte-
-// advances.
-//
-// Duplicate names (Format.md §4.1 "Duplicate-name handling"). The name
-// alone does not identify a routine: overloads, same-named nested
-// routines of different methods and same-named routines of different
-// units all share one $28 name. A record therefore
-//   * creates the entry when the name is new;
-//   * PROMOTES an entry that so far only came from address-less
-//     reference records ($80 / $00 forms) when it is the definition;
-//   * registers a separate "twin" entry when the name already belongs
-//     to a routine at a different code address (or to an address-less
-//     definition form, which is a different, code-less routine);
-//   * and never lets its sub-records fall into whatever proc happened
-//     to be registered last -- the scope follows the record's own entry
-//     (or is a discard scope for a repeated reference).
-//
-// The name is more than an identifier (RsmReadRoutineName): the routine
-// of a generic instance is named "{Unit}Type<Arguments>.Routine", an
-// operator "Type.&op_Addition". Such a routine is found under its whole
-// name and, for an instance, under the name without the braces as well.
 var
   BraceEnd   : Integer;
   NameLen    : Integer;
@@ -1133,102 +1162,77 @@ begin
 end;
 
 /// <summary>
-///   Win64: moves the parameters of the open proc from the first one
-///   whose position was counted (FScanCountedFrom) that have a position
-///   of AFromPosition or beyond on by ABy positions.
+///   Win64, at the record of the pointer a function returns its result
+///   through, which stands behind the records of the declared
+///   parameters: gives the parameters of the open proc their positions
+///   again, now that the pointer is known. It is the first argument --
+///   behind Self, and behind the frame of the routine around a nested
+///   one --, and the declared parameters follow it. Under safecall it is
+///   the last argument, where it was counted. A record that names a home
+///   slot says the position here as in HandleParamRecord. (Only
+///   parameters are among the locals of the proc at that point.)
 /// </summary>
-procedure TRsmScanner.MoveCountedParams(AFromPosition, ABy: Integer);
+procedure TRsmScanner.PlaceWin64ResultPointer;
+const
+  // No parameter can be declared with this name.
+  SelfName = 'Self';
 var
-  L     : TRsmLocal;
+  First : Integer;
+  Last  : Integer;
   Locals: IList<TRsmLocal>;
-begin
-  if FScanCountedFrom < 0 then Exit;
-  Locals := FProcs[FScanProcIdx].Locals;
-  for var I: Integer := FScanCountedFrom to Locals.Count - 1 do
+  Next  : Integer;
+
+  procedure Place(AIndex: Integer);
+  var
+    HomePos: Integer;
+    L      : TRsmLocal;
   begin
-    L := Locals[I];
-    if L.RegParamIdx >= AFromPosition then
-    begin
-      Inc(L.RegParamIdx, ABy);
-      Locals[I] := L;
-    end;
+    L := Locals[AIndex];
+    HomePos := Win64HomeSlotPosition(L);
+    if HomePos >= 0 then
+      Next := HomePos;
+    L.RegParamIdx := Byte(Next);
+    Locals[AIndex] := L;
+    Inc(Next);
   end;
+
+begin
+  if FScanProcIdx < 0 then Exit;
+  if FProcs[FScanProcIdx].CallingConvention = ccSafeCall then Exit;
+  Locals := FProcs[FScanProcIdx].Locals;
+  Last := Locals.Count - 1;
+  Next := FScanFirstParam;
+  First := 0;
+  if Locals[0].Name = SelfName then
+  begin
+    Place(0);
+    First := 1;
+  end;
+  Place(Last);
+  for var I: Integer := First to Last - 1 do
+    Place(I);
 end;
 
 /// <summary>
-///   Win64: takes the parameter of the open proc that stands at the
-///   position APosition one position back. That position is the one the
-///   record of the pointer for a result names, which stands behind the
-///   records of the declared parameters; a parameter that was counted in
-///   front of the pointer -- Self -- and moved on by a home slot behind
-///   both (MoveCountedParams) is on the pointer's position then, and the
-///   gap that home slot told of was the pointer. (Only parameters are
-///   among the locals of the proc at that point.)
-/// </summary>
-procedure TRsmScanner.MoveParamBackFrom(APosition: Integer);
-var
-  L     : TRsmLocal;
-  Locals: IList<TRsmLocal>;
-begin
-  if (FScanProcIdx < 0) or (FScanProcIdx >= FProcs.Count) then Exit;
-  Locals := FProcs[FScanProcIdx].Locals;
-  for var I: Integer := 0 to Locals.Count - 1 do
-  begin
-    L := Locals[I];
-    if L.RegParamIdx = APosition then
-    begin
-      Dec(L.RegParamIdx);
-      Locals[I] := L;
-    end;
-  end;
-end;
-
-/// <summary>
-///   Position (0-based) a Win64 parameter record declares for itself in
-///   the argument list the caller built, or -1 when the record does not
-///   say. Win64 gives every argument one slot: position N arrives in the
-///   N-th parameter register (RCX, RDX, R8, R9 or XMM0..XMM3) and owns the
+///   Position (0-based) in the argument list the caller built that the
+///   place of a Win64 parameter says, or -1 when it says none. Win64
+///   gives every argument one slot: position N arrives in the N-th
+///   parameter register (RCX, RDX, R8, R9 or XMM0..XMM3) and owns the
 ///   home slot at +16 + 8 * N; from position 4 on that slot is where the
-///   caller put the argument. So a memory form with such an offset names
-///   the position, and so does a register form that is still in its
-///   parameter register.
-///
-///   The position in the DECLARATION is not the same thing: a hidden
-///   result pointer (string, record, interface ... results) and the parent
-///   frame of a nested routine take a slot in front of the declared
-///   parameters (behind Self), for which the stream has no parameter
-///   record. See DPT.Rsm.Format.md §4.2 "Win64: the record names the
-///   argument slot".
+///   caller put the argument. So a parameter record with such an offset
+///   names the position (only a memory form has an offset). A register
+///   form names none: an optimised routine keeps a parameter in a
+///   register of its choice, which may be the parameter register of
+///   another position (Self in R8).
 /// </summary>
-function TRsmScanner.Win64DeclaredParamPosition(const ARecord: TRsmSubRecord): Integer;
+function TRsmScanner.Win64HomeSlotPosition(const ALocal: TRsmLocal): Integer;
 const
   FirstHomeSlotOffset = 16;
   SlotSize            = 8;
-  // Slots beyond this are not plausible for a parameter list.
-  MaxPosition         = 250;
-  // Register numbers of the register form (processor encoding).
-  RegRcx  = 1;
-  RegRdx  = 2;
-  RegR8   = 8;
-  RegR9   = 9;
-  RegXmm0 = 16;
-  RegXmm3 = 19;
 begin
   Result := -1;
-  if ARecord.InRegister then
-  begin
-    case ARecord.Location of
-      RegRcx: Result := 0;
-      RegRdx: Result := 1;
-      RegR8 : Result := 2;
-      RegR9 : Result := 3;
-      RegXmm0..RegXmm3: Result := Integer(ARecord.Location) - RegXmm0;
-    end;
-  end
-  else if ARecord.InMemory and (ARecord.Location >= FirstHomeSlotOffset) and
-          (ARecord.Location <= FirstHomeSlotOffset + SlotSize * MaxPosition) and
-          ((ARecord.Location and (SlotSize - 1)) = 0) then
-    Result := Integer((ARecord.Location - FirstHomeSlotOffset) div SlotSize);
+  if ALocal.BpOffset >= FirstHomeSlotOffset then
+    Result := (ALocal.BpOffset - FirstHomeSlotOffset) div SlotSize;
 end;
 
 /// <summary>
@@ -1434,25 +1438,23 @@ end;
 ///   parameter record of its own (named "."), so it takes its position
 ///   without further ado. The record of the result pointer stands behind
 ///   the declared parameters, and that is its position on Win32; the
-///   parent frame of a nested routine has no record. On Win64 both take a
-///   slot in front of the declared parameters, so there the position is
-///   taken from the record's own location wherever it names one
-///   (Win64DeclaredParamPosition) and only counted on from the previous
-///   parameter where it does not -- a parameter the routine copies, whose
-///   record names the copy. Such a count is corrected by what follows:
-///   a parameter whose record names a home slot further on than the
-///   count has reached says by how much the ones counted before it are
-///   further on as well, and the record of the result pointer, which
-///   names its slot, says that it stands in front of the ones counted
-///   from in front of it. See DPT.Rsm.Format.md §4.2.
+///   parent frame of a nested routine has no record.
+///
+///   On Win64 both take a slot in front of the declared parameters, and
+///   the list is laid out from what the proc record says: the frame of
+///   the routine around a nested one first (FScanFirstParam), then the
+///   parameters in the order of their records, with the pointer for a
+///   result put in front of them -- behind Self -- once its record has
+///   been read (PlaceWin64ResultPointer). A record that names a home slot
+///   says the position by itself (Win64HomeSlotPosition), and the count
+///   goes on from there. See DPT.Rsm.Format.md §4.2.
 /// </summary>
 function TRsmScanner.HandleParamRecord(var P: NativeInt): Boolean;
 var
-  Counted    : Boolean;
-  DeclaredPos: Integer;
-  Loc        : TRsmLocal;
-  Name       : String;
-  Rec        : TRsmSubRecord;
+  HomePos: Integer;
+  Loc    : TRsmLocal;
+  Name   : String;
+  Rec    : TRsmSubRecord;
 begin
   Result := False;
   if not ReadNamedSubRecord(P, Name, Rec) then Exit;
@@ -1463,46 +1465,14 @@ begin
   Loc.TypeIdx      := Rec.TypeIdx;
   Loc.CpuRegIndex  := $FF;
   Loc.ByReference  := ByteAt(P) in [TRsmTag.PARAM_TAG, TRsmTag.RESULT_TAG];
-  Counted := FIs64Bit;
-  if FIs64Bit then
-  begin
-    // A home slot is exact. A register only moves the count forward: the
-    // optimiser may have moved the parameter into a scratch register that
-    // happens to be an earlier parameter register.
-    DeclaredPos := Win64DeclaredParamPosition(Rec);
-    if (DeclaredPos >= 0) and (Rec.InMemory or (DeclaredPos > FScanRegParam)) then
-    begin
-      if Rec.InMemory then
-        if ByteAt(P) = TRsmTag.RESULT_TAG then
-        begin
-          if FScanCountAnchor < DeclaredPos then
-            MoveCountedParams(DeclaredPos, 1)
-          else if DeclaredPos > 0 then
-            MoveParamBackFrom(DeclaredPos);
-        end
-        else if DeclaredPos > FScanRegParam then
-          MoveCountedParams(0, DeclaredPos - FScanRegParam);
-      FScanRegParam    := DeclaredPos;
-      FScanCountAnchor := DeclaredPos;
-      Counted := False;
-    end;
-  end;
   if IsStackPassedParam(Rec) then
   begin
-    // It takes no register on Win32; Win64 assigns registers by position,
-    // so the position still counts there.
     Loc.Kind     := lkStackParam;
     Loc.BpOffset := Int32(Rec.Location);
-    if FIs64Bit then
-      Inc(FScanRegParam);
   end
   else
   begin
-    Loc.Kind        := lkRegister;
-    Loc.RegParamIdx := Byte(FScanRegParam);
-    Inc(FScanRegParam);
-    if Counted and (FScanCountedFrom < 0) and (FScanProcIdx >= 0) and (FScanProcIdx < FProcs.Count) then
-      FScanCountedFrom := FProcs[FScanProcIdx].Locals.Count;
+    Loc.Kind := lkRegister;
     if Rec.InRegister then
     begin
       if (Rec.Location >= 0) and (Rec.Location < $FF) then
@@ -1511,7 +1481,20 @@ begin
     else if Rec.InMemory and (Rec.Location >= Low(Int32)) and (Rec.Location <= High(Int32)) then
       Loc.BpOffset := Int32(Rec.Location);
   end;
+  if FIs64Bit then
+  begin
+    HomePos := Win64HomeSlotPosition(Loc);
+    if HomePos >= 0 then
+      FScanRegParam := HomePos;
+  end;
+  Loc.RegParamIdx := Byte(FScanRegParam);
+  // A pushed parameter takes no register on Win32; Win64 assigns
+  // registers by position, so the position still counts there.
+  if (Loc.Kind = lkRegister) or FIs64Bit then
+    Inc(FScanRegParam);
   AddLocalToScope(Loc);
+  if FIs64Bit and (ByteAt(P) = TRsmTag.RESULT_TAG) then
+    PlaceWin64ResultPointer;
   FScanSeenLocalSinceProc := True;
   P := SkipAttributeRecord(Rec.EndPos);
   Result := True;
@@ -2035,19 +2018,23 @@ begin
   FUnitTypes.AddEnumDef(Def);
 end;
 
+/// <summary>
+///   Enum type-definition record ($03): the AUTHORITATIVE source for
+///   a (unit, type) pair's element list in declaration order.
+///   <code>
+///     $03 NL TypeName $01 $00 $00 $00 $00 &lt;max-ord&gt; $00 $00 $00 $00 $00 $00 $00
+///       (&lt;elem-len&gt; &lt;elem-name&gt;) * (max-ord + 1)
+///       &lt;unit-len&gt; &lt;unit-name&gt;
+///   </code>
+///   Two units declaring the same type name produce TWO independent
+///   $03 records; the (unit, type) pair disambiguates same-name
+///   cross-unit enums that the $2A registry collapses last-wins.
+///
+///   Doesn't try to advance the dispatcher's P past the unit name --
+///   the record's trailer varies. Single-byte advance is fine; the
+///   outer loop's $03 dispatch will skip the inner bytes harmlessly.
+/// </summary>
 procedure TRsmScanner.HandleEnumDefRecord(P: NativeInt);
-// Enum type-definition record ($03): the AUTHORITATIVE source for
-// a (unit, type) pair's element list in declaration order.
-//   $03 NL TypeName $01 $00 $00 $00 $00 <max-ord> $00 $00 $00 $00 $00 $00 $00
-//     (<elem-len> <elem-name>) * (max-ord + 1)
-//     <unit-len> <unit-name>
-// Two units declaring the same type name produce TWO independent
-// $03 records; the (unit, type) pair disambiguates same-name
-// cross-unit enums that the $2A registry collapses last-wins.
-//
-// Doesn't try to advance the dispatcher's P past the unit name --
-// the record's trailer varies. Single-byte advance is fine; the
-// outer loop's $03 dispatch will skip the inner bytes harmlessly.
 var
   NameLen: Byte;
   Name   : String;
@@ -2133,20 +2120,22 @@ begin
   FEnumDecoder.RecordEnumDef(Def);
 end;
 
+/// <summary>
+///   Type-registry entry ($2A NL Name &lt;body-flag&gt; $00 $00 &lt;primary-id&gt;
+///   [&lt;payload&gt;]). The body-flag byte at +0 selects the body shape (NOT
+///   the type kind -- see Test.DPT.Rsm.Scanner.
+///   Test2ATypeRegistryFlagIsBodyShapeNotKind32 and §4.8 of
+///   DPT.Rsm.Format.md). Parses the header + secondary candidate,
+///   recovers the owning unit name via a forward-scan when
+///   same-compilation $25 constants are pending, then hands the parsed
+///   data to FEnumDecoder which performs the primary/secondary bridge,
+///   pending-buffer flush, and EnumDef synthesis.
+///
+///   Doesn't advance the dispatcher's P -- the outer loop's
+///   single-byte advance is sufficient; subsequent bytes are
+///   re-dispatched harmlessly.
+/// </summary>
 procedure TRsmScanner.HandleTypeRegistryRecord(P: NativeInt);
-// Type-registry entry ($2A NL Name <body-flag> $00 $00 <primary-id>
-// [<payload>]). The body-flag byte at +0 selects the body shape (NOT
-// the type kind -- see Test.DPT.Rsm.Scanner.
-// Test2ATypeRegistryFlagIsBodyShapeNotKind32 and §4.8 of
-// DPT.Rsm.Format.md). Parses the header + secondary candidate,
-// recovers the owning unit name via a forward-scan when
-// same-compilation $25 constants are pending, then hands the parsed
-// data to FEnumDecoder which performs the primary/secondary bridge,
-// pending-buffer flush, and EnumDef synthesis.
-//
-// Doesn't advance the dispatcher's P -- the outer loop's
-// single-byte advance is sufficient; subsequent bytes are
-// re-dispatched harmlessly.
 var
   NameLen     : Byte;
   Name        : String;
@@ -2269,49 +2258,55 @@ begin
     UnitNameSparse);
 end;
 
+/// <summary>
+///   §6.21 cross-unit symbol-import segment introducer. Layout:
+///
+///   <code>
+///     $64 &lt;NL: u8&gt; &lt;UnitName&gt; $00 $00 $00
+///     (
+///       $66 &lt;NL: u8&gt; &lt;TypeName&gt;   &lt;4-byte LE token&gt;
+///       $67 &lt;NL: u8&gt; &lt;SymbolName&gt; &lt;4-byte LE token&gt;
+///       $70 &lt;NL: u8&gt; &lt;FileName&gt;   &lt;4-byte LE token&gt;
+///     )*
+///     $63                                          &lt;- SCOPE_END (optional)
+///   </code>
+///
+///   Structural anchor: the three trailing zero bytes immediately after
+///   the unit name. Without them an incidental $64 byte inside another
+///   record's payload would fire here, so we reject the open and fall
+///   through to the dispatcher's single-byte advance.
+///
+///   Each $66/$67/$70 entry's payload is a 4-byte little-endian OPAQUE
+///   LINKER TOKEN (NOT an image RVA -- a former §6.29 side-item
+///   mislabelled it): it matches the $2A entry body bytes +3..+6 for $66,
+///   and the §4.6.2 $25 enum-constant token (per-element +3 stride) for
+///   $67 enum-element siblings. Its magnitude exceeds the image size, so
+///   no address arithmetic applies.
+///
+///   Bail conditions inside the segment walk:
+///   <list type="bullet">
+///     <item>Hit $63 SCOPE_END -- normal close; consume the byte.</item>
+///     <item>Hit a tag outside {$66, $67, $70, $63} -- segment ended without
+///     an explicit close (the next thing on the wire is some other
+///     record); leave P pointing at that byte, the outer dispatcher
+///     reroutes.</item>
+///     <item>Inner entry's name length is out of [1..64] or name fails the
+///     printable-ASCII validator -- treat as the segment ending here
+///     (the same gracefulness the rest of the scanner has).</item>
+///     <item>Payload all-zero ($00 $00 $00 $00) -- reject, to dodge false
+///     positives where a long zero run mimics the shape.</item>
+///   </list>
+///
+///   Perf note: $64 is a VERY common byte value in real .rsm files
+///   (TFW.rsm has tens of thousands of incidental $64 bytes inside
+///   proc-address payloads, type-id bytes, ordinal slots, etc.). The
+///   fast-reject path therefore uses direct PByte arithmetic instead
+///   of going through ByteAt's call indirection, and bails as soon as
+///   the length byte or the trailing-zero anchor disagrees. Only the
+///   genuine anchors (a few thousand in TFW) go through the heavier
+///   ReadIdentifier validator and the entry walk.
+/// </summary>
 function TRsmScanner.HandleUnitUseIntroRecord(var P: NativeInt): Boolean;
-// §6.21 cross-unit symbol-import segment introducer. Layout:
-//
-//   $64 <NL: u8> <UnitName> $00 $00 $00
-//   (
-//     $66 <NL: u8> <TypeName>   <4-byte LE token>
-//     $67 <NL: u8> <SymbolName> <4-byte LE token>
-//     $70 <NL: u8> <FileName>   <4-byte LE token>
-//   )*
-//   $63                                          <- SCOPE_END (optional)
-//
-// Structural anchor: the three trailing zero bytes immediately after
-// the unit name. Without them an incidental $64 byte inside another
-// record's payload would fire here, so we reject the open and fall
-// through to the dispatcher's single-byte advance.
-//
-// Each $66/$67/$70 entry's payload is a 4-byte little-endian OPAQUE
-// LINKER TOKEN (NOT an image RVA -- a former §6.29 side-item
-// mislabelled it): it matches the $2A entry body bytes +3..+6 for $66,
-// and the §4.6.2 $25 enum-constant token (per-element +3 stride) for
-// $67 enum-element siblings. Its magnitude exceeds the image size, so
-// no address arithmetic applies.
-//
-// Bail conditions inside the segment walk:
-//   * Hit $63 SCOPE_END -- normal close; consume the byte.
-//   * Hit a tag outside {$66, $67, $70, $63} -- segment ended without
-//     an explicit close (the next thing on the wire is some other
-//     record); leave P pointing at that byte, the outer dispatcher
-//     reroutes.
-//   * Inner entry's name length is out of [1..64] or name fails the
-//     printable-ASCII validator -- treat as the segment ending here
-//     (the same gracefulness the rest of the scanner has).
-//   * Payload all-zero ($00 $00 $00 $00) -- reject, to dodge false
-//     positives where a long zero run mimics the shape.
-//
-// Perf note: $64 is a VERY common byte value in real .rsm files
-// (TFW.rsm has tens of thousands of incidental $64 bytes inside
-// proc-address payloads, type-id bytes, ordinal slots, etc.). The
-// fast-reject path therefore uses direct PByte arithmetic instead
-// of going through ByteAt's call indirection, and bails as soon as
-// the length byte or the trailing-zero anchor disagrees. Only the
-// genuine anchors (a few thousand in TFW) go through the heavier
-// ReadIdentifier validator and the entry walk.
 const
   REF_TYPE   = TRsmTag.UNIT_USE_TYPE;
   REF_SYMBOL = TRsmTag.UNIT_USE_SYMBOL;
@@ -2394,14 +2389,16 @@ begin
   Result := True;
 end;
 
+/// <summary>
+///   §4.17 / §4.18: derive the Delphi unit name from a $70 source-file
+///   name by stripping the directory prefix and the source extension.
+///   The program/package main file arrives as a FULL path with a .dpr /
+///   .dpk extension, so the directory strip is what turns
+///   C:\...\DebugTarget.dpr into DebugTarget. Dotted unit names
+///   (System.SysConst.pas -&gt; System.SysConst) survive because only the
+///   exact trailing extension is removed, never the last dot.
+/// </summary>
 function SourceFileToUnitName(const AFile: String): String;
-// §4.17 / §4.18: derive the Delphi unit name from a $70 source-file
-// name by stripping the directory prefix and the source extension.
-// The program/package main file arrives as a FULL path with a .dpr /
-// .dpk extension, so the directory strip is what turns
-// C:\...\DebugTarget.dpr into DebugTarget. Dotted unit names
-// (System.SysConst.pas -> System.SysConst) survive because only the
-// exact trailing extension is removed, never the last dot.
 var
   D: Integer;
 begin
@@ -2418,31 +2415,37 @@ begin
   end;
 end;
 
+/// <summary>
+///   §4.17 / §4.18: a standalone $70 &lt;SourceFile&gt; &lt;token:4&gt; $00 record that
+///   INTRODUCES the run of records belonging to the unit whose source
+///   file this is. Shape + tight anchor:
+///
+///   <code>
+///     $70 &lt;NL&gt; &lt;SourceFile .pas/.inc/.dpr/.dpk&gt; &lt;token:4 LE&gt; $00 (\$64|\$65)...
+///                                                              ^ next opener
+///   </code>
+///
+///   Two introducer flavours share this shape:
+///   <list type="bullet">
+///     <item>an IMPORTED unit's uses-block, followed by $00 $64 (the $64
+///     import-segment opener) — the §4.17 case;</item>
+///     <item>the PROGRAM / package main file, carried as a FULL path with a
+///     .dpr / .dpk extension and followed by $00 $65 (the used-unit
+///     list opener) — the §4.18 case that anchors the program module's
+///     procs to the program unit. (The former §6.28 rejected this and
+///     so froze the cursor on the last imported .pas, mis-attributing
+///     every program proc.)</item>
+///   </list>
+///
+///   The trailing $00 then a $64/$65 byte is what distinguishes an
+///   introducer from an incidental $70 byte. System.pas is the one
+///   .pas introducer followed by $65 (it imports no type, see below).
+///   On a hit we record/dedup the source file, set
+///   FCurrentSourceFileIdx, and advance P to the $64 so the dispatcher
+///   hands it to HandleUnitUseIntroRecord, which stamps the segment's
+///   SourceFileIdx (a $65 has no handler and is stepped over).
+/// </summary>
 function TRsmScanner.HandleSourceFileIntroRecord(var P: NativeInt): Boolean;
-// §4.17 / §4.18: a standalone $70 <SourceFile> <token:4> $00 record that
-// INTRODUCES the run of records belonging to the unit whose source
-// file this is. Shape + tight anchor:
-//
-//   $70 <NL> <SourceFile .pas/.inc/.dpr/.dpk> <token:4 LE> $00 (\$64|\$65)...
-//                                                            ^ next opener
-//
-// Two introducer flavours share this shape:
-//   * an IMPORTED unit's uses-block, followed by $00 $64 (the $64
-//     import-segment opener) — the §4.17 case;
-//   * the PROGRAM / package main file, carried as a FULL path with a
-//     .dpr / .dpk extension and followed by $00 $65 (the used-unit
-//     list opener) — the §4.18 case that anchors the program module's
-//     procs to the program unit. (The former §6.28 rejected this and
-//     so froze the cursor on the last imported .pas, mis-attributing
-//     every program proc.)
-//
-// The trailing $00 then a $64/$65 byte is what distinguishes an
-// introducer from an incidental $70 byte. System.pas is the one
-// .pas introducer followed by $65 (it imports no type, see below).
-// On a hit we record/dedup the source file, set
-// FCurrentSourceFileIdx, and advance P to the $64 so the dispatcher
-// hands it to HandleUnitUseIntroRecord, which stamps the segment's
-// SourceFileIdx (a $65 has no handler and is stepped over).
 var
   NameLen   : Byte;
   FileName  : String;
@@ -2980,25 +2983,27 @@ begin
   Result := Lo - 1;
 end;
 
+/// <summary>
+///   Walk the RSM symbol stream and dispatch each record to its
+///   per-tag handler. Handlers update P themselves when they
+///   successfully consume a record and return True; on rejection
+///   they leave P untouched and return False, so the outer loop
+///   falls through to the single-byte advance below. Tag-byte
+///   definitions live in &lt;see cref="TRsmTag"/&gt; (in DPT.Rsm.Model);
+///   locally aliased here so the case-labels stay readable.
+///
+///   FScanSeenLocalSinceProc guards SCOPE_END from closing the
+///   proc scope while we're still inside the proc's address-
+///   payload bytes. The $A0 sub-form's payload runs ~18 bytes of
+///   essentially arbitrary data (timestamp/type-ref/encoded VA/
+///   trailer) and on large binaries routinely contains a $63 byte.
+///   Without this guard, an incidental $63 would fire SCOPE_END
+///   BEFORE the first real param/local record had been read -- on
+///   TFW every class-method's Self / params silently vanished. The
+///   flag flips True only once we've actually parsed a local-
+///   shaped record ($20 / $21 / $22) since the last PROC_TAG.
+/// </summary>
 procedure TRsmScanner.ScanSymbolStream;
-// Walk the RSM symbol stream and dispatch each record to its
-// per-tag handler. Handlers update P themselves when they
-// successfully consume a record and return True; on rejection
-// they leave P untouched and return False, so the outer loop
-// falls through to the single-byte advance below. Tag-byte
-// definitions live in <see cref="TRsmTag"/> (in DPT.Rsm.Model);
-// locally aliased here so the case-labels stay readable.
-//
-// FScanSeenLocalSinceProc guards SCOPE_END from closing the
-// proc scope while we're still inside the proc's address-
-// payload bytes. The $A0 sub-form's payload runs ~18 bytes of
-// essentially arbitrary data (timestamp/type-ref/encoded VA/
-// trailer) and on large binaries routinely contains a $63 byte.
-// Without this guard, an incidental $63 would fire SCOPE_END
-// BEFORE the first real param/local record had been read -- on
-// TFW every class-method's Self / params silently vanished. The
-// flag flips True only once we've actually parsed a local-
-// shaped record ($20 / $21 / $22) since the last PROC_TAG.
 const
   PROC_TAG          = TRsmTag.PROC_TAG;
   LOCAL_TAG         = TRsmTag.LOCAL_TAG;
@@ -3176,15 +3181,17 @@ begin
     Result := (FBuf + Pos)^;
 end;
 
+/// <summary>
+///   Each proc record stores only its starting RVA; the size is not
+///   emitted, so estimate it from the gap to the next proc whose
+///   SegmentOffset is greater. Build a sorted index over the procs and
+///   assign Size := nextStart - thisStart (capped to a sane upper
+///   bound; the last proc gets the $1000 placeholder). Procs whose
+///   SegmentOffset is 0 (address decoding failed; the symbol-stream
+///   encoding for the proc's address wasn't recognized) get Size = 0
+///   and are treated as name-only entries.
+/// </summary>
 procedure TRsmScanner.RecomputeProcSizes;
-// Each proc record stores only its starting RVA; the size is not
-// emitted, so estimate it from the gap to the next proc whose
-// SegmentOffset is greater. Build a sorted index over the procs and
-// assign Size := nextStart - thisStart (capped to a sane upper
-// bound; the last proc gets the $1000 placeholder). Procs whose
-// SegmentOffset is 0 (address decoding failed; the symbol-stream
-// encoding for the proc's address wasn't recognized) get Size = 0
-// and are treated as name-only entries.
 const
   MaxProcSize  = $4000;
   LastFallback = $1000;

@@ -63,6 +63,10 @@ type
     procedure DoTestEights(AUse64Bit, AUseTd32: Boolean; AConvention: TRsmCallingConvention);
     procedure DoTestFirstBehindHiddenArguments(AUse64Bit, AUseTd32: Boolean);
     procedure DoTestObjects(AUse64Bit, AUseTd32: Boolean);
+    procedure DoTestOptimised(AUse64Bit, AUseTd32: Boolean);
+    procedure DoTestOptimisedOthers(AUse64Bit, AUseTd32: Boolean);
+    procedure DoTestEmptyRecords(AUse64Bit, AUseTd32: Boolean);
+    procedure DoTestEmptyRecordsOthers(AUse64Bit, AUseTd32: Boolean);
     procedure DoTestResultPointer(AUse64Bit, AUseTd32: Boolean);
     procedure DoTestConstUnderStackConventions(AUse64Bit, AUseTd32: Boolean);
     procedure DoTestRegisterConvention(AUse64Bit, AUseTd32: Boolean);
@@ -97,6 +101,8 @@ type
     procedure TestPositionsInSyntheticStream64;
     [Test]
     procedure TestPushedSlotsOfTheWholeFile32;
+    [Test]
+    procedure TestRegisterPositionsOfTheWholeFile32;
     [Test]
     procedure TestCopiesOfTheWholeFile32;
     [Test]
@@ -147,6 +153,22 @@ type
     procedure TestResultPointer32;
     [Test]
     procedure TestResultPointerRsmOnly32;
+    [Test]
+    procedure TestOptimised32;
+    [Test]
+    procedure TestOptimisedRsmOnly32;
+    [Test]
+    procedure TestOptimisedOthers32;
+    [Test]
+    procedure TestOptimisedOthersRsmOnly32;
+    [Test]
+    procedure TestEmptyRecords32;
+    [Test]
+    procedure TestEmptyRecordsRsmOnly32;
+    [Test]
+    procedure TestEmptyRecordsOthers32;
+    [Test]
+    procedure TestEmptyRecordsOthersRsmOnly32;
     [Test]
     procedure TestFirstBehindHiddenArguments32;
     [Test]
@@ -213,6 +235,26 @@ type
     [Test]
     procedure TestResultPointerRsmOnly64;
     [Test]
+    procedure TestOptimised64;
+    [Test]
+    procedure TestOptimisedRsmOnly64;
+    [Test]
+    procedure TestOptimisedOthers64;
+    [Test]
+    procedure TestOptimisedOthersRsmOnly64;
+    [Test]
+    procedure TestEmptyRecords64;
+    [Test]
+    procedure TestEmptyRecordsRsmOnly64;
+    [Test]
+    procedure TestEmptyRecordsOthers64;
+    [Test]
+    procedure TestEmptyRecordsOthersRsmOnly64;
+    [Test]
+    procedure TestLayoutOfTheWholeFile64;
+    [Test]
+    procedure TestPositionsByDeclaration64;
+    [Test]
     procedure TestFirstBehindHiddenArguments64;
     [Test]
     procedure TestFirstBehindHiddenArgumentsRsmOnly64;
@@ -269,6 +311,20 @@ const
   PascalEightsConst = 32;
   StdSmall          = 33;
   StdSmallConst     = 34;
+  OptText      = 42;
+  OptName      = 43;
+  OptInner     = 44;
+  OptInnerText = 45;
+  OptMake      = 46;
+  OptCopy      = 47;
+  OptEmpty     = 48;
+  OptEmptyText = 49;
+  EmptyConst   = 50;
+  EmptyStd     = 51;
+  OptEmptySafe = 52;
+  EmptyText    = 53;
+  OptEmptyVar  = 54;
+  EmptyFar     = 55;
 
 type
 
@@ -709,17 +765,15 @@ end;
 ///   in the 64-bit fixture file, in a routine with a shorter name: Self
 ///   in RCX, Value in the home slot of position 2, Direction in R9, and
 ///   behind them the pointer for the result in the home slot of position
-///   1. Self is counted to position 0; the home slot of Value tells of a
-///   gap, which is taken for one in front of Self until the record of
-///   the pointer names it as its own.
+///   1. Self is the first argument, the pointer the second, and the
+///   declared parameters follow in the order of their records.
 ///   <para>The same records in front of every routine, where they
 ///   belong to none, are passed over.</para>
 ///   <para>A second routine has the records of the function _StrLong of
-///   the 64-bit RTL -- val in RAX, width in R8 -- with the pointer for
-///   the result in the home slot of position 0 instead of in RCX. No
-///   parameter stands in front of position 0, so none is taken back;
-///   val keeps the position it was counted to. (Its place is 1, behind
-///   the pointer: DPT.Rsm.Format.md §6.106.)</para>
+///   the 64-bit RTL -- val in RAX, width in R8, registers the routine
+///   chose --, with the pointer for the result in the home slot of
+///   position 0 instead of in RCX: val and width are the second and the
+///   third argument, behind the pointer.</para>
 /// </summary>
 procedure TEntryParamTests.TestPositionsInSyntheticStream64;
 const
@@ -807,8 +861,8 @@ begin
       begin
         FoundOther := True;
         Assert.AreEqual(3, Integer(Scanner.Procs[P].Locals.Count), 'the parameters of the second routine');
-        Assert.AreEqual(0, Integer(Scanner.Procs[P].Locals[0].RegParamIdx), 'val, counted');
-        Assert.AreEqual(2, Integer(Scanner.Procs[P].Locals[1].RegParamIdx), 'width, by its register');
+        Assert.AreEqual(1, Integer(Scanner.Procs[P].Locals[0].RegParamIdx), 'val, behind the pointer');
+        Assert.AreEqual(2, Integer(Scanner.Procs[P].Locals[1].RegParamIdx), 'width');
         Assert.AreEqual(0, Integer(Scanner.Procs[P].Locals[2].RegParamIdx), 'the pointer for the result');
       end;
     Assert.IsTrue(Found, 'the synthetic proc record was not read');
@@ -824,12 +878,13 @@ end;
 ///   slots of the pushed parameters as TParamPassing works them out
 ///   against the slots the records name. Going up from the lowest slot,
 ///   +8, a parameter whose record names its slot is expected where the
-///   one below it ends -- its slot plus Win32PushedWidth -- plus one
-///   slot for each parameter between them whose slot no record names
-///   (TryGetEntrySlot). That holds only where the order the convention
-///   pushes in is the one the proc record says, the widths are right
-///   for every type that occurs, and a parameter the routine copies
-///   takes the one slot of its address.
+///   one below it ends -- its slot plus Win32PushedWidth -- plus what
+///   is pushed for each parameter between them whose slot no record
+///   names (TryGetEntrySlot). That holds only where the order the
+///   convention pushes in is the one the proc record says, the widths
+///   are right for every type that occurs, a parameter the routine
+///   copies takes the one slot of its address, and a record without
+///   fields takes none.
 ///   <para>No slot is worked out for a parameter whose record names it
 ///   -- the record says it -- nor for one that arrives in a
 ///   register.</para>
@@ -846,9 +901,9 @@ const
   LeastChecked: array[TRsmCallingConvention] of Integer = (1000, 15, 8, 100, 10);
   LeastAboveCopies = 80;
 var
+  Between  : Integer;
   Checked  : array[TRsmCallingConvention] of Integer;
   Code     : TWin32Code;
-  Copies   : Integer;
   Expected : Integer;
   L        : TRsmLocal;
   Off      : Integer;
@@ -871,7 +926,7 @@ begin
       Proc := Reader.Procs[P];
       if (Proc.SegmentOffset = 0) or Proc.ReferenceOnly or not Code.HasEbpFrame(Proc.SegmentOffset) then Continue;
       Expected := LowestSlot;
-      Copies := 0;
+      Between := 0;
       for var K: Integer in Passing.Win32SlotOrder(Proc) do
       begin
         L := Proc.Locals[K];
@@ -879,14 +934,14 @@ begin
         begin
           if Passing.TryGetEntrySlot(Proc, K, True, Off) then
             Wrong.Add(Format('%s.%s: its record names the slot, and one was worked out', [Proc.Name, L.Name]));
-          if L.BpOffset <> Expected + SlotSize * Copies then
-            Wrong.Add(Format('%s.%s: at +%d, expected at +%d (convention %d, %d without a slot below)',
-              [Proc.Name, L.Name, L.BpOffset, Expected + SlotSize * Copies, Ord(Proc.CallingConvention), Copies]));
+          if L.BpOffset <> Expected + Between then
+            Wrong.Add(Format('%s.%s: at +%d, expected at +%d (convention %d, %d bytes without a named slot below)',
+              [Proc.Name, L.Name, L.BpOffset, Expected + Between, Ord(Proc.CallingConvention), Between]));
           Inc(Checked[Proc.CallingConvention]);
-          if Copies > 0 then
+          if Between > 0 then
             Inc(WithCopy);
           Expected := L.BpOffset + Passing.Win32PushedWidth(Proc, K);
-          Copies := 0;
+          Between := 0;
         end
         else if (Proc.CallingConvention = ccRegister) and
                 (Passing.Win32EntryRegisterPosition(Proc, K, True) < ParamRegisters) then
@@ -896,10 +951,10 @@ begin
         end
         else if Passing.TryGetEntrySlot(Proc, K, True, Off) then
         begin
-          if Off <> Expected + SlotSize * Copies then
+          if Off <> Expected + Between then
             Wrong.Add(Format('%s.%s: worked out at +%d, expected at +%d',
-              [Proc.Name, L.Name, Off, Expected + SlotSize * Copies]));
-          Inc(Copies);
+              [Proc.Name, L.Name, Off, Expected + Between]));
+          Inc(Between, Passing.Win32PushedWidth(Proc, K));
         end;
       end;
     end;
@@ -912,6 +967,96 @@ begin
   finally
     Wrong.Free;
     Passing.Free;
+    Reader.Free;
+  end;
+end;
+
+/// <summary>
+///   Static, over every routine of the Win32 symbol file: the position
+///   the scanner gives a parameter that is not pushed
+///   (TRsmLocal.RegParamIdx) is the number of such parameters in front
+///   of it, in the order of the records. Nothing else moves it on
+///   Win32: the frame of the routine around a nested one is pushed, the
+///   pointer for a result is the last argument, as its record is the
+///   last, a pushed parameter takes no register, and an offset of +16
+///   and above is that of a pushed parameter, not a home slot. (Which
+///   register a parameter arrives in is counted again where it is read,
+///   TParamPassing.Win32EntryRegisterPosition.)
+/// </summary>
+procedure TEntryParamTests.TestRegisterPositionsOfTheWholeFile32;
+const
+  // Bit of the first byte of the payload header: a nested routine.
+  NestedRoutine = $01;
+  // The lowest offset a Win64 record names a home slot with.
+  LikeHomeSlot  = 16;
+  // Fewer than the file has: parameters checked, those of them in
+  // nested routines, in front of a pointer for a result, and behind a
+  // pushed parameter with an offset a home slot could have.
+  LeastChecked      = 10000;
+  LeastNested       = 100;
+  LeastWithResult   = 500;
+  LeastBehindPushed = 100;
+var
+  BehindPushed: Integer;
+  Checked     : Integer;
+  Count       : Integer;
+  HasResult   : Boolean;
+  Header      : NativeInt;
+  L           : TRsmLocal;
+  Nested      : Integer;
+  Proc        : TRsmProc;
+  Pushed      : Boolean;
+  Reader      : TRsmReader;
+  WithResult  : Integer;
+  Wrong       : TStringList;
+begin
+  Reader := TRsmReader.Create;
+  Wrong := TStringList.Create;
+  try
+    Reader.LoadFromFile(ExePath(False));
+    BehindPushed := 0;
+    Checked := 0;
+    Nested := 0;
+    WithResult := 0;
+    for var P: Integer := 0 to Reader.Procs.Count - 1 do
+    begin
+      Proc := Reader.Procs[P];
+      Header := NativeInt(Proc.StreamOffset);
+      Header := Header + 2 + Reader.Scanner.ByteAt(Header + 1);
+      HasResult := False;
+      for var I: Integer := 0 to Proc.Locals.Count - 1 do
+        HasResult := HasResult or ((Proc.Locals[I].Kind in [lkRegister, lkStackParam]) and
+          (Reader.Scanner.ByteAt(NativeInt(Proc.Locals[I].StreamOffset)) = TRsmTag.RESULT_TAG));
+      Count := 0;
+      Pushed := False;
+      for var I: Integer := 0 to Proc.Locals.Count - 1 do
+      begin
+        L := Proc.Locals[I];
+        if L.Kind = lkStackParam then
+          Pushed := Pushed or (L.BpOffset >= LikeHomeSlot);
+        if L.Kind <> lkRegister then Continue;
+        if L.RegParamIdx <> Count then
+          Wrong.Add(Format('%s.%s: position %d, and %d parameters in front of it are not pushed',
+            [Proc.Name, L.Name, L.RegParamIdx, Count]));
+        Inc(Checked);
+        if (Reader.Scanner.ByteAt(Header) and NestedRoutine) <> 0 then
+          Inc(Nested);
+        if HasResult then
+          Inc(WithResult);
+        if Pushed then
+          Inc(BehindPushed);
+        Inc(Count);
+      end;
+    end;
+    Assert.AreEqual('', Copy(Wrong.Text, 1, 4000).Trim, 'positions of the parameters that are not pushed');
+    Assert.IsTrue(Checked >= LeastChecked, Format('only %d parameters checked', [Checked]));
+    Assert.IsTrue(Nested >= LeastNested, Format('only %d parameters of nested routines', [Nested]));
+    Assert.IsTrue(WithResult >= LeastWithResult,
+      Format('only %d parameters of routines with a pointer for the result', [WithResult]));
+    Assert.IsTrue(BehindPushed >= LeastBehindPushed,
+      Format('only %d parameters behind a pushed one at +16 or above', [BehindPushed]));
+  finally
+    Wrong.Free;
     Reader.Free;
   end;
 end;
@@ -936,6 +1081,9 @@ end;
 ///   as well, since a parameter that arrives in a register is stored
 ///   among the locals. That a slot of the caller is no copy holds in
 ///   every routine (on Win32: every one that builds a frame).</para>
+///   <para>Left out is a record without fields: nothing is passed for
+///   it, and the place its record names under stdcall on Win32 is one
+///   the routine has for something else (AEmpty of EpEmptyStd).</para>
 /// </summary>
 procedure TEntryParamTests.DoTestCopiesOfTheWholeFile(AUse64Bit: Boolean);
 const
@@ -1001,6 +1149,7 @@ begin
         L := Proc.Locals[I];
         if not InMemory(L) then Continue;
         if not (Plainly or InSlotOfCaller(L)) then Continue;
+        if Passing.IsEmptyRecord(Proc, L) then Continue;
         AsAddress := Passing.PassedAsAddress(Proc, I, Copied);
         // The copy of an open array passed by value is not among the
         // locals: the place of the parameter holds the address of the
@@ -1640,6 +1789,184 @@ begin
   DoTestResultPointer(False, False);
 end;
 
+/// <summary>
+///   Live: routines compiled with optimisation, paused on their `begin`.
+///   Such a routine keeps a parameter in a register of its choice or in
+///   a slot of its own, and the record names that place; where the
+///   parameter arrives follows from the routine alone -- the frame of
+///   the routine around a nested one comes first, Self first, the
+///   pointer for a result in front of the declared parameters, which
+///   follow in the order of their records. Here: a function that
+///   returns a string, a method like it, and a nested routine and a
+///   nested function.
+/// </summary>
+procedure TEntryParamTests.DoTestOptimised(AUse64Bit, AUseTd32: Boolean);
+
+  procedure Check(const AMarker, AName: String; ARoutine: Integer);
+  begin
+    PauseAt(AMarker, ARoutine);
+    Int('AFirst', 0);
+    Int('ASecond', 1);
+    Note(AName);
+  end;
+
+begin
+  OpenSession(AUse64Bit, AUseTd32, ['OptTextBegin', 'OptNameBegin', 'OptInnerBegin', 'OptInnerTextBegin']);
+  try
+    Check('OptTextBegin', 'EpOptText', OptText);
+    Check('OptNameBegin', 'TEpHost.OptName', OptName);
+    Check('OptInnerBegin', 'EpOptInner', OptInner);
+    Check('OptInnerTextBegin', 'EpOptInnerText', OptInnerText);
+  finally
+    FreeAndNil(FDebugger);
+  end;
+  ExpectNoMismatch('EntryParamsProbe');
+end;
+
+/// <summary>
+///   Live, as DoTestOptimised: a static class function that returns a
+///   record -- no Self, the pointer for the result is the first argument
+///   --, and a function with a record passed by value in front, of which
+///   the address arrives and the routine makes a copy.
+/// </summary>
+procedure TEntryParamTests.DoTestOptimisedOthers(AUse64Bit, AUseTd32: Boolean);
+begin
+  OpenSession(AUse64Bit, AUseTd32, ['OptMakeBegin', 'OptCopyBegin']);
+  try
+    PauseAt('OptMakeBegin', OptMake);
+    Int('AFirst', 0);
+    Int('ASecond', 1);
+    Note('TEpHost.OptMake');
+    PauseAt('OptCopyBegin', OptCopy);
+    Arrives('AWide', True, Pattern(0, WideSize));
+    Int('AFirst', 1);
+    Int('ASecond', 2);
+    Note('EpOptCopy');
+  finally
+    FreeAndNil(FDebugger);
+  end;
+  ExpectNoMismatch('EntryParamsProbe');
+end;
+
+/// <summary>
+///   Live, on the begin of routines with a parameter of a record without
+///   fields: nothing is passed for it, so that the parameters behind it
+///   arrive one place earlier than their order says. Two of the routines
+///   are compiled with optimisation, where no record names a home slot
+///   that would say so -- one has the empty record by value in front,
+///   one as const between two parameters and returns a string --, one has
+///   it as const in front and one by value under stdcall.
+/// </summary>
+procedure TEntryParamTests.DoTestEmptyRecords(AUse64Bit, AUseTd32: Boolean);
+begin
+  OpenSession(AUse64Bit, AUseTd32, ['OptEmptyBegin', 'OptEmptyTextBegin', 'EmptyConstBegin', 'EmptyStdBegin']);
+  try
+    PauseAt('OptEmptyBegin', OptEmpty);
+    Int('AFirst', 1);
+    Int('ASecond', 2);
+    Note('EpOptEmpty');
+    PauseAt('OptEmptyTextBegin', OptEmptyText);
+    Int('AFirst', 0);
+    Int('ASecond', 2);
+    Note('EpOptEmptyText');
+    PauseAt('EmptyConstBegin', EmptyConst);
+    Int('AFirst', 1);
+    Int('ASecond', 2);
+    Note('EpEmptyConst');
+    PauseAt('EmptyStdBegin', EmptyStd);
+    Int('AFirst', 1);
+    Int('ASecond', 2);
+    Note('EpEmptyStd');
+  finally
+    FreeAndNil(FDebugger);
+  end;
+  ExpectNoMismatch('EntryParamsProbe');
+end;
+
+/// <summary>
+///   Live, as DoTestEmptyRecords:
+///   <list type="bullet">
+///     <item>two functions that return a string, with a record without
+///     fields by value in front: one compiled with optimisation under
+///     safecall, where the pointer for the result is the last argument,
+///     and one without, whose records name the home slots of the
+///     parameters behind the pointer;</item>
+///     <item>a routine compiled with optimisation that has the record as
+///     var: its address is passed, so it takes a position like any
+///     other;</item>
+///     <item>a routine with such a record in front of four integers,
+///     whose records name their places, and one behind them, in front
+///     of a record the routine copies: on Win64 that one is the fifth
+///     argument, in the slot behind the four registers.</item>
+///   </list>
+/// </summary>
+procedure TEntryParamTests.DoTestEmptyRecordsOthers(AUse64Bit, AUseTd32: Boolean);
+begin
+  OpenSession(AUse64Bit, AUseTd32, ['OptEmptySafeBegin', 'EmptyTextBegin', 'OptEmptyVarBegin', 'EmptyFarBegin']);
+  try
+    PauseAt('OptEmptySafeBegin', OptEmptySafe);
+    Int('AFirst', 1);
+    Int('ASecond', 2);
+    Note('EpOptEmptySafe');
+    PauseAt('EmptyTextBegin', EmptyText);
+    Int('AFirst', 1);
+    Int('ASecond', 2);
+    Note('EpEmptyText');
+    PauseAt('OptEmptyVarBegin', OptEmptyVar);
+    Int('AFirst', 1);
+    Int('ASecond', 2);
+    Note('EpOptEmptyVar');
+    PauseAt('EmptyFarBegin', EmptyFar);
+    Int('AOne', 1);
+    Int('AFour', 4);
+    Arrives('AWide', True, Pattern(6, WideSize));
+    Note('EpEmptyFar');
+  finally
+    FreeAndNil(FDebugger);
+  end;
+  ExpectNoMismatch('EntryParamsProbe');
+end;
+
+procedure TEntryParamTests.TestEmptyRecordsOthers32;
+begin
+  DoTestEmptyRecordsOthers(False, True);
+end;
+
+procedure TEntryParamTests.TestEmptyRecordsOthersRsmOnly32;
+begin
+  DoTestEmptyRecordsOthers(False, False);
+end;
+
+procedure TEntryParamTests.TestEmptyRecords32;
+begin
+  DoTestEmptyRecords(False, True);
+end;
+
+procedure TEntryParamTests.TestEmptyRecordsRsmOnly32;
+begin
+  DoTestEmptyRecords(False, False);
+end;
+
+procedure TEntryParamTests.TestOptimised32;
+begin
+  DoTestOptimised(False, True);
+end;
+
+procedure TEntryParamTests.TestOptimisedRsmOnly32;
+begin
+  DoTestOptimised(False, False);
+end;
+
+procedure TEntryParamTests.TestOptimisedOthers32;
+begin
+  DoTestOptimisedOthers(False, True);
+end;
+
+procedure TEntryParamTests.TestOptimisedOthersRsmOnly32;
+begin
+  DoTestOptimisedOthers(False, False);
+end;
+
 procedure TEntryParamTests.TestFirstBehindHiddenArguments32;
 begin
   DoTestFirstBehindHiddenArguments(False, True);
@@ -1787,21 +2114,15 @@ end;
 
 /// <summary>
 ///   Static, over every routine of the Win64 symbol file: the positions
-///   the reader gives the parameters of a routine in the argument list.
-///   The declared parameters have ascending positions in the order of
-///   their records, and the pointer for the result of a function, whose
-///   record stands behind them and names its slot, has a position none
-///   of them has. A parameter the routine copies has a record that names
-///   the copy, so its position is counted; in front of the declared
-///   parameters stand the pointer for the result and the frame of the
-///   routine around a nested one, which the count has to be told of.
-///   <para>A parameter in front of the pointer -- Self -- whose record
-///   names no home slot is counted as well, and a home slot behind both
-///   tells of a gap that is the pointer, not one in front of that
-///   parameter (three methods of generic lists in the file when
-///   written, whose Self the optimiser keeps in a register).</para>
-///   <para>Left out is a record without fields, which takes no position
-///   and has a record without a place.</para>
+///   the parameters of a routine have in the argument list
+///   (TParamPassing.Win64EntryPosition). The declared parameters have
+///   ascending positions in the order of their records, and the pointer
+///   for the result of a function, whose record stands behind them, has
+///   a position none of them has. A record that names a home slot says
+///   the position by itself.
+///   <para>Left out is a record without a place, which is that of a
+///   record without fields -- it takes no position -- and of a parameter
+///   the routine never reads.</para>
 /// </summary>
 procedure TEntryParamTests.TestParameterPositionsOfTheWholeFile64;
 const
@@ -1811,82 +2132,60 @@ const
   // Fewer than the file has: parameters checked, and copies directly
   // behind the pointer for a result.
   LeastChecked      = 15000;
-  LeastBehindResult = 8;
-  LeastInFront      = 2;
+  LeastBehindResult = 80;
 var
   BehindResult: Integer;
   Checked     : Integer;
-  HomeBehind  : Boolean;
-  InFront     : Integer;
   L           : TRsmLocal;
+  Passing     : TParamPassing;
   Pos         : Integer;
   Prev        : Integer;
   Proc        : TRsmProc;
   Reader      : TRsmReader;
   ResultPos   : Integer;
-  Taken       : set of Byte;
   Wrong       : TStringList;
 
-  function PositionOf(const ALocal: TRsmLocal): Integer;
+  function PositionOf(AIndex: Integer): Integer;
   begin
-    if ALocal.Kind = lkStackParam then
-      Result := (ALocal.BpOffset - FirstHomeSlot) div SlotSize
+    if Proc.Locals[AIndex].Kind = lkStackParam then
+      Result := (Proc.Locals[AIndex].BpOffset - FirstHomeSlot) div SlotSize
     else
-      Result := ALocal.RegParamIdx;
+      Result := Passing.Win64EntryPosition(Proc, AIndex);
   end;
 
 begin
   Reader := TRsmReader.Create;
+  Passing := TParamPassing.Create(Reader);
   Wrong := TStringList.Create;
   try
     Reader.LoadFromFile(ExePath(True));
     Checked := 0;
     BehindResult := 0;
-    InFront := 0;
     for var P: Integer := 0 to Reader.Procs.Count - 1 do
     begin
       Proc := Reader.Procs[P];
       ResultPos := -1;
       for var I: Integer := 0 to Proc.Locals.Count - 1 do
         if (Proc.Locals[I].Kind in [lkRegister, lkStackParam]) and
-           (Reader.Scanner.ByteAt(NativeInt(Proc.Locals[I].StreamOffset)) = TRsmTag.RESULT_TAG) and
-           (Proc.Locals[I].BpOffset >= FirstHomeSlot) then
-          ResultPos := (Proc.Locals[I].BpOffset - FirstHomeSlot) div SlotSize;
+           (Reader.Scanner.ByteAt(NativeInt(Proc.Locals[I].StreamOffset)) = TRsmTag.RESULT_TAG) then
+          ResultPos := PositionOf(I);
       Prev := -1;
-      Taken := [];
-      HomeBehind := False;
-      for var I: Integer := Proc.Locals.Count - 1 downto 0 do
-      begin
-        L := Proc.Locals[I];
-        if not (L.Kind in [lkRegister, lkStackParam]) or ((L.Form and HasPlace) = 0) then Continue;
-        if Reader.Scanner.ByteAt(NativeInt(L.StreamOffset)) = TRsmTag.RESULT_TAG then Continue;
-        // A parameter in front of the pointer whose record names no home
-        // slot, with a home slot behind both: the slot tells of a gap
-        // that is the pointer, not one in front of the parameter.
-        if HomeBehind and (PositionOf(L) < ResultPos) and (L.BpOffset < FirstHomeSlot) then
-          Inc(InFront);
-        HomeBehind := HomeBehind or ((ResultPos >= 0) and (L.BpOffset >= FirstHomeSlot) and
-          (PositionOf(L) > ResultPos));
-      end;
       for var I: Integer := 0 to Proc.Locals.Count - 1 do
       begin
         L := Proc.Locals[I];
         if not (L.Kind in [lkRegister, lkStackParam]) or ((L.Form and HasPlace) = 0) then Continue;
         if Reader.Scanner.ByteAt(NativeInt(L.StreamOffset)) = TRsmTag.RESULT_TAG then Continue;
-        Pos := PositionOf(L);
+        Pos := PositionOf(I);
         Inc(Checked);
-        // A record that names a home slot says the position; nothing
-        // counted behind it moves it.
         if (L.Kind = lkRegister) and ((L.Form and TRsmLocalForm.IN_MEMORY) <> 0) and
            (L.BpOffset >= FirstHomeSlot) and (Pos <> (L.BpOffset - FirstHomeSlot) div SlotSize) then
           Wrong.Add(Format('%s.%s: position %d, and its record names the home slot at +%d',
             [Proc.Name, L.Name, Pos, L.BpOffset]));
-        if (Pos <= Prev) or (Pos = ResultPos) or (Byte(Pos) in Taken) then
+        if (Pos <= Prev) or (Pos = ResultPos) then
           Wrong.Add(Format('%s.%s: position %d behind %d, result at %d', [Proc.Name, L.Name, Pos, Prev, ResultPos]));
         // A copy directly behind the pointer for the result.
         if (ResultPos >= 0) and (Pos = ResultPos + 1) and (L.Kind = lkRegister) and (L.BpOffset < 0) then
           Inc(BehindResult);
-        Include(Taken, Byte(Pos));
         Prev := Pos;
       end;
     end;
@@ -1894,10 +2193,223 @@ begin
     Assert.IsTrue(Checked >= LeastChecked, Format('only %d parameters checked', [Checked]));
     Assert.IsTrue(BehindResult >= LeastBehindResult,
       Format('only %d copies behind the pointer for a result', [BehindResult]));
-    Assert.IsTrue(InFront >= LeastInFront,
-      Format('only %d parameters without a home slot in front of the pointer for a result', [InFront]));
   finally
     Wrong.Free;
+    Passing.Free;
+    Reader.Free;
+  end;
+end;
+
+/// <summary>
+///   Static, over every routine of the Win64 symbol file: the argument
+///   list of a routine as its records say it, laid out here from the
+///   rule alone -- the frame of the routine around a nested one, Self,
+///   the pointer for a result (under safecall the last argument), then
+///   the declared parameters in the order of their records, of which a
+///   record without fields passed by value takes no position -- against
+///   <list type="bullet">
+///     <item>the home slot a record names, which says the position
+///     without the rule: the evidence that the rule is the compiler's,
+///     and</item>
+///     <item>the position the reader and TParamPassing give the
+///     parameter (Win64EntryPosition), for every parameter in a
+///     register.</item>
+///   </list>
+///   <para>The rule does not say the list of a method without a body:
+///   an abstract function that returns through a pointer has no record
+///   of that pointer and none of its records in front names a place
+///   (TRttiInvokableType.Invoke; DPT.Rsm.Format.md §6.107). A home slot
+///   that disagrees is passed over there, and nowhere else.</para>
+/// </summary>
+procedure TEntryParamTests.TestLayoutOfTheWholeFile64;
+const
+  // Bit of the first byte of the payload header: a nested routine.
+  NestedRoutine = $01;
+  SelfName      = 'Self';
+  HasPlace      = TRsmLocalForm.IN_REGISTER or TRsmLocalForm.IN_MEMORY;
+  // Fewer than the file has: parameters laid out, records among them
+  // that name a home slot, nested routines, pointers for a result in
+  // front of the declared parameters, and records without fields.
+  LeastChecked = 25000;
+  LeastAnchors = 5000;
+  LeastNested  = 150;
+  LeastResults = 800;
+  LeastEmpties = 5;
+  // More than the file has: methods without a body.
+  MostBodiless = 3;
+var
+  Anchors  : Integer;
+  Bodiless : Integer;
+  Checked  : Integer;
+  Empties  : Integer;
+  First    : Integer;
+  Header   : NativeInt;
+  L        : TRsmLocal;
+  Nested   : Integer;
+  Next     : Integer;
+  Params   : TArray<Integer>;
+  Passing  : TParamPassing;
+  Placed   : Boolean;
+  Proc     : TRsmProc;
+  Reader   : TRsmReader;
+  ResultIdx: Integer;
+  Results  : Integer;
+  Wrong    : TStringList;
+
+  procedure Check(AIndex: Integer);
+  var
+    Home: Integer;
+    Read: Integer;
+  begin
+    Home := Reader.Scanner.Win64HomeSlotPosition(Proc.Locals[AIndex]);
+    if Home >= 0 then
+    begin
+      Inc(Anchors);
+      if Home <> Next then
+      begin
+        if (ResultIdx < 0) and not Placed then
+          Inc(Bodiless)
+        else
+          Wrong.Add(Format('%s.%s: laid out at %d, and its record names the home slot of %d',
+            [Proc.Name, Proc.Locals[AIndex].Name, Next, Home]));
+      end;
+    end;
+    Placed := Placed or ((Proc.Locals[AIndex].Form and HasPlace) <> 0);
+    if Proc.Locals[AIndex].Kind = lkRegister then
+    begin
+      Read := Passing.Win64EntryPosition(Proc, AIndex);
+      if Read <> Next then
+        Wrong.Add(Format('%s.%s: laid out at %d, read at %d', [Proc.Name, Proc.Locals[AIndex].Name, Next, Read]));
+    end;
+    Inc(Checked);
+    Inc(Next);
+  end;
+
+begin
+  Reader := TRsmReader.Create;
+  Passing := TParamPassing.Create(Reader);
+  Wrong := TStringList.Create;
+  try
+    Reader.LoadFromFile(ExePath(True));
+    Anchors := 0;
+    Bodiless := 0;
+    Checked := 0;
+    Empties := 0;
+    Nested := 0;
+    Results := 0;
+    for var P: Integer := 0 to Reader.Procs.Count - 1 do
+    begin
+      Proc := Reader.Procs[P];
+      Params := nil;
+      ResultIdx := -1;
+      for var I: Integer := 0 to Proc.Locals.Count - 1 do
+        if Proc.Locals[I].Kind in [lkRegister, lkStackParam] then
+          if Reader.Scanner.ByteAt(NativeInt(Proc.Locals[I].StreamOffset)) = TRsmTag.RESULT_TAG then
+            ResultIdx := I
+          else
+            Params := Params + [I];
+      if (Params = nil) and (ResultIdx < 0) then Continue;
+      Header := NativeInt(Proc.StreamOffset);
+      Header := Header + 2 + Reader.Scanner.ByteAt(Header + 1);
+      Placed := False;
+      Next := 0;
+      if (Reader.Scanner.ByteAt(Header) and NestedRoutine) <> 0 then
+      begin
+        Next := 1;
+        Inc(Nested);
+      end;
+      First := 0;
+      if (Params <> nil) and (Proc.Locals[Params[0]].Name = SelfName) then
+      begin
+        Check(Params[0]);
+        First := 1;
+      end;
+      if (ResultIdx >= 0) and (Proc.CallingConvention <> ccSafeCall) then
+      begin
+        Check(ResultIdx);
+        Inc(Results);
+      end;
+      for var I: Integer := First to High(Params) do
+      begin
+        L := Proc.Locals[Params[I]];
+        if (not L.ByReference) and Passing.IsEmptyRecord(Proc, L) then
+          Inc(Empties)
+        else
+          Check(Params[I]);
+      end;
+      if (ResultIdx >= 0) and (Proc.CallingConvention = ccSafeCall) then
+        Check(ResultIdx);
+    end;
+    Assert.AreEqual('', Copy(Wrong.Text, 1, 4000).Trim, 'the argument lists');
+    Assert.IsTrue(Checked >= LeastChecked, Format('only %d parameters laid out', [Checked]));
+    Assert.IsTrue(Anchors >= LeastAnchors, Format('only %d records that name a home slot', [Anchors]));
+    Assert.IsTrue(Nested >= LeastNested, Format('only %d nested routines', [Nested]));
+    Assert.IsTrue(Results >= LeastResults, Format('only %d pointers for a result', [Results]));
+    Assert.IsTrue(Empties >= LeastEmpties, Format('only %d records without fields', [Empties]));
+    Assert.IsTrue(Bodiless <= MostBodiless, Format('%d home slots passed over', [Bodiless]));
+  finally
+    Wrong.Free;
+    Passing.Free;
+    Reader.Free;
+  end;
+end;
+
+/// <summary>
+///   Static, the Win64 symbol file: the positions of the parameters of
+///   fixture routines as their declarations say them -- the frame of
+///   the routine around in front of a nested one, Self, the pointer for
+///   a result in front of the declared parameters and under safecall
+///   behind them, and no position for a record without fields unless it
+///   is passed as var. All but the last two are compiled with
+///   optimisation, so that their records name no home slot.
+/// </summary>
+procedure TEntryParamTests.TestPositionsByDeclaration64;
+var
+  Passing: TParamPassing;
+  Reader : TRsmReader;
+
+  procedure Expect(const ARoutine: String; const ANames: array of String; const APositions: array of Integer);
+  var
+    Found: Integer;
+    Proc : TRsmProc;
+  begin
+    Found := 0;
+    for var P: Integer := 0 to Reader.Procs.Count - 1 do
+      if Reader.Procs[P].Name = ARoutine then
+      begin
+        Proc := Reader.Procs[P];
+        for var N: Integer := 0 to High(ANames) do
+          for var I: Integer := 0 to Proc.Locals.Count - 1 do
+            if (Proc.Locals[I].Kind = lkRegister) and (Proc.Locals[I].Name = ANames[N]) then
+            begin
+              Assert.AreEqual(APositions[N], Passing.Win64EntryPosition(Proc, I), ARoutine + '.' + ANames[N]);
+              Inc(Found);
+            end;
+      end;
+    Assert.AreEqual(Integer(Length(ANames)), Found, 'parameters found of ' + ARoutine);
+  end;
+
+begin
+  Reader := TRsmReader.Create;
+  Passing := TParamPassing.Create(Reader);
+  try
+    Reader.LoadFromFile(ExePath(True));
+    Expect('EpOptText', ['Result', 'AFirst', 'ASecond'], [0, 1, 2]);
+    Expect('TEpHost.OptName', ['Self', 'Result', 'AFirst', 'ASecond'], [0, 1, 2, 3]);
+    Expect('EpOptInner', ['AFirst', 'ASecond'], [1, 2]);
+    Expect('EpOptInnerText', ['Result', 'AFirst', 'ASecond'], [1, 2, 3]);
+    Expect('TEpHost.OptMake', ['Result', 'AFirst', 'ASecond'], [0, 1, 2]);
+    Expect('EpOptCopy', ['Result', 'AWide', 'AFirst', 'ASecond'], [0, 1, 2, 3]);
+    Expect('EpOptEmpty', ['AFirst', 'ASecond'], [0, 1]);
+    Expect('EpOptEmptyText', ['Result', 'AFirst', 'ASecond'], [0, 1, 2]);
+    Expect('EpOptEmptySafe', ['AFirst', 'ASecond', 'Result'], [0, 1, 2]);
+    Expect('EpOptEmptyVar', ['AEmpty', 'AFirst', 'ASecond'], [0, 1, 2]);
+    // Not optimised: the records of the declared parameters name their
+    // home slots.
+    Expect('EpEmptyText', ['Result', 'AFirst', 'ASecond'], [0, 1, 2]);
+    Expect('EpEmptyFar', ['AOne', 'AFour', 'AWide'], [0, 3, 4]);
+  finally
+    Passing.Free;
     Reader.Free;
   end;
 end;
@@ -2025,6 +2537,46 @@ end;
 procedure TEntryParamTests.TestResultPointerRsmOnly64;
 begin
   DoTestResultPointer(True, False);
+end;
+
+procedure TEntryParamTests.TestOptimised64;
+begin
+  DoTestOptimised(True, True);
+end;
+
+procedure TEntryParamTests.TestOptimisedRsmOnly64;
+begin
+  DoTestOptimised(True, False);
+end;
+
+procedure TEntryParamTests.TestOptimisedOthers64;
+begin
+  DoTestOptimisedOthers(True, True);
+end;
+
+procedure TEntryParamTests.TestOptimisedOthersRsmOnly64;
+begin
+  DoTestOptimisedOthers(True, False);
+end;
+
+procedure TEntryParamTests.TestEmptyRecordsOthers64;
+begin
+  DoTestEmptyRecordsOthers(True, True);
+end;
+
+procedure TEntryParamTests.TestEmptyRecordsOthersRsmOnly64;
+begin
+  DoTestEmptyRecordsOthers(True, False);
+end;
+
+procedure TEntryParamTests.TestEmptyRecords64;
+begin
+  DoTestEmptyRecords(True, True);
+end;
+
+procedure TEntryParamTests.TestEmptyRecordsRsmOnly64;
+begin
+  DoTestEmptyRecords(True, False);
 end;
 
 procedure TEntryParamTests.TestFirstBehindHiddenArguments64;

@@ -36,11 +36,11 @@ type
   private
     FReader: TRsmReader;
     function Is32Bit: Boolean;
-    function IsEmptyRecord(const AProc: TRsmProc; const ALocal: TRsmLocal): Boolean;
     function Win32IsPushed(const AProc: TRsmProc; AIndex: Integer; AHasFrame: Boolean): Boolean;
   public
     constructor Create(AReader: TRsmReader);
     function ArrivesInXmmRegister(const AProc: TRsmProc; AIndex: Integer): Boolean;
+    function IsEmptyRecord(const AProc: TRsmProc; const ALocal: TRsmLocal): Boolean;
     function IsPushedByCaller(const ALocal: TRsmLocal; AHasFrame: Boolean): Boolean;
     function PassedAsAddress(const AProc: TRsmProc; AIndex: Integer; out ACopiedByRoutine: Boolean): Boolean;
     function HasForeignConvention(const AProc: TRsmProc): Boolean;
@@ -49,6 +49,7 @@ type
     function Win32EntryRegisterPosition(const AProc: TRsmProc; AIndex: Integer; AHasFrame: Boolean): Byte;
     function Win32PushedWidth(const AProc: TRsmProc; AIndex: Integer): Integer;
     function Win32SlotOrder(const AProc: TRsmProc): TArray<Integer>;
+    function Win64EntryPosition(const AProc: TRsmProc; AIndex: Integer): Integer;
   end;
 
 implementation
@@ -78,8 +79,9 @@ begin
 end;
 
 /// <summary>
-///   Whether the type of ALocal is a record without fields, which takes
-///   no register.
+///   Whether the type of ALocal is a record without fields. Nothing is
+///   passed for a parameter of such a type by value or as const: it
+///   takes no register on Win32 and no position on Win64.
 /// </summary>
 function TParamPassing.IsEmptyRecord(const AProc: TRsmProc; const ALocal: TRsmLocal): Boolean;
 var
@@ -127,9 +129,10 @@ end;
 ///   Win32: the position among the parameter registers (0 = EAX, 1 = EDX,
 ///   2 = ECX) of the parameter AIndex of AProc, counted over the records
 ///   in front of it. A parameter the caller pushed takes no register
-///   (IsPushedByCaller), and neither does a record without
-///   fields. TRsmLocal.RegParamIdx counts the pushed parameter with the
-///   stored form and the empty record (DPT.Rsm.Format.md §6.61).
+///   (IsPushedByCaller), and neither does a record without fields
+///   unless its address is passed (var, out). TRsmLocal.RegParamIdx
+///   counts the pushed parameter with the stored form and the empty
+///   record (DPT.Rsm.Format.md §6.61).
 /// </summary>
 function TParamPassing.Win32EntryRegisterPosition(const AProc: TRsmProc; AIndex: Integer; AHasFrame: Boolean): Byte;
 var
@@ -140,8 +143,36 @@ begin
   begin
     L := AProc.Locals[K];
     if IsPushedByCaller(L, AHasFrame) then Continue;
-    if IsEmptyRecord(AProc, L) then Continue;
+    if (not L.ByReference) and IsEmptyRecord(AProc, L) then Continue;
     Inc(Result);
+  end;
+end;
+
+/// <summary>
+///   Win64: the position (0-based) in the argument list of the parameter
+///   AIndex of AProc. TRsmLocal.RegParamIdx is the position by the order
+///   of the records, which gives a record without fields a position
+///   although nothing is passed for it; the parameters counted on from
+///   it are one position earlier. A record that names a home slot says
+///   the position, of its parameter and of those counted on from it.
+///   The pointer for a result stands in front of the declared parameters
+///   (under safecall behind them, like one of them).
+/// </summary>
+function TParamPassing.Win64EntryPosition(const AProc: TRsmProc; AIndex: Integer): Integer;
+var
+  L: TRsmLocal;
+begin
+  L := AProc.Locals[AIndex];
+  Result := L.RegParamIdx;
+  if (FReader.Scanner.ByteAt(NativeInt(L.StreamOffset)) = TRsmTag.RESULT_TAG) and
+     (AProc.CallingConvention <> ccSafeCall) then Exit;
+  if FReader.Scanner.Win64HomeSlotPosition(L) >= 0 then Exit;
+  for var K: Integer := AIndex - 1 downto 0 do
+  begin
+    L := AProc.Locals[K];
+    if FReader.Scanner.Win64HomeSlotPosition(L) >= 0 then Exit;
+    if (not L.ByReference) and IsEmptyRecord(AProc, L) then
+      Dec(Result);
   end;
 end;
 
@@ -381,15 +412,17 @@ const
 var
   Cur: Integer;
   L  : TRsmLocal;
+  Pos: Integer;
 begin
   Result := False;
   AOffset := 0;
   L := AProc.Locals[AIndex];
   if not Is32Bit then
   begin
-    Result := L.RegParamIdx >= Win64ParamRegisters;
+    Pos := Win64EntryPosition(AProc, AIndex);
+    Result := Pos >= Win64ParamRegisters;
     if Result then
-      AOffset := Win64FirstSlot + Win64SlotSize * L.RegParamIdx;
+      AOffset := Win64FirstSlot + Win64SlotSize * Pos;
     Exit;
   end;
   if IsPushedByCaller(L, AHasFrame) or not Win32IsPushed(AProc, AIndex, AHasFrame) then Exit;

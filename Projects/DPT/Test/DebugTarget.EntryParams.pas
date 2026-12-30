@@ -48,6 +48,22 @@
 //   * TEpRec1, TEpRec2, TEpRec4 (records that fit a register on both
 //     platforms), TEpEvent (a method pointer) and EpStdSmall,
 //     EpStdSmallConst -- parameters of these types under stdcall.
+//   * EpOptText, TEpHost.OptName, EpOptOuter with the nested EpOptInner
+//     and EpOptInnerText, TEpHost.OptMake, EpOptCopy -- compiled with
+//     optimisation: a function with a pointer for its result, a method
+//     like it, a nested routine and a nested function, a static class
+//     function, and a function with a record passed by value in front.
+//     The routine keeps its parameters where it likes, so that their
+//     records say nothing of the place they arrive in.
+//   * TEpEmpty (a record without fields) and EpOptEmpty, EpOptEmptyText,
+//     EpOptEmptySafe (compiled with optimisation), EpEmptyConst,
+//     EpEmptyStd, EpEmptyText -- a parameter of that type by value, as
+//     const and under stdcall and safecall, in front of and between
+//     other parameters, in procedures and in functions with a pointer
+//     for their result. EpOptEmptyVar has it as var, where its address
+//     is passed, and EpEmptyFar twice, in front of four integers and
+//     behind them, with a record the routine copies as the last
+//     parameter.
 //   * EpAsmStd (written in assembler) and EpAlignedStd, EpAligned8Std,
 //     EpAligned2Std, EpAligned1Std (the same body under {$CODEALIGN 16},
 //     8, 2 and 1) -- stdcall functions whose proc records differ in the
@@ -68,6 +84,9 @@
 interface
 
 type
+
+  TEpEmpty = record
+  end;
 
   TEpWide = packed record
     EpA: Integer;
@@ -136,6 +155,8 @@ type
   public
     function Take(AOne, ATwo: Integer; AArr: TEpArr8; ASet: TEpSet32): Integer;
     function Make(AShort: TEpShort7; ALast: Integer): TEpWide;
+    function OptName(AFirst, ASecond: Integer): string;
+    class function OptMake(AFirst, ASecond: Integer): TEpWide; static;
   end;
 
 procedure EntryParamsProbe(ASeed: Integer);
@@ -631,6 +652,131 @@ function EpAligned8Std(AFirst, ASecond: Integer): Integer; stdcall; forward;
 function EpAligned2Std(AFirst, ASecond: Integer): Integer; stdcall; forward;
 function EpAligned1Std(AFirst, ASecond: Integer): Integer; stdcall; forward;
 
+{$O+}
+// Routine 42.
+function EpOptText(AFirst, ASecond: Integer): string;
+begin // EP-BP: OptTextBegin
+  Result := IntToStr(AFirst);
+  Result := Result + IntToStr(ASecond);
+  EpSink(Length(Result));
+end;
+
+// Routine 43.
+function TEpHost.OptName(AFirst, ASecond: Integer): string;
+begin // EP-BP: OptNameBegin
+  Result := IntToStr(AFirst);
+  Result := Result + IntToStr(ASecond);
+  EpSink(Length(Result));
+end;
+
+// Routines 44 and 45: EpOptInner and EpOptInnerText.
+function EpOptOuter(ABase: Integer): Integer;
+var
+  LBase: Integer;
+
+  function EpOptInner(AFirst, ASecond: Integer): Integer;
+  begin // EP-BP: OptInnerBegin
+    EpSink(AFirst);
+    EpSink(ASecond);
+    Result := LBase + AFirst + ASecond;
+  end;
+
+  function EpOptInnerText(AFirst, ASecond: Integer): string;
+  begin // EP-BP: OptInnerTextBegin
+    Result := IntToStr(LBase + AFirst);
+    Result := Result + IntToStr(ASecond);
+    EpSink(Length(Result));
+  end;
+
+begin
+  LBase := ABase;
+  Result := EpOptInner(EpInt(44, 0), EpInt(44, 1));
+  Result := Result + Length(EpOptInnerText(EpInt(45, 0), EpInt(45, 1)));
+end;
+
+// Routine 46.
+class function TEpHost.OptMake(AFirst, ASecond: Integer): TEpWide;
+begin // EP-BP: OptMakeBegin
+  EpSink(AFirst);
+  EpSink(ASecond);
+  Result.EpA := AFirst;
+  Result.EpB := ASecond;
+  Result.EpC := 0;
+  Result.EpD := 0;
+  Result.EpE := 0;
+  Result.EpF := AFirst + ASecond;
+end;
+
+// Routine 47.
+function EpOptCopy(AWide: TEpWide; AFirst, ASecond: Integer): string;
+begin // EP-BP: OptCopyBegin
+  Inc(AWide.EpA);
+  Result := IntToStr(AWide.EpA + AFirst);
+  Result := Result + IntToStr(ASecond);
+  EpSink(Length(Result));
+end;
+
+// Routine 48.
+function EpOptEmpty(AEmpty: TEpEmpty; AFirst, ASecond: Integer): Integer;
+begin // EP-BP: OptEmptyBegin
+  Result := AFirst + ASecond;
+  EpSink(Result);
+end;
+
+// Routine 49.
+function EpOptEmptyText(AFirst: Integer; const AEmpty: TEpEmpty; ASecond: Integer): string;
+begin // EP-BP: OptEmptyTextBegin
+  Result := IntToStr(AFirst);
+  Result := Result + IntToStr(ASecond);
+  EpSink(Length(Result));
+end;
+
+// Routine 52.
+function EpOptEmptySafe(AEmpty: TEpEmpty; AFirst, ASecond: Integer): string; safecall;
+begin // EP-BP: OptEmptySafeBegin
+  Result := IntToStr(AFirst);
+  Result := Result + IntToStr(ASecond);
+  EpSink(Length(Result));
+end;
+
+// Routine 54.
+function EpOptEmptyVar(var AEmpty: TEpEmpty; AFirst, ASecond: Integer): Integer;
+begin // EP-BP: OptEmptyVarBegin
+  Result := AFirst + ASecond;
+  EpSink(Result);
+end;
+{$O-}
+
+// Routine 50.
+function EpEmptyConst(const AEmpty: TEpEmpty; AFirst, ASecond: Integer): Integer;
+begin // EP-BP: EmptyConstBegin
+  Result := AFirst + ASecond;
+  EpSink(Result);
+end;
+
+// Routine 51.
+function EpEmptyStd(AEmpty: TEpEmpty; AFirst, ASecond: Integer): Integer; stdcall;
+begin // EP-BP: EmptyStdBegin
+  Result := AFirst + ASecond;
+  EpSink(Result);
+end;
+
+// Routine 53.
+function EpEmptyText(AEmpty: TEpEmpty; AFirst, ASecond: Integer): string;
+begin // EP-BP: EmptyTextBegin
+  Result := IntToStr(AFirst);
+  Result := Result + IntToStr(ASecond);
+  EpSink(Length(Result));
+end;
+
+// Routine 55.
+function EpEmptyFar(AEmpty: TEpEmpty; AOne, ATwo, AThree, AFour: Integer; AOther: TEpEmpty; AWide: TEpWide): Integer;
+begin // EP-BP: EmptyFarBegin
+  Inc(AWide.EpA);
+  Result := AOne + ATwo + AThree + AFour + AWide.EpA;
+  EpSink(Result);
+end;
+
 procedure EntryParamsProbe(ASeed: Integer);
 var
   LArr4 : TEpArr4;
@@ -648,6 +794,7 @@ var
   LRec4 : TEpRec4;
   LRec8 : TEpRec8;
   LSet8 : TEpSet8;
+  LEmpty: TEpEmpty;
   LWide : TEpWide;
 
   // The arguments of the routine ARoutine that takes the structured
@@ -758,6 +905,25 @@ begin
   EpSink(EpAligned8Std(EpInt(39, 0), EpInt(39, 1)));
   EpSink(EpAligned2Std(EpInt(40, 0), EpInt(40, 1)));
   EpSink(EpAligned1Std(EpInt(41, 0), EpInt(41, 1)));
+  EpSink(Length(EpOptText(EpInt(42, 0), EpInt(42, 1))));
+  LHost := TEpHost.Create;
+  try
+    EpSink(Length(LHost.OptName(EpInt(43, 0), EpInt(43, 1))));
+  finally
+    LHost.Free;
+  end;
+  EpSink(EpOptOuter(ASeed));
+  LWide := TEpHost.OptMake(EpInt(46, 0), EpInt(46, 1));
+  EpSink(LWide.EpF);
+  EpSink(Length(EpOptCopy(EpWideOf(47, 0), EpInt(47, 1), EpInt(47, 2))));
+  EpSink(EpOptEmpty(LEmpty, EpInt(48, 1), EpInt(48, 2)));
+  EpSink(Length(EpOptEmptyText(EpInt(49, 0), LEmpty, EpInt(49, 2))));
+  EpSink(EpEmptyConst(LEmpty, EpInt(50, 1), EpInt(50, 2)));
+  EpSink(EpEmptyStd(LEmpty, EpInt(51, 1), EpInt(51, 2)));
+  EpSink(Length(EpOptEmptySafe(LEmpty, EpInt(52, 1), EpInt(52, 2))));
+  EpSink(Length(EpEmptyText(LEmpty, EpInt(53, 1), EpInt(53, 2))));
+  EpSink(EpOptEmptyVar(LEmpty, EpInt(54, 1), EpInt(54, 2)));
+  EpSink(EpEmptyFar(LEmpty, EpInt(55, 1), EpInt(55, 2), EpInt(55, 3), EpInt(55, 4), LEmpty, EpWideOf(55, 6)));
 end;
 
 {$CODEALIGN 16}
