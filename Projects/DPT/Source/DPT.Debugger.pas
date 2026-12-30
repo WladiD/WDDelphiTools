@@ -207,6 +207,8 @@ type
     FCallResultSlot          : UIntPtr;    // = FCallScratch + 16 (string @Result)
     FCallResultReg           : UInt64;     // captured EAX/RAX at return
     FCallOk                  : Boolean;    // call completed & captured
+    /// Signaled while no debug loop is pending or running: reset by the
+    /// thread that is about to run one, set again when the loop ends.
     FFinishedEvent           : TEvent;
     FFirstBreak              : Boolean;
     FIgnoredExceptions       : IList<String>;
@@ -353,6 +355,7 @@ type
     procedure HandleException(const ADebugEvent: TDebugEvent; var AContinueStatus: Cardinal);
     procedure HandleExitThread(const ADebugEvent: TDebugEvent);
     procedure HandleOutputDebugString(const ADebugEvent: TDebugEvent);
+    procedure RunDebugLoop(const AExecutablePath: string);
     procedure AppendOutputLine(ASource: TCapturedOutputSource; const AText: String);
     procedure ConsumePipeBytes(ASource: TCapturedOutputSource; var APartial: TBytes;
       const ABytes: TBytes; ALength: Integer);
@@ -629,6 +632,9 @@ begin
   FDebugger := ADebugger;
   FExecutablePath := AExecutablePath;
   FreeOnTerminate := True;
+  // The thread starts running after this constructor. From here on the
+  // debugger has a debug loop to wait for when it is ended.
+  FDebugger.FFinishedEvent.ResetEvent;
 end;
 
 procedure TDebuggerThread.Execute;
@@ -685,7 +691,7 @@ begin
   FBreakpointHitEvent := TEvent.Create(nil, False, False, '');
   FCallReturnEvent := TEvent.Create(nil, False, False, '');
   FReadyEvent := TEvent.Create(nil, False, False, '');
-  FFinishedEvent := TEvent.Create(nil, True, False, '');
+  FFinishedEvent := TEvent.Create(nil, True, True, '');
   FOutputBuffer := Collections.NewPlainList<TCapturedOutputLine>;
   FOutputLock := TCriticalSection.Create;
   FOutputNextIndex := 1;
@@ -4213,7 +4219,30 @@ begin
   end;
 end;
 
+/// <summary>
+///   Runs the debug loop for the program AExecutablePath and returns when
+///   the process has ended or was detached. The end of the loop is
+///   signaled on every way out, also when the process could not be
+///   started, so that nobody waits for a loop that is no longer there. A
+///   debugger that was ended before the loop began starts no process.
+/// </summary>
 procedure TDebugger.StartDebugging(const AExecutablePath: string);
+begin
+  try
+    if not FTerminated then
+      RunDebugLoop(AExecutablePath);
+  finally
+    FBreakpointHitEvent.SetEvent;
+    FFinishedEvent.SetEvent;
+  end;
+end;
+
+/// <summary>
+///   Starts the program AExecutablePath under the debugger and handles its
+///   debug events until the process ends. Raises when the output pipes or
+///   the process cannot be created.
+/// </summary>
+procedure TDebugger.RunDebugLoop(const AExecutablePath: string);
 var
   ContinueStatus: Cardinal;
   DebugEvent    : TDebugEvent;
@@ -4301,8 +4330,6 @@ begin
     if not ContinueDebugEvent(DebugEvent.dwProcessId, DebugEvent.dwThreadId, ContinueStatus) then
       Break;
   end;
-  FBreakpointHitEvent.SetEvent;
-  FFinishedEvent.SetEvent;
 end;
 
 // --- IEvalProcessAccess implementation --------------------------------
