@@ -29,6 +29,7 @@ uses
   Test.DPT.Sets,
   Test.DPT.RefParams,
   Test.DPT.RecordParams,
+  Test.DPT.EntryParams,
   Test.DPT.InlineBlocks,
   Test.DPT.CharTypes,
   Test.DPT.ClosureSelf,

@@ -88,7 +88,7 @@ type
     /// names -- holds the address of the value: one declared by reference
     /// (TRsmLocal.ByReference), and a value or <c>const</c> parameter the
     /// caller passes the address of, where the routine works through it
-    /// or has not made its copy yet (TDebugger.PassedAsAddress).
+    /// or has not made its copy yet (TParamPassing.PassedAsAddress).
     /// <c>RawBytes</c> are the bytes read at that address, none where
     /// nothing can be read at it.
     ByReference : Boolean;
