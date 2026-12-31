@@ -406,7 +406,9 @@ uses
 
   System.Classes,
 
-  mormot.core.base;
+  mormot.core.base,
+
+  DPT.Identifiers;
 
 function CompareProcBySegmentOffset(const A, B): Integer;
 var
@@ -518,7 +520,7 @@ function TRsmScanner.FindProcByNameAt(const AName: String;
 var
   Key: String;
 begin
-  Key := LowerCase(AName);
+  Key := IdentifierKey(AName);
   if FProcByName.TryGetValue(Key, Result) and
      (FProcs[Result].SegmentOffset = ASegmentOffset) then
     Exit;
@@ -952,7 +954,7 @@ begin
     Decoded := DecodeProcAddrPayload(PayloadOff);
   // $00 / $80 header: external / cross reference, carries no address.
   IsReference := (ByteAt(PayloadOff) and $7F) = 0;
-  Key := LowerCase(Name);
+  Key := IdentifierKey(Name);
   if not FProcByName.TryGetValue(Key, ExistingIdx) then
     ExistingIdx := -1;
   if ExistingIdx < 0 then
@@ -963,7 +965,7 @@ begin
     // both the prefixed and the bare form, so register the
     // alias too when the stored name starts with "@".
     if (Length(Name) > 0) and (Name[1] = '@') then
-      FProcByName[LowerCase(Copy(Name, 2, MaxInt))] := NewIdx;
+      FProcByName[IdentifierKey(Copy(Name, 2, MaxInt))] := NewIdx;
     // The routine of a generic instance: the name without the unit of
     // the generic type, unless another routine has it already.
     if Name[1] = '{' then
@@ -971,7 +973,7 @@ begin
       BraceEnd := Pos('}', Name);
       if (BraceEnd > 1) and (BraceEnd < Length(Name)) then
       begin
-        Key := LowerCase(Copy(Name, BraceEnd + 1, MaxInt));
+        Key := IdentifierKey(Copy(Name, BraceEnd + 1, MaxInt));
         if not FProcByName.TryGetValue(Key, ExistingIdx) then
           FProcByName[Key] := NewIdx;
       end;
@@ -1266,7 +1268,7 @@ var
   Prev: Integer;
   Uv  : TRsmUnitVariable;
 begin
-  Key := LowerCase(AName);
+  Key := IdentifierKey(AName);
   FGlobalByName[Key] := ARecord.TypeIdx;
   FGlobalFileOffset[Key] := ARecordPos;
   FGlobalSourceFileIdx[Key] := FCurrentSourceFileIdx;
@@ -1422,7 +1424,7 @@ end;
 /// </summary>
 function TRsmScanner.LastUnitVariableNamed(const AName: String): Integer;
 begin
-  if not FUnitVariableByName.TryGetValue(LowerCase(AName), Result) then
+  if not FUnitVariableByName.TryGetValue(IdentifierKey(AName), Result) then
     Result := -1;
 end;
 
@@ -2546,7 +2548,7 @@ begin
          (UInt32(ByteAt(PayloadOff + 2)) shl 16) or
          (UInt32(ByteAt(PayloadOff + 3)) shl 24);
   UnitName := SourceFileToUnitName(FileName);
-  LowerKey := LowerCase(UnitName);
+  LowerKey := IdentifierKey(UnitName);
   if not FSourceFileByName.TryGetValue(LowerKey, Idx) then
   begin
     SF.SourceFile  := FileName;
@@ -2965,7 +2967,7 @@ end;
 /// </summary>
 function TRsmScanner.FindSourceFileByUnitName(const AUnitName: String): Integer;
 begin
-  if not FSourceFileByName.TryGetValue(LowerCase(AUnitName), Result) then
+  if not FSourceFileByName.TryGetValue(IdentifierKey(AUnitName), Result) then
     Result := -1;
 end;
 

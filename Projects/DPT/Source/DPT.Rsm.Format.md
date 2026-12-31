@@ -52,8 +52,8 @@ known to be missing.
   runs first, for the structs themselves and the size of a record; the
   pass that searched the file for `$2C` records is removed (§4.9).
 * **Endianness**: little-endian throughout for multi-byte integers.
-* **String encoding**: ANSI (`TEncoding.ANSI.GetString`), see
-  [DPT.Rsm.BufferIO.pas `RsmReadIdentifier`](DPT.Rsm.BufferIO.pas).
+* **String encoding**: UTF-8. A name of plain ASCII, which most are,
+  has one byte per character; see §2 "Names beyond ASCII".
 
 The scanner walks the stream byte-by-byte from offset 0, dispatching on
 the tag byte:
@@ -93,12 +93,14 @@ Most record names use the same shape:
 <NameLen: u8>  <name-bytes>
 ```
 
-`NameLen` is rejected outside `[1, 64]` by default. Each name byte must
-be one of `A-Z`, `a-z`, `0-9`, `_`, `.`, `$`, `<`, `>`, `,`, `@`. The
-dotted / generic / `@`-prefixed punctuation accepts identifiers such as
-`TFormMain.Create`, `TList<TFoo>.Add`, `@MyName`,
-`TFormMain.Create$ActRec`. See `RsmIsPrintableAscii` and
-`RsmReadIdentifier` in [DPT.Rsm.BufferIO.pas](DPT.Rsm.BufferIO.pas).
+`NameLen` is rejected outside `[1, 64]` by default. It counts bytes.
+Each ASCII byte of a name must be one of `A-Z`, `a-z`, `0-9`, `_`, `.`,
+`$`, `<`, `>`, `,`, `@`. The dotted / generic / `@`-prefixed punctuation
+accepts identifiers such as `TFormMain.Create`, `TList<TFoo>.Add`,
+`@MyName`, `TFormMain.Create$ActRec`. A byte from `$80` on belongs to a
+character beyond ASCII (next heading). See `RsmIsPrintableAscii`,
+`RsmNameCharLen` and `RsmReadIdentifier` in
+[DPT.Rsm.BufferIO.pas](DPT.Rsm.BufferIO.pas).
 
 The cap of 64 is **not a property of the format** — the length prefix is
 one byte and the linker writes longer names. It is a false-positive
@@ -109,6 +111,133 @@ record has its own reader (`RsmReadRoutineName`), which allows up to 255
 bytes and the extra characters a routine name may hold (§4.1). Some
 record variants impose narrower limits (e.g. `$27` global-prim caps
 `NameLen` at 40); the per-record sections below give exact bounds.
+
+### Names beyond ASCII
+
+The compiler writes every name as **UTF-8**, and a name may hold any
+character of the Basic Multilingual Plane from U+0080 on:
+`AAufmaßbeleg` is `0D 41 41 75 66 6D 61 C3 9F 62 65 6C 65 67`, `Lλ` is
+`03 4C CE BB`, `L数` is `04 4C E6 95 B0`. The length byte counts the
+bytes, so a name has fewer characters than its length says. Nothing
+else about a record changes: the bytes behind the name are the ones of
+a name in plain ASCII.
+
+What the compiler takes (Delphi 13, tried with the fixture unit
+DebugTarget.NonAscii, which compiles only because of it):
+
+* a letter of any script, and also a character that is no letter — a
+  parameter `A€` and a local `L☺` compile;
+* no character outside the Basic Multilingual Plane: a letter (U+10400)
+  and an emoji (U+1F600) are both error E2038. A name therefore has
+  sequences of two and three bytes and none of four;
+* upper and lower case are the same letter beyond ASCII as well:
+  `lübertrag` names `LÜbertrag`, `LΛ` names `Lλ`.
+
+**One definition of such a character.**
+[`RsmNameCharLen`](DPT.Rsm.BufferIO.pas) gives the length of the
+character at a position, 2 or 3, or 0: for a well-formed sequence that
+ends inside the name and is neither a longer form of a shorter
+character (`C0`/`C1`, `E0` with a second byte below `A0`) nor half of a
+surrogate pair (`ED` with a second byte above `9F`) nor a sequence of
+four bytes. The readers that had ASCII only ask it for the bytes from
+`$80` on: `RsmReadIdentifier` (parameters, locals, unit variables, the
+fields of a record's type information), `RsmReadRoutineName` (`$28`)
+and the name of a class or record in
+[DPT.Rsm.StructDiscoverer.pas](DPT.Rsm.StructDiscoverer.pas)
+(`IsStructName`). They decode a name with such a character as UTF-8 and
+one without it byte by byte
+([`IdentifierFromBytes`](DPT.Identifiers.pas)). Three readers took such
+names before and are as they were: the `$2A` entry checks for UTF-8
+itself (and would take a sequence of four bytes), the `$25` constant
+takes any byte from `$80` on, and the members of the definitions of
+§4.21 are not checked for their characters; all three decode with
+`UTF8ToString`. No test needs them to be stricter.
+
+Until this was read, a parameter or local with such a name was missing
+from its routine (the records behind it were read); a routine with such
+a name was no routine, and its code counted as code of the routine in
+front of it, whose locals a pause in it showed; a class or record with
+such a name was not found; and a record with such a name was looked for
+at the wrong place behind its name — the position was computed from
+the number of characters.
+
+**The other sources spell names the same way.** The `.map` file
+(`0001:00100D5C  DebugTarget.NonAscii.TNaBeleg.Pr C3 BC fe`), the TD32
+information and the type information in the running program (the class
+name in the VMT, the names of properties and units) are UTF-8 as well.
+[DPT.MapFileParser.pas](DPT.MapFileParser.pas) (the names of the public
+symbols), [DPT.Td32.Reader.pas](DPT.Td32.Reader.pas) and the debugger
+for the class of an instance and of an exception
+(`ReadClassNameFromVMT`, which `ReadExceptionClassName` now calls
+instead of reading the name a second time) read them with
+`IdentifierFromBytes`, which takes bytes that are no UTF-8 in the code
+page of the system, as all names were taken before. Before, a routine
+with such a name was not found in the `.map` file, and an instance of a
+class with such a name had no class for the debugger: `evaluate` of the
+instance and of a field only its own class has failed, an interface
+reference was not named by the class behind it
+(`StrictObjectClassName` took a letter beyond ASCII for no letter), and
+an exception of such a class was reported under a garbled name, which
+no entry of the ignore list matched. The other names the debugger reads
+from the type information — of properties and of the unit — are still
+read in the code page of the system (§6.109).
+
+**Comparing names.** `SameText` and `LowerCase` know the letters A to Z
+only. [DPT.Identifiers.pas](DPT.Identifiers.pas) has the comparison the
+compiler makes: `SameIdentifier` and, for a table of names,
+`IdentifierKey` — ASCII letters by their bit, the others by the
+system's table that does not depend on the user's language
+(`CharLowerBuffW`). The lookups of the reader and the tables of names
+behind them (scanner, struct discoverer, field linker), the `.map`
+parser, the TD32 reader, the evaluator and the debugger's list of
+ignored exception classes use them, so `evaluate lübertrag` finds
+`LÜbertrag`. Where two names of the program itself are compared, which
+are spelled alike, `SameText` stayed (the debugger's other comparisons,
+the MCP server). Two letters the compiler tells apart stay apart:
+`Straße` is not `Strasse`. A character literal `#$80`
+means the Euro sign to the compiler (it is read in the code page of the
+system), which is why that unit writes the border of ASCII as a number.
+
+**What the wider alphabet lets in.** In TFW the reader has, with such a
+character, 40 routines (42 on Win64), 4 parameters and locals, 4
+classes and records, 2 fields, 13 properties, 1 constant of an
+enumeration and 1 unit variable; in every one of them the characters
+beyond ASCII are letters. The counts of the whole Win32 file rose by
+exactly these: routines 544,123 → 544,163, classes and records 66,068
+→ 66,072, parameters and locals 2,093,471 → 2,093,475. So no byte run
+that is no name came in with the wider alphabet there. The load time of
+TFW did not change (16.8 s before, 16.7 s after).
+
+Pinned by [Test.DPT.NonAsciiNames.pas](../Test/Test.DPT.NonAsciiNames.pas)
+(fixture unit DebugTarget.NonAscii), each for Win32 and Win64:
+`TestParamsAndLocals…` (a routine has exactly its declared names, in
+order, between and behind plain ones; an inline variable; a routine
+compiled with optimisation), `TestRoutineWithSuchAName…` (found by
+name in either case, its address, the routine in front of it ends
+where it begins), `TestTypesAndVariables…` (a record and its fields, a
+class with a parent, an enumeration and its constants, a unit
+variable), `TestMapFile…`, `TestLive…` and `TestLiveRsmOnly…`
+(`get_locals` and `evaluate` of every name, in another case of the
+letters, through a record, through `Self`, the dynamic class
+`TNaÄnderung` of an instance declared as `TNaBeleg` with a field and a
+property only that class has, an interface reference named by
+`TNaPrüfer`, the exceptions `ENaGrößer` and `ENaÜberlauf` with the
+ignore list — the fixture raises them only when the test has set the
+environment variable `DPT_NA_EXCEPTIONS`, so the tests that run the
+program to its end see no new exception — and names with `€` and `☺`),
+`TestTd32Names32`, and `TestBytesOfAName` for the bytes that are and
+are not a character. [Test.DPT.Identifiers.pas](../Test/Test.DPT.Identifiers.pas)
+pins the comparison, `NamesBeyondAsciiAreUtf8` of
+Test.DPT.MapFileParser a `.map` file with a UTF-8 name and one that is
+no UTF-8, and on the corpus
+`Test.DPT.Rsm.Taifun.TRsmTfwTests.TestTfwNamesBeyondAscii` (the two
+parameters `AAufmaßbeleg` and `ARaumbücher`, the class
+`COENORMFORMELDeckfläche`, a method in either case, and that every such
+character is a letter) and `TRsmTestLibTests.TestNamesBeyondAscii`.
+
+Open: a source file with such a character in its name or path (§6.109).
+Not looked at: what the compiler does with a letter that has no single
+counterpart in the other case.
 
 ### Prefix varint
 
@@ -871,7 +1000,7 @@ a parameter or local directly behind a record and its attribute record
 is missing from the routine's locals, and the file does
 hold attribute records with the byte `$63`), the same check on TFW in
 `Test.DPT.Rsm.Taifun.TRsmTfwTests.TestTfwEveryLocalMatchesItsRecord`
-(none missing but the ones of §6.104),
+(none missing),
 and live by `Test.DPT.RefParams.TResultTests.TestBehindText…`
 (`ASeed`, `Result` and `LCount` of `RsChars` behind the attribute
 record).
@@ -4957,12 +5086,11 @@ definitions of their own.
 | TFW Win64 | 71,207 | 15,653 | 34,784 | 33,326 | 1,676 | 134 | 1,287 |
 
 Every getter of the fixture program that is called directly has its
-routine (506 / 509). On TFW 105 of 33,357 (Win32) and 105 of 33,326
+routine (506 / 509). On TFW 93 of 33,381 (Win32) and 93 of 33,350
 (Win64) have none: the getters of `TInternetExplorer`,
 `TInternetExplorerMedium`, `TShellNameSpace` and other classes of
-System.Win.InternetExplorer (two thirds of them), of `TGestureManager`
-and `TGestureEngine`, and getters with a letter outside ASCII in their
-name (`GetGrundfläche`). The phase takes about 0.4 s of the load of
+System.Win.InternetExplorer (most of them), and of `TGestureManager`
+and `TGestureEngine`. The phase takes about 0.4 s of the load of
 TFW.
 
 #### What this replaced
@@ -8896,9 +9024,10 @@ leakage/non-vacuity: a cross-unit homonym still survives).
 > an optimised Win64 routine behind a hidden argument — is closed and
 > stands in §4.2 "Win64: the record names the argument slot"; §6.107 —
 > the argument list of a method without a body — is closed and stands
-> in §4.2 "A method without a body".) The
-> highest §6 number ever used is **§6.108**; the next
-> gap discovered MUST be numbered **§6.109**. Numbers are never reused or recycled — commit
+> in §4.2 "A method without a body"; §6.104 — names with a letter outside
+> ASCII — is closed and stands in §2 "Names beyond ASCII".) The
+> highest §6 number ever used is **§6.109**; the next
+> gap discovered MUST be numbered **§6.110**. Numbers are never reused or recycled — commit
 > messages, code comments, and pin docstrings reference closed §6.N entries
 > by their original number long after the §6 entry itself is gone, and
 > renumbering would silently invalidate those references.
@@ -10074,11 +10203,10 @@ does not do with them:
   the routine, which would tell them apart, but a routine has no number
   in `TRsmProc` (§6.73). For a virtual getter the slot decides, and
   `TPrGenBase<T>.GetPrGbVirt` of the fixture has two of one name.
-* **Getters without a routine.** 105 of 33,357 on TFW Win32 (§4.16).
+* **Getters without a routine.** 93 of 33,381 on TFW Win32 (§4.16).
   For `TGestureEngine` of Vcl.Touch.Gestures the unit has no routine of
   the name (FMX.Gestures has one, which is not taken). Whether the
-  others are absent or only not found by name was not looked at; some
-  of the names have letters outside ASCII.
+  others are absent or only not found by name was not looked at.
 * **Interfaces and helpers.** Their definitions have `$31` members as
   well (61 and 19 in the fixture program when counted). They are not
   listed: an interface has a struct without properties, a helper has
@@ -10263,30 +10391,6 @@ the Win64 file are result records by the grammar and not named
 DebugTarget.rsm every record with the tag is named `Result`, which the
 fixture test asserts.
 
-### 6.104 A parameter or local whose name has a letter outside ASCII is not read (`GAP`)
-
-[DPT.Rsm.Scanner.pas `ReadNamedSubRecord`](DPT.Rsm.Scanner.pas) reads
-the name of a sub-record with `RsmReadIdentifier`, which takes ASCII
-letters, digits and some punctuation. The compiler writes a name with a
-letter beyond ASCII as UTF-8 (§4.6, `ueuGrün`): `AAufmaßbeleg` of TFW's
-`CVBhAmUtl.SynchronizePositions` is `21 0D 41 41 75 66 6D 61 C3 9F 62
-65 6C 65 67 66 00 00 0A E0`. Such a record is rejected and walked byte
-by byte: the variable is missing from `get_locals` and `evaluate` does
-not know it; the records behind it are read. `AuditSubRecords` counts
-the records of parameters and locals that stand directly behind a
-record the reader kept and are left out for their name
-(`ParamsLeftOutNonAscii`, `LocalsLeftOutNonAscii`): 2 parameters in
-either TFW file, the one above and `ARaumbücher` of
-`TVBhAmRaBuRmSelectForm.Create`, and 2 locals, in `AddRoomsRecursive`
-and in `TVBhAmRaBuRmSelectForm.SelectRaBuRaum`. A record that follows
-one of these, or bytes the reader walks singly, is not in that count,
-so how many variables are affected is not known. No routine of
-DebugTarget has such a name. Next
-step: a parameter and a local with such a name in a fixture unit; a
-name reader for sub-records that takes the bytes from `$80` on and
-decodes UTF-8 (`RsmReadIdentifier` decodes as ANSI); and a count of the
-byte runs the wider alphabet lets in by chance (§6.103).
-
 ### 6.108 Proc records with an address and no signature block (`UNCERTAIN`)
 
 [DPT.Rsm.Scanner.pas `DecodeProcSignature`](DPT.Rsm.Scanner.pas)
@@ -10321,6 +10425,39 @@ bit (a `..` in front of a `$27` record), and both hold that there are
 no more. To close it: find what says that a record ends behind the
 alignment byte — the records come from object files (the delay-load
 helper), as do the two `$1A …` routines of §6.50.
+
+### 6.109 A source file whose name or path has a letter outside ASCII is not read (`GAP`)
+
+[DPT.Rsm.Scanner.pas `HandleSourceFileIntroRecord`](DPT.Rsm.Scanner.pas)
+reads the name of a `$70` record (§4.18) with an alphabet of its own
+(`ReadSourceFileName`): the characters of an identifier and `\ / :
+space ( ) -`. A byte from `$80` on ends the reading, and the record is
+no source file. Then the unit does not exist for the reader, and its
+records count as part of the unit in front of it — what a name above
+the old length cap did (§4.18). Two cases would do that: a unit whose
+file name has such a letter, and a program whose main file is listed
+with its full path below a directory with one (`C:\Users\Jörg\…`).
+Neither is in a sample: DebugTarget has no such file, and the `.map`
+file of TFW names no source file with a byte from `$80` on. Not known:
+whether the linker writes these names as UTF-8 like every other name
+(§2 "Names beyond ASCII"). Next step: a fixture unit with such a file
+name, then `RsmNameCharLen` in `ReadSourceFileName` and
+`IdentifierFromBytes` for the string — and the same for the names of
+the uses list (§6.80) and for the unit and file names of the `.map`
+file (`M=` of the segment list, the "Line numbers for" lines), which
+[DPT.MapFileParser.pas](DPT.MapFileParser.pas) reads in the code page
+of the system; only the names of its public symbols are read as UTF-8.
+
+The same holds for two names the debugger reads from the type
+information of the running program with
+[`ReadTargetShortString`](DPT.Debugger.pas): the name of a property
+(`TryResolveRttiProperty`) and the name of the unit of a class. A
+property with a letter outside ASCII is not found there; the fixture's
+`TNaÄnderung.NaZusätzlich` is found all the same, through the
+declarations, so no case is known in which it matters. On a large
+program the type information is the more reliable source (§6.37,
+§6.38), so a property such as `Grundfläche` of TFW may be the case;
+that needs a session on TFW.
 
 ---
 
@@ -10444,6 +10581,7 @@ anything in them. A test about loading itself creates its own.
 |------------------------------------|-----------------------------------------|
 | Tag constants, records, model      | [DPT.Rsm.Model.pas](DPT.Rsm.Model.pas)  |
 | Byte-level helpers                 | [DPT.Rsm.BufferIO.pas](DPT.Rsm.BufferIO.pas) |
+| How two names of a Delphi program compare, and the bytes of a name as a string (used by the readers, the `.map` parser, the TD32 reader and the debugger) | [DPT.Identifiers.pas](DPT.Identifiers.pas) |
 | Symbol-stream walker (single pass) | [DPT.Rsm.Scanner.pas](DPT.Rsm.Scanner.pas) |
 | Enum state machine (file-wide)     | [DPT.Rsm.EnumDecoder.pas](DPT.Rsm.EnumDecoder.pas) |
 | Types, constants and enums by unit | [DPT.Rsm.UnitTypes.pas](DPT.Rsm.UnitTypes.pas) |
@@ -10472,5 +10610,7 @@ anything in them. A test about loading itself creates its own.
 | Value and `const` parameters the caller passes the address of: records, objects, sets, arrays, short strings, a Variant, method pointers, an open array, in the body of a routine and on its `begin` (fixture units `DebugTarget.RecordParams`, `DebugTarget.StructParams`) | [Test.DPT.RecordParams.pas](../Test/Test.DPT.RecordParams.pas) |
 | The calling convention of a routine, and where each parameter is on the `begin` of a routine under each convention: pushed slots, the result pointer, the positions on Win64 (fixture unit `DebugTarget.EntryParams`) | [Test.DPT.EntryParams.pas](../Test/Test.DPT.EntryParams.pas) |
 | What a function returns through a pointer, the flags of a record definition, and the parameters of an abstract method at its stub (fixture unit `DebugTarget.ReturnTypes`) | [Test.DPT.ReturnTypes.pas](../Test/Test.DPT.ReturnTypes.pas) |
+| Names with letters outside ASCII: parameters, locals, routines, types, the `.map` file, TD32 and the names read from the running program (fixture unit `DebugTarget.NonAscii`) | [Test.DPT.NonAsciiNames.pas](../Test/Test.DPT.NonAsciiNames.pas) |
+| The comparison of two names and the reading of a name's bytes | [Test.DPT.Identifiers.pas](../Test/Test.DPT.Identifiers.pas) |
 | The unwind information of a Win64 image against the system's unwinder (the fixture image, the test program's own, and made-up ones) | [Test.DPT.Win64.Unwind.pas](../Test/Test.DPT.Win64.Unwind.pas) |
 | Size and reading of a value from the definition of its type, the first definition of a unit (fixture units `DebugTarget.FieldTypes*`, `DebugTarget.UnitConsts`) | [Test.DPT.Rsm.FieldTypes.pas](../Test/Test.DPT.Rsm.FieldTypes.pas) |

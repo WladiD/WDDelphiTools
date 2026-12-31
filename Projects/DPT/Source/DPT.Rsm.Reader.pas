@@ -347,6 +347,7 @@ uses
 
   System.StrUtils,
 
+  DPT.Identifiers,
   DPT.Rsm.BufferIO;
 
 { TRsmReader }
@@ -436,7 +437,7 @@ begin
   Result := nil;
   Segments := FScanner.UnitUseSegments;
   if (Segments = nil) or (Segments.Count = 0) or (ATypeName = '') then Exit;
-  LowerName := LowerCase(ATypeName);
+  LowerName := IdentifierKey(ATypeName);
   Seen := Collections.NewPlainKeyValue<String, Boolean>;
   Hits := Collections.NewPlainList<String>;
   for I := 0 to Segments.Count - 1 do
@@ -447,14 +448,14 @@ begin
     for J := 0 to Seg.Refs.Count - 1 do
     begin
       Ref := Seg.Refs[J];
-      if (Ref.Kind = uukType) and (LowerCase(Ref.Name) = LowerName) then
+      if (Ref.Kind = uukType) and (IdentifierKey(Ref.Name) = LowerName) then
       begin
         Match := True;
         Break;
       end;
     end;
     if not Match then Continue;
-    LowerUnit := LowerCase(Seg.UnitName);
+    LowerUnit := IdentifierKey(Seg.UnitName);
     if Seen.ContainsKey(LowerUnit) then Continue;
     Seen[LowerUnit] := True;
     Hits.Add(Seg.UnitName);
@@ -486,7 +487,7 @@ begin
   Segments := FScanner.UnitUseSegments;
   SrcFiles := FScanner.SourceFiles;
   if (Segments = nil) or (Segments.Count = 0) or (ATypeName = '') then Exit;
-  LowerName := LowerCase(ATypeName);
+  LowerName := IdentifierKey(ATypeName);
   Seen := Collections.NewPlainKeyValue<String, Boolean>;
   Hits := Collections.NewPlainList<String>;
   for I := 0 to Segments.Count - 1 do
@@ -500,7 +501,7 @@ begin
     for J := 0 to Seg.Refs.Count - 1 do
     begin
       Ref := Seg.Refs[J];
-      if (Ref.Kind = uukType) and (LowerCase(Ref.Name) = LowerName) then
+      if (Ref.Kind = uukType) and (IdentifierKey(Ref.Name) = LowerName) then
       begin
         Match := True;
         Break;
@@ -508,7 +509,7 @@ begin
     end;
     if not Match then Continue;
     Importer := SrcFiles[Seg.SourceFileIdx].UnitName;
-    LowerImp := LowerCase(Importer);
+    LowerImp := IdentifierKey(Importer);
     if Seen.ContainsKey(LowerImp) then Continue;
     Seen[LowerImp] := True;
     Hits.Add(Importer);
@@ -680,7 +681,7 @@ var
   begin
     Info := FScanner.Classes[AIdx];
     Result := (Info.TypeIdx >= AMinOff) and (Info.TypeIdx < AMaxOff) and
-      ((OfUnit = '') or (Info.UnitName = '') or SameText(Info.UnitName, OfUnit));
+      ((OfUnit = '') or (Info.UnitName = '') or SameIdentifier(Info.UnitName, OfUnit));
   end;
 
   function MatchInRange(const ACandidate: String): Integer;
@@ -691,7 +692,7 @@ var
     Result := -1;
     AHasMoreInRange := False;
     if (ACandidate = '') or (AOrdinalInUnit < 0) then Exit;
-    if not FFirstSameNameClass.TryGetValue(LowerCase(ACandidate), Idx) then
+    if not FFirstSameNameClass.TryGetValue(IdentifierKey(ACandidate), Idx) then
       Idx := FindClassByName(ACandidate);
     Remaining := AOrdinalInUnit;
     while Idx >= 0 do
@@ -798,7 +799,7 @@ begin
     Entry := FScanner.UnitTypes.TypeAt(I);
     if Entry.Number >= ANumber then Break;
     if Entry.Number = LastNum then Continue;
-    if SameText(FScanner.UnitTypes.NameAt(Entry.RecordPos), AName) then
+    if SameIdentifier(FScanner.UnitTypes.NameAt(Entry.RecordPos), AName) then
     begin
       Inc(Result);
       LastNum := Entry.Number;
@@ -1295,7 +1296,7 @@ begin
      not FScanner.ReadTypeDefMembers(GenericUnit, GenericNo, Def, Members) then Exit;
   Idx := FindPropertyTarget(Members, ANumber, Kind);
   if (Idx < 0) or (Idx > High(AInstanceMembers)) or (AInstanceMembers[Idx].Tag <> Members[Idx].Tag) or
-     not SameText(FScanner.TypeDefMemberName(AInstanceMembers[Idx]),
+     not SameIdentifier(FScanner.TypeDefMemberName(AInstanceMembers[Idx]),
        FScanner.TypeDefMemberName(Members[Idx])) then Exit;
   ApplyPropertyTarget(AInstanceMembers[Idx], Kind, AInstanceUnit, AInstanceNumber, False, AProperty);
   Result := True;
@@ -1331,9 +1332,9 @@ begin
     if (Def.RefNumber = 0) or not FollowTypeNumber(CurUnit, Def.RefNumber, NextUnit, NextNo) then Exit;
     if GenericTypeOf(NextUnit, NextNo, GenericNumber) and
        FollowTypeNumber(NextUnit, GenericNumber, GenericUnit, GenericNo) and
-       SameText(FScanner.SourceFiles[GenericUnit].UnitName, AProperty.GetterUnit) and
+       SameIdentifier(FScanner.SourceFiles[GenericUnit].UnitName, AProperty.GetterUnit) and
        FScanner.UnitTypes.FindType(GenericUnit, GenericNo, Entry) and
-       SameText(FScanner.UnitTypes.NameAt(Entry.RecordPos), AProperty.GetterClass) then
+       SameIdentifier(FScanner.UnitTypes.NameAt(Entry.RecordPos), AProperty.GetterClass) then
     begin
       MethodOwnerOf(NextUnit, NextNo, AProperty.GetterClass, AProperty.GetterUnit);
       Exit;
@@ -1999,7 +2000,7 @@ begin
     for I := High(Hits) downto 0 do
     begin
       UnitIdx := Variables[Hits[I]].SourceFileIdx;
-      if (UnitIdx >= 0) and SameText(
+      if (UnitIdx >= 0) and SameIdentifier(
            FScanner.SymbolImportUnit(AFromSourceFileIdx, Variables[Hits[I]].Name),
            UnitNameOf(UnitIdx)) and PickOfUnit(UnitIdx, False) then
         Exit(uvmFound);
@@ -2022,7 +2023,7 @@ begin
     var Qualified: String := UnitNameOf(Variables[Hits[I]].SourceFileIdx) + '.' + Variables[Hits[I]].Name;
     var Known: Boolean := False;
     for var Seen in ACandidates do
-      if SameText(Seen, Qualified) then
+      if SameIdentifier(Seen, Qualified) then
         Known := True;
     if not Known then
       ACandidates := ACandidates + [Qualified];
@@ -2340,7 +2341,7 @@ var
 begin
   Result := '';
   if AProcName = '' then Exit;
-  if not FScanner.ProcByName.TryGetValue(LowerCase(AProcName), Idx) then Exit;
+  if not FScanner.ProcByName.TryGetValue(IdentifierKey(AProcName), Idx) then Exit;
   Result := DeclaringUnitOfProc(Idx);
 end;
 
@@ -2390,7 +2391,7 @@ begin
   for I := 0 to Count - 1 do
   begin
     FNextSameNameClass[I] := -1;
-    Key := LowerCase(Classes[I].Name);
+    Key := IdentifierKey(Classes[I].Name);
     if LastSeen.TryGetValue(Key, Prev) then
     begin
       FNextSameNameClass[Prev] := I;
@@ -2549,7 +2550,7 @@ var
   Names03Unit: IKeyValue<String, Boolean>; // "lc name|lc unit" of $03-sourced enums
   I, J, Ci   : Integer;
   Lc, Common : String;
-  LcName     : String;  // LowerCase(TypeName) of the current def, cached
+  LcName     : String;  // IdentifierKey(TypeName) of the current def, cached
   AllMapped  : Boolean;
   OwnerName  : String;
 begin
@@ -2565,12 +2566,12 @@ begin
   for I := 0 to Defs.Count - 1 do
     if (not Defs[I].Synthesized) and (Defs[I].Elements <> nil) then
     begin
-      LcName := LowerCase(Defs[I].TypeName);
+      LcName := IdentifierKey(Defs[I].TypeName);
       Names03[LcName] := True;
-      Names03Unit[LcName + '|' + LowerCase(Defs[I].UnitName)] := True;
+      Names03Unit[LcName + '|' + IdentifierKey(Defs[I].UnitName)] := True;
       for J := 0 to Defs[I].Elements.Count - 1 do
       begin
-        Lc := LowerCase(Defs[I].Elements[J].Name);
+        Lc := IdentifierKey(Defs[I].Elements[J].Name);
         if not ElemToType.ContainsKey(Lc) then
           ElemToType[Lc] := Defs[I].TypeName;
       end;
@@ -2609,7 +2610,7 @@ begin
     // carry non-$03 constants (so (b) can't either). Guards: T<Upper>
     // names are never matched (IsNonEnumTypeName protects them), and a
     // name shadowing a real $03 enum is never dropped.
-    LcName := LowerCase(Defs[I].TypeName);  // reused by (c) and (d)
+    LcName := IdentifierKey(Defs[I].TypeName);  // reused by (c) and (d)
     if IsNonEnumTypeName(Defs[I].TypeName) and
        not Names03.ContainsKey(LcName) then
     begin
@@ -2629,7 +2630,7 @@ begin
     // (TFW's TDataType: a synth in VCLTee.TeeSpline keeps its own identity
     // because the same-name $03 lives in bmpfilt, a DIFFERENT unit -- and
     // DebugTarget's EnumAlpha/Beta/Gamma TStatus trio likewise).
-    if Names03Unit.ContainsKey(LcName + '|' + LowerCase(Defs[I].UnitName)) then
+    if Names03Unit.ContainsKey(LcName + '|' + IdentifierKey(Defs[I].UnitName)) then
     begin
       Defs.Delete(I);
       Continue;
@@ -2639,7 +2640,7 @@ begin
     Common := '';
     for J := 0 to Defs[I].Elements.Count - 1 do
     begin
-      if not ElemToType.TryGetValue(LowerCase(Defs[I].Elements[J].Name),
+      if not ElemToType.TryGetValue(IdentifierKey(Defs[I].Elements[J].Name),
         OwnerName) then
       begin
         AllMapped := False;
@@ -2647,7 +2648,7 @@ begin
       end;
       if Common = '' then
         Common := OwnerName
-      else if not SameText(Common, OwnerName) then
+      else if not SameIdentifier(Common, OwnerName) then
       begin
         AllMapped := False;  // elements span multiple $03 enums -- not a clean cover
         Break;
@@ -2689,7 +2690,7 @@ begin
   // is a Delphi linker convention -- some procs are stored as
   // "@MyName" but should be findable by the bare "MyName" too --
   // so the index carries both keys at insert time.
-  if FScanner.ProcByName.TryGetValue(LowerCase(AName), Result) then
+  if FScanner.ProcByName.TryGetValue(IdentifierKey(AName), Result) then
     Exit;
   Result := -1;
 end;
@@ -2710,7 +2711,7 @@ end;
 
 function TRsmReader.FindClassByName(const AName: String): Integer;
 begin
-  if FScanner.ClassByName.TryGetValue(LowerCase(AName), Result) then
+  if FScanner.ClassByName.TryGetValue(IdentifierKey(AName), Result) then
     Exit;
   Result := -1;
 end;
@@ -2725,11 +2726,11 @@ end;
 /// </summary>
 function TRsmReader.FindClassByName(const AName, AUnitName: String): Integer;
 begin
-  if not FFirstSameNameClass.TryGetValue(LowerCase(AName), Result) then
+  if not FFirstSameNameClass.TryGetValue(IdentifierKey(AName), Result) then
     Result := FindClassByName(AName);
   while Result >= 0 do
   begin
-    if SameText(FScanner.Classes[Result].UnitName, AUnitName) then Exit;
+    if SameIdentifier(FScanner.Classes[Result].UnitName, AUnitName) then Exit;
     if Result < Length(FNextSameNameClass) then
       Result := FNextSameNameClass[Result]
     else
@@ -2746,7 +2747,7 @@ end;
 /// </summary>
 function TRsmReader.FindGlobalTypeIdx(const AName: String): UInt32;
 begin
-  if not FScanner.GlobalByName.TryGetValue(LowerCase(AName), Result) then
+  if not FScanner.GlobalByName.TryGetValue(IdentifierKey(AName), Result) then
     Result := 0;
 end;
 
@@ -2763,7 +2764,7 @@ end;
 function TRsmReader.TryGetGlobalVa(const AName: String;
   out AVa: UInt32): Boolean;
 begin
-  Result := FScanner.GlobalVa.TryGetValue(LowerCase(AName), AVa);
+  Result := FScanner.GlobalVa.TryGetValue(IdentifierKey(AName), AVa);
 end;
 
 /// <summary>
@@ -2786,7 +2787,7 @@ end;
 /// </summary>
 function TRsmReader.FindTypeIdByName(const AName: String): UInt32;
 begin
-  if not FTypeIdByName.TryGetValue(LowerCase(AName), Result) then
+  if not FTypeIdByName.TryGetValue(IdentifierKey(AName), Result) then
     Result := 0;
 end;
 
@@ -2815,7 +2816,7 @@ begin
     Info := FClasses[I];
     if Info.Kind <> skRecord then Continue;
     for M := 0 to Info.Members.Count - 1 do
-      if SameText(Info.Members[M].Name, AFieldName) then
+      if SameIdentifier(Info.Members[M].Name, AFieldName) then
       begin
         Hits.Add(I);
         Break;
@@ -2860,7 +2861,7 @@ begin
     begin
       Ext := Info.Members[M].Offset + Info.Members[M].Size;
       if Ext > Total then Total := Ext;
-      if SameText(Info.Members[M].Name, AFieldName) then HasField := True;
+      if SameIdentifier(Info.Members[M].Name, AFieldName) then HasField := True;
     end;
     // ARecordSize is the size of the member's type, which can exceed the
     // extent of the nested record's fields (Total) by the padding at the
@@ -2923,7 +2924,7 @@ begin
     HintHasField := False;
     Info := FClasses[HintIdx];
     for M := 0 to Info.Members.Count - 1 do
-      if SameText(Info.Members[M].Name, AFieldName) then
+      if SameIdentifier(Info.Members[M].Name, AFieldName) then
       begin
         HintHasField := True;
         Break;
@@ -2940,7 +2941,7 @@ begin
   // wins. Records and the globals that hold them are emitted in the
   // same per-unit section of the RSM byte stream, so the closest
   // record-with-this-field IS the global's record type.
-  if not FScanner.GlobalFileOffset.TryGetValue(LowerCase(AGlobalName), GlobalOff) then
+  if not FScanner.GlobalFileOffset.TryGetValue(IdentifierKey(AGlobalName), GlobalOff) then
     Exit;
 
   BestIdx  := -1;
@@ -2952,7 +2953,7 @@ begin
     if Info.TypeIdx = 0 then Continue;
     HasField := False;
     for M := 0 to Info.Members.Count - 1 do
-      if SameText(Info.Members[M].Name, AFieldName) then
+      if SameIdentifier(Info.Members[M].Name, AFieldName) then
       begin
         HasField := True;
         Break;
@@ -3026,7 +3027,7 @@ begin
   begin
     Info := FClasses[ClsIdx];
     for I := 0 to Info.Members.Count - 1 do
-      if SameText(Info.Members[I].Name, AFieldName) then
+      if SameIdentifier(Info.Members[I].Name, AFieldName) then
       begin
         AMember := Info.Members[I];
         Exit(True);
@@ -3108,7 +3109,7 @@ begin
   List := FScanner.Classes[AClassIdx].Properties;
   if List = nil then Exit;
   for var I: Integer := 0 to List.Count - 1 do
-    if SameText(List[I].Name, APropertyName) then
+    if SameIdentifier(List[I].Name, APropertyName) then
     begin
       AProperty := List[I];
       Exit(True);
@@ -3217,7 +3218,7 @@ begin
     // type, found above under its name in another unit, gets here.
     ProcRangeOfUnit(SrcIdx, First, Last);
     for var I: Integer := First to Last do
-      if (Procs[I].SourceFileIdx = SrcIdx) and SameText(Procs[I].Name, Name) then
+      if (Procs[I].SourceFileIdx = SrcIdx) and SameIdentifier(Procs[I].Name, Name) then
         Exit(I);
   end;
   Result := FindProcByName('{' + AUnitName + '}' + Name);
@@ -3238,7 +3239,7 @@ begin
   FClasses := FScanner.Classes;
   Info := FClasses[Idx];
   for I := 0 to Info.Members.Count - 1 do
-    if SameText(Info.Members[I].Name, AFieldName) then
+    if SameIdentifier(Info.Members[I].Name, AFieldName) then
     begin
       AMember := Info.Members[I];
       Exit(True);

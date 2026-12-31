@@ -624,6 +624,7 @@ implementation
 
 uses
 
+  DPT.Identifiers,
   DPT.Logger,
   DPT.Rsm.TypeDefs;
 
@@ -778,7 +779,7 @@ begin
   FExceptionLock.Enter;
   try
     for var I: Integer := 0 to FIgnoredExceptions.Count - 1 do
-      if SameText(FIgnoredExceptions[I], AClassName) then Exit;
+      if SameIdentifier(FIgnoredExceptions[I], AClassName) then Exit;
     FIgnoredExceptions.Add(AClassName);
   finally
     FExceptionLock.Leave;
@@ -790,7 +791,7 @@ begin
   FExceptionLock.Enter;
   try
     for var I: Integer := FIgnoredExceptions.Count - 1 downto 0 do
-      if SameText(FIgnoredExceptions[I], AClassName) then
+      if SameIdentifier(FIgnoredExceptions[I], AClassName) then
         FIgnoredExceptions.Delete(I);
   finally
     FExceptionLock.Leave;
@@ -828,7 +829,7 @@ begin
   FExceptionLock.Enter;
   try
     for var I: Integer := 0 to FIgnoredExceptions.Count - 1 do
-      if SameText(FIgnoredExceptions[I], AClassName) then Exit(True);
+      if SameIdentifier(FIgnoredExceptions[I], AClassName) then Exit(True);
   finally
     FExceptionLock.Leave;
   end;
@@ -872,13 +873,8 @@ end;
 
 function TDebugger.ReadExceptionClassName(const AExceptionRecord: TExceptionRecord): String;
 var
-  Buffer          : TBytes;
-  ClassNamePtr    : UIntPtr;
-  Len             : Byte;
-  ObjPtr          : UIntPtr;
-  VMTClassNameOfs : Integer;
-  VMTPtr          : UIntPtr;
-
+  ObjPtr: UIntPtr;
+  VMTPtr: UIntPtr;
 begin
   Result := '';
   if (AExceptionRecord.ExceptionCode <> EXCEPTION_DELPHI_LANGUAGE) or (AExceptionRecord.NumberParameters < 2) then
@@ -889,42 +885,7 @@ begin
     Exit;
 
   VMTPtr := ReadTargetPointer(Pointer(ObjPtr));
-  if VMTPtr = 0 then
-    Exit;
-
-  // vmtClassName offset depends on target bitness and CPP_ABI_SUPPORT
-  // Win32: vmtClassName = -56 (no CPP_ABI_ADJUST)
-  // Win64: vmtClassName = -112 - 3*8 = -136 (CPP_ABI_ADJUST = 24)
-  if FTargetIs32Bit then
-    VMTClassNameOfs := 56
-  else
-    VMTClassNameOfs := 136;
-
-  ClassNamePtr := ReadTargetPointer(Pointer(VMTPtr - UIntPtr(VMTClassNameOfs)));
-  if ClassNamePtr = 0 then
-    Exit;
-
-  Buffer := ReadProcessMemory(Pointer(ClassNamePtr), 256);
-  if FTargetIs32Bit then
-  begin
-    // Win32: plain ShortString (Length: Byte + Data)
-    if Length(Buffer) > 1 then
-    begin
-      Len := Buffer[0];
-      if (Len > 0) and (1 + Integer(Len) <= Length(Buffer)) then
-        Result := TEncoding.ANSI.GetString(Buffer, 1, Len);
-    end;
-  end
-  else
-  begin
-    // Win64: plain ShortString (same as Win32)
-    if Length(Buffer) > 1 then
-    begin
-      Len := Buffer[0];
-      if (Len > 0) and (1 + Integer(Len) <= Length(Buffer)) then
-        Result := TEncoding.ANSI.GetString(Buffer, 1, Len);
-    end;
-  end;
+  ReadClassNameFromVMT(VMTPtr, Result);
 end;
 
 destructor TDebugger.Destroy;
@@ -4415,15 +4376,15 @@ begin
   if not ReadClassNameFromVMT(VMT, AClassName) then Exit;
   // Plausible Delphi identifier (incl. qualified-name / generic punctuation);
   // rejects a self-anchor coincidence that yields a garbage name. Reuse the
-  // shared RSM identifier-char predicate rather than an ad-hoc set -- a live
-  // VMT class name is ANSI, so each char is in 0..255.
+  // shared RSM identifier-char predicate rather than an ad-hoc set. A letter
+  // beyond ASCII is a letter of a name as well.
   if (Length(AClassName) < 2) or (Length(AClassName) > 200) then
   begin
     AClassName := '';
     Exit;
   end;
   for I := 1 to Length(AClassName) do
-    if not RsmIsPrintableAscii(Byte(Ord(AClassName[I]))) then
+    if (Ord(AClassName[I]) < $80) and not RsmIsPrintableAscii(Byte(Ord(AClassName[I]))) then
     begin
       AClassName := '';
       Exit;
@@ -4590,7 +4551,8 @@ begin
   if Length(Buf) <= 1 then Exit;
   Len := Buf[0];
   if (Len = 0) or (1 + Integer(Len) > Length(Buf)) then Exit;
-  AClassName := TEncoding.ANSI.GetString(Buf, 1, Len);
+  // UTF-8, as every name of the type information.
+  AClassName := IdentifierFromBytes(PAnsiChar(@Buf[1]), Len);
   Result := True;
 end;
 

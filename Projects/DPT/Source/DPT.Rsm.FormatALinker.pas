@@ -75,6 +75,7 @@ type
 implementation
 
 uses
+  DPT.Identifiers,
   DPT.Rsm.BufferIO;
 
 { TRsmFormatALinker }
@@ -110,7 +111,7 @@ end;
 
 function TRsmFormatALinker.FindClassIdxByName(const AName: String): Integer;
 begin
-  if not FClassByName.TryGetValue(LowerCase(AName), Result) then
+  if not FClassByName.TryGetValue(IdentifierKey(AName), Result) then
     Result := -1;
 end;
 
@@ -184,7 +185,7 @@ begin
         FRsmTypeIdToClassIdx[RawIdKey(Id)] := ClsIdx;
       // Also record the (name, typeId) pair regardless of whether
       // the name matches a class in FClasses.
-      FTypeIdByName[LowerCase(Name)] := RawIdKey(Id);
+      FTypeIdByName[IdentifierKey(Name)] := RawIdKey(Id);
       // §6.36-A: an I<Upper> name with no discovered class is an
       // interface (the struct discoverer can't find it -- no VMT
       // trailer, no $0E sentinel). Defer its synthesis until after
@@ -215,7 +216,7 @@ begin
   // ids are unique, but the guard makes that explicit).
   for var K := 0 to IfaceCount - 1 do
   begin
-    if FClassByName.TryGetValue(LowerCase(IfaceNames[K]), Dummy) then
+    if FClassByName.TryGetValue(IdentifierKey(IfaceNames[K]), Dummy) then
       Continue; // already discovered or an earlier duplicate in this list
     IInfo := Default(TRsmClassInfo);
     IInfo.Name       := IfaceNames[K];
@@ -226,7 +227,7 @@ begin
     IInfo.ParentName := '';
     FClasses.Add(IInfo);
     NewIdx := FClasses.Count - 1;
-    FClassByName[LowerCase(IfaceNames[K])] := NewIdx;
+    FClassByName[IdentifierKey(IfaceNames[K])] := NewIdx;
     if not FRsmTypeIdToClassIdx.ContainsKey(IfaceIdKeys[K]) then
       FRsmTypeIdToClassIdx[IfaceIdKeys[K]] := NewIdx;
   end;
