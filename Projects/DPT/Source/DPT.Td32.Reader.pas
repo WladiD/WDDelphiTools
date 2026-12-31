@@ -220,7 +220,9 @@ uses
 
   Winapi.Windows,
 
-  JclTD32;
+  JclTD32,
+
+  DPT.Identifiers;
 
 type
 
@@ -481,7 +483,7 @@ begin
     while (NativeUInt(P) < NativeUInt(PEnd)) and (P^ <> 0) do
       Inc(P, 256);
     Inc(P);
-    Result[I] := TEncoding.ANSI.GetString(Buf);
+    Result[I] := IdentifierFromBytes(PAnsiChar(Buf), Length(Buf));
   end;
 end;
 
@@ -932,7 +934,7 @@ begin
     Exit;
   Info := FClasses[Idx];
   for I := 0 to Info.Members.Count - 1 do
-    if SameText(Info.Members[I].Name, AFieldName) then
+    if SameIdentifier(Info.Members[I].Name, AFieldName) then
     begin
       AMember := Info.Members[I];
       Exit(True);
@@ -944,7 +946,7 @@ var
   I: Integer;
 begin
   for I := 0 to FClasses.Count - 1 do
-    if SameText(FClasses[I].Name, AName) then
+    if SameIdentifier(FClasses[I].Name, AName) then
       Exit(I);
   Result := -1;
 end;
@@ -962,7 +964,7 @@ begin
     Exit;
   Info := FClasses[ClsIdx];
   for I := 0 to Info.Members.Count - 1 do
-    if SameText(Info.Members[I].Name, AFieldName) then
+    if SameIdentifier(Info.Members[I].Name, AFieldName) then
     begin
       AMember := Info.Members[I];
       Exit(True);
@@ -992,12 +994,12 @@ begin
   for I := 0 to FProcs.Count - 1 do
   begin
     Stored := FProcs[I].Name;
-    if SameText(Stored, AName) then
+    if SameIdentifier(Stored, AName) then
       Exit(I);
     if (Length(Stored) > 0) and (Stored[1] = '@') then
     begin
       StripAt := Copy(Stored, 2, MaxInt);
-      if SameText(StripAt, AName) then
+      if SameIdentifier(StripAt, AName) then
         Exit(I);
     end;
   end;

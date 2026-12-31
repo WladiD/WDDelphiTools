@@ -15,6 +15,7 @@ uses
 
   mormot.core.collections,
 
+  DPT.Identifiers,
   DPT.Rsm.Model,
   DPT.Rsm.Reader,
   DPT.Rsm.TypeDefs,
@@ -828,7 +829,7 @@ begin
   RegInst    := 0;
   SlotAddr   := nil;
   for Li := 0 to High(ALocals) do
-    if SameText(ALocals[Li].Name, Seg0) then
+    if SameIdentifier(ALocals[Li].Name, Seg0) then
     begin
       if ALocals[Li].ByReference then
       begin
@@ -881,7 +882,7 @@ begin
     // resolve the member by name in the current record
     FoundMi := -1;
     for Mi := 0 to Td32.Classes[CurIdx].Members.Count - 1 do
-      if SameText(Td32.Classes[CurIdx].Members[Mi].Name, ASegments[Si]) then
+      if SameIdentifier(Td32.Classes[CurIdx].Members[Mi].Name, ASegments[Si]) then
       begin
         FoundMi := Mi;
         Break;
@@ -1092,7 +1093,7 @@ begin
     LeadingName := AName.Substring(0, AName.IndexOf('.'));
   var LeadingLocalIdx: Integer := -1;
   for I := 0 to High(Locals) do
-    if SameText(Locals[I].Name, LeadingName) then
+    if SameIdentifier(Locals[I].Name, LeadingName) then
     begin
       LeadingLocalIdx := I;
       Break;
@@ -1147,7 +1148,7 @@ begin
   for I := 0 to High(Locals) do
   begin
     if IsCaptured then Break;
-    if SameText(Locals[I].Name, AName) then
+    if SameIdentifier(Locals[I].Name, AName) then
     begin
       IsLocal := True;
       RawBytes := Locals[I].RawBytes;
@@ -1223,7 +1224,7 @@ begin
     begin
       var ChainStartsWithLocal: Boolean := False;
       for I := 0 to High(Locals) do
-        if SameText(Locals[I].Name, Segments[0]) then
+        if SameIdentifier(Locals[I].Name, Segments[0]) then
           ChainStartsWithLocal := True;
       var QualifiedVar, ChainRest: String;
       if (not ChainStartsWithLocal) and LocalsReader.SplitUnitVariablePrefix(DottedExpr,
@@ -1316,7 +1317,7 @@ begin
       var FirstLocalSourceFileIdx: Integer := -1;
       var FirstSegIsLocal        : Boolean := False;
       for I := 0 to High(Locals) do
-        if SameText(Locals[I].Name, Segments[0]) then
+        if SameIdentifier(Locals[I].Name, Segments[0]) then
         begin
           FirstLocalTypeIdx := Locals[I].TypeIdx;
           if Locals[I].TypeOrigin <> tioUnknown then
@@ -1763,9 +1764,9 @@ begin
             var FoundOnKnown: Boolean := False;
             if (PrevContextIdx >= 0) and
                (LocalsReader.Classes[PrevContextIdx].Kind = skClass) and
-               SameText(LocalsReader.Classes[PrevContextIdx].Name, ClsName) then
+               SameIdentifier(LocalsReader.Classes[PrevContextIdx].Name, ClsName) then
               for var KMi: Integer := 0 to LocalsReader.Classes[PrevContextIdx].Members.Count - 1 do
-                if SameText(LocalsReader.Classes[PrevContextIdx].Members[KMi].Name, Segments[I]) then
+                if SameIdentifier(LocalsReader.Classes[PrevContextIdx].Members[KMi].Name, Segments[I]) then
                 begin
                   Member := LocalsReader.Classes[PrevContextIdx].Members[KMi];
                   FoundOnKnown := True;
@@ -1901,7 +1902,7 @@ begin
             begin
               if LocalsReader.Classes[FbCi].Kind <> skRecord then Continue;
               for var FbMi: Integer := 0 to LocalsReader.Classes[FbCi].Members.Count - 1 do
-                if SameText(LocalsReader.Classes[FbCi].Members[FbMi].Name,
+                if SameIdentifier(LocalsReader.Classes[FbCi].Members[FbMi].Name,
                             Segments[I]) then
                 begin
                   if FbMatchCount = 0 then
@@ -2632,7 +2633,7 @@ var
   // the reference beside it that keeps that instance alive.
   begin
     Result := ClosureClassOf(AMember.SourceFileIdx, AMember.UnitTypeIdx) >= 0;
-    if Result or not SameText(AMember.Name, ParentLifeField) then Exit;
+    if Result or not SameIdentifier(AMember.Name, ParentLifeField) then Exit;
     for var K: Integer := 0 to LocalsReader.Classes[AClsIdx].Members.Count - 1 do
       if ClosureClassOf(LocalsReader.Classes[AClsIdx].Members[K].SourceFileIdx,
            LocalsReader.Classes[AClsIdx].Members[K].UnitTypeIdx) >= 0 then
@@ -2644,7 +2645,7 @@ var
     Result := False;
     if FrameIdx < 0 then Exit;
     for var K: Integer := 0 to LocalsReader.Classes[Instances[FrameIdx].ClsIdx].Members.Count - 1 do
-      if SameText(LocalsReader.Classes[Instances[FrameIdx].ClsIdx].Members[K].Name, AName) and
+      if SameIdentifier(LocalsReader.Classes[Instances[FrameIdx].ClsIdx].Members[K].Name, AName) and
          not IsLink(Instances[FrameIdx].ClsIdx, LocalsReader.Classes[Instances[FrameIdx].ClsIdx].Members[K]) then
         Exit(True);
   end;
@@ -2657,7 +2658,7 @@ begin
   FrameIdx := -1;
   for var FrameLocal: String in FrameLocalNames do
     for var I: Integer := 0 to High(ALocals) do
-      if SameText(ALocals[I].Name, FrameLocal) then
+      if SameIdentifier(ALocals[I].Name, FrameLocal) then
       begin
         if ALocals[I].TypeOrigin <> tioUnknown then
         begin
@@ -2665,7 +2666,7 @@ begin
           if ClsIdx >= 0 then
           begin
             AddInstance(ReferenceIn(ALocals[I].RawBytes), ClsIdx, ALocals[I].Name);
-            if SameText(FrameLocal, ClosureFrameLocal) and (Count > 0) then
+            if SameIdentifier(FrameLocal, ClosureFrameLocal) and (Count > 0) then
               FrameIdx := Count - 1;
           end;
         end;
@@ -2744,7 +2745,7 @@ begin
   AllAhead := True;
   for var I: Integer := 0 to High(ALocals) do
   begin
-    if not (ALocals[I].BlockScoped and SameText(ALocals[I].Name, AName)) then Continue;
+    if not (ALocals[I].BlockScoped and SameIdentifier(ALocals[I].Name, AName)) then Continue;
     Inc(Count);
     if ALocals[I].BlockScope = lbsNoBlock then
       BlocksKnown := False;
@@ -2804,7 +2805,7 @@ begin
   Result := False;
   AMember := Default(TRsmClassMember);
   for var K: Integer := 0 to LocalsReader.Classes[AClsIdx].Members.Count - 1 do
-    if SameText(LocalsReader.Classes[AClsIdx].Members[K].Name, AField) then
+    if SameIdentifier(LocalsReader.Classes[AClsIdx].Members[K].Name, AField) then
     begin
       AMember := LocalsReader.Classes[AClsIdx].Members[K];
       Exit(True);
@@ -2905,7 +2906,7 @@ begin
   AHint := '';
   if not Assigned(LocalsReader) then Exit;
   if (ALocalIdx < 0) or (ALocalIdx > High(ALocals)) then Exit;
-  if not SameText(ALocals[ALocalIdx].Name, SelfLocalName) then Exit;
+  if not SameIdentifier(ALocals[ALocalIdx].Name, SelfLocalName) then Exit;
   if ALocals[ALocalIdx].TypeOrigin = tioUnknown then Exit;
   BodyClsIdx := ClosureClassOf(ALocals[ALocalIdx].TypeSourceFileIdx, ALocals[ALocalIdx].TypeIdx);
   if BodyClsIdx < 0 then Exit;
@@ -3006,7 +3007,7 @@ begin
   if not Assigned(LocalsReader) then Exit;
   SelfIdx := -1;
   for var I: Integer := 0 to High(ALocals) do
-    if SameText(ALocals[I].Name, SelfLocalName) then
+    if SameIdentifier(ALocals[I].Name, SelfLocalName) then
     begin
       SelfIdx := I;
       Break;
@@ -3112,7 +3113,7 @@ const
     for var K: Integer := 0 to LocalsReader.Classes[AClsIdx].Members.Count - 1 do
     begin
       Field := LocalsReader.Classes[AClsIdx].Members[K];
-      if not SameText(Field.Name, AField) then Continue;
+      if not SameIdentifier(Field.Name, AField) then Continue;
       Inc(ACount);
       TypeName := '';
       if Field.UnitTypeIdx <> 0 then
@@ -3178,7 +3179,7 @@ const
       Found := False;
       NextIdx := -1;
       for var K: Integer := 0 to LocalsReader.Classes[ClsIdx].Members.Count - 1 do
-        if SameText(LocalsReader.Classes[ClsIdx].Members[K].Name, Seg) then
+        if SameIdentifier(LocalsReader.Classes[ClsIdx].Members[K].Name, Seg) then
         begin
           Found := True;
           NextIdx := ClosureClassOf(LocalsReader.Classes[ClsIdx].Members[K].SourceFileIdx,
@@ -3229,9 +3230,9 @@ begin
   // The chain written out from the instance itself: __frame.X, Self.X.
   if Rest <> '' then
     for FrameLocal in FrameLocalNames do
-      if SameText(TargetField, FrameLocal) then
+      if SameIdentifier(TargetField, FrameLocal) then
         for I := 0 to High(ALocals) do
-          if SameText(ALocals[I].Name, FrameLocal) and (ALocals[I].TypeOrigin <> tioUnknown) then
+          if SameIdentifier(ALocals[I].Name, FrameLocal) and (ALocals[I].TypeOrigin <> tioUnknown) then
           begin
             CurClsIdx := ClosureClassOf(ALocals[I].TypeSourceFileIdx, ALocals[I].TypeIdx);
             if (CurClsIdx >= 0) and ChainNamesSeveralFields(CurClsIdx, Rest) then Exit;
@@ -3242,7 +3243,7 @@ begin
   begin
     for I := 0 to High(ALocals) do
     begin
-      if not SameText(ALocals[I].Name, FrameLocal) then Continue;
+      if not SameIdentifier(ALocals[I].Name, FrameLocal) then Continue;
       if ALocals[I].TypeOrigin = tioUnknown then Break;
       CurClsIdx := ClosureClassOf(ALocals[I].TypeSourceFileIdx, ALocals[I].TypeIdx);
       if CurClsIdx < 0 then Break;
@@ -3251,7 +3252,7 @@ begin
       for Depth := 1 to MaxFrameDepth do
       begin
         for M := 0 to LocalsReader.Classes[CurClsIdx].Members.Count - 1 do
-          if SameText(LocalsReader.Classes[CurClsIdx].Members[M].Name, TargetField) then
+          if SameIdentifier(LocalsReader.Classes[CurClsIdx].Members[M].Name, TargetField) then
           begin
             if LocalOfThatName and not LocalIsParameter then
               case ALocals[ALocalIdx].BlockScope of

@@ -50,6 +50,7 @@ uses
   Test.DPT.Rsm.FieldTypes,
   Test.DPT.Rsm.GenericInstances,
   Test.DPT.Rsm.Scanner,
+  Test.DPT.NonAsciiNames,
   Test.DPT.Rsm.SubRecords,
   Test.DPT.Rsm.TypeDefs,
   Test.DPT.Rsm.TypeIndex,
@@ -523,6 +524,8 @@ type
     [Test]
     procedure TestTfwEveryLocalMatchesItsRecord;
     [Test]
+    procedure TestTfwNamesBeyondAscii;
+    [Test]
     procedure TestTfwDeclaredClassChainOfSelf;
     [Test]
     procedure TestTfwParentsOfClasses;
@@ -634,6 +637,8 @@ type
     /// </summary>
     [Test]
     procedure TestTypeDefinitions;
+    [Test]
+    procedure TestNamesBeyondAscii;
 
     /// <summary>
     ///   The fields of the second large corpus, from the type
@@ -1484,6 +1489,58 @@ end;
 ///   ones with the tag $22, which the Self of a method has when its type
 ///   is no class, metaclass, interface or pointer.
 /// </summary>
+/// <summary>
+///   Names with a letter outside ASCII, which the compiler writes as
+///   UTF-8 (DPT.Rsm.Format.md §4.2 "Names"): TFW has them for parameters,
+///   locals, classes and their methods. They are read, and the wider
+///   alphabet let nothing in that is no name: in every one of them the
+///   characters beyond ASCII are letters, which TFW's own names are and
+///   bytes that only pass for a name are not.
+/// </summary>
+procedure TRsmTfwTests.TestTfwNamesBeyondAscii;
+
+  procedure ExpectLocal(AReader: TRsmReader; const ATag, AProc, ALocal: String);
+  var
+    Found: Boolean;
+  begin
+    Found := False;
+    for var I: Integer := 0 to AReader.Procs.Count - 1 do
+      if (AReader.Procs[I].Name = AProc) and Assigned(AReader.Procs[I].Locals) then
+        for var Local: TRsmLocal in AReader.Procs[I].Locals do
+          if Local.Name = ALocal then
+            Found := True;
+    Assert.IsTrue(Found, Format('%s: %s has no %s', [ATag, AProc, ALocal]));
+  end;
+
+  procedure Check(AReader: TRsmReader; const ATag: String);
+  var
+    Names: TNamesBeyondAscii;
+  begin
+    Names := NamesBeyondAscii(AReader);
+    Writeln(Format('  %s: %s%s', [ATag, Names.Summary, Names.Examples]));
+    Assert.AreEqual(0, Names.Odd,
+      Format('%s: %d names with a character beyond ASCII that is no letter, e.g.%s',
+        [ATag, Names.Odd, Names.OddExamples]));
+    // This unit has no byte order mark, so a letter beyond ASCII in a
+    // string is written as its number.
+    ExpectLocal(AReader, ATag, 'CVBhAmUtl.SynchronizePositions', 'AAufma'#$00DF'beleg');
+    ExpectLocal(AReader, ATag, 'TVBhAmRaBuRmSelectForm.Create', 'ARaumb'#$00FC'cher');
+    Assert.IsTrue(AReader.FindClassByName('COENORMFORMELDeckfl'#$00E4'che') >= 0, ATag + ': the class COENORMFORMELDeckflaeche');
+    Assert.IsTrue(AReader.FindProcByName('COENORMFORMELFormel127.GetGrundfl'#$00E4'che') >= 0,
+      ATag + ': the method COENORMFORMELFormel127.GetGrundflaeche');
+    Assert.AreEqual(AReader.FindProcByName('COENORMFORMELFormel127.GetGrundfl'#$00E4'che'),
+      AReader.FindProcByName('coenormformelformel127.getGRUNDFL'#$00C4'CHE'), ATag + ': in another case of the letters');
+  end;
+
+begin
+  if ShouldSkip then Exit;
+  Check(FReader, 'TFW Win32');
+  {$IFDEF CPUX64}
+  if not ShouldSkipWin64 then
+    Check(FReaderWin64, 'TFW Win64');
+  {$ENDIF}
+end;
+
 procedure TRsmTfwTests.TestTfwEveryLocalMatchesItsRecord;
 
   procedure Check(AReader: TRsmReader; const ATag: String);
@@ -1502,10 +1559,6 @@ procedure TRsmTfwTests.TestTfwEveryLocalMatchesItsRecord;
     if Audit.ResultsNamedOtherwise > 0 then
       Writeln(Format('  %s: %d result records with another name, e.g.%s',
         [ATag, Audit.ResultsNamedOtherwise, Audit.ResultNameExamples]));
-    // A name with a letter outside ASCII is not read (§6.104).
-    if Audit.ParamsLeftOutNonAscii + Audit.LocalsLeftOutNonAscii > 0 then
-      Writeln(Format('  %s: %d parameter and %d local records behind a record are not read for their name, e.g.%s',
-        [ATag, Audit.ParamsLeftOutNonAscii, Audit.LocalsLeftOutNonAscii, Audit.NonAsciiExamples]));
     if Audit.TrailersUnread > 0 then
       Writeln(Format('  %s: %d attribute records behind a record that the grammar does not read, e.g.%s',
         [ATag, Audit.TrailersUnread, Audit.TrailerExamples]));
@@ -2704,10 +2757,9 @@ end;
 ///   record, a method has a name. No struct lists a property twice,
 ///   except for the array properties a class overloads.
 ///   A getter that is called directly has its routine
-///   (TRsmReader.FindMethodProc), but for under one in a hundred (105 of
-///   33357 on Win32). Those looked at are getters of classes such as
-///   TInternetExplorer and TGestureManager, and getters with a letter
-///   outside ASCII in their name.
+///   (TRsmReader.FindMethodProc), but for under one in a hundred (93 of
+///   33381 on Win32). Those looked at are getters of classes such as
+///   TInternetExplorer and TGestureManager.
 ///   A virtual getter can be a method of TObject (<c>property AsString:
 ///   string read ToString</c>), whose slot is before the first one of the
 ///   table.
@@ -4415,6 +4467,22 @@ begin
   Assert.IsTrue(FReader.FindClassMember(Cls, 'FCache', Member), 'FCache resolves');
   Assert.IsTrue(Member.TypeIdx <> 0, 'FCache is typed with its class');
   Assert.AreEqual<UInt16>(0, Member.PrimitiveTypeId, 'FCache carries no primitive type id');
+end;
+
+/// <summary>
+///   The names with a letter outside ASCII of the second corpus: in every
+///   one of them the characters beyond ASCII are letters, so the wider
+///   alphabet let nothing in that is no name.
+/// </summary>
+procedure TRsmTestLibTests.TestNamesBeyondAscii;
+var
+  Names: TNamesBeyondAscii;
+begin
+  if ShouldSkip then Exit;
+  Names := NamesBeyondAscii(FReader);
+  Writeln(Format('  Test.Lib: %s%s', [Names.Summary, Names.Examples]));
+  Assert.AreEqual(0, Names.Odd,
+    Format('%d names with a character beyond ASCII that is no letter, e.g.%s', [Names.Odd, Names.OddExamples]));
 end;
 
 procedure TRsmTestLibTests.TestTypeDefinitions;

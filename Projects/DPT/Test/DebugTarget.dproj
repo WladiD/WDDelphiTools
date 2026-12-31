@@ -71,6 +71,7 @@
         <DCCReference Include="DebugTarget.StructParams.pas"/>
         <DCCReference Include="DebugTarget.EntryParams.pas"/>
         <DCCReference Include="DebugTarget.ReturnTypes.pas"/>
+        <DCCReference Include="DebugTarget.NonAscii.pas"/>
         <DCCReference Include="DebugTarget.Parents.pas"/>
         <DCCReference Include="DebugTarget.Parents.Other.pas"/>
         <DCCReference Include="DebugTarget.Properties.pas"/>

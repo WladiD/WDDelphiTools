@@ -33,6 +33,8 @@ uses
   Test.DPT.RecordParams,
   Test.DPT.EntryParams,
   Test.DPT.ReturnTypes,
+  Test.DPT.NonAsciiNames,
+  Test.DPT.Identifiers,
   Test.DPT.InlineBlocks,
   Test.DPT.CharTypes,
   Test.DPT.ClosureSelf,

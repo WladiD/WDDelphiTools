@@ -72,6 +72,8 @@ type
 
     [Test]
     procedure VAFromSimpleNamePrefersDataOverCode;
+    [Test]
+    procedure NamesBeyondAsciiAreUtf8;
   end;
 
 implementation
@@ -729,6 +731,54 @@ begin
     end;
   finally
     TFile.Delete(CodeOnlyPath);
+  end;
+end;
+
+/// <summary>
+///   The linker writes a name with a letter beyond ASCII as UTF-8
+///   (DebugTarget.map: <c>DebugTarget.NonAscii.TNaBeleg.Pr C3 BC fe</c>):
+///   the routine is found by its name and an address in it is named with
+///   it. A name whose bytes are no UTF-8 is taken in the code page of the
+///   system, as every name was before.
+/// </summary>
+procedure TTestMapFileParser.NamesBeyondAsciiAreUtf8;
+const
+  Head =
+    ' Start         Length     Name                   Class' + sLineBreak +
+    ' 0001:00401000 00001000H .text                   CODE' + sLineBreak +
+    sLineBreak +
+    'Detailed map of segments' + sLineBreak +
+    sLineBreak +
+    ' 0001:00000000 00001000 C=CODE     S=.text    G=(none)   M=Unit1 ACBP=A9' + sLineBreak +
+    sLineBreak +
+    '  Address         Publics by Value' + sLineBreak +
+    sLineBreak;
+  // U+00FC, the u with two dots.
+  Utf8Name: String = 'TKlasse.Pr'#$00FC'fe';
+var
+  Content    : TBytes;
+  FixturePath: String;
+  OtherName  : String;
+  Parser     : TMapFileParser;
+begin
+  Content := TEncoding.ASCII.GetBytes(Head +
+    ' 0001:00000100       Unit1.TKlasse.Pr') + TBytes.Create($C3, $BC) + TEncoding.ASCII.GetBytes('fe' + sLineBreak +
+    ' 0001:00000200       Unit1.Alt') + TBytes.Create($FC) + TEncoding.ASCII.GetBytes(sLineBreak);
+  // $FC alone is no UTF-8.
+  OtherName := TEncoding.ANSI.GetString(TBytes.Create(Ord('A'), Ord('l'), Ord('t'), $FC));
+  FixturePath := TPath.Combine(TPath.GetTempPath, Format('DPT.NamesBeyondAscii.%s.map', [GUIDToString(TGUID.NewGuid)]));
+  TFile.WriteAllBytes(FixturePath, Content);
+  try
+    Parser := TMapFileParser.Create(FixturePath);
+    try
+      Assert.AreEqual(UInt64($100), Parser.VAFromUnitAndProcName('Unit1', Utf8Name), 'Found by its name');
+      Assert.AreEqual('Unit1.' + Utf8Name, Parser.ProcNameFromAddr($104), 'An address in it is named');
+      Assert.AreEqual(UInt64($200), Parser.VAFromSimpleName(OtherName), 'Bytes that are no UTF-8, in the code page of the system');
+    finally
+      Parser.Free;
+    end;
+  finally
+    TFile.Delete(FixturePath);
   end;
 end;
 

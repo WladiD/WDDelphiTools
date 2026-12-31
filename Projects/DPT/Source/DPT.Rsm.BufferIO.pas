@@ -51,9 +51,28 @@ function RsmDwordAtEquals(ABuf: PByte; AOffset: NativeInt;
 function RsmIsPrintableAscii(AB: Byte): Boolean; inline;
 
 /// <summary>
+///   The number of bytes, 2 or 3, of the character beyond ASCII whose
+///   UTF-8 sequence starts at AOffset and ends in front of ALimit; 0
+///   when no such sequence starts there. A name is written as UTF-8, and
+///   the compiler takes characters of the Basic Multilingual Plane only
+///   (one beyond it is error E2038), so a sequence of four bytes is no
+///   part of a name. Sequences that UTF-8 does not allow -- a longer
+///   form of a shorter one, half of a surrogate pair -- are none either.
+/// </summary>
+function RsmNameCharLen(ABuf: PByte; ALimit, AOffset: NativeInt): Integer;
+
+/// <summary>
+///   The ALen bytes of a name at AOffset as a string. AIsAscii says that
+///   no byte of it is beyond ASCII, which the readers know from checking
+///   the bytes; any other name is decoded as UTF-8.
+/// </summary>
+function RsmNameToString(ABuf: PByte; AOffset: NativeInt; ALen: Integer; AIsAscii: Boolean): String;
+
+/// <summary>
 ///   Length-prefixed identifier reader. Returns False when the length
 ///   is implausible for a Delphi identifier or any byte in the run is
-///   not an identifier character.
+///   not an identifier character: one of RsmIsPrintableAscii or part of
+///   a character beyond ASCII (RsmNameCharLen). The length counts bytes.
 /// </summary>
 function RsmReadIdentifier(ABuf: PByte; ASz: NativeInt; AOffset: NativeInt;
   out AName: String): Boolean; overload;
@@ -111,7 +130,9 @@ implementation
 
 uses
 
-  System.SysUtils;
+  System.SysUtils,
+
+  DPT.Identifiers;
 
 function RsmByteAt(ABuf: PByte; AOffset: NativeInt): Byte;
 begin
@@ -165,11 +186,40 @@ begin
   Result := RsmReadIdentifier(ABuf, ASz, AOffset, 64, AName);
 end;
 
+function RsmNameCharLen(ABuf: PByte; ALimit, AOffset: NativeInt): Integer;
+var
+  First : Byte;
+  Second: Byte;
+begin
+  Result := 0;
+  First := RsmByteAt(ABuf, AOffset);
+  // $C0 and $C1 would be a longer form of an ASCII character; from $F0
+  // on the sequence has four bytes.
+  if (First < $C2) or (First > $EF) then Exit;
+  if AOffset + 2 > ALimit then Exit;
+  Second := RsmByteAt(ABuf, AOffset + 1);
+  if (Second and $C0) <> $80 then Exit;
+  if First < $E0 then
+    Exit(2);
+  // A longer form of a two-byte character, and the surrogates.
+  if ((First = $E0) and (Second < $A0)) or ((First = $ED) and (Second > $9F)) then Exit;
+  if AOffset + 3 > ALimit then Exit;
+  if (RsmByteAt(ABuf, AOffset + 2) and $C0) <> $80 then Exit;
+  Result := 3;
+end;
+
+function RsmNameToString(ABuf: PByte; AOffset: NativeInt; ALen: Integer; AIsAscii: Boolean): String;
+begin
+  Result := IdentifierFromBytes(PAnsiChar(ABuf + AOffset), ALen, not AIsAscii);
+end;
+
 function RsmReadIdentifier(ABuf: PByte; ASz: NativeInt; AOffset: NativeInt;
   AMaxLen: Integer; out AName: String): Boolean;
 var
-  L, I: Integer;
-  Buf2: TBytes;
+  CharLen: Integer;
+  I      : Integer;
+  IsAscii: Boolean;
+  L      : Integer;
 begin
   Result := False;
   AName := '';
@@ -177,11 +227,19 @@ begin
   L := RsmByteAt(ABuf, AOffset);
   if (L < 1) or (L > AMaxLen) then Exit;
   if AOffset + 1 + L > ASz then Exit;
-  for I := 0 to L - 1 do
-    if not RsmIsPrintableAscii(RsmByteAt(ABuf, AOffset + 1 + I)) then Exit;
-  SetLength(Buf2, L);
-  Move((ABuf + AOffset + 1)^, Buf2[0], L);
-  AName := TEncoding.ANSI.GetString(Buf2);
+  IsAscii := True;
+  I := 0;
+  while I < L do
+    if RsmIsPrintableAscii(RsmByteAt(ABuf, AOffset + 1 + I)) then
+      Inc(I)
+    else
+    begin
+      CharLen := RsmNameCharLen(ABuf, AOffset + 1 + L, AOffset + 1 + I);
+      if CharLen = 0 then Exit;
+      IsAscii := False;
+      Inc(I, CharLen);
+    end;
+  AName := RsmNameToString(ABuf, AOffset + 1, L, IsAscii);
   Result := True;
 end;
 
@@ -190,6 +248,8 @@ end;
 ///   (<c>$28</c>). Besides the characters of an identifier such a name
 ///   holds
 ///   <list type="bullet">
+///     <item>characters beyond ASCII, as an identifier does
+///       (RsmNameCharLen);</item>
 ///     <item>braces: the routine of a generic instance is named
 ///       <c>{Unit}Type&lt;Arguments&gt;.Routine</c>, with the unit of the
 ///       generic type in the braces;</item>
@@ -211,10 +271,11 @@ end;
 function RsmReadRoutineName(ABuf: PByte; ASz: NativeInt; AOffset: NativeInt;
   out AName: String): Boolean;
 var
-  B    : Byte;
-  Buf2 : TBytes;
-  Depth: Integer;
-  I, L : Integer;
+  B      : Byte;
+  CharLen: Integer;
+  Depth  : Integer;
+  I, L   : Integer;
+  IsAscii: Boolean;
 begin
   Result := False;
   AName := '';
@@ -222,9 +283,12 @@ begin
   L := RsmByteAt(ABuf, AOffset);
   if (L < 1) or (AOffset + 1 + L > ASz) then Exit;
   Depth := 0;
-  for I := 0 to L - 1 do
+  IsAscii := True;
+  I := 0;
+  while I < L do
   begin
     B := RsmByteAt(ABuf, AOffset + 1 + I);
+    CharLen := 1;
     if not RsmIsPrintableAscii(B) then
       case B of
         Ord('{'), Ord('}'), Ord('`'), Ord('&'): ;
@@ -236,13 +300,14 @@ begin
             Dec(Depth);
           end;
       else
-        Exit;
+        CharLen := RsmNameCharLen(ABuf, AOffset + 1 + L, AOffset + 1 + I);
+        if CharLen = 0 then Exit;
+        IsAscii := False;
       end;
+    Inc(I, CharLen);
   end;
   if Depth <> 0 then Exit;
-  SetLength(Buf2, L);
-  Move((ABuf + AOffset + 1)^, Buf2[0], L);
-  AName := TEncoding.ANSI.GetString(Buf2);
+  AName := RsmNameToString(ABuf, AOffset + 1, L, IsAscii);
   Result := True;
 end;
 

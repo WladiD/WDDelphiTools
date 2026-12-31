@@ -49,6 +49,7 @@ type
     function  DwordAtEquals(AOffset: NativeInt;
       AB0, AB1, AB2, AB3: Byte): Boolean; inline;
     function  IsPrintableAscii(AB: Byte): Boolean; inline;
+    function  IsStructName(AOffset: NativeInt; ALen: Integer; out AIsAscii: Boolean): Boolean;
     function  IsStructNameChar(AB: Byte): Boolean; inline;
     function  ReadIdentifier(AOffset: NativeInt; out AName: String): Boolean; inline;
     function  ReadStructName(AOffset: NativeInt; out AName: String): Boolean;
@@ -82,6 +83,7 @@ uses
 
   mormot.core.base,
 
+  DPT.Identifiers,
   DPT.Rsm.BufferIO;
 
 { TRsmStructDiscoverer }
@@ -133,25 +135,49 @@ begin
 end;
 
 /// <summary>
+///   True when the ALen bytes at AOffset are the name of a class or
+///   record: characters of <see cref="IsStructNameChar"/> and characters
+///   beyond ASCII (RsmNameCharLen). AIsAscii says that it has none of
+///   the latter.
+/// </summary>
+function TRsmStructDiscoverer.IsStructName(AOffset: NativeInt; ALen: Integer; out AIsAscii: Boolean): Boolean;
+var
+  CharLen: Integer;
+  I      : Integer;
+begin
+  Result := False;
+  AIsAscii := True;
+  I := 0;
+  while I < ALen do
+    if IsStructNameChar(ByteAt(AOffset + I)) then
+      Inc(I)
+    else
+    begin
+      CharLen := RsmNameCharLen(FBuf, AOffset + ALen, AOffset + I);
+      if CharLen = 0 then Exit;
+      AIsAscii := False;
+      Inc(I, CharLen);
+    end;
+  Result := True;
+end;
+
+/// <summary>
 ///   Reads a length-prefixed struct name of length 2..254 validated with
-///   <see cref="IsStructNameChar"/>.
+///   <see cref="IsStructName"/>.
 /// </summary>
 function TRsmStructDiscoverer.ReadStructName(AOffset: NativeInt;
   out AName: String): Boolean;
 var
-  Buf2: TBytes;
-  I, L: Integer;
+  IsAscii: Boolean;
+  L      : Integer;
 begin
   Result := False;
   AName := '';
   if (AOffset < 0) or (AOffset >= FSz) then Exit;
   L := ByteAt(AOffset);
   if (L < 2) or (L > 254) or (AOffset + 1 + L > FSz) then Exit;
-  for I := 0 to L - 1 do
-    if not IsStructNameChar(ByteAt(AOffset + 1 + I)) then Exit;
-  SetLength(Buf2, L);
-  Move((FBuf + AOffset + 1)^, Buf2[0], L);
-  AName := TEncoding.ANSI.GetString(Buf2);
+  if not IsStructName(AOffset + 1, L, IsAscii) then Exit;
+  AName := RsmNameToString(FBuf, AOffset + 1, L, IsAscii);
   Result := True;
 end;
 
@@ -318,7 +344,7 @@ end;
 
 function TRsmStructDiscoverer.FindClassIdxByName(const AName: String): Integer;
 begin
-  if not FClassByName.TryGetValue(LowerCase(AName), Result) then
+  if not FClassByName.TryGetValue(IdentifierKey(AName), Result) then
     Result := -1;
 end;
 
@@ -365,7 +391,7 @@ begin
   Info.Kind     := skClass;
   Info.Members  := Collections.NewPlainList<TRsmClassMember>;
   if ATakesName then
-    FClassByName[LowerCase(AClassName)] := FClasses.Count;
+    FClassByName[IdentifierKey(AClassName)] := FClasses.Count;
   FClasses.Add(Info);
 end;
 
@@ -390,7 +416,9 @@ var
   Member    : TRsmClassMember;
   RecordSize: UInt32;
 begin
-  if not TryReadRecordFieldTable(ARecordNameOff + 1 + Length(ARecordName), Cands, RecordSize) then Exit;
+  // The length byte counts the bytes of the name; a letter beyond ASCII
+  // takes more than one.
+  if not TryReadRecordFieldTable(ARecordNameOff + 1 + ByteAt(ARecordNameOff), Cands, RecordSize) then Exit;
   Count := Length(Cands);
 
   List := Collections.NewPlainList<TRsmClassMember>;
@@ -429,7 +457,7 @@ begin
   Info.Kind    := skRecord;
   Info.Members := List;
   Info.Size    := RecordSize;
-  FClassByName[LowerCase(ARecordName)] := FClasses.Count;
+  FClassByName[IdentifierKey(ARecordName)] := FClasses.Count;
   FClasses.Add(Info);
 end;
 
@@ -537,7 +565,7 @@ const
 
   function IsClassNameCandidate(AOff: NativeInt; AL: Byte): Boolean;
   var
-    I       : Integer;
+    IsAscii : Boolean;
     NameEnd : NativeInt;
   begin
     Result := False;
@@ -550,9 +578,7 @@ const
        (ByteAt(NameEnd + 3) = 0) and (ByteAt(NameEnd + 4) = 0)) or
       ((AOff > 0) and IsRecordSentinel(ByteAt(AOff - 1)))
     ) then Exit;
-    for I := 0 to AL - 1 do
-      if not IsStructNameChar(ByteAt(AOff + 1 + I)) then Exit;
-    Result := True;
+    Result := IsStructName(AOff + 1, AL, IsAscii);
   end;
 
   // Index of the first precomputed trailer marker at or after AOff

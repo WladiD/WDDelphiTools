@@ -139,7 +139,9 @@ implementation
 uses
 
   System.Classes,
-  System.SysUtils;
+  System.SysUtils,
+
+  DPT.Identifiers;
 
 function IsHexChar(C: AnsiChar): Boolean; inline;
 begin
@@ -202,19 +204,27 @@ begin
   SetString(Result, Start, P - Start);
 end;
 
+// The rest of a line is the name of a public symbol. The linker writes
+// one with a letter beyond ASCII as UTF-8, as the .rsm file has it.
 function ReadRestOfLine(var P: PAnsiChar; EndP: PAnsiChar): string;
 var
-  E    : PAnsiChar;
-  Start: PAnsiChar;
+  BeyondAscii: Boolean;
+  E          : PAnsiChar;
+  Start      : PAnsiChar;
 begin
   Start := P;
+  BeyondAscii := False;
   while (P < EndP) and (P^ <> #13) and (P^ <> #10) do
+  begin
+    if Ord(P^) >= $80 then
+      BeyondAscii := True;
     Inc(P);
+  end;
   E := P;
   // Trim trailing spaces
   while (E > Start) and ((E - 1)^ = ' ') do
     Dec(E);
-  SetString(Result, Start, E - Start);
+  Result := IdentifierFromBytes(Start, E - Start, BeyondAscii);
 end;
 
 function SyncToHeader(var P: PAnsiChar; EndP: PAnsiChar; const AHeader: RawByteString): Boolean;
@@ -828,7 +838,7 @@ begin
   for I := 0 to FProcNames.Count - 1 do
   begin
     FQualifiedNameNext[I] := -1;
-    Key := LowerCase(FProcNames[I].Name);
+    Key := IdentifierKey(FProcNames[I].Name);
     if Last.TryGetValue(Key, Prev) then
       FQualifiedNameNext[Prev] := I
     else
@@ -850,7 +860,7 @@ begin
   Result := 0;
   if FQualifiedNameIndex = nil then
     BuildQualifiedNameIndex;
-  if FQualifiedNameIndex.TryGetValue(LowerCase(AUnitName + '.' + AProcName), Idx) then
+  if FQualifiedNameIndex.TryGetValue(IdentifierKey(AUnitName + '.' + AProcName), Idx) then
     Result := FProcNames[Idx].VA;
 end;
 
@@ -866,7 +876,7 @@ begin
   Result := nil;
   if FQualifiedNameIndex = nil then
     BuildQualifiedNameIndex;
-  if not FQualifiedNameIndex.TryGetValue(LowerCase(AUnitName + '.' + AProcName), Idx) then Exit;
+  if not FQualifiedNameIndex.TryGetValue(IdentifierKey(AUnitName + '.' + AProcName), Idx) then Exit;
   while Idx >= 0 do
   begin
     Result := Result + [FProcNames[Idx].VA];
@@ -911,7 +921,7 @@ begin
     DotPos := Name.LastDelimiter('.');
     if DotPos < 0 then Continue;
     if DotPos = Length(Name) - 1 then Continue;  // dot is last char (Pascal: 0-based pos from LastDelimiter)
-    Suffix := LowerCase(Copy(Name, DotPos + 2, MaxInt));
+    Suffix := IdentifierKey(Copy(Name, DotPos + 2, MaxInt));
     if Suffix = '' then Continue;
     if not FSimpleNameIndex.TryGetValue(Suffix, ExistIdx) then
       FSimpleNameIndex.Add(Suffix, I)
@@ -988,7 +998,7 @@ begin
   if AProcName = '' then Exit;
   if FSimpleNameIndex = nil then
     BuildSimpleNameIndex;
-  if FSimpleNameIndex.TryGetValue(LowerCase(AProcName), Idx) then
+  if FSimpleNameIndex.TryGetValue(IdentifierKey(AProcName), Idx) then
     Result := FProcNames[Idx].VA;
 end;
 

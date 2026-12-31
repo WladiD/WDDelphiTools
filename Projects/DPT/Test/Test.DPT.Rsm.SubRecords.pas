@@ -125,15 +125,10 @@ type
     /// Parameter records ($21, $22, $23) and local records ($20) that
     /// stand directly behind a record of a routine and its attribute
     /// record and are not the next local of that routine, with the first
-    /// of them. Counted apart: the ones whose name has a byte from $80 on
-    /// (a letter outside ASCII, written as UTF-8), which the scanner does
-    /// not take for a name (DPT.Rsm.Format.md §6.104).
+    /// of them.
     ParamsLeftOut  : Integer;
     LocalsLeftOut  : Integer;
     LeftOutExamples: String;
-    ParamsLeftOutNonAscii: Integer;
-    LocalsLeftOutNonAscii: Integer;
-    NonAsciiExamples     : String;
     function ReferenceSummary: String;
   end;
 
@@ -390,9 +385,8 @@ begin
     if SelfByDef[T] > 0 then
       Result := Result + Format(' $%.2x %d (%d)', [T, SelfByDef[T], SelfByReferenceByDef[T]]);
   Result := Result + Format('; %d result records; %d attribute records behind a record (%d not read, %d ' +
-    'with the byte $63); %d parameters in memory with a negative offset; left out for a name outside ' +
-    'ASCII: %d parameters, %d locals', [ResultRecords, Trailers, TrailersUnread, TrailersWithScopeEnd,
-    ParamOffsetsNegative, ParamsLeftOutNonAscii, LocalsLeftOutNonAscii]);
+    'with the byte $63); %d parameters in memory with a negative offset', [ResultRecords, Trailers,
+    TrailersUnread, TrailersWithScopeEnd, ParamOffsetsNegative]);
 end;
 
 function AuditSubRecords(AReader: TRsmReader; AMaxExamples: Integer): TSubRecordAudit;
@@ -453,10 +447,10 @@ var
   FormList   : String;
   IsParam    : Boolean;
   Local      : TRsmLocal;
+  NameLen    : Integer;
   Proc       : TRsmProc;
   Behind     : TSubRecordReading;
   Follower   : NativeInt;
-  NonAscii   : Boolean;
   Reading    : TSubRecordReading;
   SelfDef    : Integer;
   ShownResults: Integer;
@@ -482,7 +476,10 @@ begin
     for var L := 0 to Proc.Locals.Count - 1 do
     begin
       Local := Proc.Locals[L];
-      if (Scanner.ByteAt(NativeInt(Local.StreamOffset) + 1) <> Length(Local.Name)) or
+      // The length byte counts the bytes of the name, which is UTF-8: a
+      // letter beyond ASCII takes more than one.
+      NameLen := Scanner.ByteAt(NativeInt(Local.StreamOffset) + 1);
+      if ((NameLen <> Length(Local.Name)) and (NameLen <> TEncoding.UTF8.GetByteCount(Local.Name))) or
          not ReadSubRecordAt(Scanner, NativeInt(Local.StreamOffset), Reading) then
       begin
         Inc(Result.Unreadable);
@@ -555,32 +552,15 @@ begin
               (Behind.LocationLen >= StaticAddressBytes)) and
          ((L = Proc.Locals.Count - 1) or (NativeInt(Proc.Locals[L + 1].StreamOffset) <> Follower)) then
       begin
-        NonAscii := False;
-        for var B := Follower + 2 to Follower + 1 + Scanner.ByteAt(Follower + 1) do
-          if Scanner.ByteAt(B) >= $80 then
-            NonAscii := True;
-        if NonAscii then
-        begin
-          if Behind.Tag = $20 then
-            Inc(Result.LocalsLeftOutNonAscii)
-          else
-            Inc(Result.ParamsLeftOutNonAscii);
-          if Result.ParamsLeftOutNonAscii + Result.LocalsLeftOutNonAscii <= AMaxExamples then
-            Result.NonAsciiExamples := Result.NonAsciiExamples + sLineBreak +
-              Format('  %s: the record with tag $%.2x behind %s', [Proc.Name, Behind.Tag, Local.Name]);
-        end
+        if Behind.Tag = $20 then
+          Inc(Result.LocalsLeftOut)
         else
+          Inc(Result.ParamsLeftOut);
+        if ShownResults < AMaxExamples then
         begin
-          if Behind.Tag = $20 then
-            Inc(Result.LocalsLeftOut)
-          else
-            Inc(Result.ParamsLeftOut);
-          if ShownResults < AMaxExamples then
-          begin
-            Inc(ShownResults);
-            Result.LeftOutExamples := Result.LeftOutExamples + sLineBreak +
-              Format('  %s: the record with tag $%.2x behind %s', [Proc.Name, Behind.Tag, Local.Name]);
-          end;
+          Inc(ShownResults);
+          Result.LeftOutExamples := Result.LeftOutExamples + sLineBreak +
+            Format('  %s: the record with tag $%.2x behind %s', [Proc.Name, Behind.Tag, Local.Name]);
         end;
       end;
 
